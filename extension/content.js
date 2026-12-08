@@ -1,0 +1,333 @@
+// Content script: Romanized -> Devanagari typing in any <input>, <textarea> or contenteditable, on every site.
+// Flow: type roman letters -> candidate bar under the caret (top choice pre-selected) ->
+//       Space / Enter / punctuation commits the selected candidate; 1-5 pick; Up/Down move; Esc / 0 / the Aa chip keep the English word as typed (Esc is swallowed so apps like WhatsApp Web do not close the chat).
+(() => {
+  // Re-injection (extension reloaded / installed while the tab was open): a live instance wins, an orphaned one is disposed.
+  const aliveNow = () => { try { return !!chrome.runtime.id; } catch { return false; } };
+  if (window.__tlmKeyboard) { if (window.__tlmKeyboard.alive()) return; try { window.__tlmKeyboard.dispose(); } catch { /* orphaned */ } }
+  const offs = [];
+  const on = (t, f) => { addEventListener(t, f, true); offs.push(() => removeEventListener(t, f, true)); };
+  window.__tlmKeyboard = { alive: aliveNow, dispose: () => { offs.forEach((f) => f()); try { host && host.remove(); toastHost && toastHost.remove(); } catch { /* gone */ } window.__tlmKeyboard = null; } };
+
+  const S = { enabled: true, lang: 'ne', danda: true, bar: true, off: [], pref: {}, en: {} };   // pref: on-device learned picks, en: words the user keeps in English
+  let toastHost = null, toastTimer = 0;
+  function toast(msg, bad) {
+    if (window !== window.top) return;
+    if (!toastHost) {
+      toastHost = document.createElement('div'); toastHost.style.cssText = 'all:initial;position:fixed;z-index:2147483647;left:50%;bottom:24px;transform:translateX(-50%);pointer-events:none';
+      const r = toastHost.attachShadow({ mode: 'closed' });
+      r.innerHTML = '<style>:host{--p:#185bbb;--onp:#fff;--pc:#d8e2ff;--sc:#dbe2f9;--onsc:#141b2c;--s:#f5f3f7;--s2:#e9e7ec;--on:#1b1b1f;--onv:#44474f;--ol:#75777f;--olv:#c4c6d0;--inv:#303034;--oninv:#f2f0f4}@media (prefers-color-scheme:dark){:host{--p:#aec6ff;--onp:#002e6a;--pc:#004395;--sc:#3f4759;--onsc:#dbe2f9;--s:#1f1f23;--s2:#292a2d;--on:#e3e2e6;--onv:#c4c6d0;--ol:#8e9099;--olv:#44474f;--inv:#e3e2e6;--oninv:#303034}}.t{font:400 14px/20px Roboto,system-ui,sans-serif;letter-spacing:.25px;padding:14px 16px;min-width:200px;border-radius:6px;color:var(--oninv);background:var(--inv);box-shadow:0 3px 5px -1px rgba(0,0,0,.2),0 6px 10px rgba(0,0,0,.14),0 1px 18px rgba(0,0,0,.12);opacity:0;transform:translateY(12px);transition:opacity .15s,transform .2s cubic-bezier(.2,0,0,1)}.t.on{opacity:1;transform:none}.t.bad{background:#93000a;color:#ffdad6}</style><div class="t"></div>';
+      toastHost.__t = r.querySelector('.t'); (document.documentElement || document).appendChild(toastHost);
+    }
+    const t = toastHost.__t; t.textContent = msg; t.classList.toggle('bad', !!bad); t.classList.add('on');
+    clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.remove('on'), 1800);
+  }
+  let first = true;
+  const load = () => chrome.storage.local.get(['enabled', 'lang', 'danda', 'bar', 'disabledHosts', 'pref', 'enWords']).then((v) => {
+    const was = S.enabled;
+    S.enabled = v.enabled !== false; S.lang = v.lang || 'ne'; S.danda = v.danda !== false; S.bar = v.bar !== false; S.off = v.disabledHosts || []; S.pref = v.pref || {}; S.en = v.enWords || {};
+    if (!first && was !== S.enabled && document.hasFocus()) toast(S.enabled ? 'नेपाली  ON' : 'Nepali typing OFF');
+    first = false; if (!S.enabled) clear();
+  }).catch(() => {});
+  load(); chrome.storage.onChanged.addListener(load);
+  let errShown = false;
+  const siteOff = () => S.off.includes(location.hostname);
+
+  const WORD_RE = /[A-Za-z][A-Za-z0-9']*$/;
+  const SKIP_TYPES = new Set(['password', 'email', 'url', 'number', 'tel', 'date', 'time', 'color', 'range', 'file', 'checkbox', 'radio', 'hidden']);
+  const CODE_ED = '.monaco-editor,.cm-editor,.CodeMirror,.ace_editor,.jp-CodeCell,[data-language]';
+  const DELIMS = new Set([' ', 'Enter', ',', '.', '!', '?', ';', ':', ')', '(', '"', '/', '-']);
+
+  const st = { el: null, word: '', cands: [], sel: 0, seq: 0, skip: '', converted: false, loading: false, pending: null };
+  const cache = new Map();           // `${lang}|${word}` -> cands
+
+  // ---------------------------------------------------------------- editable helpers
+  function editableOf(t) {
+    if (!(t instanceof Element)) return null;
+    if (t instanceof HTMLTextAreaElement) return t.readOnly || t.disabled ? null : t;
+    if (t instanceof HTMLInputElement) return !SKIP_TYPES.has((t.type || 'text').toLowerCase()) && !t.readOnly && !t.disabled ? t : null;
+    const ce = t.isContentEditable ? (t.closest('[contenteditable]:not([contenteditable="false"])') || t) : null;
+    if (ce && ce.closest(CODE_ED)) return null;
+    return ce;
+  }
+  // Caret position as (text node, offset). Rich editors often park the caret on an element boundary, so resolve it to text.
+  function caretPos(el) {
+    const sel = getSelection(); if (!sel || !sel.rangeCount || !sel.isCollapsed) return null;
+    let n = sel.anchorNode, o = sel.anchorOffset;
+    if (!n || !el.contains(n)) return null;
+    if (n.nodeType !== 3) {
+      let c = o > 0 ? n.childNodes[o - 1] : null;
+      while (c && c.nodeType !== 3) c = c.lastChild;
+      if (!c) return null;
+      n = c; o = c.data.length;
+    }
+    return { node: n, offset: o };
+  }
+  function textBeforeCaret(el) {
+    if ('value' in el) { const a = el.selectionStart, b = el.selectionEnd; return a === b && a !== null ? el.value.slice(0, a) : null; }
+    const p = caretPos(el); return p ? p.node.data.slice(0, p.offset) : null;
+  }
+  // ---- text insertion. Rich editors (WhatsApp Web = Lexical, ProseMirror, Slate, Draft) read their own model on a
+  // *selectionchange* event, so after we move the DOM selection we must let that event land before inserting;
+  // plain <input>/<textarea> are synchronous. Both paths end in execCommand('insertText') so undo + framework events work.
+  const isVal = (el) => 'value' in el;
+  const tick = (ms = 0) => new Promise((r) => setTimeout(r, ms));
+  function execInsert(text) { try { return document.execCommand('insertText', false, text); } catch { return false; } }
+  function selectBack(el, n) {
+    if (isVal(el)) { const p = el.selectionStart; el.setSelectionRange(p - n, p); return; }
+    const p = caretPos(el), sel = getSelection(), nr = document.createRange();
+    nr.setStart(p.node, p.offset - n); nr.setEnd(p.node, p.offset); sel.removeAllRanges(); sel.addRange(nr);
+  }
+  function settle() {
+    return new Promise((res) => {
+      let done = false; const f = () => { if (done) return; done = true; document.removeEventListener('selectionchange', f); setTimeout(res, 0); };
+      document.addEventListener('selectionchange', f); setTimeout(f, 40);
+    });
+  }
+  const isDraft = (el) => !!(el.closest && el.closest('.DraftEditor-root,.public-DraftEditor-content,[data-contents="true"]'));
+  function pasteInsert(el, text) {
+    try { const dt = new DataTransfer(); dt.setData('text/plain', text); return !el.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true })); } catch { return false; }
+  }
+  function valueFallback(el, text) {
+    const p = el.selectionStart; el.setRangeText(text, p, el.selectionEnd, 'end');
+    el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }));
+  }
+  function replaceSync(el, n, text) {            // inputs / textareas only
+    if (n > 0) selectBack(el, n);
+    if (!execInsert(text)) valueFallback(el, text);
+  }
+  async function replaceAsync(el, n, text, roman) {   // any editable (the only safe path for rich editors)
+    if (n > 0) { selectBack(el, n); if (!isVal(el)) await settle(); }
+    if (!isVal(el) && isDraft(el) && pasteInsert(el, text)) { await tick(12); return; }   // Draft.js (X, Facebook) keeps its own model: a synthetic paste is the one edit it always applies cleanly
+    let ok = execInsert(text);
+    if (isVal(el)) { if (!ok) valueFallback(el, text); return; }
+    await tick(12);
+    if (ok && roman) { const b = textBeforeCaret(el); if (b !== null && b.endsWith(roman) && !text.endsWith(roman) && !/[\u0900-\u097F]/.test(b.slice(-text.length))) ok = false; }   // editor swallowed it
+    if (!ok) pasteInsert(el, text);
+  }
+  async function pressEnter(el) {
+    const ev = new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true });
+    ev.__tlmReplay = true;
+    const notPrevented = el.dispatchEvent(ev);      // lets chat apps (WhatsApp, Slack) send; a page that ignores synthetic keys falls through
+    if (notPrevented) {
+      if (el instanceof HTMLTextAreaElement || !isVal(el)) { if (!document.execCommand('insertParagraph')) execInsert('\n'); }
+      else if (el.form && el.form.requestSubmit) { try { el.form.requestSubmit(); } catch { /* ignore */ } }
+    }
+  }
+
+  // ---------------------------------------------------------------- engine access
+  function ask(msg) {
+    return new Promise((res) => {
+      try { chrome.runtime.sendMessage(msg, (r) => res(chrome.runtime.lastError ? { error: chrome.runtime.lastError.message } : r || {})); }
+      catch (e) { res({ error: String(e) }); }
+    });
+  }
+  async function candidatesFor(word) {
+    const key = S.lang + '|' + word;
+    if (cache.has(key)) return cache.get(key);
+    const r = await ask({ t: 'tlm:cands', word, lang: S.lang, n: 5 });
+    if (r && r.error && !errShown && /engine|timeout|Extension context/i.test(r.error)) { errShown = true; toast('Nepali keyboard: model not loaded, reload the extension', true); }
+    if (r && r.cands && r.cands.length) { cache.set(key, r.cands); if (cache.size > 800) cache.delete(cache.keys().next().value); return r.cands; }
+    return null;
+  }
+
+  // ---------------------------------------------------------------- on-device learning (never leaves the browser)
+  const lw = (w) => w.toLowerCase();
+  let saveT = 0;
+  const persist = () => { clearTimeout(saveT); saveT = setTimeout(() => { try { chrome.storage.local.set({ pref: S.pref, enWords: S.en }); } catch { /* orphaned */ } }, 400); };
+  const trim = (o, max) => { const k = Object.keys(o); for (let i = 0; i < k.length - max; i++) delete o[k[i]]; };
+  function learnEn(w) {                      // the user keeps this word in English -> it stays English next time (Latin chip pre-selected)
+    if (!w || w.length < 2 || S.en[lw(w)]) return;
+    S.en[lw(w)] = 1; delete S.pref[S.lang + '|' + w]; trim(S.en, 3000); persist();
+  }
+  function learnPick(w, c, sel) {            // an explicit non-default choice is remembered and ranked first from now on
+    if (!w || !c) return; let ch = false;
+    if (S.en[lw(w)]) { delete S.en[lw(w)]; ch = true; }
+    const k = S.lang + '|' + w;
+    if (sel > 0 && S.pref[k] !== c) { delete S.pref[k]; S.pref[k] = c; trim(S.pref, 5000); ch = true; }
+    if (ch) persist();
+  }
+  function rank(w, c) {
+    const p = S.pref[S.lang + '|' + w]; if (!p) return c;
+    const i = c.indexOf(p); if (i === 0) return c;
+    const r = c.slice(); if (i > 0) r.splice(i, 1); else r.pop(); r.unshift(p); return r;
+  }
+
+  // ---------------------------------------------------------------- candidate bar (closed shadow root)
+  let host = null, root = null, barEl = null;
+  function ensureBar() {
+    if (host) return;
+    host = document.createElement('div'); host.style.cssText = 'all:initial;position:fixed;z-index:2147483647;left:0;top:0;pointer-events:none';
+    root = host.attachShadow({ mode: 'closed' });
+    root.innerHTML = `<style>
+      :host{--p:#185bbb;--onp:#fff;--pc:#d8e2ff;--sc:#dbe2f9;--onsc:#141b2c;--s:#f5f3f7;--s2:#e9e7ec;--on:#1b1b1f;--onv:#44474f;--ol:#75777f;--olv:#c4c6d0;--inv:#303034;--oninv:#f2f0f4}
+      @media (prefers-color-scheme:dark){:host{--p:#aec6ff;--onp:#002e6a;--pc:#004395;--sc:#3f4759;--onsc:#dbe2f9;--s:#1f1f23;--s2:#292a2d;--on:#e3e2e6;--onv:#c4c6d0;--ol:#8e9099;--olv:#44474f;--inv:#e3e2e6;--oninv:#303034}}
+      .bar{pointer-events:auto;display:none;align-items:center;gap:2px;padding:4px;border-radius:16px;position:fixed;max-width:94vw;flex-wrap:wrap;
+        font:400 20px/24px 'Noto Sans Devanagari','Nirmala UI','Mangal','Kohinoor Devanagari','Roboto',system-ui,sans-serif;
+        background:var(--s);color:var(--on);box-shadow:0 1px 2px rgba(0,0,0,.3),0 2px 6px 2px rgba(0,0,0,.15);-webkit-font-smoothing:antialiased}
+      .c{position:relative;display:flex;gap:8px;align-items:center;min-height:40px;padding:0 12px;border-radius:12px;cursor:pointer;user-select:none;white-space:nowrap;overflow:hidden}
+      .c:hover:before{content:'';position:absolute;inset:0;background:var(--on);opacity:.08}
+      .c i{font:500 11px/16px Roboto,system-ui,sans-serif;letter-spacing:.5px;font-style:normal;color:var(--onv);min-width:8px;text-align:center}
+      .c.s{background:var(--sc);color:var(--onsc)}.c.s i{color:var(--onsc)}
+      .c.en{font:400 15px/20px Roboto,system-ui,sans-serif;letter-spacing:.1px;gap:8px;margin-left:2px}
+      .c.en i{border:1px solid var(--ol);border-radius:4px;padding:0 5px;min-width:0;font-size:10px;line-height:16px}
+      .c.en.s i{border-color:var(--onsc)}
+      .dv{width:1px;height:24px;background:var(--olv);margin:0 4px;flex:none}
+      .hint{padding:8px 12px;color:var(--onv);font:400 13px/20px Roboto,system-ui,sans-serif}
+      .tip{flex-basis:100%;padding:2px 12px 4px;color:var(--onv);font:400 11px/16px Roboto,system-ui,sans-serif;letter-spacing:.4px;border-top:1px solid var(--olv);margin-top:2px}
+      .tip b{font-weight:500;color:var(--on)}
+    </style><div class="bar" part="bar"></div>`;
+    barEl = root.querySelector('.bar');
+    barEl.addEventListener('mousedown', (e) => { e.preventDefault(); const c = e.target.closest('.c'); if (c) pick(+c.dataset.i); });
+    (document.documentElement || document).appendChild(host);
+  }
+  function caretRect(el) {
+    if (!('value' in el)) { const sel = getSelection(); if (sel && sel.rangeCount) { const r = sel.getRangeAt(0).cloneRange(); r.collapse(false); const b = r.getClientRects()[0] || r.getBoundingClientRect(); if (b && (b.width || b.height || b.top)) return b; } return el.getBoundingClientRect(); }
+    // mirror technique for input/textarea
+    const cs = getComputedStyle(el), m = document.createElement('div'), sp = document.createElement('span');
+    for (const p of ['fontFamily', 'fontSize', 'fontWeight', 'fontStyle', 'letterSpacing', 'textTransform', 'wordSpacing', 'textIndent', 'paddingTop', 'paddingRight', 'paddingBottom', 'paddingLeft', 'borderTopWidth', 'borderRightWidth', 'borderBottomWidth', 'borderLeftWidth', 'boxSizing', 'lineHeight', 'tabSize']) m.style[p] = cs[p];
+    const ta = el instanceof HTMLTextAreaElement;
+    m.style.cssText += `;position:fixed;visibility:hidden;white-space:${ta ? 'pre-wrap' : 'pre'};word-wrap:break-word;overflow:hidden;width:${el.clientWidth + parseFloat(cs.borderLeftWidth) + parseFloat(cs.borderRightWidth)}px`;
+    m.textContent = el.value.slice(0, el.selectionStart); sp.textContent = '\u200b'; m.appendChild(sp);
+    const er = el.getBoundingClientRect(); m.style.left = er.left + 'px'; m.style.top = er.top + 'px'; document.body.appendChild(m);
+    const x = er.left + sp.offsetLeft - el.scrollLeft, y = er.top + sp.offsetTop - el.scrollTop, h = sp.offsetHeight || parseFloat(cs.lineHeight) || 20;
+    m.remove(); return { left: x, top: y, bottom: y + h, right: x, width: 0, height: h };
+  }
+  function render() {
+    if (!S.bar || !st.el || !st.word) return hideBar();
+    ensureBar(); st.sel = Math.min(st.sel, st.cands.length);
+    if (!st.cands.length) { barEl.innerHTML = `<div class="hint">${st.loading ? 'loading model…' : ''}</div>`; if (!st.loading) return hideBar(); }
+    else {
+      const esc = (t) => t.replace(/&/g, '&amp;').replace(/</g, '&lt;');
+      const n = st.cands.length;
+      barEl.innerHTML = st.cands.map((c, i) => `<div class="c${i === st.sel ? ' s' : ''}" data-i="${i}"><i>${i + 1}</i>${esc(c)}</div>`).join('')
+        + `<span class="dv"></span><div class="c en${st.sel === n ? ' s' : ''}" data-i="${n}" title="Keep exactly as typed (English)"><span>${esc(st.word)}</span><i>Esc</i></div>`;
+    }
+    barEl.style.display = 'flex';
+    const r = caretRect(st.el), bw = barEl.offsetWidth, bh = barEl.offsetHeight;
+    let x = Math.max(4, Math.min(r.left, innerWidth - bw - 4)), y = r.bottom + 6;
+    if (y + bh > innerHeight - 4) y = Math.max(4, r.top - bh - 6);
+    barEl.style.left = x + 'px'; barEl.style.top = y + 'px';
+  }
+  function hideBar() { if (barEl) barEl.style.display = 'none'; }
+
+  // ---------------------------------------------------------------- core logic
+  let busy = false; const kq = [];                  // keys typed while an async commit is in flight are replayed in order
+  const race = (p, ms) => Promise.race([p, new Promise((r) => setTimeout(() => r(null), ms))]);
+  function clear() { st.word = ''; st.cands = []; st.sel = 0; st.seq++; hideBar(); }
+  function active() { return S.enabled && !siteOff(); }
+
+  async function refresh(el) {
+    if (!active()) return clear();
+    const before = textBeforeCaret(el); const m = before && before.match(WORD_RE);
+    if (!m) { st.skip = ''; return clear(); }
+    if (st.skip && m[0].startsWith(st.skip)) return clear();      // Esc / English chip: this word stays Latin until a delimiter
+    st.skip = '';
+    st.el = el; const word = m[0], seq = ++st.seq;
+    if (word !== st.word) { st.sel = S.en[lw(word)] ? 99 : 0; if (!cache.has(S.lang + '|' + word)) st.cands = []; }
+    st.word = word; st.loading = true;
+    const hit = cache.get(S.lang + '|' + word); if (hit) { st.cands = rank(word, hit); st.loading = false; render(); }
+    else if (S.bar) render();
+    const pend = candidatesFor(word); st.pending = pend;
+    const c = await pend;
+    if (seq !== st.seq) return;                 // a newer keystroke superseded this request
+    st.loading = false; if (c) { st.cands = rank(word, c); st.sel = Math.min(st.sel, c.length); }
+    render();
+  }
+
+  function commitSync(el) {      // inputs: replace the roman word before the browser inserts the delimiter
+    const w = st.word, c = st.cands[st.sel];
+    if (!w || !c) return false;
+    const before = textBeforeCaret(el); if (!before || !before.endsWith(w)) return false;
+    learnPick(w, c, st.sel); replaceSync(el, w.length, c);
+    st.converted = true; clear(); return true;
+  }
+  async function commitAsync(el, tail = '') {   // `tail` (a delimiter) is inserted in the same edit so the caret can never jump in between
+    const w = st.word, c = st.cands[st.sel];
+    if (!w || !c) return false;
+    const before = textBeforeCaret(el); if (!before || !before.endsWith(w)) return false;
+    learnPick(w, c, st.sel); clear(); await replaceAsync(el, w.length, c + tail, w);
+    st.converted = true; return true;
+  }
+  async function feed(el, k) {   // replay one held key, strictly in order
+    if (!el.isConnected) return;
+    if (DELIMS.has(k)) {
+      if (st.word && !st.cands.length && st.pending) await race(st.pending, 3000);
+      const delim = k === 'Enter' ? '' : (k === '.' && S.danda && st.converted ? '।' : k);
+      const had = !!(st.word && st.cands[st.sel]);
+      const conv = await commitAsync(el, delim);
+      if (k === 'Enter') { await pressEnter(el); st.converted = false; return; }
+      if (!conv || !had) await replaceAsync(el, 0, k === '.' && S.danda && st.converted ? '।' : k);
+      st.converted = k === '.' ? false : conv;
+    } else { await replaceAsync(el, 0, k); await refresh(el); }
+  }
+  async function drain(el) {
+    busy = true;
+    try { while (kq.length) await feed(el, kq.shift()); } catch (e) { kq.length = 0; console.warn('tlm', e); } finally { busy = false; }
+  }
+  function pick(i) {
+    const el = st.el; if (!el || busy) return;
+    if (i === st.cands.length) { learnEn(st.word); st.skip = st.word; st.converted = false; el.focus && el.focus(); clear(); return; }   // English: leave the text exactly as typed
+    if (!st.cands[i]) return;
+    st.sel = i; el.focus && el.focus();
+    if (isVal(el)) { commitSync(el); st.skip = ''; return; }
+    busy = true; commitAsync(el).finally(() => { busy = false; st.skip = ''; });
+  }
+
+  on('keydown', (e) => {
+    if (e.__tlmReplay) return;
+    if (e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey && (e.code === 'Space' || e.key === ' ')) {   // Ctrl+Space: toggle (works on every page, no browser-level shortcut clash)
+      e.preventDefault(); e.stopImmediatePropagation();
+      chrome.storage.local.set({ enabled: !S.enabled }); chrome.runtime.sendMessage({ t: 'bg:badge', enabled: !S.enabled }).catch(() => {});
+      return;
+    }
+    if (!active() || e.isComposing || e.ctrlKey || e.metaKey || e.altKey) return;
+    const el = editableOf(e.composedPath ? e.composedPath()[0] : e.target); if (!el) return;
+    const k = e.key;
+    if (busy) { if (k === 'Escape' && st.word) { e.preventDefault(); e.stopImmediatePropagation(); escHeld = true; return; } if (k.length === 1 || k === 'Enter') { e.preventDefault(); e.stopImmediatePropagation(); kq.push(k); } return; }
+    if (!st.word || st.el !== el) {
+      if (k === '.' && S.danda && st.converted) {   // Nepali full stop after a converted word
+        const b = textBeforeCaret(el); if (b && /[\u0900-\u097F]$/.test(b)) { e.preventDefault(); e.stopImmediatePropagation(); replaceAsync(el, 0, '।'); st.converted = false; }
+      } else if (k === ' ' || k === 'Enter') st.converted = false;
+      return;
+    }
+    const ready = st.cands.length > 0;
+    if (ready && k >= '1' && k <= '5' && st.cands[+k - 1] && /^[A-Za-z']+$/.test(st.word) && barEl && barEl.style.display === 'flex') {
+      e.preventDefault(); e.stopImmediatePropagation(); pick(+k - 1); return;
+    }
+    if (ready && (k === 'ArrowDown' || k === 'ArrowUp')) { e.preventDefault(); e.stopImmediatePropagation(); st.sel = (st.sel + (k === 'ArrowDown' ? 1 : st.cands.length)) % (st.cands.length + 1); if (st.sel === st.cands.length) st.converted = false; render(); return; }
+    if (ready && k === '0' && barEl && barEl.style.display === 'flex') { e.preventDefault(); e.stopImmediatePropagation(); pick(st.cands.length); return; }
+    if (k === 'Escape') {            // keep what was typed (English). Swallowed so chat apps (WhatsApp Web: Esc = close chat) never see it.
+      e.preventDefault(); e.stopImmediatePropagation(); escHeld = true;
+      learnEn(st.word); st.skip = st.word; st.converted = false; clear(); return;
+    }
+    if (!DELIMS.has(k)) return;
+    if (ready && st.sel === st.cands.length) learnEn(st.word);     // chose the English chip, then Space: remember it
+    if (ready && isVal(el)) {                     // fast synchronous path for plain inputs
+      if (k === '.' && S.danda) { if (commitSync(el)) { e.preventDefault(); e.stopImmediatePropagation(); replaceSync(el, 0, '।'); st.converted = false; } return; }
+      commitSync(el); return;                      // the browser then inserts the delimiter / the app handles Enter itself
+    }
+    e.preventDefault(); e.stopImmediatePropagation(); kq.push(k); drain(el);   // rich editors / model still loading
+  }, true);
+
+  on('input', (e) => { const el = editableOf(e.target); if (el && !e.isComposing && !busy) refresh(el); }, true);
+  let escHeld = false;
+  let softT = 0;
+  const soft = (el) => { clearTimeout(softT); softT = setTimeout(() => { if (!busy && el.isConnected) refresh(el); }, 16); };
+  on('beforeinput', (e) => { if (e.isComposing || busy) return; const el = editableOf(e.composedPath ? e.composedPath()[0] : e.target); if (el && !isVal(el)) soft(el); }, true);
+  on('compositionend', (e) => { const el = editableOf(e.target); if (el && !busy) soft(el); }, true);
+  on('keyup', (e) => { if (e.key === 'Escape' && escHeld) { escHeld = false; e.preventDefault(); e.stopImmediatePropagation(); } }, true);
+  on('keyup', (e) => { if ((['ArrowLeft', 'ArrowRight', 'Home', 'End', 'Backspace', 'Delete'].includes(e.key) || (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey)) && !busy) { const el = editableOf(e.target); if (el) refresh(el); } }, true);
+  on('click', (e) => { if (st.word) { const el = editableOf(e.target); if (el) refresh(el); else clear(); } }, true);
+  on('blur', () => { if (!busy) clear(); }, true);
+  on('scroll', () => { if (st.word) render(); }, true);
+
+  // ---------------------------------------------------------------- "convert selection" (context menu)
+  chrome.runtime.onMessage.addListener((m) => {
+    if (!m || m.t !== 'content:convertSelection') return;
+    const el = editableOf(document.activeElement); if (!el) return;
+    const text = isVal(el) ? el.value.slice(el.selectionStart, el.selectionEnd) : String(getSelection());
+    if (!text.trim()) return;
+    ask({ t: 'tlm:convert', text, lang: S.lang }).then((r) => { if (r && r.out) replaceAsync(el, 0, r.out); });
+  });
+})();

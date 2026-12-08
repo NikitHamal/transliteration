@@ -1,3 +1,9 @@
 docs/model/
 node_modules/
 .DS_Store
+dist/
+extension/model/
+extension/vendor/
+extension/engine/
+packages/tlm-nepali/model/
+packages/tlm-nepali/src/tlm.js

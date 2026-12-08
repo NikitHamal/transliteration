@@ -1,0 +1,58 @@
+{
+  "manifest_version": 3,
+  "name": "Nepali Roman Keyboard (tlm)",
+  "short_name": "tlm Nepali",
+  "version": "1.0.0",
+  "description": "Type Romanized Nepali anywhere and get Devanagari instantly. 100% on-device: tiny int8 model, no network, no tracking.",
+  "minimum_chrome_version": "109",
+  "icons": {
+    "16": "icons/icon-192.png",
+    "48": "icons/icon-192.png",
+    "128": "icons/icon-512.png"
+  },
+  "action": {
+    "default_title": "Nepali keyboard",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "48": "icons/icon-192.png"
+    }
+  },
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "<all_urls>"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "all_frames": true,
+      "match_about_blank": true,
+      "match_origin_as_fallback": true,
+      "run_at": "document_start"
+    }
+  ],
+  "permissions": [
+    "storage",
+    "offscreen",
+    "contextMenus",
+    "scripting"
+  ],
+  "commands": {
+    "toggle-keyboard": {
+      "suggested_key": {
+        "default": "Alt+Shift+K"
+      },
+      "description": "Turn the Nepali keyboard on / off"
+    }
+  },
+  "content_security_policy": {
+    "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'"
+  },
+  "host_permissions": [
+    "<all_urls>"
+  ]
+}

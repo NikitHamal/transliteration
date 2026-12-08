@@ -19,7 +19,19 @@ Models are not stored in git. They live in the [models release](https://github.c
 
 ## Desktop
 
-`desktop/` holds native apps for Linux, macOS and Windows written in Rust. They type Devanagari in any app, use the same engine and model as the site, and need no runtime. See [desktop/README.md](desktop/README.md). Builds are attached to the releases.
+`desktop/` holds native apps for Linux, macOS and Windows written in Rust. They type Devanagari in any app, use the same engine and model as the site, and need no runtime. See [desktop/README.md](desktop/README.md).
+
+## Browser extension
+
+`extension/` is a Manifest V3 extension for Chrome, Edge and Brave. It converts as you type in any text field, including the rich editors on X, Facebook and WhatsApp Web. See [extension/README.md](extension/README.md).
+
+## npm package
+
+`packages/tlm-nepali` runs the same engine in Node, browsers and workers. See [packages/tlm-nepali/README.md](packages/tlm-nepali/README.md).
+
+## Downloads
+
+Desktop archives, the extension zip and the npm tarball are attached to each [release](https://github.com/NikitHamal/transliteration/releases). Model files live in the `models-v1` release.
 
 ## Run it locally
 
@@ -39,8 +51,10 @@ docs/            the site (served by GitHub Pages)
   sw.js          app shell cache
   js/            views and UI primitives
   js/worker.js   model worker
-scripts/         model fetch script
+scripts/         model fetch and build scripts
 desktop/         Rust engine, command line tool and system-wide typing app
+extension/       browser extension
+packages/        npm package
 ```
 
 ## Licence

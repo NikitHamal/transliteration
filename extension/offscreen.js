@@ -1,0 +1,27 @@
+// Hosts the engine (ORT-web WASM + lite model) in an extension page; answers off:* messages.
+import * as ort from './vendor/ort.wasm.min.mjs';
+import { createTransliterator } from './engine/index.js';
+
+ort.env.wasm.wasmPaths = chrome.runtime.getURL('vendor/');
+ort.env.wasm.numThreads = 1;     // 1 thread: works without cross-origin isolation, lowest memory on weak devices
+ort.env.wasm.proxy = false;
+
+let T = null, err = null;
+const ready = createTransliterator({ profile: 'lite', ort, base: chrome.runtime.getURL('model/'), sessionOptions: { executionProviders: ['wasm'], graphOptimizationLevel: 'all' } })
+  .then(async (t) => { T = t; for (let i = 0; i < 3; i++) await t.candidates('namaste', { n: 5 }); })   // JIT warm-up
+  .catch((e) => { err = String(e && e.message || e); console.error('tlm engine failed', e); });
+
+chrome.runtime.onMessage.addListener((m, _s, send) => {
+  if (!m || typeof m.t !== 'string' || !m.t.startsWith('off:')) return;
+  (async () => {
+    await ready;
+    if (!T) return send({ error: 'engine: ' + err });
+    try {
+      if (m.t === 'off:ping') return send({ ready: true });
+      if (m.t === 'off:cands') return send({ word: m.word, cands: await T.candidates(m.word, { lang: m.lang || 'ne', n: m.n || 5 }) });
+      if (m.t === 'off:convert') return send({ out: await T.transliterate(m.text, { lang: m.lang || 'ne', mode: 'byakaran' }) });
+      send({ error: 'unknown ' + m.t });
+    } catch (e) { send({ error: String(e && e.message || e) }); }
+  })();
+  return true;
+});

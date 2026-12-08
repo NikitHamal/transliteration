@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Nepali keyboard</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+  /* Material 3 baseline tonal palette generated from seed #1F5FBF (material-color-utilities), Roboto + Noto Sans Devanagari bundled */
+  @font-face{font-family:Roboto;font-weight:400;src:url(fonts/Roboto-400.woff2) format('woff2')}
+  @font-face{font-family:Roboto;font-weight:500;src:url(fonts/Roboto-500.woff2) format('woff2')}
+  @font-face{font-family:'Noto Sans Devanagari';font-weight:400;src:url(fonts/NotoSansDevanagari-400.woff2) format('woff2')}
+  @font-face{font-family:'Noto Sans Devanagari';font-weight:500;src:url(fonts/NotoSansDevanagari-500.woff2) format('woff2')}
+  :root{color-scheme:light dark;
+    --primary:#185bbb;--on-primary:#fff;--primary-container:#d8e2ff;--on-primary-container:#001a42;
+    --secondary-container:#dbe2f9;--on-secondary-container:#141b2c;--tertiary-container:#fcd7fb;--on-tertiary-container:#29132d;
+    --error:#ba1a1a;--error-container:#ffdad6;--on-error-container:#410002;--ok:#1b6c3a;
+    --surface:#fefbff;--on-surface:#1b1b1f;--on-surface-variant:#44474f;--outline:#75777f;--outline-variant:#c4c6d0;--surface-variant:#e1e2ec;
+    --sc-low:#f5f3f7;--sc:#efedf1;--sc-high:#e9e7ec;
+    font:400 14px/20px Roboto,'Noto Sans Devanagari',system-ui,sans-serif;letter-spacing:.25px}
+  @media (prefers-color-scheme:dark){:root{
+    --primary:#aec6ff;--on-primary:#002e6a;--primary-container:#004395;--on-primary-container:#d8e2ff;
+    --secondary-container:#3f4759;--on-secondary-container:#dbe2f9;--tertiary-container:#583e5b;--on-tertiary-container:#fcd7fb;
+    --error:#ffb4ab;--error-container:#93000a;--on-error-container:#ffb4ab;--ok:#7bd88f;
+    --surface:#1b1b1f;--on-surface:#e3e2e6;--on-surface-variant:#c4c6d0;--outline:#8e9099;--outline-variant:#44474f;--surface-variant:#44474f;
+    --sc-low:#1b1b1f;--sc:#1f1f23;--sc-high:#292a2d}}
+  *{box-sizing:border-box}
+  body{margin:0;width:316px;background:var(--surface);color:var(--on-surface)}
+  .app{padding:10px 12px 8px;display:grid;gap:10px}
+  /* top app bar */
+  .bar{display:flex;align-items:center;gap:12px;min-height:44px}
+  .mark{width:32px;height:32px;border-radius:50%;background:var(--primary-container);color:var(--on-primary-container);display:grid;place-items:center;font:500 17px/1 'Noto Sans Devanagari',Roboto,sans-serif;flex:none}
+  .bar h1{margin:0;font:500 15px/20px Roboto,sans-serif;letter-spacing:0}
+  .bar p{margin:0;font-size:12px;line-height:16px;letter-spacing:.4px;color:var(--on-surface-variant)}
+  .grow{flex:1;min-width:0}
+  /* switch */
+  .sw{position:relative;width:40px;height:24px;flex:none;display:inline-block}
+  .sw input{position:absolute;inset:0;width:100%;height:100%;margin:0;opacity:0;cursor:pointer;z-index:2}
+  .sw .trk{position:absolute;inset:0;border-radius:16px;background:var(--surface-variant);border:2px solid var(--outline);transition:background .2s,border-color .2s}
+  .sw .thm{position:absolute;top:50%;left:5px;width:12px;height:12px;margin-top:-6px;border-radius:50%;background:var(--outline);transition:all .2s cubic-bezier(.2,0,0,1);display:grid;place-items:center;color:transparent;font-size:14px}
+  .sw input:checked~.trk{background:var(--primary);border-color:var(--primary)}
+  .sw input:checked~.thm{left:19px;width:16px;height:16px;margin-top:-8px;margin-left:0;background:var(--on-primary);color:var(--primary)}
+  .sw input:focus-visible~.trk{outline:3px solid var(--primary);outline-offset:2px}
+  .sw input:disabled~.trk{opacity:.4}
+  .sw.sm{width:44px;height:28px}.sw.sm .thm{left:6px;width:14px;height:14px;margin-top:-7px}
+  .sw.sm input:checked~.thm{left:20px;width:20px;height:20px;margin-top:-10px;margin-left:-3px}
+  /* chips */
+  .chip{display:inline-flex;align-items:center;gap:6px;height:28px;padding:0 12px;border-radius:8px;border:1px solid var(--outline-variant);font:500 12px/16px Roboto,sans-serif;letter-spacing:.5px;color:var(--on-surface-variant);max-width:100%}
+  .chip span:last-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .dot{width:8px;height:8px;border-radius:50%;background:#f59e0b;flex:none;animation:p 1.1s infinite}.dot.ok{background:var(--ok);animation:none}.dot.bad{background:var(--error);animation:none}
+  @keyframes p{50%{opacity:.35}}
+  /* outlined text field */
+  .field{position:relative}
+  .field input{width:100%;height:44px;padding:12px 12px 0;font:400 17px/24px Roboto,'Noto Sans Devanagari',sans-serif;letter-spacing:0;color:var(--on-surface);background:transparent;border:1px solid var(--outline);border-radius:4px;outline:0;caret-color:var(--primary)}
+  .field input:hover{border-color:var(--on-surface)}
+  .field input:focus{border:2px solid var(--primary);padding:11px 11px 0}
+  .field label{position:absolute;left:12px;top:-8px;padding:0 4px;background:var(--surface);font:400 12px/16px Roboto,sans-serif;letter-spacing:.4px;color:var(--on-surface-variant);pointer-events:none}
+  .field input:focus+label{color:var(--primary)}
+  .support{margin:4px 16px 0;font-size:12px;line-height:16px;letter-spacing:.4px;color:var(--on-surface-variant)}
+  kbd{display:inline-block;min-width:20px;padding:0 6px;border:1px solid var(--outline);border-radius:4px;font:500 11px/18px Roboto,sans-serif;text-align:center;color:var(--on-surface);background:var(--surface)}
+  /* tonal tip card */
+  .tip{display:flex;gap:10px;padding:10px 12px;border-radius:10px;background:var(--tertiary-container);color:var(--on-tertiary-container)}
+  .tip b{font-weight:500}.tip .ic{font:500 15px/20px Roboto,sans-serif;width:28px;height:28px;border-radius:50%;background:var(--on-tertiary-container);color:var(--tertiary-container);display:grid;place-items:center;flex:none}
+  .tip p{margin:0;font-size:12px;line-height:18px}
+  /* diag */
+  .diag{display:none;padding:12px 16px;border-radius:12px;background:var(--error-container);color:var(--on-error-container);font-size:13px}
+  .diag.on{display:block}
+  .btn{margin-top:8px;height:32px;padding:0 16px;border:0;border-radius:16px;background:var(--error);color:var(--surface);font:500 13px/16px Roboto,sans-serif;letter-spacing:.1px;cursor:pointer}
+  /* settings list */
+  .list{border-radius:12px;background:var(--sc);overflow:hidden}
+  .item{display:flex;align-items:center;gap:16px;min-height:56px;padding:8px 16px}
+  .item+.item{border-top:1px solid var(--outline-variant)}
+  .item .t{flex:1;min-width:0;font:400 16px/24px Roboto,sans-serif;letter-spacing:.5px}
+  .item .t b{display:inline-block;max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;vertical-align:bottom}
+  .item .t small{display:block;font:400 12px/16px Roboto,sans-serif;letter-spacing:.4px;color:var(--on-surface-variant)}
+  /* segmented button */
+  .seg{display:flex;border:1px solid var(--outline);border-radius:20px;overflow:hidden;height:36px}
+  .seg button{display:flex;align-items:center;gap:6px;border:0;background:transparent;color:var(--on-surface);font:500 13px/20px Roboto,sans-serif;letter-spacing:.1px;padding:0 14px;cursor:pointer;position:relative}
+  .seg button+button{border-left:1px solid var(--outline)}
+  .seg button.on{background:var(--secondary-container);color:var(--on-secondary-container)}
+  .seg button.on:before{content:'✓';font-size:14px}
+  .seg button:hover:after{content:'';position:absolute;inset:0;background:var(--on-surface);opacity:.08}
+  .btn.tonal{margin:0;background:var(--secondary-container);color:var(--on-secondary-container)}
+  /* shortcuts */
+  .keys{display:grid;grid-template-columns:auto 1fr;gap:6px 12px;align-items:center;padding:4px 16px 0;font-size:12px;line-height:16px;letter-spacing:.4px;color:var(--on-surface-variant)}
+  .keys div:nth-child(odd){text-align:right}
+  footer{font-size:11px;line-height:16px;letter-spacing:.5px;color:var(--on-surface-variant);text-align:center;padding:4px 0 8px}
+</style></head><body>
+<div class="app">
+  <div class="bar"><div class="mark">न</div><div class="grow"><h1>Nepali keyboard</h1><p>Roman → देवनागरी · fully on-device</p></div>
+    <label class="sw" title="Turn typing on / off"><input type="checkbox" id="enabled" role="switch"><span class="trk"></span><span class="thm">✓</span></label></div>
+
+  <div><span class="chip"><span class="dot" id="dot"></span><span id="stat">Starting…</span></span></div>
+  <div class="diag" id="diag"><b>The model did not start.</b><div id="why"></div><button class="btn" id="retry">Restart engine</button></div>
+
+  <div>
+    <div class="field"><input id="try" placeholder=" " autocomplete="off" spellcheck="false"><label for="try">Try it, type “ma ghar jaanchhu”</label></div>
+    <div class="support"><kbd>Space</kbd> converts the word. Works on every website.</div>
+  </div>
+
+  <div class="tip"><div class="ic">Aa</div><p><b>Need an English word?</b> Press <kbd>Esc</kbd> (or <kbd>0</kbd>, or tap the <b>Aa</b> chip) while typing it, the text stays exactly as typed. <kbd>Ctrl</kbd>+<kbd>Space</kbd> turns the keyboard off.</p></div>
+
+  <div class="list">
+    <div class="item"><div class="t">Language</div><div class="seg" id="lang"><button data-v="ne">Nepali</button><button data-v="hi">Hinglish</button></div></div>
+    <div class="item"><div class="t">Suggestions<small>Show choices under the caret</small></div><label class="sw sm"><input type="checkbox" id="bar" role="switch"><span class="trk"></span><span class="thm"></span></label></div>
+    <div class="item"><div class="t">Full stop → ।<small>Press “.” after a Nepali word</small></div><label class="sw sm"><input type="checkbox" id="danda" role="switch"><span class="trk"></span><span class="thm"></span></label></div>
+    <div class="item"><div class="t">Learned on this device<small id="learned">0 choices · 0 English words</small></div><button class="btn tonal" id="forget">Forget</button></div>
+    <div class="item"><div class="t">Off on <b id="host">this site</b><small>Remember per website</small></div><label class="sw sm"><input type="checkbox" id="siteoff" role="switch"><span class="trk"></span><span class="thm"></span></label></div>
+  </div>
+
+  <div class="keys">
+    <div><kbd>1</kbd>–<kbd>5</kbd></div><div>pick a suggestion</div>
+    <div><kbd>↑</kbd> <kbd>↓</kbd></div><div>move through suggestions and the Aa chip</div>
+    <div><kbd>Esc</kbd> / <kbd>0</kbd></div><div>keep the English word as typed</div>
+  </div>
+</div>
+<footer id="ver"></footer>
+<script src="content.js"></script>
+<script src="popup.js"></script></body></html>
