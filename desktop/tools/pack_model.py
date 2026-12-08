@@ -3,7 +3,7 @@
 
     python3 desktop/tools/pack_model.py docs/model/v6_pro desktop/data
 
-Writes s2s.tlmw (int8 weights, see android/keyboard/tools/pack_tlm.py for the layout)
+Writes s2s.tlmw (int8 weights, see pack_tlm.py for the layout)
 and model.meta (vocabulary, shape and hybrid parameters, plain text).
 """
 import json
@@ -12,7 +12,7 @@ import shutil
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.join(HERE, "..", "..", "android", "keyboard", "tools"))
+sys.path.insert(0, HERE)
 import pack_tlm  # noqa: E402
 
 
