@@ -188,7 +188,7 @@ const typing = seg($('typing-seg'), [{ value: 'ne', label: 'अ' }, { value: 'en
 $('typing-seg').querySelector('[data-v="ne"]').setAttribute('data-tip', `Nepali  ${MOD}+Space`);
 $('typing-seg').querySelector('[data-v="en"]').setAttribute('data-tip', 'English');
 const applyFs = () => { document.documentElement.style.setProperty('--fs', S.fs + 'px'); fit(); };
-const bump = (d) => { set({ fs: Math.max(16, Math.min(48, S.fs + d)) }); applyFs(); };
+const bump = (d) => { set({ fs: Math.max(14, Math.min(40, S.fs + d)) }); applyFs(); };
 $('fs-dn').onclick = () => bump(-2); $('fs-up').onclick = () => bump(2);
 
 /* ---------- document actions ---------- */

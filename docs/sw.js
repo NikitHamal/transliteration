@@ -1,5 +1,5 @@
 // App shell cache. Models are cached separately by the worker.
-const SHELL = 'tlm-shell-1.0.0';
+const SHELL = 'tlm-shell-1.1.0';
 const ORT = 'tlm-ort-1.20.1';
 const FILES = ['./', 'index.html', 'style.css', 'app.js', 'tlm.js', 'manifest.webmanifest', 'favicon.svg', 'icon-192.png',
   'js/core.js', 'js/ui.js', 'js/store.js', 'js/write.js', 'js/convert.js', 'js/check.js', 'js/tools.js', 'js/shapes.js', 'js/worker.js'];
