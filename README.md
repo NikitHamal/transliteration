@@ -17,6 +17,10 @@ Each word goes through a small pipeline: a lexicon lookup, phonetic skeletons fo
 
 Models are not stored in git. They live in the [models release](https://github.com/NikitHamal/transliteration/releases/tag/models-v1), and the deploy workflow pulls them in when the site is built. The browser downloads each file once and keeps it in Cache Storage.
 
+## Desktop
+
+`desktop/` holds native apps for Linux, macOS and Windows written in Rust. They type Devanagari in any app, use the same engine and model as the site, and need no runtime. See [desktop/README.md](desktop/README.md). Builds are attached to the releases.
+
 ## Run it locally
 
 ```sh
@@ -36,6 +40,7 @@ docs/            the site (served by GitHub Pages)
   js/            views and UI primitives
   js/worker.js   model worker
 scripts/         model fetch script
+desktop/         Rust engine, command line tool and system-wide typing app
 ```
 
 ## Licence

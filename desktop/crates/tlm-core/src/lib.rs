@@ -1,0 +1,194 @@
+//! tlm-core: Romanized Nepali to Devanagari.
+//!
+//! A lexicon with phonetic keys and morphology proposes candidates, a small int8 transformer scores them and
+//! beam-searches unknown words, and spelling rules pick the final form. No runtime dependencies.
+
+mod hybrid;
+mod keys;
+mod lex;
+mod net;
+
+pub use hybrid::{Hybrid, Kind, Ranked};
+pub use keys::{dkey, rkey};
+use lex::Lex;
+
+use std::collections::HashMap;
+use std::path::Path;
+
+const DEV_DIGITS: [char; 10] = ['०', '१', '२', '३', '४', '५', '६', '७', '८', '९'];
+
+pub struct Engine {
+    h: Hybrid,
+    user: HashMap<String, String>,
+}
+
+impl Engine {
+    /// Engine with the model embedded in the binary (feature `bundled`).
+    #[cfg(feature = "bundled")]
+    pub fn bundled() -> Engine {
+        Engine::from_parts(
+            include_str!("../../../data/lex_ne.tsv"),
+            include_str!("../../../data/direct_ne.tsv"),
+            include_str!("../../../data/model.meta"),
+            include_bytes!("../../../data/s2s.tlmw").to_vec(),
+        )
+        .expect("bundled model is valid")
+    }
+
+    pub fn from_parts(lex: &str, direct: &str, meta: &str, weights: Vec<u8>) -> Result<Engine, String> {
+        Ok(Engine { h: Hybrid::new(lex, direct, meta, weights)?, user: HashMap::new() })
+    }
+
+    /// Loads `lex_ne.tsv`, `direct_ne.tsv`, `model.meta` and `s2s.tlmw` from a directory.
+    pub fn load_dir(dir: &Path) -> Result<Engine, String> {
+        let text = |n: &str| std::fs::read_to_string(dir.join(n)).map_err(|e| format!("{}: {e}", dir.join(n).display()));
+        // the lexicon text is parsed and dropped before the weights are read, which keeps the peak low
+        let lex = Lex::parse(&text("lex_ne.tsv")?);
+        let weights = std::fs::read(dir.join("s2s.tlmw")).map_err(|e| format!("s2s.tlmw: {e}"))?;
+        Ok(Engine { h: Hybrid::with_lex(lex, &text("direct_ne.tsv")?, &text("model.meta")?, weights)?, user: HashMap::new() })
+    }
+
+    pub fn word_count(&self) -> usize {
+        self.h.word_count()
+    }
+
+    /// Remember the word the user chose for this roman spelling.
+    pub fn learn(&mut self, roman: &str, word: &str) {
+        self.user.insert(roman.to_ascii_lowercase(), word.to_string());
+    }
+
+    pub fn forget(&mut self, roman: &str) {
+        self.user.remove(&roman.to_ascii_lowercase());
+    }
+
+    pub fn learned(&self) -> impl Iterator<Item = (&String, &String)> {
+        self.user.iter()
+    }
+
+    /// True when a typed token should be converted (not an acronym, number or known English word).
+    pub fn is_word(&self, token: &str) -> bool {
+        self.h.is_word(token)
+    }
+
+    pub fn is_definitive(&self, roman: &str) -> bool {
+        self.h.is_definitive(&roman.to_ascii_lowercase())
+    }
+
+    /// Up to `n` Devanagari candidates, best first.
+    pub fn suggest(&self, roman: &str, n: usize) -> Vec<String> {
+        self.suggest_in(roman, n, false)
+    }
+
+    /// Like [`suggest`](Self::suggest); `sentence` ranks the way multi-word input is ranked.
+    pub fn suggest_in(&self, roman: &str, n: usize, sentence: bool) -> Vec<String> {
+        if !roman.chars().any(|c| c.is_ascii_alphabetic()) {
+            return vec![roman.to_string()];
+        }
+        let mut out: Vec<String> = Vec::with_capacity(n + 1);
+        if let Some(w) = self.user.get(&roman.to_ascii_lowercase()) {
+            out.push(w.clone());
+        }
+        for r in self.h.rank(roman, sentence) {
+            if !out.contains(&r.word) {
+                out.push(r.word);
+            }
+        }
+        out.truncate(n.max(1));
+        out
+    }
+
+    /// Single best conversion of one roman word.
+    pub fn best(&self, roman: &str) -> String {
+        self.suggest(roman, 1).into_iter().next().unwrap_or_else(|| roman.to_string())
+    }
+
+    /// Converts running text. Roman words are converted, digits become Devanagari digits and a full stop
+    /// after a Devanagari word becomes a danda.
+    pub fn convert_text(&self, text: &str) -> String {
+        let cs: Vec<char> = text.chars().collect();
+        let mut toks: Vec<(usize, usize)> = Vec::new();
+        let mut i = 0;
+        while i < cs.len() {
+            if cs[i].is_ascii_alphabetic() {
+                let mut j = i;
+                while j < cs.len() && (cs[j].is_ascii_alphanumeric() || cs[j] == '_' || cs[j] == '\'') {
+                    j += 1;
+                }
+                toks.push((i, j));
+                i = j;
+            } else {
+                i += 1;
+            }
+        }
+        let words: Vec<String> = toks.iter().map(|&(a, b)| cs[a..b].iter().collect()).collect();
+        let sentence = words.iter().filter(|w| self.is_word(w)).count() >= 2;
+        let mut out = String::with_capacity(text.len() * 2);
+        let (mut i, mut t) = (0, 0);
+        while i < cs.len() {
+            if t < toks.len() && toks[t].0 == i {
+                let w = &words[t];
+                if self.is_word(w) {
+                    out.push_str(&self.suggest_in(w, 1, sentence)[0]);
+                } else {
+                    out.push_str(w);
+                }
+                i = toks[t].1;
+                t += 1;
+                continue;
+            }
+            let c = cs[i];
+            if c.is_ascii_digit() {
+                out.push(DEV_DIGITS[(c as u8 - b'0') as usize]);
+            } else if c == '.' && cs.get(i + 1).map_or(true, |n| n.is_whitespace()) && out.chars().last().map_or(false, |p| ('\u{0900}'..='\u{097F}').contains(&p)) {
+                out.push('।');
+            } else {
+                out.push(c);
+            }
+            i += 1;
+        }
+        out
+    }
+}
+
+#[cfg(all(test, feature = "bundled"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn common_words() {
+        let e = Engine::bundled();
+        assert!(e.word_count() > 100_000);
+        assert_eq!(e.best("ma"), "म");
+        assert_eq!(e.best("nepal"), "नेपाल");
+        assert!(e.suggest("namaste", 5).contains(&"नमस्ते".to_string()));
+        assert_eq!(e.best("ramro"), "राम्रो");
+    }
+
+    #[test]
+    fn unknown_words_use_the_model() {
+        let e = Engine::bundled();
+        assert!(!e.best("kathmandubasi").is_empty());
+        assert_eq!(e.convert_text("2080 sal"), "२०८० साल");
+    }
+
+    #[test]
+    fn learning_wins() {
+        let mut e = Engine::bundled();
+        e.learn("kam", "कम");
+        assert_eq!(e.best("kam"), "कम");
+    }
+}
+
+/// Hands freed heap pages back to the OS (glibc only). Call after dropping an engine.
+pub fn release_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        extern "C" {
+            fn malloc_trim(pad: usize) -> i32;
+        }
+        // SAFETY: plain libc call without pointers.
+        unsafe {
+            malloc_trim(0);
+        }
+    }
+}
