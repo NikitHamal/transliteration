@@ -15,7 +15,9 @@ cp "$ROOT/README.md" "$STAGE/README.md"
 case "$TARGET" in
   *windows*)
     cp "$ROOT/packaging/install.ps1" "$STAGE/"
-    (cd "$(dirname "$STAGE")" && zip -qr "$(cd "$OUT" && pwd)/$NAME.zip" "$NAME")
+    ABS_OUT="$(cd "$OUT" && pwd)"
+    PY=python3; command -v python3 >/dev/null 2>&1 || PY=python
+    (cd "$(dirname "$STAGE")" && "$PY" -m zipfile -c "$ABS_OUT/$NAME.zip" "$NAME")
     echo "$OUT/$NAME.zip" ;;
   *)
     cp "$ROOT/packaging/install.sh" "$STAGE/"
