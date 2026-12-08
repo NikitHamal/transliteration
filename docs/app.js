@@ -1,0 +1,256 @@
+// Boot: model loading, navigation, theme, language, command palette, settings, dictionary and shortcuts sheets.
+import { Transliterator, UniTLM } from './tlm.js';
+import { core, setModel, registerCommand, $, MOD } from './js/core.js';
+import { S, set, prefs, onChange } from './js/store.js';
+import { h, icon, select, seg, switchRow, openDialog, closeDialog, closeMenu, toast } from './js/ui.js';
+import { morphLoader } from './js/shapes.js';
+import * as write from './js/write.js';
+import * as convert from './js/convert.js';
+import * as check from './js/check.js';
+
+const ORT_URL = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/';
+window.__tlm = core;
+
+/* ---------- model (runs off-thread in Web Worker so UI never blocks) ---------- */
+const status = $('status'), statusT = $('status-t');
+let loader = null, worker = null, rpcSeq = 0;
+const rpcPending = new Map();
+
+function ensureWorker() {
+  if (worker) return worker;
+  worker = new Worker(new URL('./js/worker.js', import.meta.url), { type: 'module' });
+  worker.onmessage = (e) => {
+    const m = e.data;
+    if (m.type === 'progress') {
+      if (status.dataset.state === 'loading') {
+        statusT.textContent = m.stage === 'Downloading' && m.total > 1
+          ? `Loading ${m.done}/${m.total}`
+          : (m.stage === 'Starting engine' ? 'Starting…' : 'Loading');
+      }
+      return;
+    }
+    if (m.type === 'res') {
+      const p = rpcPending.get(m.id);
+      if (!p) return;
+      rpcPending.delete(m.id);
+      if (m.canceled) p.resolve(null);
+      else if (m.error) p.reject(new Error(m.error));
+      else p.resolve(m.result);
+    }
+  };
+  worker.onerror = (e) => {
+    const err = new Error(e.message || 'Worker failed');
+    for (const p of rpcPending.values()) p.reject(err);
+    rpcPending.clear();
+    worker = null;
+    setStatus('error', 'Engine error, retry');
+  };
+  return worker;
+}
+
+function callWorker(msg) {
+  const w = ensureWorker();
+  const id = ++rpcSeq;
+  return new Promise((resolve, reject) => {
+    rpcPending.set(id, { resolve, reject });
+    w.postMessage({ ...msg, id });
+  });
+}
+
+function makeWorkerProxy(profile) {
+  return {
+    profile,
+    candidates: (word, opts = {}) => callWorker({ op: 'candidates', word, opts, channel: opts._ch || 'ime' }).then((r) => r || []),
+    analyze: (text, opts = {}) => callWorker({ op: 'analyze', text, opts, channel: opts._ch }).then((r) => r || []),
+    transliterate: (text, opts = {}) => callWorker({ op: 'transliterate', text, opts }).then((r) => r || ''),
+  };
+}
+
+function setStatus(state, msg) {
+  status.dataset.state = state;
+  if (state === 'loading') { loader ||= morphLoader(status.querySelector('.mload')); } else { loader?.stop(); loader = null; }
+  statusT.textContent = state === 'loading' ? (msg || 'Loading') : state === 'error' ? (msg || 'Failed') : (msg || 'Ready');
+}
+
+const ENGINE_LABELS = {
+  v6_pro: 'v6 Pro · 6.1 MB',
+  v5_pro: 'v5 Pro · 6.1 MB',
+  v5_tiny: 'v5 Tiny · 3.2 MB',
+  full: 'v4 Full · 22 MB',
+  tiny: 'v4 Tiny · 2.9 MB',
+};
+
+async function loadModel(engine = S.engine || 'v6_pro') {
+  if (!ENGINE_LABELS[engine]) engine = 'v6_pro';
+  setStatus('loading', 'Loading');
+  try {
+    if (typeof Worker !== 'undefined') {
+      const info = await callWorker({ op: 'init', baseUrl: document.baseURI, profile: engine, channel: 'init' });
+      if (!info) return;
+      const T = makeWorkerProxy(engine);
+      setModel(T, info.loadMs || 0);
+      setStatus('ready', ENGINE_LABELS[engine]);
+      document.dispatchEvent(new CustomEvent('tlm:model', { detail: { engine } }));
+      return;
+    }
+    const ort = await import(ORT_URL + 'ort.wasm.min.mjs');
+    ort.env.wasm.wasmPaths = ORT_URL; ort.env.wasm.numThreads = 1;
+    const t0 = performance.now();
+    const T = await Transliterator.create({ ort, base: './model', useCtx: engine !== 'tiny' });
+    setModel(T, performance.now() - t0);
+    setStatus('ready', ENGINE_LABELS[engine]);
+  } catch (e) { console.error(e); setStatus('error', 'Offline, retry'); }
+}
+status.onclick = () => { if (status.dataset.state === 'error') loadModel(); else openSettings(); };
+
+/* ---------- views ---------- */
+const VIEWS = ['write', 'convert', 'check'];
+function go(view, { focus = true } = {}) {
+  if (!VIEWS.includes(view)) view = 'write';
+  closeMenu(false);
+  for (const v of VIEWS) {
+    const sec = $('v-' + v), tab = $('tab-' + v), on = v === view;
+    if (tab) { tab.toggleAttribute('aria-current', on); if (on) tab.setAttribute('aria-current', 'page'); }
+    if (sec) {
+      if (on && !sec.classList.contains('on')) { sec.classList.add('on'); }
+      else if (!on) sec.classList.remove('on');
+    }
+  }
+  convert.activate(view === 'convert'); check.activate(view === 'check');
+  if (view === 'write') { write.refit(); if (focus) write.focusEditor(); }
+  if (S.view !== view) set({ view });
+  if (location.hash !== '#' + view) history.replaceState(null, '', '#' + view);
+}
+for (const v of VIEWS) $('tab-' + v).onclick = () => go(v);
+document.addEventListener('tlm:view', (e) => go(e.detail));
+document.addEventListener('tlm:send', (e) => { write.appendToDoc(e.detail); go('write'); toast('Added to editor'); });
+
+/* ---------- theme ---------- */
+const isDark = () => document.documentElement.dataset.theme === 'dark';
+function paintTheme(dark) {
+  document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+  $('theme-ic').firstElementChild.setAttribute('href', dark ? '#i-sun' : '#i-moon');
+  document.querySelector('meta[name="theme-color"]').setAttribute('content', dark ? '#0e1513' : '#f6faf8');
+}
+function setTheme(dark, ev) {
+  set({ theme: dark ? 'dark' : 'light' });
+  const ic = $('theme-ic'); ic.classList.remove('flip'); void ic.getBoundingClientRect(); ic.classList.add('flip');
+  if (!document.startViewTransition || matchMedia('(prefers-reduced-motion: reduce)').matches) { paintTheme(dark); return; }
+  const r = $('theme').getBoundingClientRect(), x = ev ? ev.clientX || r.x + r.width / 2 : r.x + r.width / 2, y = ev ? ev.clientY || r.y + r.height / 2 : r.y + r.height / 2;
+  const rad = Math.hypot(Math.max(x, innerWidth - x), Math.max(y, innerHeight - y));
+  const vt = document.startViewTransition(() => paintTheme(dark));
+  vt.ready.then(() => document.documentElement.animate({ clipPath: [`circle(0px at ${x}px ${y}px)`, `circle(${rad}px at ${x}px ${y}px)`] }, { duration: 650, easing: 'cubic-bezier(.2,0,0,1)', pseudoElement: '::view-transition-new(root)' })).catch(() => {});
+}
+paintTheme(isDark());
+$('theme').onclick = (e) => setTheme(!isDark(), e);
+registerCommand({ id: 'theme', label: 'Toggle theme', icon: 'sun', run: () => setTheme(!isDark()) });
+
+/* ---------- language ---------- */
+const langSel = select($('lang-host'), { ic: 'lang', value: S.lang, items: [{ value: 'ne', label: 'नेपाली', dev: true }, { value: 'hi', label: 'हिन्दी', dev: true }], onChange: (v) => set({ lang: v }) });
+registerCommand({ id: 'lang-ne', label: 'Language: Nepali', icon: 'lang', run: () => { set({ lang: 'ne' }); langSel.set('ne'); } });
+registerCommand({ id: 'lang-hi', label: 'Language: Hinglish', icon: 'lang', run: () => { set({ lang: 'hi' }); langSel.set('hi'); } });
+
+/* ---------- sheets ---------- */
+function openSettings() {
+  const themeSeg = h('div', { class: 'seg' }); seg(themeSeg, [{ value: 'light', label: 'Light', icon: 'sun' }, { value: 'dark', label: 'Dark', icon: 'moon' }], isDark() ? 'dark' : 'light', (v) => setTheme(v === 'dark'));
+  const curEng = ENGINE_LABELS[S.engine] ? S.engine : 'v6_pro';
+  const engRow1 = h('div', { class: 'seg' });
+  const engRow2 = h('div', { class: 'seg' });
+  const pickEng = (v) => {
+    if (v === S.engine) return;
+    set({ engine: v });
+    loadModel(v);
+    toast(`Switched to ${ENGINE_LABELS[v]}`);
+    closeDialog();
+  };
+  seg(engRow1, [
+    { value: 'v6_pro', label: 'v6 Pro (6.1 MB)', icon: 'spark' },
+    { value: 'v5_pro', label: 'v5 Pro (6.1 MB)', icon: 'spark' },
+    { value: 'v5_tiny', label: 'v5 Tiny (3.2 MB)', icon: 'zap' },
+  ], curEng, pickEng);
+  seg(engRow2, [
+    { value: 'full', label: 'v4 Full (22 MB)', icon: 'spark' },
+    { value: 'tiny', label: 'v4 Tiny (2.9 MB)', icon: 'zap' },
+  ], curEng, pickEng);
+  const body = h('div', { class: 'sheet-b stack' },
+    h('div', { style: 'display:flex;justify-content:center;padding-bottom:6px' }, themeSeg),
+    h('div', { style: 'display:flex;justify-content:center;padding-bottom:4px' }, engRow1),
+    h('div', { style: 'display:flex;justify-content:center;padding-bottom:8px' }, engRow2),
+    switchRow('Join vibhakti', S.autojoin, (v) => set({ autojoin: v })),
+    switchRow('Use context', S.ctx, (v) => set({ ctx: v })),
+    switchRow('Nepali digits', S.digits, (v) => set({ digits: v })),
+    switchRow('Learn my choices', S.learn, (v) => set({ learn: v })));
+  openDialog({ title: 'Settings', body });
+}
+function openDict() {
+  const body = h('div', { class: 'sheet-b' });
+  const draw = () => {
+    const es = prefs.entries(); body.replaceChildren();
+    if (!es.length) { body.append(h('div', { class: 'empty' }, icon('book'), 'Empty')); return; }
+    es.forEach((e) => body.append(h('div', { class: 'dict-row' }, h('span', { class: 'r' }, e.roman), icon('send', 'ic'), h('span', { class: 'd' }, e.word),
+      h('button', { class: 'icon-btn', type: 'button', 'aria-label': 'Remove', onclick: () => { prefs.removeKey(e.key); draw(); } }, icon('x')))));
+    body.append(h('div', { class: 'row-end' }, h('button', { class: 'btn text', type: 'button', onclick: () => { prefs.clear(); draw(); } }, 'Clear all')));
+  };
+  draw(); openDialog({ title: 'Dictionary', body });
+}
+function openKeys() {
+  const rows = [
+    [['Space'], 'Commit'], [['1', '5'], 'Pick'], [['←', '→'], 'Select'], [['Tab'], 'Commit, no space'], [['Backspace'], 'Back to Roman'],
+    [['Esc'], 'Dismiss'], [['.'], '।'], [[MOD, 'Space'], 'Nepali / English'], [[MOD, 'K'], 'Actions'], [['Alt', '1-3'], 'Sections'],
+  ];
+  const body = h('div', { class: 'sheet-b' }, rows.map(([k, l]) => h('div', { class: 'krow' }, h('span', {}, l), h('span', { class: 'keys' }, k.map((x) => h('kbd', {}, x))))));
+  openDialog({ title: 'Shortcuts', body });
+}
+$('settings').onclick = openSettings; $('open-dict').onclick = openDict; $('open-keys').onclick = openKeys;
+registerCommand({ id: 'settings', label: 'Settings', icon: 'tune', run: openSettings });
+registerCommand({ id: 'dict', label: 'Dictionary', icon: 'book', run: openDict });
+registerCommand({ id: 'keys', label: 'Shortcuts', icon: 'keyboard', run: openKeys });
+for (const v of VIEWS) registerCommand({ id: 'go-' + v, label: v[0].toUpperCase() + v.slice(1), first: true, icon: { write: 'write', convert: 'convert', check: 'check' }[v], kbd: ['Alt', String(VIEWS.indexOf(v) + 1)], run: () => go(v) });
+
+/* ---------- command palette ---------- */
+function openPalette() {
+  const input = h('input', { type: 'text', placeholder: 'Search actions', spellcheck: 'false', autocomplete: 'off', 'aria-label': 'Search actions' });
+  const listEl = h('div', { class: 'palette-list', role: 'listbox' });
+  let items = [], idx = 0;
+  const draw = () => {
+    const q = input.value.trim().toLowerCase();
+    items = core.commands.filter((c) => !q || c.label.toLowerCase().includes(q) || c.id.includes(q))
+      .sort((a, b) => (q ? +!a.label.toLowerCase().startsWith(q) - +!b.label.toLowerCase().startsWith(q) : 0) || (a.first ? 0 : 1) - (b.first ? 0 : 1));
+    idx = Math.min(idx, Math.max(0, items.length - 1)); listEl.replaceChildren();
+    if (!items.length) { listEl.append(h('div', { class: 'palette-empty' }, 'No match')); return; }
+    items.forEach((c, i) => listEl.append(h('button', { type: 'button', role: 'option', class: 'pi', 'aria-selected': String(i === idx), onclick: () => run(c), onmousemove: () => { if (idx !== i) { idx = i; mark(); } } },
+      icon(c.icon || 'spark'), h('span', { class: 'grow' }, c.label), c.kbd ? h('span', { class: 'keys' }, c.kbd.map((k) => h('kbd', {}, k))) : null)));
+  };
+  const mark = () => { [...listEl.children].forEach((el, i) => el.setAttribute('aria-selected', String(i === idx))); listEl.children[idx]?.scrollIntoView({ block: 'nearest' }); };
+  const run = (c) => { closeDialog(); setTimeout(() => c.run(), 60); };
+  input.addEventListener('input', () => { idx = 0; draw(); });
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowDown') { e.preventDefault(); idx = (idx + 1) % Math.max(1, items.length); mark(); }
+    else if (e.key === 'ArrowUp') { e.preventDefault(); idx = (idx - 1 + items.length) % Math.max(1, items.length); mark(); }
+    else if (e.key === 'Enter' && items[idx]) { e.preventDefault(); run(items[idx]); }
+  });
+  draw();
+  openDialog({ cls: 'palette', title: null, body: h('div', { style: 'display:flex;flex-direction:column;min-height:0' }, h('div', { class: 'palette-in' }, icon('search'), input, h('kbd', {}, 'Esc')), listEl), focus: 'input' });
+}
+$('cmd-btn').onclick = openPalette; $('cmd-kbd').textContent = MOD + ' K';
+
+/* ---------- global keys ---------- */
+let installEvt = null;
+addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); installEvt = e; });
+registerCommand({ id: 'install', label: 'Install app', icon: 'download', run: async () => { if (!installEvt) { toast('Use the browser menu to install'); return; } installEvt.prompt(); installEvt = null; } });
+document.addEventListener('keydown', (e) => {
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); openPalette(); return; }
+  if (e.altKey && /^[1-3]$/.test(e.key)) { e.preventDefault(); go(VIEWS[+e.key - 1]); return; }
+  const tag = document.activeElement?.tagName;
+  if (e.key === '?' && tag !== 'TEXTAREA' && tag !== 'INPUT') { e.preventDefault(); openKeys(); }
+});
+onChange((p) => { if ('lang' in p) langSel.set(S.lang); });
+
+/* ---------- start ---------- */
+go(location.hash.slice(1) || S.view, { focus: matchMedia('(pointer: fine)').matches });
+loadModel();
+
+if ('serviceWorker' in navigator && location.protocol !== 'file:') {
+  addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(() => {}));
+  navigator.storage?.persist?.().catch(() => {});
+}

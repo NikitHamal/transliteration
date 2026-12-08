@@ -1,0 +1,208 @@
+// Custom UI primitives: menu, dialog, toast, segmented control, switch, select. No native popups.
+export const h = (tag, props = {}, ...kids) => {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(props || {})) {
+    if (v == null || v === false) continue;
+    if (k === 'class') el.className = v;
+    else if (k.startsWith('on')) el.addEventListener(k.slice(2).toLowerCase(), v);
+    else el.setAttribute(k, v === true ? '' : v);
+  }
+  el.append(...kids.flat().filter((x) => x != null && x !== false));
+  return el;
+};
+export const icon = (name, cls = 'ic') => {
+  const s = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  s.setAttribute('class', cls); s.setAttribute('aria-hidden', 'true');
+  const u = document.createElementNS('http://www.w3.org/2000/svg', 'use'); u.setAttribute('href', '#i-' + name);
+  s.append(u); return s;
+};
+const layer = () => document.getElementById('layer');
+const FOCUSABLE = 'button:not([disabled]),input,textarea,[tabindex]:not([tabindex="-1"])';
+
+export async function copyText(t) {
+  try { await navigator.clipboard.writeText(t); return true; } catch {
+    const a = h('textarea', { style: 'position:fixed;opacity:0;pointer-events:none' }); a.value = t; document.body.append(a); a.select();
+    let ok = false; try { ok = document.execCommand('copy'); } catch { /* ignore */ } a.remove(); return ok;
+  }
+}
+export function download(name, text) {
+  const a = h('a', { href: URL.createObjectURL(new Blob([text], { type: 'text/plain;charset=utf-8' })), download: name });
+  document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+}
+
+/* ---- menu ---- */
+let openMenuState = null;
+export function closeMenu(restore = true) {
+  const s = openMenuState; if (!s) return; openMenuState = null;
+  s.off(); s.el.classList.add('out'); setTimeout(() => s.el.remove(), 150);
+  if (s.scrim) { s.scrim.classList.remove('in'); setTimeout(() => s.scrim.remove(), 250); }
+  s.anchor?.setAttribute?.('aria-expanded', 'false');
+  if (restore && s.anchor?.focus && s.anchor.tagName === 'BUTTON') s.anchor.focus({ preventScroll: true });
+}
+export function openMenu(anchor, items, { selected, onPick, align = 'start' } = {}) {
+  closeMenu(false);
+  const m = h('div', { class: 'menu', role: 'listbox', tabindex: '-1' });
+  items.forEach((it) => {
+    if (it.sep) return m.append(h('div', { class: 'msep' }));
+    const on = it.value === selected;
+    m.append(h('button', { type: 'button', role: 'option', class: 'mi' + (on ? ' on' : ''), 'aria-selected': String(on), onclick: () => { closeMenu(); onPick?.(it.value, it); } },
+      it.icon ? icon(it.icon, 'ic mi-ic') : null, h('span', { class: 'ml' + (it.dev ? ' dev' : '') }, it.label), icon('tick', 'ic tk')));
+  });
+  layer().append(m);
+  const ar = anchor.getBoundingClientRect(), mw = m.offsetWidth, mh = m.offsetHeight, vw = innerWidth, vh = innerHeight;
+  let left = align === 'end' ? ar.right - mw : ar.left; left = Math.max(8, Math.min(left, vw - mw - 8));
+  let top = ar.bottom + 6, oy = 'top';
+  if (top + mh > vh - 8 && ar.top - 6 - mh > 8) { top = ar.top - 6 - mh; oy = 'bottom'; }
+  top = Math.max(8, top);
+  Object.assign(m.style, { left: left + 'px', top: top + 'px', transformOrigin: `${Math.max(0, ar.left + ar.width / 2 - left)}px ${oy}` });
+  anchor.setAttribute?.('aria-expanded', 'true');
+  const onDown = (e) => { if (!m.contains(e.target) && !anchor.contains?.(e.target)) closeMenu(false); };
+  const onKey = (e) => {
+    const its = [...m.querySelectorAll('.mi')], i = its.indexOf(document.activeElement);
+    if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeMenu(); }
+    else if (e.key === 'ArrowDown') { e.preventDefault(); its[(i + 1) % its.length]?.focus(); }
+    else if (e.key === 'ArrowUp') { e.preventDefault(); its[(i - 1 + its.length) % its.length]?.focus(); }
+  };
+  const close = (e) => { if (e?.type === 'scroll' && m.contains(e.target)) return; closeMenu(false); };
+  document.addEventListener('pointerdown', onDown, true); document.addEventListener('keydown', onKey, true);
+  addEventListener('resize', close); addEventListener('scroll', close, true);
+  openMenuState = { el: m, anchor, off: () => { document.removeEventListener('pointerdown', onDown, true); document.removeEventListener('keydown', onKey, true); removeEventListener('resize', close); removeEventListener('scroll', close, true); } };
+  (m.querySelector('.mi.on') || m.querySelector('.mi'))?.focus({ preventScroll: true });
+  return closeMenu;
+}
+
+/* ---- dialog ---- */
+let dlg = null;
+export function closeDialog() { dlg?.close(); }
+export function openDialog({ title, body, cls = '', onClose, focus } = {}) {
+  closeDialog(); closeMenu(false);
+  const prev = document.activeElement;
+  const scrim = h('div', { class: 'scrim' });
+  const sheet = h('div', { class: 'sheet ' + cls, role: 'dialog', 'aria-modal': 'true', 'aria-label': title || 'Dialog', tabindex: '-1' },
+    title ? h('div', { class: 'sheet-h' }, h('h2', {}, title), h('button', { class: 'icon-btn', type: 'button', 'aria-label': 'Close', onclick: () => close() }, icon('x'))) : null,
+    body);
+  layer().append(scrim, sheet);
+  let closed = false;
+  function close() {
+    if (closed) return; closed = true; dlg = null; document.removeEventListener('keydown', onKey, true);
+    scrim.classList.remove('in'); sheet.classList.remove('in');
+    setTimeout(() => { scrim.remove(); sheet.remove(); }, 320);
+    onClose?.(); if (prev?.focus) prev.focus({ preventScroll: true });
+  }
+  function onKey(e) {
+    if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); close(); return; }
+    if (e.key === 'Tab') {
+      const f = [...sheet.querySelectorAll(FOCUSABLE)].filter((x) => x.offsetParent !== null); if (!f.length) return;
+      const first = f[0], last = f[f.length - 1];
+      if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+      else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+    }
+  }
+  scrim.addEventListener('pointerdown', () => close());
+  document.addEventListener('keydown', onKey, true);
+  requestAnimationFrame(() => { scrim.classList.add('in'); sheet.classList.add('in'); (focus ? sheet.querySelector(focus) : sheet.querySelector('input,textarea,.sw-row,button'))?.focus({ preventScroll: true }); });
+  dlg = { close, sheet };
+  return dlg;
+}
+
+/* ---- toast ---- */
+let toastEl = null, toastT = 0;
+export function toast(msg, { action, onAction, ms = 3200 } = {}) {
+  toastEl?.remove(); clearTimeout(toastT);
+  const el = h('div', { class: 'toast', role: 'status' }, h('span', {}, msg),
+    action ? h('button', { class: 'btn text', type: 'button', onclick: () => { onAction?.(); hide(); } }, action) : null);
+  const hide = () => { el.classList.remove('in'); setTimeout(() => el.remove(), 400); };
+  layer().append(el); toastEl = el; requestAnimationFrame(() => el.classList.add('in')); toastT = setTimeout(hide, ms);
+}
+
+/* ---- segmented control ---- */
+export function seg(host, items, value, onChange) {
+  host.style.setProperty('--n', items.length); host.setAttribute('role', 'radiogroup');
+  host.replaceChildren(h('span', { class: 'thumb' }));
+  const btns = items.map((it) => { const b = h('button', { type: 'button', role: 'radio', 'data-v': it.value, onclick: () => api.set(it.value, true) }, it.icon ? icon(it.icon) : null, h('span', {}, it.label)); host.append(b); return b; });
+  const api = {
+    value,
+    set(v, emit) { api.value = v; const i = Math.max(0, items.findIndex((x) => x.value === v)); host.style.setProperty('--i', i); btns.forEach((b, j) => b.setAttribute('aria-checked', String(j === i))); if (emit) onChange?.(v); },
+  };
+  api.set(value); return api;
+}
+
+/* ---- switch row ---- */
+export function switchRow(label, value, onChange) {
+  const b = h('button', { type: 'button', role: 'switch', class: 'sw-row', 'aria-checked': String(!!value) }, h('span', {}, label), h('span', { class: 'sw' }, h('span', { class: 'sw-t' })));
+  b.onclick = () => { const v = b.getAttribute('aria-checked') !== 'true'; b.setAttribute('aria-checked', String(v)); onChange?.(v); };
+  return b;
+}
+
+/* ---- custom select (chip button that opens a menu) ---- */
+export function select(host, { items, value, ic, onChange }) {
+  const lab = h('span', { class: 'sel-l' });
+  const b = h('button', { type: 'button', class: 'chip-btn', 'aria-haspopup': 'listbox', 'aria-expanded': 'false' }, ic ? icon(ic) : null, lab, icon('chev', 'ic chev'));
+  const api = { value, set(v) { api.value = v; lab.textContent = items.find((x) => x.value === v)?.label ?? ''; } };
+  b.onclick = () => { if (b.getAttribute('aria-expanded') === 'true') return closeMenu(); openMenu(b, items, { selected: api.value, align: 'end', onPick: (v) => { api.set(v); onChange?.(v); } }); };
+  api.set(value); host.replaceChildren(b); return api;
+}
+
+/* ---- context menu: chips row, grouped items, drill-in submenus, bottom sheet on small screens ---- */
+export function openContext({ x = 0, y = 0, header, chips, items, anchor = null, onClose } = {}) {
+  closeMenu(false);
+  const small = matchMedia('(max-width: 600px)').matches;
+  const m = h('div', { class: 'menu ctx' + (small ? ' sheetlike' : ''), role: 'menu', tabindex: '-1' });
+  const body = h('div', { class: 'ctx-body' });
+  const prev = document.activeElement;
+  let scrim = null, stack = [], handle = null;
+  const act = (fn) => () => { closeMenu(false); if (prev?.focus && prev !== document.body) prev.focus({ preventScroll: true }); setTimeout(() => fn?.(), 0); };
+  const row = (it) => {
+    if (it.sep) return h('div', { class: 'msep' });
+    if (it.title) return h('div', { class: 'mgroup' }, it.title);
+    const b = h('button', { type: 'button', role: 'menuitem', class: 'mi' + (it.danger ? ' danger' : '') + (it.sub ? ' has-sub' : ''), disabled: it.disabled || null,
+      onclick: () => { if (it.sub) drill(it); else act(it.run)(); } },
+    it.icon ? icon(it.icon, 'ic mi-ic') : null, h('span', { class: 'ml' }, it.label),
+    it.kbd ? h('span', { class: 'keys' }, it.kbd.map((k) => h('kbd', {}, k))) : null, it.sub ? icon('chev', 'ic go') : null);
+    return b;
+  };
+  const chipRow = (list, label) => {
+    const wrap = h('div', { class: 'cx-wrap' });
+    if (label) wrap.append(h('div', { class: 'mgroup' }, label));
+    const rowEl = h('div', { class: 'cx-row' });
+    if (list === 'loading') for (let i = 0; i < 4; i++) rowEl.append(h('span', { class: 'cx sk', style: `--k:${i}` }));
+    else list.forEach((c, i) => rowEl.append(h('button', { type: 'button', class: 'cx' + (c.on ? ' on' : '') + (c.rom ? ' rom' : ''), style: `--k:${i}`, role: 'menuitem', onclick: act(c.run) }, c.label)));
+    wrap.append(rowEl); return wrap;
+  };
+  const draw = (level) => {
+    body.replaceChildren();
+    if (level) {
+      body.append(h('button', { type: 'button', class: 'mi back', onclick: () => { stack.pop(); draw(stack[stack.length - 1]); } }, icon('chev', 'ic mi-ic goback'), h('span', { class: 'ml' }, level.label)), h('div', { class: 'msep' }));
+      level.sub.forEach((it) => body.append(row(it)));
+    } else {
+      if (header) body.append(header);
+      if (chips) { body.append(chipRow(chips)); }
+      items.forEach((it) => body.append(row(it)));
+    }
+    body.classList.remove('swap'); void body.offsetWidth; body.classList.add('swap');
+    m.querySelector('.mi:not([disabled])')?.focus({ preventScroll: true });
+  };
+  const drill = (it) => { stack.push(it); draw(it); };
+  m.append(body); draw();
+  if (small) { scrim = h('div', { class: 'scrim in', onpointerdown: () => closeMenu(false) }); layer().append(scrim); }
+  layer().append(m);
+  if (!small) {
+    const mw = m.offsetWidth, mh = m.offsetHeight, vw = innerWidth, vh = innerHeight;
+    const left = Math.max(8, Math.min(x, vw - mw - 8)); let top = y + 4, oy = 'top';
+    if (top + mh > vh - 8) { top = Math.max(8, y - mh - 4); oy = 'bottom'; }
+    Object.assign(m.style, { left: left + 'px', top: top + 'px', transformOrigin: `${Math.min(mw, Math.max(0, x - left))}px ${oy}` });
+  }
+  const onDown = (e) => { if (!m.contains(e.target)) closeMenu(false); };
+  const onKey = (e) => {
+    const its = [...m.querySelectorAll('.mi:not([disabled]),.cx')], i = its.indexOf(document.activeElement);
+    if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeMenu(); }
+    else if (e.key === 'ArrowDown' || e.key === 'ArrowRight') { e.preventDefault(); its[(i + 1) % its.length]?.focus(); }
+    else if (e.key === 'ArrowUp' || e.key === 'ArrowLeft') { e.preventDefault(); its[(i - 1 + its.length) % its.length]?.focus(); }
+  };
+  const close = (e) => { if (e?.type === 'scroll' && m.contains(e.target)) return; closeMenu(false); };
+  document.addEventListener('pointerdown', onDown, true); document.addEventListener('keydown', onKey, true);
+  addEventListener('resize', close); addEventListener('blur', close); addEventListener('scroll', close, true);
+  openMenuState = { el: m, anchor, scrim, off: () => { document.removeEventListener('pointerdown', onDown, true); document.removeEventListener('keydown', onKey, true); removeEventListener('resize', close); removeEventListener('blur', close); removeEventListener('scroll', close, true); onClose?.(); } };
+  handle = { setChips(list) { if (openMenuState?.el !== m || stack.length) return; const old = body.querySelector('.cx-wrap'); const next = chipRow(list); if (old) old.replaceWith(next); else body.insertBefore(next, body.children[header ? 1 : 0] || null); } };
+  return handle;
+}
