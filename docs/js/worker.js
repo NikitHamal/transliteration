@@ -2,7 +2,7 @@ import { Transliterator, UniTLM } from '../tlm.js';
 
 const ORT_URL = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/';
 // Model files are immutable per release. Bump MODEL_VERSION when they change.
-const MODEL_VERSION = 'models-v1';
+const MODEL_VERSION = 'models-v1.1';
 const MODEL_CACHE = `tlm-${MODEL_VERSION}`;
 
 let ortPromise = null;
@@ -76,7 +76,6 @@ async function loadProfile(baseUrl, profile, gen) {
       files.add('ctx.int8.onnx');
       files.add('ctx_vocab.txt');
     }
-    if (wantCtx && baseCfg.lm_file) files.add(baseCfg.lm_file);
   } else if (baseCfg.arch === 'unitlm_v2') {
     files.clear();
     files.add('encoder.int8.onnx');

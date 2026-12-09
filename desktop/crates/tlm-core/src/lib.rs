@@ -7,6 +7,7 @@ mod hybrid;
 mod keys;
 mod lex;
 mod net;
+mod post;
 
 pub use hybrid::{Hybrid, Kind, Ranked};
 pub use keys::{dkey, rkey};
@@ -102,11 +103,11 @@ impl Engine {
         self.suggest(roman, 1).into_iter().next().unwrap_or_else(|| roman.to_string())
     }
 
-    /// Converts running text. Roman words are converted, digits become Devanagari digits and a full stop
-    /// after a Devanagari word becomes a danda.
+    /// Converts running text with Nepali grammar (Byakaran) agreement and Padayog/Padabiyog joining.
+    /// Roman words are converted, digits become Devanagari digits, and a full stop after Devanagari becomes a danda.
     pub fn convert_text(&self, text: &str) -> String {
         let cs: Vec<char> = text.chars().collect();
-        let mut toks: Vec<(usize, usize)> = Vec::new();
+        let mut raw_toks: Vec<(String, bool)> = Vec::new();
         let mut i = 0;
         while i < cs.len() {
             if cs[i].is_ascii_alphabetic() {
@@ -114,39 +115,47 @@ impl Engine {
                 while j < cs.len() && (cs[j].is_ascii_alphanumeric() || cs[j] == '_' || cs[j] == '\'') {
                     j += 1;
                 }
-                toks.push((i, j));
+                raw_toks.push((cs[i..j].iter().collect(), true));
+                i = j;
+            } else if cs[i].is_whitespace() {
+                let mut j = i;
+                while j < cs.len() && cs[j].is_whitespace() {
+                    j += 1;
+                }
+                raw_toks.push((cs[i..j].iter().collect(), false));
+                i = j;
+            } else if cs[i].is_ascii_digit() {
+                let mut j = i;
+                while j < cs.len() && (cs[j].is_ascii_digit() || ((cs[j] == '.' || cs[j] == ',') && cs.get(j + 1).map_or(false, |c| c.is_ascii_digit()))) {
+                    j += 1;
+                }
+                raw_toks.push((cs[i..j].iter().collect(), false));
                 i = j;
             } else {
+                raw_toks.push((cs[i].to_string(), false));
                 i += 1;
             }
         }
-        let words: Vec<String> = toks.iter().map(|&(a, b)| cs[a..b].iter().collect()).collect();
-        let sentence = words.iter().filter(|w| self.is_word(w)).count() >= 2;
-        let mut out = String::with_capacity(text.len() * 2);
-        let (mut i, mut t) = (0, 0);
-        while i < cs.len() {
-            if t < toks.len() && toks[t].0 == i {
-                let w = &words[t];
-                if self.is_word(w) {
-                    out.push_str(&self.suggest_in(w, 1, sentence)[0]);
-                } else {
-                    out.push_str(w);
-                }
-                i = toks[t].1;
-                t += 1;
-                continue;
-            }
-            let c = cs[i];
-            if c.is_ascii_digit() {
-                out.push(DEV_DIGITS[(c as u8 - b'0') as usize]);
-            } else if c == '.' && cs.get(i + 1).map_or(true, |n| n.is_whitespace()) && out.chars().last().map_or(false, |p| ('\u{0900}'..='\u{097F}').contains(&p)) {
-                out.push('।');
+        let sentence = raw_toks.iter().filter(|(t, is_alpha)| *is_alpha && self.is_word(t)).count() >= 2;
+        let mut segs: Vec<post::Seg> = Vec::with_capacity(raw_toks.len());
+        for (idx, (tok, is_alpha)) in raw_toks.iter().enumerate() {
+            if *is_alpha && self.is_word(tok) {
+                let out = self.suggest_in(tok, 1, sentence).into_iter().next().unwrap_or_else(|| tok.clone());
+                segs.push(post::Seg { src: tok.clone(), out, word: true });
+            } else if !*is_alpha && tok.chars().next().map_or(false, |c| c.is_ascii_digit()) {
+                let out: String = tok.chars().map(|c| if c.is_ascii_digit() { DEV_DIGITS[(c as u8 - b'0') as usize] } else { c }).collect();
+                segs.push(post::Seg { src: tok.clone(), out, word: false });
+            } else if tok == "." {
+                let nxt_ws = raw_toks.get(idx + 1).map_or(true, |(n, _)| n.chars().all(|c| c.is_whitespace()));
+                let prev_deva = segs.iter().rev().find(|g| !g.out.chars().all(|c| c.is_whitespace()))
+                    .map_or(false, |g| g.out.chars().last().map_or(false, |p| ('\u{0900}'..='\u{097F}').contains(&p)));
+                let out = if nxt_ws && prev_deva { "।".to_string() } else { ".".to_string() };
+                segs.push(post::Seg { src: tok.clone(), out, word: false });
             } else {
-                out.push(c);
+                segs.push(post::Seg { src: tok.clone(), out: tok.clone(), word: false });
             }
-            i += 1;
         }
-        out
+        post::postprocess(&mut segs, &self.h)
     }
 }
 

@@ -793,6 +793,14 @@ impl Hybrid {
         lst
     }
 
+    pub(crate) fn lex_freq(&self, w: &str) -> u32 {
+        self.lex.freq(w).unwrap_or(0)
+    }
+
+    pub(crate) fn is_join(&self, w: &str) -> bool {
+        self.join.contains(w)
+    }
+
     /// Words that should be converted: letters only, not an acronym and not a known English word.
     pub fn is_word(&self, t: &str) -> bool {
         let mut cs = t.chars();

@@ -52,3 +52,19 @@ fn empty_and_non_letter_input_pass_through() {
     assert_eq!(e.suggest("123", 5), vec!["123".to_string()]);
     assert_eq!(e.convert_text(""), "");
 }
+
+#[test]
+fn sentence_grammar_and_padayog_parity() {
+    let e = Engine::bundled();
+    assert_eq!(e.convert_text("mero ghar kathmandu ma chha."), "मेरो घर काठमाडौँमा छ।");
+    assert_eq!(e.convert_text("uthna parchha"), "उठ्नुपर्छ");
+    assert_eq!(e.convert_text("ek prati"), "एक प्रति");
+    assert_eq!(e.convert_text("tyasaile ma ghar gaye."), "त्यसैले म घर गएँ।");
+    assert_eq!(e.convert_text("usle bhanyo ki ma aauchhu."), "उसले भन्यो कि म आउँछु।");
+    assert_eq!(top(&e, "aile"), "अहिले");
+    assert_eq!(top(&e, "joro"), "ज्वरो");
+    assert_eq!(top(&e, "aagan"), "आँगन");
+    assert_eq!(top(&e, "banda"), "बन्द");
+    assert_eq!(top(&e, "sarak"), "सडक");
+    assert_eq!(top(&e, "bigriyepachhi"), "बिग्रिएपछि");
+}
