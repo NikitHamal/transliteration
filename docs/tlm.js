@@ -21,13 +21,17 @@ const DEVL = /[\u0900-\u0963\u0971-\u097F]/;
 const SUBJ1P = new Set(['हामी', 'हामीले']), SUBJ1S = new Set(['म', 'मैले']), SUBJ2 = new Set(['तिमी', 'तिमीले']);
 const RESET = new Set(['ऊ', 'उनी', 'उसले', 'उनले', 'यसले', 'त्यसले', 'तिनीहरू', 'उनीहरू', 'यो', 'त्यो', 'तपाईं', 'तपाईंले']);
 const FSM_CONS = new Set([...'कखगघङचछजझञटठडढणतथदधनपफबभमयरलवशषसहळ']), FSM_IV = new Set([...'अआइईउऊऋएऐओऔ']), FSM_M = new Set([...'ािीुूृेैोौॉ']);
-const FSM_OK = { '^': 'CV', C: 'CMHNXZV', V: 'CNXV', M: 'CNXV', H: 'C', N: 'CV', X: 'CV', Z: 'CMHN', O: 'CVO' };
-/** s21: Devanagari orthotactic FSM - beam candidates must be well-formed (mirrors model/hybrid.py fsm_ok) */
-function fsmOk(w) { let p = '^'; for (const c of w) { const k = FSM_CONS.has(c) ? 'C' : FSM_IV.has(c) ? 'V' : FSM_M.has(c) ? 'M' : c === '्' ? 'H' : (c === 'ं' || c === 'ँ') ? 'N' : c === 'ः' ? 'X' : c === '़' ? 'Z' : 'O'; if (!FSM_OK[p].includes(k)) return false; p = k; } return p !== '^'; }
-const VERBISH = ['छु', 'छ', 'छौं', 'छौँ', 'छौ', 'छन्', 'यो', 'एँ', 'ए', 'ये', 'यौ', 'यौं', 'यौँ', 'एको', 'थियो', 'हुन्छ', 'ेर', 'दै', 'ने', 'ला', 'ली', 'इन्', 'इयो', 'ेँ'];
-const PARTICLES = new Set(['र', 'तर', 'कि', 'अनि', 'भने', 'जब', 'अब', 'त', 'नि', 'पनि', 'के', 'कसरी', 'किन', 'भोलि', 'आज', 'हिजो', 'अहिले', 'फेरि', 'चाहिँ', 'बिना', 'लागि']);
+const FSM_OK = { '^': 'CV', C: 'CMHNXZV', V: 'CNXV', M: 'CNXV', H: 'CJ', J: 'C', N: 'CV', X: 'CV', Z: 'CMHN', O: 'CVO' };
+/** Devanagari orthotactic FSM - beam candidates must be well-formed (mirrors model/hybrid.py fsm_ok) */
+function fsmOk(w) { let p = '^'; for (const c of w) { const k = FSM_CONS.has(c) ? 'C' : FSM_IV.has(c) ? 'V' : FSM_M.has(c) ? 'M' : c === '्' ? 'H' : c === '‍' ? 'J' : (c === 'ं' || c === 'ँ') ? 'N' : c === 'ः' ? 'X' : c === '़' ? 'Z' : 'O'; if (!FSM_OK[p].includes(k)) return false; p = k; } return p !== '^'; }
+const VERBISH = ['छु', 'छ', 'छौं', 'छौँ', 'छौ', 'छन्', 'यो', 'एँ', 'ए', 'ये', 'यौ', 'यौं', 'यौँ', 'एको', 'थियो', 'हुन्छ', 'ेर', 'दै', 'ने', 'ला', 'ली', 'इन्', 'इयो', 'ेँ', 'होस्', 'नुस्', 'नुभयो', 'नुहुन्छ', 'काले', 'एपछि', 'सकेपछि'];
+const PARTICLES = new Set(['र', 'तर', 'कि', 'अनि', 'भने', 'जब', 'अब', 'त', 'नि', 'पनि', 'के', 'कसरी', 'किन', 'भोलि', 'आज', 'हिजो', 'अहिले', 'फेरि', 'चाहिँ', 'बिना', 'लागि', 'त्यसैले', 'किनभने', 'किनकि', 'जसले', 'तैपनि', 'अर्थात्', 'पछि', 'अगाडि', 'अघि', 'गर्दा', 'हुँदा', 'भनेर']);
 const KHAN_NEXT = new Set(['man', 'jana', 'jane', 'gaye', 'gayo', 'gayau', 'gaya', 'janxu', 'jaanxu', 'janchu', 'janchhu', 'jaanchhu', 'jaanchu', 'janxa', 'janchha', 'jaanchha', 'gayeko']);
-const SANGAI_NOT = ['मा', 'देखि', 'बाट', 'सम्म', 'लाई', 'भन्दा'];
+const SANGAI_NOT = ['मा', 'देखि', 'बाट', 'सम्म', 'लाई', 'भन्दा', 'एर'];
+const PRATI_NOT = new Set(['एक', 'दुई', 'तीन', 'चार', 'पाँच', 'छ', 'सात', 'आठ', 'नौ', 'दस', 'अन्तिम', 'डिजिटल', 'नयाँ', 'अर्को', 'पहिलो', 'सक्कल', 'छाया']);
+const BHANDA_NOT = new Set(['राम्ररी', 'भनेर', 'गरेर']);
+const MA_JOIN_NOT = ['ले', 'लाई', 'बाट', 'देखि', 'सम्म', 'होस्', 'नुस्', 'पछि'];
+const MA_PUNCT = new Set(['।', '?', '!', ',', ';', '"', "'", '“', '‘', '(', ':', '-', '—']);
 const POSS = new Set(['मेरो', 'तिम्रो', 'हाम्रो', 'उसको', 'यसको', 'उनको', 'तपाईंको', 'तिनको', 'उहाँको']);
 const SAK_RE = /^सक(ेको|ेका|्यो|ियो|ेँ|्यौं|ेछ|्छ|्छु|ेन)/;
 const NOT_SUBJ_NEXT = new Set(['लाई', 'को', 'का', 'की', 'सँग', 'बाट', 'देखि', 'भन्दा', 'सित', 'प्रति']);
@@ -196,14 +200,34 @@ class Seq2Seq {
       const L = ys[0].length, tg = new BigInt64Array(K * L);
       for (let k = 0; k < K; k++) for (let j = 0; j < L; j++) tg[k * L + j] = BigInt(ys[k][j]);
       const lp = (await this.dec.run({ mem: memT, src: srcT, tgt: new T('int64', tg, [K, L]) })).logp.data;
-      const cand = [];
-      for (let k = 0; k < K; k++) for (let v = 0; v < V; v++) {
-        let s; const x = lp[(k * L + L - 1) * V + v];
-        if (fin[k]) s = v === 0 ? sc[k] : -1e9; else s = v <= 1 ? -1e9 : sc[k] + x;
-        cand.push([s, k, v]);
+      const topS = new Float64Array(K).fill(-1e30), topK = new Int32Array(K), topV = new Int32Array(K);
+      for (let k = 0; k < K; k++) {
+        const base = (k * L + L - 1) * V;
+        if (fin[k]) {
+          const s = sc[k], tie = k * V;
+          if (s > topS[K - 1] || (s === topS[K - 1] && tie < topK[K - 1] * V + topV[K - 1])) {
+            let p = K - 1;
+            while (p > 0 && (s > topS[p - 1] || (s === topS[p - 1] && tie < topK[p - 1] * V + topV[p - 1]))) {
+              topS[p] = topS[p - 1]; topK[p] = topK[p - 1]; topV[p] = topV[p - 1]; p--;
+            }
+            topS[p] = s; topK[p] = k; topV[p] = 0;
+          }
+          continue;
+        }
+        const sk = sc[k];
+        if (sk <= -1e8) continue;
+        for (let v = 2; v < V; v++) {
+          const s = sk + lp[base + v], tie = k * V + v;
+          if (s > topS[K - 1] || (s === topS[K - 1] && tie < topK[K - 1] * V + topV[K - 1])) {
+            let p = K - 1;
+            while (p > 0 && (s > topS[p - 1] || (s === topS[p - 1] && tie < topK[p - 1] * V + topV[p - 1]))) {
+              topS[p] = topS[p - 1]; topK[p] = topK[p - 1]; topV[p] = topV[p - 1]; p--;
+            }
+            topS[p] = s; topK[p] = k; topV[p] = v;
+          }
+        }
       }
-      cand.sort((a, b) => b[0] - a[0] || (a[1] * V + a[2]) - (b[1] * V + b[2]));
-      const top = cand.slice(0, K);
+      const top = Array.from({ length: K }, (_, j) => [topS[j], topK[j], topV[j]]);
       ys = top.map(([, k, v]) => ys[k].concat([v])); fin = top.map(([, k, v]) => fin[k] || v === 2); sc = Float32Array.from(top, (x) => x[0]);
       if (fin.every(Boolean)) break;
     }
@@ -300,12 +324,15 @@ export class Transliterator {
     for (const [sr, sd] of this.suf) {
       if (rl.endsWith(sr) && rl.length - sr.length >= 2) {
         const sk = rkey(rl.slice(0, -sr.length)); if (!sk) continue;
+        const stemR = rl.slice(0, -sr.length);
         const stems = (L.full.get(sk) || []).slice(0, P.n_stem);
         for (const w of (L.nn.get(nokey(sk)) || []).slice(0, 2)) if (!stems.includes(w)) stems.push(w);
+        for (const w of (this.direct.get(stemR) || [])) if (!stems.includes(w)) stems.push(w);
         for (const st of stems) {
           if (this.JOIN.has(st)) continue;
           const w = st + sd;
-          if (!out.has(w)) out.set(w, ['comp', L.freq.has(w) ? Math.max(L.freq.get(w), L.freq.get(st)) : L.freq.get(st)]);
+          const sf = L.freq.has(st) ? L.freq.get(st) : 500;
+          if (!out.has(w)) out.set(w, ['comp', L.freq.has(w) ? Math.max(L.freq.get(w), sf) : sf]);
         }
       }
     }
@@ -330,7 +357,7 @@ export class Transliterator {
     if (n.endsWith('उन्छु')) n = n.slice(0, -4) + 'उँछु';
     if (n.startsWith('तपाईँ')) return 'तपाईं' + n.slice(5);
     if (n.startsWith('तपाई') && !n.startsWith('तपाईं') && !n.startsWith('तपाईँ')) return 'तपाईं' + n.slice(4);
-    const mye = /^(.*(?:[ािीुू]|[गभआ]))ये(र|को|का|की|कै|न|)$/u.exec(n);   // s12: खायेर -> खाएर (ties go to the standard form)
+    const mye = /^(.*(?:[ािीुू]|[गभआ]))ये(र|को|का|की|कै|न|पछि|मा|छ|थियो|)$/u.exec(n);   // s12: खायेर -> खाएर (ties go to the standard form)
     if (mye) { const alt = mye[1] + 'ए' + mye[2]; if ((this.lex.ne.freq.get(alt) || 0) >= (this.lex.ne.freq.get(n) || 0)) n = alt; }
     const L = this.lex.ne;
     if (n.endsWith('द्') && (L.freq.get(n.slice(0, -1)) || 0) >= 2 * (L.freq.get(n) || 0) && (L.freq.get(n.slice(0, -1)) || 0) >= 200) n = n.slice(0, -1);
@@ -541,7 +568,14 @@ export class Transliterator {
         res.pop(); const p = res[res.length - 1]; p.out = p.out.replace(/ी$/, 'ि') + g.out; p.src += ' ' + g.src; p.alts = [p.out]; where.set(i, res.length - 1);
       } else if (g.word && this.JOIN.has(g.out) && n >= 2 && /^\s+$/.test(res[n - 1].out) && res[n - 1].out.length === 1 && DEVL.test(res[n - 2].out.slice(-1)) && !this.JOIN.has(res[n - 2].out)) {
         let nxt = ''; for (let j = i + 1; j < segs.length; j++) if (!/^\s+$/.test(segs[j].out)) { nxt = segs[j].out; break; }
-        if ((g.out === 'को' && PRONOUN.has(res[n - 2].out) && WHO_NEXT.has(nxt)) || (g.out === 'सँग' && (res[n - 2].out === 'राम्रो' || res[n - 2].out === 'नराम्रो')) || (g.out === 'सँगै' && SANGAI_NOT.some((x) => res[n - 2].out.endsWith(x))) || (g.out === 'तिर' && POSS.has(res[n - 2].out))) { res.push(g); where.set(i, res.length - 1); head.set(res.length - 1, i); }
+        const prev = res[n - 2].out;
+        if ((g.out === 'को' && PRONOUN.has(prev) && WHO_NEXT.has(nxt))
+            || (g.out === 'सँग' && (prev === 'राम्रो' || prev === 'नराम्रो'))
+            || (g.out === 'सँगै' && (SANGAI_NOT.some((x) => prev.endsWith(x)) || PARTICLES.has(prev)))
+            || (g.out === 'तिर' && POSS.has(prev))
+            || (g.out === 'प्रति' && (PRATI_NOT.has(prev) || prev.endsWith('एको') || prev.endsWith('एका') || prev.endsWith('एकी') || PARTICLES.has(prev)))
+            || (g.out === 'भन्दा' && (PARTICLES.has(prev) || BHANDA_NOT.has(prev) || prev.endsWith('एर')))
+            || (g.out === 'मा' && (PARTICLES.has(prev) || MA_JOIN_NOT.some((x) => prev.endsWith(x))))) { res.push(g); where.set(i, res.length - 1); head.set(res.length - 1, i); }
         else { res.pop(); const p = res[res.length - 1]; const sfx = g.out; p.out += sfx; p.src += ' ' + g.src; p.alts = [p.out, ...(p.alts || []).slice(1).map((a) => a + sfx)]; p.word = p.word || false; where.set(i, res.length - 1); }
       } else { res.push(g); where.set(i, res.length - 1); head.set(res.length - 1, i); }
     }
@@ -607,17 +641,41 @@ export class Transliterator {
   }
   async _ctx(segs, ranked) {
     const P = this.P, V = this.cx.vocab;
+    let cached = null;
     for (const i of [...ranked.keys()].sort((a, b) => a - b)) {
       const cands = ranked.get(i);
-      if (cands.length < 2 || ['ma', 'k', 'baba', 'paani', 'sir'].includes(segs[i].src.toLowerCase()) || this.JOIN.has(cands[0][0])) continue;
-      { const dl = this.direct.get(segs[i].src.toLowerCase()); if (dl && this.definitive.has(segs[i].src.toLowerCase()) && cands[0][0] === dl[0]) continue; }   // s14: a single-valued curated entry is definitive
-      const top = cands[0][1], cs = cands.filter(([c, s]) => top - s <= P.ctx_margin && !this.JOIN.has(c)).slice(0, 5);
+      const tl = segs[i].src.toLowerCase();
+      if (cands.length < 2 || ['ma', 'k', 'baba', 'paani', 'sir'].includes(tl)) continue;
+      { const dl = this.direct.get(tl); if (dl && this.definitive.has(tl) && cands[0][0] === dl[0]) continue; }
+      const top = cands[0][1];
+      let cs;
+      if (this.JOIN.has(cands[0][0])) {
+        cs = cands.filter(([c, s]) => top - s <= P.ctx_margin).slice(0, 5);
+        if (!cs.some(([c]) => !this.JOIN.has(c))) continue;
+      } else {
+        cs = cands.filter(([c, s]) => top - s <= P.ctx_margin && !this.JOIN.has(c)).slice(0, 5);
+      }
       if (cs.length < 2) continue;
-      const clone = segs.map((g) => ({ ...g, alts: g.alts ? [...g.alts] : g.alts }));
-      this._agree(clone); const { res, where, head } = this._join(clone, true), k = where.get(i);
+      if (!cached) {
+        const clone = segs.map((g) => ({ ...g, alts: g.alts ? [...g.alts] : g.alts }));
+        this._agree(clone);
+        const jn = this._join(clone, true);
+        const seq = this._ctxSeq(jn.res);
+        cached = { clone, res: jn.res, where: jn.where, head: jn.head, ids: seq.ids, sid: seq.sid, pos: seq.pos };
+      }
+      let { clone, res, where, head, ids, sid, pos } = cached;
+      let own = clone[i].out;
+      if (this.JOIN.has(own)) {
+        const tmp = clone.map((g) => ({ ...g, alts: g.alts ? [...g.alts] : g.alts }));
+        const nonJoin = cs.find(([c]) => !this.JOIN.has(c));
+        if (nonJoin) tmp[i].out = nonJoin[0];
+        const jn = this._join(tmp, true);
+        const seq = this._ctxSeq(jn.res);
+        res = jn.res; where = jn.where; head = jn.head; ids = seq.ids; sid = seq.sid; pos = seq.pos; own = tmp[i].out;
+      }
+      const k = where.get(i);
       if (head.get(k) !== i) continue;
-      const own = clone[i].out, suffix = res[k].out.startsWith(own) ? res[k].out.slice(own.length) : '';
-      const { ids, sid, pos } = this._ctxSeq(res);
+      const suffix = res[k].out.startsWith(own) ? res[k].out.slice(own.length) : '';
       if (!pos.has(k)) continue;
       const p = pos.get(k), win = [];
       for (let o = -5; o <= 5; o++) { const q = p + o; win.push(o === 0 ? 2 : (q >= 0 && q < ids.length && sid[q] === sid[p] ? ids[q] : 0)); }
@@ -627,7 +685,11 @@ export class Transliterator {
       const lp = cid.map((x, j) => (x !== 1 ? lg[j] - z : null)), floor = Math.max(...lp.filter((x) => x !== null)) - P.ctx_unk;
       const sc = cs.map(([, s], j) => s + P.ctx_beta * (lp[j] !== null ? lp[j] : floor));
       let b = 0; for (let j = 1; j < cs.length; j++) if (sc[j] > sc[b]) b = j;
-      const g = segs[i]; g.out = cs[b][0]; g.alts = [g.out, ...cands.map((x) => x[0]).filter((a) => a !== g.out)]; g.low = !this.lex.ne.freq.has(g.out);
+      const g = segs[i];
+      if (cs[b][0] !== g.out) {
+        g.out = cs[b][0]; g.alts = [g.out, ...cands.map((x) => x[0]).filter((a) => a !== g.out)]; g.low = !this.lex.ne.freq.has(g.out);
+        cached = null;
+      }
     }
   }
   _nextSrc(segs, i) { for (let j = i + 1; j < segs.length; j++) { if (/^\s+$/.test(segs[j].out)) continue; return segs[j].word ? segs[j].src.toLowerCase() : ''; } return ''; }
@@ -641,7 +703,7 @@ export class Transliterator {
       if (g.word && g.src.toLowerCase() === 'ma' && (t === 'म' || t === 'मा')) {
         const prev = this._prev(segs, i);
         let nx = ''; for (let j = i + 1; j < segs.length; j++) if (!/^\s+$/.test(segs[j].out)) { nx = segs[j].out; break; }
-        g.out = (!(prev.endsWith('एको') && ['धन्यवाद', 'आभारी'].includes(nx)) && (MA_NEXT.has(nx) || nx === 'र' || prev === '' || ['।', '?', '!', ',', ';'].includes(prev) || PARTICLES.has(prev) || this.JOIN.has(prev) || VERBISH.some((v) => prev.endsWith(v)))) ? 'म' : 'मा';   // s14: nx==र (म र ...), 'एकोमा धन्यवाद'
+        g.out = (!(prev.endsWith('एको') && ['धन्यवाद', 'आभारी'].includes(nx)) && (MA_NEXT.has(nx) || nx === 'र' || prev === '' || MA_PUNCT.has(prev) || PARTICLES.has(prev) || this.JOIN.has(prev) || VERBISH.some((v) => prev.endsWith(v)))) ? 'म' : 'मा';   // s14: nx==र (म र ...), 'एकोमा धन्यवाद'
         if (g.out !== t) g.alts = [g.out, ...g.alts.filter((a) => a !== g.out)]; t = g.out;
       }
       if (g.word && /^paraa?$/.test(normRoman(g.src.toLowerCase())) && ['पर', 'परा', 'पार', 'पारा'].includes(t)) {   // s14: "heroic para ma" (manner, पारा) vs "alik para" (far, पर)

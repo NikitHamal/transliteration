@@ -194,7 +194,7 @@ impl Pool {
     }
 }
 
-const FSM_OK: [(char, &str); 9] = [('^', "CV"), ('C', "CMHNXZV"), ('V', "CNXV"), ('M', "CNXV"), ('H', "C"), ('N', "CV"), ('X', "CV"), ('Z', "CMHN"), ('O', "CVO")];
+const FSM_OK: [(char, &str); 10] = [('^', "CV"), ('C', "CMHNXZV"), ('V', "CNXV"), ('M', "CNXV"), ('H', "CJ"), ('J', "C"), ('N', "CV"), ('X', "CV"), ('Z', "CMHN"), ('O', "CVO")];
 
 /// Devanagari orthotactic check: a beam result must be a well formed word.
 fn fsm_ok(w: &str) -> bool {
@@ -208,6 +208,8 @@ fn fsm_ok(w: &str) -> bool {
             'M'
         } else if c == '्' {
             'H'
+        } else if c == '\u{200d}' {
+            'J'
         } else if c == 'ं' || c == 'ँ' {
             'N'
         } else if c == 'ः' {
@@ -398,7 +400,8 @@ impl Hybrid {
         let rl: String = roman.to_lowercase().chars().filter(|c| c.is_ascii_lowercase()).collect();
         for (sr, sd) in &self.suffixes {
             if rl.ends_with(sr.as_str()) && rl.len() - sr.len() >= 2 {
-                let sk = rkey(&rl[..rl.len() - sr.len()]);
+                let stem_r = &rl[..rl.len() - sr.len()];
+                let sk = rkey(stem_r);
                 if sk.is_empty() {
                     continue;
                 }
@@ -406,6 +409,14 @@ impl Hybrid {
                 for w in self.lex.nn(&nokey(&sk)).take(2) {
                     if !stems.contains(&w) {
                         stems.push(w);
+                    }
+                }
+                if let Some(ds) = self.direct.get(stem_r) {
+                    for w in ds {
+                        let ws = w.as_str();
+                        if !stems.contains(&ws) {
+                            stems.push(ws);
+                        }
                     }
                 }
                 for st in stems {
@@ -416,7 +427,7 @@ impl Hybrid {
                     if seen.contains(&w) {
                         continue;
                     }
-                    let fs = self.lex.freq(st).unwrap_or(0) as f64;
+                    let fs = self.lex.freq(st).map(|x| x as f64).unwrap_or(500.0);
                     let f = match self.lex.freq(&w) {
                         Some(fw) => (fw as f64).max(fs),
                         None => fs,
@@ -486,7 +497,7 @@ impl Hybrid {
         if n.starts_with("तपाई") && !n.starts_with("तपाईं") {
             return format!("तपाईं{}", &n["तपाई".len()..]);
         }
-        for s in ["र", "को", "का", "की", "कै", "न", ""] {
+        for s in ["र", "को", "का", "की", "कै", "न", "पछि", "मा", "छ", "थियो", ""] {
             if let Some(rest) = n.strip_suffix(s) {
                 if let Some(head) = rest.strip_suffix("ये") {
                     if head.chars().last().map_or(false, |c| "ािीुूगभआ".contains(c)) {
