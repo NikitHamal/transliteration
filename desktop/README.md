@@ -5,7 +5,7 @@ Native Rust apps for Linux, macOS and Windows. Type Roman Nepali in any app and 
 | crate | what it is |
 |---|---|
 | `tlm-core` | the engine: lexicon, phonetic keys, int8 transformer and spelling rules. No runtime dependencies. |
-| `tlm-cli` | `tlm convert`, `tlm suggest`, `tlm eval` for quick checks and benchmarks |
+| `tlm-cli` | `tlm convert`, `tlm suggest`, `tlm eval` for quick checks and benchmarks; `tlm fix`, `tlm formal`, `tlm summary` for the writing tools |
 | `tlm-desktop` | system-wide typing in the background |
 
 ## The engine
@@ -24,6 +24,12 @@ The sentence layer (word joining and the context model) lives in the web app and
 - **Ctrl+Alt+J** swaps the word you just typed for the next candidate. The choice is remembered.
 - **Ctrl+Alt+Z** puts the word back as you typed it.
 - Acronyms and common English words (`gmail`, `API`) are left alone.
+
+Writing tools work on selected Nepali text in any app. The text is rewritten on your computer and pasted back over the selection; your clipboard is restored afterwards.
+
+- **Ctrl+Alt+F** fixes spelling and spacing (हरु → हरू, राजनितिक → राजनीतिक, नेपाल को → नेपालको, `|` → `।`).
+- **Ctrl+Alt+H** makes it formal: तिमी/तँ and ऊ/उनी become तपाईं/उहाँ, with the verbs to match.
+- **Ctrl+Alt+S** replaces it with a short summary.
 
 Settings are plain `key=value` lines in `~/.config/tlm/config` (`%APPDATA%\tlm\config` on Windows):
 

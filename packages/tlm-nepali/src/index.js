@@ -13,9 +13,16 @@
 //   'balanced' - base + context scorer + subword LM (no ensemble)      (~14 MB)
 //   'legacy' - the previous base seq2seq + lexicon                     (~7 MB)
 // Bring your own runtime with { ort }, your own file loader with { loader }.
+//
+// Writing tools for Devanagari text (no neural model needed, only the lexicon):
+//   const tools = await createTextTools();               // or createTextTools({ transliterator: t }) to share its lexicon
+//   tools.fix('नेपाल को राजधानी काठमाडौं हो |');      // -> "नेपालको राजधानी काठमाडौं हो।"
+//   tools.formal('तिमी कहाँ जान्छौ?');                   // -> "तपाईं कहाँ जानुहुन्छ?"
+//   tools.summary(longParagraph);                       // -> the sentences that carry the main words
 import { Transliterator, UniTLM } from './tlm.js';
+import { TextTools } from './texttools.js';
 
-export { Transliterator, UniTLM };
+export { Transliterator, UniTLM, TextTools };
 
 const isNode = typeof process !== 'undefined' && !!process.versions?.node && typeof window === 'undefined' && typeof importScripts === 'undefined';
 
@@ -83,6 +90,19 @@ export async function createTransliterator({ profile = 'pro', ort, base, loader,
   const t = await Transliterator.create({ ort, base, loader: L, sessionOptions: so, useCtx: P.useCtx });
   t.profile = profile;
   return t;
+}
+
+/** Fix, Formal and Summary for Devanagari text. Reads texttools.json and lex_ne.tsv (or reuses a transliterator's lexicon). */
+export async function createTextTools({ base, loader, transliterator } = {}) {
+  base = base || new URL('../model/', import.meta.url).href;
+  const L = loader || (await defaultLoader(base));
+  const rules = JSON.parse(await toText(await L('texttools.json')));
+  let freq = transliterator && transliterator.lex && transliterator.lex.ne && transliterator.lex.ne.freq;
+  if (!freq) {
+    freq = new Map();
+    for (const l of (await toText(await L('lex_ne.tsv'))).split('\n')) { const p = l.split('\t'); if (p.length >= 2) freq.set(p[0], parseInt(p[1], 10)); }
+  }
+  return new TextTools(rules, freq);
 }
 
 async function toText(x) { return typeof x === 'string' ? x : new TextDecoder().decode(x); }

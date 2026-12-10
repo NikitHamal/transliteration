@@ -7,3 +7,4 @@ extension/vendor/
 extension/engine/
 packages/tlm-nepali/model/
 packages/tlm-nepali/src/tlm.js
+packages/tlm-nepali/src/texttools.js
