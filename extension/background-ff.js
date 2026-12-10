@@ -3,7 +3,7 @@ import * as ort from './vendor/ort.wasm.min.mjs';
 import { createTransliterator, createTextTools } from './engine/index.js';
 ort.env.wasm.wasmPaths = chrome.runtime.getURL('vendor/'); ort.env.wasm.numThreads = 1; ort.env.wasm.proxy = false;
 let T = null, err = null, tools = null;
-const ready = createTransliterator({ profile: 'lite', ort, base: chrome.runtime.getURL('model/'), sessionOptions: { executionProviders: ['wasm'] } })
+const ready = createTransliterator({ profile: 'pro', ort, base: chrome.runtime.getURL('model/'), sessionOptions: { executionProviders: ['wasm'] } })
   .then(async (t) => { T = t; await t.candidates('namaste', { n: 3 }); }).catch((e) => { err = String(e && e.message || e); });
 chrome.runtime.onMessage.addListener((m, _s, send) => {
   if (!m || typeof m.t !== 'string') return;
