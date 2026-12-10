@@ -1,6 +1,6 @@
 {
   "name": "tlm-nepali",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "On-device Romanized Nepali to Devanagari transliteration (v6 Pro int8 ONNX seq2seq + 147k lexicon). Node, browser, extension, worker.",
   "type": "module",
   "main": "src/index.js",

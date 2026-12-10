@@ -15,7 +15,21 @@ await t.candidates('namaste', { n: 5 });              // ["नमस्ते", 
 | `lite` | seq2seq and lexicon, words are ranked one by one | about 12 MB |
 | `legacy` | the previous, smaller base model | about 7 MB |
 
-On 4,075 held-out human words `pro` gets 68.8% top-1 and 87.2% top-5.
+On 4,075 held-out human words `pro` gets 69.1% top-1 and 87.5% top-5.
+
+## Writing tools
+
+Fix, formal and summary for Devanagari text. They need only the word list, not the neural model, and run in well under a millisecond per sentence.
+
+```js
+import { createTextTools } from 'tlm-nepali';
+const tools = await createTextTools();                // or createTextTools({ transliterator: t }) to reuse its word list
+tools.fix('नेपाल को राजधानी काठमाडौं हो |');         // "नेपालको राजधानी काठमाडौं हो।"
+tools.formal('तिमी कहाँ जान्छौ?');                    // "तपाईं कहाँ जानुहुन्छ?"
+tools.summary(paragraph);                             // the sentences that carry the main words
+```
+
+`fix` corrects common misspellings (हरु → हरू, लागी → लागि), short and long vowel mix-ups judged by word frequency, split postpositions and honorific verbs, danda and punctuation spacing. `formal` moves casual and plain-polite speech to the तपाईं register. `summary` keeps whole sentences unchanged.
 
 Options: `{ profile, ort, base, loader, sessionOptions, onProgress }`. Bring your own runtime, model URL or directory, or a file loader (for example Cache Storage or IndexedDB).
 
