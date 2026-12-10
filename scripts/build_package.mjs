@@ -25,8 +25,8 @@ cp(path.join(pkg, 'src/index.js'), path.join(ext, 'engine/index.js'));
 cp(path.join(root, 'docs/texttools.js'), path.join(ext, 'engine/texttools.js'));
 cp(path.join(root, 'docs/texttools.json'), path.join(ext, 'model/texttools.json'));
 const keepLite = process.argv.includes('--lite-ext');
-// the lite profile reads the v6 Pro seq2seq from v6_pro/ and the lexicons from the model root
-const LITE = new Set(['lex_ne.tsv', 'lex_hi.tsv', 'direct_ne.tsv', ...['encoder.int8.onnx', 'decoder.int8.onnx', 'vocab.json', 'config.json'].map((n) => 'v6_pro/' + n)]);
+// the pro profile reads the v6 Pro seq2seq from v6_pro/, the lexicons and the sentence-context scorer from the model root
+const LITE = new Set(['lex_ne.tsv', 'lex_hi.tsv', 'direct_ne.tsv', 'ctx.int8.onnx', 'ctx_vocab.txt', ...['encoder.int8.onnx', 'decoder.int8.onnx', 'vocab.json', 'config.json'].map((n) => 'v6_pro/' + n)]);
 for (const f of walk(mdir)) {
   const rel = path.relative(mdir, f);
   if (keepLite && !LITE.has(rel)) continue;

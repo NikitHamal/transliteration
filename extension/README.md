@@ -1,6 +1,6 @@
 # Nepali Roman Keyboard, browser extension
 
-Type Romanized Nepali in any text field and get Devanagari as you type. The v6 Pro model runs inside the extension, so nothing leaves your machine. Works in Chrome, Edge and Brave (Manifest V3).
+Type Romanized Nepali in any text field and get Devanagari as you type. The v6 Pro model and its sentence-context scorer run inside the extension, so nothing leaves your machine. Works in Chrome, Edge and Brave (Manifest V3).
 
 ## What it does
 

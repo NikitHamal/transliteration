@@ -1,4 +1,4 @@
-// Hosts the engine (ORT-web WASM + lite model) in an extension page; answers off:* messages.
+// Hosts the engine (ORT-web WASM + v6 Pro model with the context scorer) in an extension page; answers off:* messages.
 import * as ort from './vendor/ort.wasm.min.mjs';
 import { createTransliterator, createTextTools } from './engine/index.js';
 
@@ -7,7 +7,7 @@ ort.env.wasm.numThreads = 1;     // 1 thread: works without cross-origin isolati
 ort.env.wasm.proxy = false;
 
 let T = null, err = null, tools = null;
-const ready = createTransliterator({ profile: 'lite', ort, base: chrome.runtime.getURL('model/'), sessionOptions: { executionProviders: ['wasm'], graphOptimizationLevel: 'all' } })
+const ready = createTransliterator({ profile: 'pro', ort, base: chrome.runtime.getURL('model/'), sessionOptions: { executionProviders: ['wasm'], graphOptimizationLevel: 'all' } })
   .then(async (t) => { T = t; for (let i = 0; i < 3; i++) await t.candidates('namaste', { n: 5 }); })   // JIT warm-up
   .catch((e) => { err = String(e && e.message || e); console.error('tlm engine failed', e); });
 

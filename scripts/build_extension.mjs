@@ -1,4 +1,4 @@
-// Build the Chrome/Edge/Brave MV3 extension into dist/tlm-keyboard-extension.zip (lite profile, ~8 MB zipped).
+// Build the Chrome/Edge/Brave MV3 extension into dist/tlm-keyboard-extension.zip (pro profile, ~11 MB zipped).
 // Usage: ORT_DIR=/path/with/node_modules node scripts/build_extension.mjs     (needs `npm i onnxruntime-web@1.20.1` in ORT_DIR or here)
 import fs from 'node:fs';
 import path from 'node:path';
