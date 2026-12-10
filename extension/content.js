@@ -330,4 +330,14 @@
     if (!text.trim()) return;
     ask({ t: 'tlm:convert', text, lang: S.lang }).then((r) => { if (r && r.out) replaceAsync(el, 0, r.out); });
   });
+
+  // ---------------------------------------------------------------- writing tools (context menu): selection, or the whole field
+  chrome.runtime.onMessage.addListener((m) => {
+    if (!m || m.t !== 'content:textTool') return;
+    const el = editableOf(document.activeElement); if (!el) return;
+    let text = isVal(el) ? el.value.slice(el.selectionStart, el.selectionEnd) : String(getSelection());
+    if (!text.trim() && isVal(el)) { el.select(); text = el.value; }
+    if (!text.trim()) return;
+    ask({ t: 'tlm:texttool', tool: m.tool, text }).then((r) => { if (r && typeof r.out === 'string' && r.out !== text) replaceAsync(el, 0, r.out); });
+  });
 })();

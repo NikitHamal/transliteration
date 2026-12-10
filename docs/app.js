@@ -63,6 +63,7 @@ function makeWorkerProxy(profile) {
     candidates: (word, opts = {}) => callWorker({ op: 'candidates', word, opts, channel: opts._ch || 'ime' }).then((r) => r || []),
     analyze: (text, opts = {}) => callWorker({ op: 'analyze', text, opts, channel: opts._ch }).then((r) => r || []),
     transliterate: (text, opts = {}) => callWorker({ op: 'transliterate', text, opts }).then((r) => r || ''),
+    textTool: (tool, text) => callWorker({ op: 'texttool', tool, text }),
   };
 }
 

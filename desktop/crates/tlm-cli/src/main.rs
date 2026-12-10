@@ -4,7 +4,7 @@ use tlm_core::Engine;
 
 fn usage() {
     eprintln!(
-        "tlm {}\n\nusage:\n  tlm convert <text>      convert text\n  tlm suggest <word>      list candidates\n  tlm eval <file.tsv>     roman<TAB>expected, prints top-1 / top-5\n  tlm dump <file>         one roman word per line, prints the top 5 candidates (tab separated)\n  echo text | tlm         convert stdin line by line",
+        "tlm {}\n\nusage:\n  tlm convert <text>      convert text\n  tlm suggest <word>      list candidates\n  tlm eval <file.tsv>     roman<TAB>expected, prints top-1 / top-5\n  tlm dump <file>         one roman word per line, prints the top 5 candidates (tab separated)\n  tlm fix|formal|summary  writing tools on Devanagari text from the arguments or stdin\n  echo text | tlm         convert stdin line by line",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -22,6 +22,16 @@ fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> 
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(tool @ ("fix" | "formal" | "summary")) = args.first().map(String::as_str) {
+        let text = if args.len() > 1 { args[1..].join(" ") } else { io::read_to_string(io::stdin()).unwrap_or_default() };
+        let t = Instant::now();
+        let tools = tlm_core::TextTools::bundled();
+        let load = t.elapsed();
+        print!("{}", tools.run(tool, &text).unwrap_or_default());
+        if args.len() > 1 { println!(); }
+        if std::env::var_os("TLM_TIMING").is_some() { eprintln!("load {load:?}, total {:?}", t.elapsed()); }
+        return;
+    }
     let t0 = Instant::now();
     let engine = Engine::bundled();
     let load = t0.elapsed();

@@ -8,9 +8,11 @@ mod keys;
 mod lex;
 mod net;
 mod post;
+mod texttools;
 
 pub use hybrid::{Hybrid, Kind, Ranked};
 pub use keys::{dkey, rkey};
+pub use texttools::TextTools;
 use lex::Lex;
 
 use std::collections::HashMap;

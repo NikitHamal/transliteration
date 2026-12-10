@@ -11,6 +11,8 @@ const walk = (d, o = []) => { for (const f of fs.readdirSync(d, { withFileTypes:
 // 1) npm package
 const pkg = path.join(root, 'packages/tlm-nepali');
 cp(path.join(root, 'docs/tlm.js'), path.join(pkg, 'src/tlm.js'));
+cp(path.join(root, 'docs/texttools.js'), path.join(pkg, 'src/texttools.js'));
+cp(path.join(root, 'docs/texttools.json'), path.join(pkg, 'model/texttools.json'));
 const mdir = path.join(root, 'docs/model');
 let bytes = 0;
 for (const f of walk(mdir)) { const rel = path.relative(mdir, f); cp(f, path.join(pkg, 'model', rel)); bytes += fs.statSync(f).size; }
@@ -20,6 +22,8 @@ console.log(`package: engine + model synced (${(bytes / 1e6).toFixed(1)} MB)`);
 const ext = path.join(root, 'extension');
 cp(path.join(root, 'docs/tlm.js'), path.join(ext, 'engine/tlm.js'));
 cp(path.join(pkg, 'src/index.js'), path.join(ext, 'engine/index.js'));
+cp(path.join(root, 'docs/texttools.js'), path.join(ext, 'engine/texttools.js'));
+cp(path.join(root, 'docs/texttools.json'), path.join(ext, 'model/texttools.json'));
 const keepLite = process.argv.includes('--lite-ext');
 // the lite profile reads the v6 Pro seq2seq from v6_pro/ and the lexicons from the model root
 const LITE = new Set(['lex_ne.tsv', 'lex_hi.tsv', 'direct_ne.tsv', ...['encoder.int8.onnx', 'decoder.int8.onnx', 'vocab.json', 'config.json'].map((n) => 'v6_pro/' + n)]);
