@@ -6,6 +6,11 @@
 //! Ctrl+Alt+Space  turn conversion on or off
 //! Ctrl+Alt+J      swap the last word for the next candidate (and remember the choice)
 //! Ctrl+Alt+Z      put the last word back as typed
+//!
+//! Writing tools on the selected Devanagari text (copied, rewritten on this machine, pasted back):
+//! Ctrl+Alt+F      fix spelling and spacing
+//! Ctrl+Alt+H      make it formal (तपाईं / उहाँ)
+//! Ctrl+Alt+S      summarize
 
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
@@ -21,9 +26,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tlm_core::Engine;
+use tlm_core::{Engine, TextTools};
 
 static INJECTING: AtomicBool = AtomicBool::new(false);
+/// Ctrl or Alt still physically down (the tools wait for them so the synthetic copy is a plain Ctrl+C).
+static MODS_DOWN: AtomicBool = AtomicBool::new(false);
 
 struct Shared {
     engine: Option<Engine>,
@@ -31,6 +38,7 @@ struct Shared {
     user: Vec<(String, String)>,
     dir: Option<PathBuf>,
     warned: bool,
+    tools: Option<TextTools>,
 }
 
 impl Shared {
@@ -56,6 +64,15 @@ impl Shared {
         }
         self.engine.as_ref()
     }
+
+    fn tools(&mut self) -> Option<&TextTools> {
+        self.used = Instant::now();
+        if self.tools.is_none() {
+            let lex = std::fs::read_to_string(self.dir.clone()?.join("lex_ne.tsv")).ok()?;
+            self.tools = TextTools::new(&lex).ok();
+        }
+        self.tools.as_ref()
+    }
 }
 
 /// What happened between the delimiter and the moment the conversion is ready to be applied.
@@ -71,6 +88,7 @@ enum Job {
     Cycle,
     Revert,
     Warm,
+    Tool(&'static str),
 }
 
 struct Last {
@@ -138,6 +156,54 @@ fn replace(enigo: &mut Enigo, erase: usize, text: &str) {
     }
 }
 
+#[cfg(target_os = "macos")]
+const COPY_MOD: EKey = EKey::Meta;
+#[cfg(not(target_os = "macos"))]
+const COPY_MOD: EKey = EKey::Control;
+
+fn chord(enigo: &mut Enigo, c: char) {
+    let _ = enigo.key(COPY_MOD, Direction::Press);
+    let _ = enigo.key(EKey::Unicode(c), Direction::Click);
+    let _ = enigo.key(COPY_MOD, Direction::Release);
+}
+
+/// Copies the selection, runs a writing tool on it and pastes the result over it. The clipboard is restored afterwards.
+fn run_tool(enigo: &mut Enigo, shared: &Arc<Mutex<Shared>>, tool: &str) {
+    let t0 = Instant::now();
+    while MODS_DOWN.load(Ordering::SeqCst) && t0.elapsed() < Duration::from_millis(1500) {
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    let Ok(mut cb) = arboard::Clipboard::new() else { return };
+    let saved = cb.get_text().ok();
+    let _ = cb.set_text(String::new());
+    INJECTING.store(true, Ordering::SeqCst);
+    chord(enigo, 'c');
+    std::thread::sleep(Duration::from_millis(30));
+    INJECTING.store(false, Ordering::SeqCst);
+    let mut src = String::new();
+    for _ in 0..20 {
+        std::thread::sleep(Duration::from_millis(15));
+        src = cb.get_text().unwrap_or_default();
+        if !src.is_empty() { break; }
+    }
+    let out = if src.trim().is_empty() { None } else { shared.lock().unwrap().tools().and_then(|t| t.run(tool, &src)) };
+    match out {
+        Some(out) if out != src => {
+            let _ = cb.set_text(out);
+            INJECTING.store(true, Ordering::SeqCst);
+            chord(enigo, 'v');
+            std::thread::sleep(Duration::from_millis(250));   // let the app read the clipboard before it is restored
+            INJECTING.store(false, Ordering::SeqCst);
+        }
+        _ => {}
+    }
+    match saved {
+        Some(s) => { let _ = cb.set_text(s); }
+        None => { let _ = cb.clear(); }
+    }
+    if std::env::var_os("TLM_DEBUG").is_some() { eprintln!("{tool} took {:?}", t0.elapsed()); }
+}
+
 fn with_delim(word: &str, d: char, danda: bool) -> String {
     let mut s = word.to_string();
     s.push(if d == '.' && danda && word.chars().last().map_or(false, |c| ('\u{0900}'..='\u{097F}').contains(&c)) { '।' } else { d });
@@ -154,6 +220,10 @@ fn worker(rx: Receiver<Job>, shared: Arc<Mutex<Shared>>, danda: bool) {
         match job {
             Job::Warm => {
                 let _ = shared.lock().unwrap().engine();
+            }
+            Job::Tool(tool) => {
+                last = None;
+                run_tool(&mut enigo, &shared, tool);
             }
             Job::Convert { roman, delimiter, typed } => {
                 last = None;
@@ -226,7 +296,7 @@ fn main() {
     utf8_locale();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        println!("tlm-desktop {}\nType roman Nepali anywhere.\n\n  Ctrl+Alt+Space  turn on or off\n  Ctrl+Alt+J      next candidate for the last word\n  Ctrl+Alt+Z      undo the last conversion\n\n  --install       start at login\n  --uninstall     do not start at login\n\nConfig: {}", env!("CARGO_PKG_VERSION"), config::path().display());
+        println!("tlm-desktop {}\nType roman Nepali anywhere.\n\n  Ctrl+Alt+Space  turn on or off\n  Ctrl+Alt+J      next candidate for the last word\n  Ctrl+Alt+Z      undo the last conversion\n\n  On selected Nepali text:\n  Ctrl+Alt+F      fix spelling and spacing\n  Ctrl+Alt+H      make formal (तपाईं)\n  Ctrl+Alt+S      summarize\n\n  --install       start at login\n  --uninstall     do not start at login\n\nConfig: {}", env!("CARGO_PKG_VERSION"), config::path().display());
         return;
     }
     if args.iter().any(|a| a == "--version") {
@@ -256,7 +326,7 @@ fn main() {
     if dir.is_none() {
         eprintln!("tlm-desktop: model files not found. Set TLM_DATA or reinstall.");
     }
-    let shared = Arc::new(Mutex::new(Shared { engine: None, used: Instant::now(), user: config::load_user(), dir, warned: false }));
+    let shared = Arc::new(Mutex::new(Shared { engine: None, used: Instant::now(), user: config::load_user(), dir, warned: false, tools: None }));
     let (tx, rx) = channel::<Job>();
 
     let w = shared.clone();
@@ -268,8 +338,9 @@ fn main() {
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_secs(3));
         let mut g = s.lock().unwrap();
-        if g.engine.is_some() && g.used.elapsed() > idle {
+        if (g.engine.is_some() || g.tools.is_some()) && g.used.elapsed() > idle {
             g.engine = None;
+            g.tools = None;
             tlm_core::release_memory();
         }
     });
@@ -288,16 +359,16 @@ fn main() {
         match event.event_type {
             EventType::KeyRelease(k) => match k {
                 Key::ShiftLeft | Key::ShiftRight => shift = false,
-                Key::ControlLeft | Key::ControlRight => ctrl = false,
-                Key::Alt | Key::AltGr => alt = false,
+                Key::ControlLeft | Key::ControlRight => { ctrl = false; MODS_DOWN.store(alt, Ordering::SeqCst); }
+                Key::Alt | Key::AltGr => { alt = false; MODS_DOWN.store(ctrl, Ordering::SeqCst); }
                 Key::MetaLeft | Key::MetaRight => meta = false,
                 _ => {}
             },
             EventType::KeyPress(k) => {
                 match k {
                     Key::ShiftLeft | Key::ShiftRight => return shift = true,
-                    Key::ControlLeft | Key::ControlRight => return ctrl = true,
-                    Key::Alt | Key::AltGr => return alt = true,
+                    Key::ControlLeft | Key::ControlRight => { MODS_DOWN.store(true, Ordering::SeqCst); return ctrl = true; }
+                    Key::Alt | Key::AltGr => { MODS_DOWN.store(true, Ordering::SeqCst); return alt = true; }
                     Key::MetaLeft | Key::MetaRight => return meta = true,
                     _ => {}
                 }
@@ -332,6 +403,11 @@ fn main() {
                         Key::KeyZ if enabled && fresh => {
                             let _ = tx.send(Job::Revert);
                             fresh = false;
+                        }
+                        Key::KeyF | Key::KeyH | Key::KeyS => {
+                            buf.clear();
+                            fresh = false;
+                            let _ = tx.send(Job::Tool(match k { Key::KeyF => "fix", Key::KeyH => "formal", _ => "summary" }));
                         }
                         _ => {}
                     }

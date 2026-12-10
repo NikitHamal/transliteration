@@ -10,6 +10,12 @@ Live site: https://nikithamal.github.io/transliteration/
 - **Convert**: paste a whole Romanized paragraph and get Devanagari back, with Byakaran (grammar) fixes. Works in both directions.
 - **Check**: run your own test cases and see which words the model gets right.
 - A personal dictionary, so the words you correct once stay corrected.
+- **Writing tools** for text that is already in Devanagari, on the selection or the whole document (Tools > Write):
+  - Fix: spelling (हरु → हरू, राजनितिक → राजनीतिक), postpositions written apart (नेपाल को → नेपालको), `|` → `।` and spacing.
+  - Formal: तिमी/तँ and ऊ/उनी become तपाईं/उहाँ, with the verbs to match (तिमी कहाँ जान्छौ? → तपाईं कहाँ जानुहुन्छ?).
+  - Summary: keeps the sentences that carry the main words.
+
+  The same tools are in the desktop app, the extension (right-click menu) and the npm package, and give the same output everywhere.
 
 ## How it works
 
@@ -48,6 +54,7 @@ Open http://localhost:8080. Any static file server works, the site has no build 
 docs/            the site (served by GitHub Pages)
   app.js         entry, model loading, shell
   tlm.js         transliteration engine
+  texttools.js   writing tools (Fix, Formal, Summary); rules in texttools.json
   sw.js          app shell cache
   js/            views and UI primitives
   js/worker.js   model worker

@@ -313,7 +313,16 @@ async function copySel() { const t = selText(); if (t) toast((await copyText(t))
 async function cutSel() { const t = selText(); if (!t) return; if (await copyText(t)) { replace(ta.selectionStart, ta.selectionEnd, ''); toast('Cut', { action: 'Undo', onAction: undo }); } }
 const selectRange = (r) => { ta.focus({ preventScroll: true }); ta.setSelectionRange(r.start, r.end); };
 const sub = (label, icon, items) => ({ label, icon, sub: items });
+const textTool = (tool) => async (s) => {
+  if (!core.T || !core.T.textTool) throw new Error('Engine not ready');
+  return core.T.textTool(tool, s);
+};
 const txItems = {
+  write: () => [
+    { icon: 'spark', label: 'Fix spelling and spacing', run: () => applyTx('Fixed', textTool('fix')) },
+    { icon: 'sentence', label: 'Make formal (तपाईं)', run: () => applyTx('Made formal', textTool('formal')) },
+    { icon: 'lines', label: 'Summarize', run: () => applyTx('Summarized', textTool('summary')) },
+  ],
   convert: () => [
     { icon: 'wand', label: 'Roman to Nepali', run: () => applyTx('Converted', toNepali) },
     { icon: 'roman', label: 'Nepali to Roman', run: () => applyTx('Romanized', async (s) => X.romanize(s)) },
@@ -346,7 +355,7 @@ const toolsItems = () => [
   { icon: 'file', label: 'Documents', run: openDocs },
   { icon: 'chart', label: 'Statistics', run: openStats },
   { sep: true },
-  sub('Convert', 'swap', txItems.convert()), sub('Clean up', 'eraser', txItems.clean()), sub('Digits', 'hash', txItems.digits()),
+  sub('Write', 'spark', txItems.write()), sub('Convert', 'swap', txItems.convert()), sub('Clean up', 'eraser', txItems.clean()), sub('Digits', 'hash', txItems.digits()),
   sub('Lines', 'lines', txItems.lines()), sub('Export', 'share', txItems.export()),
   { sep: true },
   { icon: 'trash', label: 'Clear editor', danger: true, run: clearDoc },
@@ -459,6 +468,9 @@ C('docs', 'Documents', 'file', openDocs); C('newdoc', 'New document', 'plus', ne
 C('undo', 'Undo', 'undo', undo); C('redo', 'Redo', 'redo', redo);
 C('tx-ne', 'Convert Roman to Nepali', 'wand', () => applyTx('Converted', toNepali));
 C('tx-ro', 'Convert Nepali to Roman', 'roman', () => applyTx('Romanized', async (s) => X.romanize(s)));
+C('tx-fix', 'Fix spelling and spacing', 'spark', () => applyTx('Fixed', textTool('fix')));
+C('tx-formal', 'Make formal (तपाईं)', 'sentence', () => applyTx('Made formal', textTool('formal')));
+C('tx-summary', 'Summarize', 'lines', () => applyTx('Summarized', textTool('summary')));
 C('tx-punct', 'Fix punctuation', 'sentence', () => applyTx('Punctuation fixed', async (s) => X.fixPunct(s)));
 C('tx-join', 'Join vibhakti', 'link', () => applyTx('Joined', async (s) => X.joinVibhakti(s, JOIN)));
 C('tx-dev', 'Nepali digits', 'hash', () => applyTx('Digits changed', async (s) => X.toNepaliDigits(s)));

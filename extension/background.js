@@ -62,6 +62,10 @@ async function injectAll() {
 chrome.runtime.onInstalled.addListener(() => {
   injectAll();
   chrome.contextMenus.create({ id: 'tlm-convert', title: 'Convert selection to Devanagari', contexts: ['selection', 'editable'] });
+  chrome.contextMenus.create({ id: 'tlm-write', title: 'Nepali writing tools', contexts: ['selection', 'editable'] });
+  for (const [id, title] of [['fix', 'Fix spelling and spacing'], ['formal', 'Make formal (तपाईं)'], ['summary', 'Summarize']]) {
+    chrome.contextMenus.create({ id: 'tlm-tool-' + id, parentId: 'tlm-write', title, contexts: ['selection', 'editable'] });
+  }
   chrome.storage.local.get(['enabled']).then(({ enabled }) => setEnabled(enabled !== false));
   ensureEngine().catch(() => {});   // warm the model so the first keystroke is instant
 });
@@ -69,5 +73,7 @@ chrome.runtime.onStartup.addListener(() => { injectAll(); chrome.storage.local.g
 
 chrome.contextMenus.onClicked.addListener((info, tab) => {
   if (info.menuItemId === 'tlm-convert' && tab) chrome.tabs.sendMessage(tab.id, { t: 'content:convertSelection' }, { frameId: info.frameId }).catch(() => {});
+  const id = String(info.menuItemId);
+  if (id.startsWith('tlm-tool-') && tab) chrome.tabs.sendMessage(tab.id, { t: 'content:textTool', tool: id.slice(9) }, { frameId: info.frameId }).catch(() => {});
 });
 self.injectAll = injectAll;   // exposed for the e2e test

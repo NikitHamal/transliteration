@@ -1,4 +1,5 @@
 import { Transliterator, UniTLM } from '../tlm.js';
+import { TextTools } from '../texttools.js';
 
 const ORT_URL = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/';
 // Model files are immutable per release. Bump MODEL_VERSION when they change.
@@ -7,6 +8,9 @@ const MODEL_CACHE = `tlm-${MODEL_VERSION}`;
 
 let ortPromise = null;
 let engine = null;
+let baseUrlLoaded = null;
+let tools = null;
+let toolsFor = null;
 let loadGen = 0;
 
 async function getOrt() {
@@ -148,6 +152,22 @@ async function loadProfile(baseUrl, profile, gen) {
   return T;
 }
 
+// Writing tools (Fix, Formal, Summary) share the engine's Nepali lexicon; built on first use.
+async function getTools() {
+  if (tools && toolsFor === engine) return tools;
+  const r = await fetch(new URL('texttools.json', baseUrlLoaded).href);
+  if (!r.ok) throw new Error(`HTTP ${r.status} texttools.json`);
+  const rules = await r.json();
+  let freq = engine && engine.lex && engine.lex.ne && engine.lex.ne.freq;
+  if (!freq) {
+    freq = new Map();
+    for (const l of (await fetchOne(baseUrlLoaded, 'lex_ne.tsv')).split('\n')) { const p = l.split('\t'); if (p.length >= 2) freq.set(p[0], parseInt(p[1], 10)); }
+  }
+  tools = new TextTools(rules, freq);
+  toolsFor = engine;
+  return tools;
+}
+
 // Serialized execution queue with latest-only coalescing per channel so rapid typing never piles up.
 const queue = [];
 const latestByChannel = new Map();
@@ -172,6 +192,7 @@ async function drain() {
           continue;
         }
         engine = T;
+        baseUrlLoaded = job.baseUrl;
         self.postMessage({ type: 'res', id: job.id, result: { loadMs: performance.now() - t0, profile: job.profile } });
       } else if (!engine) {
         self.postMessage({ type: 'res', id: job.id, error: 'Model not loaded' });
@@ -181,6 +202,9 @@ async function drain() {
       } else if (job.op === 'analyze') {
         const res = await engine.analyze(job.text, job.opts || {});
         self.postMessage({ type: 'res', id: job.id, result: res });
+      } else if (job.op === 'texttool') {
+        const T = await getTools();
+        self.postMessage({ type: 'res', id: job.id, result: T.run(job.tool, job.text) });
       } else if (job.op === 'transliterate') {
         const res = await engine.transliterate(job.text, job.opts || {});
         self.postMessage({ type: 'res', id: job.id, result: res });

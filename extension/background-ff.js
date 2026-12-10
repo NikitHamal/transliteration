@@ -1,8 +1,8 @@
 // Firefox (MV3 event page) variant: no offscreen API, so the engine runs directly in the background page.
 import * as ort from './vendor/ort.wasm.min.mjs';
-import { createTransliterator } from './engine/index.js';
+import { createTransliterator, createTextTools } from './engine/index.js';
 ort.env.wasm.wasmPaths = chrome.runtime.getURL('vendor/'); ort.env.wasm.numThreads = 1; ort.env.wasm.proxy = false;
-let T = null, err = null;
+let T = null, err = null, tools = null;
 const ready = createTransliterator({ profile: 'lite', ort, base: chrome.runtime.getURL('model/'), sessionOptions: { executionProviders: ['wasm'] } })
   .then(async (t) => { T = t; await t.candidates('namaste', { n: 3 }); }).catch((e) => { err = String(e && e.message || e); });
 chrome.runtime.onMessage.addListener((m, _s, send) => {
@@ -14,6 +14,10 @@ chrome.runtime.onMessage.addListener((m, _s, send) => {
     await ready; if (!T) return send({ error: 'engine: ' + err });
     try {
       if (m.t === 'tlm:cands') return send({ word: m.word, cands: await T.candidates(m.word, { lang: m.lang || 'ne', n: m.n || 5 }) });
+      if (m.t === 'tlm:texttool') {
+        tools ||= await createTextTools({ base: chrome.runtime.getURL('model/'), transliterator: T });
+        return send({ out: tools.run(m.tool, m.text) });
+      }
       if (m.t === 'tlm:convert') return send({ out: await T.transliterate(m.text, { lang: m.lang || 'ne', mode: 'byakaran' }) });
       send({ error: 'unknown ' + m.t });
     } catch (e) { send({ error: String(e && e.message || e) }); }
