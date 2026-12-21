@@ -191,13 +191,25 @@ function openSettings() {
     ],
     onChange: pickEng,
   });
+  const fsVal = h('span', { class: 'fs-val', 'aria-live': 'polite' }, `${S.fs}px`);
+  const fsDn = h('button', { class: 'btn sm', type: 'button', 'aria-label': 'Smaller text', onclick: () => stepFs(-2) }, 'A-');
+  const fsUp = h('button', { class: 'btn sm', type: 'button', 'aria-label': 'Larger text', onclick: () => stepFs(2) }, 'A+');
+  const syncFs = () => { fsVal.textContent = `${S.fs}px`; fsDn.disabled = S.fs <= 14; fsUp.disabled = S.fs >= 40; };
+  const stepFs = (d) => { set({ fs: Math.max(14, Math.min(40, S.fs + d)) }); syncFs(); };
+  syncFs();
+  const fsRow = h('div', { class: 'set-row' }, h('span', {}, 'Text size'), h('div', { class: 'fs-step', role: 'group', 'aria-label': 'Text size' }, fsDn, fsVal, fsUp));
+  const actRow = (ic, label, run) => h('button', { class: 'set-act', type: 'button', onclick: run }, icon(ic), h('span', {}, label), icon('chev', 'ic go'));
   const body = h('div', { class: 'sheet-b stack' },
     h('div', { style: 'display:flex;justify-content:center;padding-bottom:6px' }, themeSeg),
     h('div', { class: 'set-row' }, h('span', {}, 'Engine'), engHost),
+    fsRow,
     switchRow('Join vibhakti', S.autojoin, (v) => set({ autojoin: v })),
     switchRow('Use context', S.ctx, (v) => set({ ctx: v })),
     switchRow('Nepali digits', S.digits, (v) => set({ digits: v })),
     switchRow('Learn my choices', S.learn, (v) => set({ learn: v })),
+    h('div', { class: 'msep' }),
+    actRow('book', 'Dictionary', openDict),
+    actRow('keyboard', 'Shortcuts', openKeys),
     h('div', { class: 'sheet-sec' },
       h('div', { class: 'sheet-sec-h' }, 'Developer'),
       h('div', { class: 'sheet-act' },
@@ -225,6 +237,7 @@ function openKeys() {
   openDialog({ title: 'Shortcuts', body });
 }
 $('settings').onclick = openSettings; $('open-dict').onclick = openDict; $('open-keys').onclick = openKeys;
+document.addEventListener('tlm:dict', openDict);
 registerCommand({ id: 'settings', label: 'Settings', icon: 'tune', run: openSettings });
 registerCommand({ id: 'dict', label: 'Dictionary', icon: 'book', run: openDict });
 registerCommand({ id: 'keys', label: 'Shortcuts', icon: 'keyboard', run: openKeys });
