@@ -248,8 +248,7 @@ registerCommand({ id: 'lang-hi', label: 'Language: Hinglish', icon: 'lang', run:
 function openSettings() {
   const themeSeg = h('div', { class: 'seg' }); seg(themeSeg, [{ value: 'light', label: 'Light', icon: 'sun' }, { value: 'dark', label: 'Dark', icon: 'moon' }], isDark() ? 'dark' : 'light', (v) => setTheme(v === 'dark'));
   const curEng = ENGINE_LABELS[S.engine] ? S.engine : 'v6_pro';
-  const engRow1 = h('div', { class: 'seg' });
-  const engRow2 = h('div', { class: 'seg' });
+  const engHost = h('div');
   const pickEng = (v) => {
     if (v === S.engine) return;
     set({ engine: v });
@@ -257,19 +256,21 @@ function openSettings() {
     toast(`Switched to ${ENGINE_LABELS[v]}`);
     closeDialog();
   };
-  seg(engRow1, [
-    { value: 'v6_pro', label: 'v6 Pro (6.1 MB)', icon: 'spark' },
-    { value: 'v5_pro', label: 'v5 Pro (6.1 MB)', icon: 'spark' },
-    { value: 'v5_tiny', label: 'v5 Tiny (3.2 MB)', icon: 'zap' },
-  ], curEng, pickEng);
-  seg(engRow2, [
-    { value: 'full', label: 'v4 Full (22 MB)', icon: 'spark' },
-    { value: 'tiny', label: 'v4 Tiny (2.9 MB)', icon: 'zap' },
-  ], curEng, pickEng);
+  select(engHost, {
+    ic: 'spark',
+    value: curEng,
+    items: [
+      { value: 'v6_pro', label: ENGINE_LABELS.v6_pro, icon: 'spark' },
+      { value: 'v5_pro', label: ENGINE_LABELS.v5_pro, icon: 'spark' },
+      { value: 'v5_tiny', label: ENGINE_LABELS.v5_tiny, icon: 'zap' },
+      { value: 'full', label: ENGINE_LABELS.full, icon: 'spark' },
+      { value: 'tiny', label: ENGINE_LABELS.tiny, icon: 'zap' },
+    ],
+    onChange: pickEng,
+  });
   const body = h('div', { class: 'sheet-b stack' },
     h('div', { style: 'display:flex;justify-content:center;padding-bottom:6px' }, themeSeg),
-    h('div', { style: 'display:flex;justify-content:center;padding-bottom:4px' }, engRow1),
-    h('div', { style: 'display:flex;justify-content:center;padding-bottom:8px' }, engRow2),
+    h('div', { class: 'set-row' }, h('span', {}, 'Engine'), engHost),
     switchRow('Join vibhakti', S.autojoin, (v) => set({ autojoin: v })),
     switchRow('Use context', S.ctx, (v) => set({ ctx: v })),
     switchRow('Nepali digits', S.digits, (v) => set({ digits: v })),

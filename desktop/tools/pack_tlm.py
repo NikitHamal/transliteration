@@ -109,8 +109,6 @@ def pack_seq2seq(enc_path, dec_path, out):
         for k, v in init.items():
             if k.startswith("m.") and v.dtype == np.float32 and (".n" in k or k.startswith(("m.ne.", "m.nd."))) and "bias" not in k.split(".")[-2:-1]:
                 w.f32(k[2:], v)
-            elif k.startswith("m.") and k.endswith("out_bias"):
-                pass
         for e in ("se", "sp") if tag == "enc" else ("te", "tp"):
             w.f32(e + ".weight", deq(init, f"m.{e}.weight"))
         if tag == "dec":
@@ -174,12 +172,6 @@ def lin(x, T, p):
     return x @ T[p + ".weight"].T + T[p + ".bias"]
 
 
-def gelu(x):
-    from math import sqrt
-    from scipy.special import erf  # noqa
-    return 0.5 * x * (1 + erf(x / sqrt(2)))
-
-
 def _erf(x):
     # Abramowitz-Stegun 7.1.26 would be too coarse; use numpy vectorised math.erf
     import math
@@ -217,7 +209,7 @@ def ref_decode(T, tgt, mem, src, d, h, nl):
         y = ln(x, T, p + ".n1"); x = x + mha(T, p + ".sa", y, y, causal, h)
         x = x + mha(T, p + ".ca", ln(x, T, p + ".n2"), mem, cb, h)
         x = x + lin(gelu_np(lin(ln(x, T, p + ".n3"), T, p + ".ff.a")), T, p + ".ff.b")
-    lg = ln(x, T, "nd") @ T["out.weight"].T + T["out.bias"] if False else ln(x, T, "nd") @ T["out.weight"].T + T["out_bias"]
+    lg = ln(x, T, "nd") @ T["out.weight"].T + T["out_bias"]
     lg = lg - lg.max(-1, keepdims=True)
     return lg - np.log(np.exp(lg).sum(-1, keepdims=True))
 

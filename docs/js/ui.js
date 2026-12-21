@@ -85,13 +85,13 @@ export function openDialog({ title, body, cls = '', onClose, focus } = {}) {
   layer().append(scrim, sheet);
   let closed = false;
   function close() {
-    if (closed) return; closed = true; dlg = null; document.removeEventListener('keydown', onKey, true);
+    if (closed) return; closed = true; dlg = null; closeMenu(false); document.removeEventListener('keydown', onKey, true);
     scrim.classList.remove('in'); sheet.classList.remove('in');
     setTimeout(() => { scrim.remove(); sheet.remove(); }, 320);
     onClose?.(); if (prev?.focus) prev.focus({ preventScroll: true });
   }
   function onKey(e) {
-    if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); close(); return; }
+    if (e.key === 'Escape') { if (openMenuState) return; e.preventDefault(); e.stopPropagation(); close(); return; }
     if (e.key === 'Tab') {
       const f = [...sheet.querySelectorAll(FOCUSABLE)].filter((x) => x.offsetParent !== null); if (!f.length) return;
       const first = f[0], last = f[f.length - 1];
@@ -119,11 +119,12 @@ export function toast(msg, { action, onAction, ms = 3200 } = {}) {
 /* ---- segmented control ---- */
 export function seg(host, items, value, onChange) {
   host.style.setProperty('--n', items.length); host.setAttribute('role', 'radiogroup');
-  host.replaceChildren(h('span', { class: 'thumb' }));
+  const thumb = h('span', { class: 'thumb' });
+  host.replaceChildren(thumb);
   const btns = items.map((it) => { const b = h('button', { type: 'button', role: 'radio', 'data-v': it.value, onclick: () => api.set(it.value, true) }, it.icon ? icon(it.icon) : null, h('span', {}, it.label)); host.append(b); return b; });
   const api = {
     value,
-    set(v, emit) { api.value = v; const i = Math.max(0, items.findIndex((x) => x.value === v)); host.style.setProperty('--i', i); btns.forEach((b, j) => b.setAttribute('aria-checked', String(j === i))); if (emit) onChange?.(v); },
+    set(v, emit) { api.value = v; const i = items.findIndex((x) => x.value === v); thumb.hidden = i < 0; if (i >= 0) host.style.setProperty('--i', i); btns.forEach((b, j) => b.setAttribute('aria-checked', String(j === i))); if (emit) onChange?.(v); },
   };
   api.set(value); return api;
 }

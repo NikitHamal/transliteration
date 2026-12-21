@@ -4,6 +4,7 @@ import { core, whenReady, onStatus, registerCommand, $, MOD } from './core.js';
 import { S, set, prefs, library, onChange } from './store.js';
 import { h, icon, seg, toast, copyText, download, openContext, openDialog, closeDialog, mountRecoveryBanner } from './ui.js';
 import * as X from './tools.js';
+import { preetiToUnicode, unicodeToPreeti } from './preeti.js';
 
 const JOIN = new Set(JOIN_DEFAULT);
 const DEVA = /[\u0900-\u097F]/;
@@ -16,9 +17,32 @@ const F = { open: false, q: '', cs: false, ranges: [], cur: 0 };
 let cands = [], candsFor = '', rawFirst = '', sel = 0, seq = 0, pending = Promise.resolve(), last = null, freshT = 0, saveT = 0;
 
 /* ---------- helpers ---------- */
+const SCHEME_RE = /^(?:https?|ftp|mailto|file)$/i;
+function spanBefore(before) {
+  const m = /\S+$/.exec(before || '');
+  return m ? m[0] : '';
+}
+function isGuardedSpan(span) {
+  if (!span) return false;
+  const s = span.replace(/^[\(\[\{<"']+/, '');
+  if (!s) return false;
+  if (/^(?:https?:\/\/|www\.|[#@])/i.test(s)) return true;
+  if (/^(?:https?|ftp|mailto|file):/i.test(s)) return true;
+  if (/:\/\/|[@/]/.test(s)) return true;
+  if (/[A-Za-z0-9]\.[A-Za-z]/.test(s)) return true;
+  return false;
+}
+function isSchemePrefix(span) {
+  return SCHEME_RE.test((span || '').replace(/^[\(\[\{<"']+/, ''));
+}
+function isWwwPrefix(span) {
+  return /^www$/i.test((span || '').replace(/^[\(\[\{<"']+/, ''));
+}
 function getTok() {
   if (S.typing !== 'ne' || ta.selectionStart !== ta.selectionEnd) return null;
-  const c = ta.selectionStart, m = /[A-Za-z']+$/.exec(ta.value.slice(0, c));
+  const c = ta.selectionStart, before = ta.value.slice(0, c);
+  if (isGuardedSpan(spanBefore(before))) return null;
+  const m = /[A-Za-z][A-Za-z0-9']*$/.exec(before);
   return m ? { tok: m[0], start: c - m[0].length, end: c } : null;
 }
 function replace(start, end, text) {
@@ -62,11 +86,16 @@ async function refresh() {
   if (!t || !core.T) { cands = []; candsFor = ''; sel = 0; paint(null); return; }
   const run = (async () => {
     const t0 = performance.now(); let plain = [];
-    try { plain = await core.T.candidates(t.tok, { lang: S.lang, n: 5 }); } catch (e) { console.error(e); }
+    try {
+      if (!core.T.isWord || core.T.isWord(t.tok)) {
+        plain = await core.T.candidates(t.tok, { lang: S.lang, n: 5 });
+      }
+    } catch (e) { console.error(e); }
     if (my !== seq) return;
-    cands = withPrefs(plain, t); candsFor = t.tok; if (sel >= cands.length) sel = 0;
+    cands = plain.length ? withPrefs(plain, t) : []; candsFor = plain.length ? t.tok : ''; if (sel >= cands.length) sel = 0;
     paint(t);
     $('ime-stat').textContent = `${(performance.now() - t0).toFixed(1)} ms`;
+    if (!plain.length) return;
     const better = await ctxCands(t, plain);
     if (my !== seq || !better) return;
     const next = withPrefs(better, t);
@@ -120,7 +149,7 @@ function paint(t) {
   box.replaceChildren(h('span', { class: 'compose' }, t.tok));
   cands.forEach((w, i) => {
     const isRoman = i === cands.length - 1 && w === t.tok;
-    box.append(h('button', { type: 'button', tabindex: '-1', class: 'cand' + (i === sel ? ' sel' : '') + (isRoman ? ' rom' : ''), style: `--k:${i}`, onmousedown: (e) => e.preventDefault(), onclick: () => { commit(i, ''); refresh(); } },
+    box.append(h('button', { type: 'button', tabindex: '-1', class: 'cand' + (i === sel ? ' sel' : '') + (isRoman ? ' rom' : ''), style: `--k:${i}`, onmousedown: (e) => e.preventDefault(), onclick: () => { commit(i, ''); if (!isRoman) refresh(); } },
       h('span', { class: 'n' }, String(isRoman ? 0 : i + 1)), w));
   });
   if (!wasShown) { box.classList.add('fresh'); clearTimeout(freshT); freshT = setTimeout(() => box.classList.remove('fresh'), 500); }
@@ -175,10 +204,17 @@ ta.addEventListener('keydown', async (e) => {
   if (e.ctrlKey || e.metaKey || e.altKey) return;
   const t = getTok(), k = e.key;
   if (t && core.T) {
+    const span = spanBefore(ta.value.slice(0, ta.selectionStart));
+    if ((k === ':' && isSchemePrefix(span)) || (k === '.' && isWwwPrefix(span)) || k === '/') {
+      cands = []; candsFor = ''; sel = 0; seq++; paint(null);
+      return;
+    }
     const sfx = suffixFor(k);
     if (sfx !== null) {
       e.preventDefault(); await pending;
-      if (!commit(sel, sfx)) replace(ta.selectionStart, ta.selectionEnd, sfx || '');
+      const chosen = cands[sel];
+      const dotSfx = k === '.' && (!cands.length || (chosen && !DEVA.test(chosen))) ? '.' : sfx;
+      if (!commit(sel, dotSfx)) replace(ta.selectionStart, ta.selectionEnd, k === '.' ? '.' : (sfx || ''));
       refresh(); return;
     }
     if (k === 'ArrowRight' || k === 'ArrowDown') { if (cands.length) { e.preventDefault(); sel = (sel + 1) % cands.length; paint(t); } return; }
@@ -186,13 +222,14 @@ ta.addEventListener('keydown', async (e) => {
     if (k === 'Escape') { e.preventDefault(); cands = []; paint(null); return; }
     if (/^[0-9]$/.test(k)) {
       const idx = k === '0' ? cands.length - 1 : +k - 1;
-      if (idx >= 0 && idx < cands.length) { e.preventDefault(); await pending; commit(idx, ''); refresh(); return; }
+      if (idx >= 0 && idx < cands.length) { e.preventDefault(); await pending; commit(idx, ''); if (k !== '0') refresh(); return; }
     }
   } else {
     if (k === 'Backspace' && revert()) { e.preventDefault(); return; }
     if (S.typing === 'ne' && S.lang === 'ne') {
-      if (S.digits && /^[0-9]$/.test(k)) { e.preventDefault(); replace(ta.selectionStart, ta.selectionEnd, DIG[+k]); return; }
-      if (k === '.' && DEVA.test(ta.value[ta.selectionStart - 1] || '')) { e.preventDefault(); replace(ta.selectionStart, ta.selectionEnd, '।'); return; }
+      const span = spanBefore(ta.value.slice(0, ta.selectionStart));
+      if (S.digits && /^[0-9]$/.test(k) && !isGuardedSpan(span)) { e.preventDefault(); replace(ta.selectionStart, ta.selectionEnd, DIG[+k]); return; }
+      if (k === '.' && !isGuardedSpan(span) && DEVA.test(ta.value[ta.selectionStart - 1] || '')) { e.preventDefault(); replace(ta.selectionStart, ta.selectionEnd, '।'); return; }
     }
   }
 });
@@ -343,7 +380,7 @@ const romanOf = (w) => {
 };
 async function altsFor(roman, before) {
   const T = core.T; if (!T) return [];
-  const plain = await T.candidates(roman, { lang: S.lang, n: 6 }).catch(() => []);
+  const plain = await T.candidates(roman, { lang: S.lang, n: 6, force: true }).catch(() => []);
   const sentence = before.split(/[।?!\n]/).pop();
   const better = !sentence.trim() || /\s$/.test(sentence) ? await ctxCands({ tok: roman }, plain, before).catch(() => null) : null;
   return { plain, list: [...new Set([...(better || []), ...plain])] };
@@ -380,6 +417,8 @@ const txItems = {
   convert: () => [
     { icon: 'wand', label: 'Roman to Nepali', unavailable: !core.T, run: modelToolRun('Converted', toNepali) },
     { icon: 'roman', label: 'Nepali to Roman', run: () => applyTx('Romanized', async (s) => X.romanize(s)) },
+    { icon: 'swap', label: 'Preeti to Unicode', run: () => applyTx('Converted to Unicode', async (s) => preetiToUnicode(s)) },
+    { icon: 'swap', label: 'Unicode to Preeti', run: () => applyTx('Converted to Preeti', async (s) => unicodeToPreeti(s)) },
   ],
   clean: () => [
     { icon: 'sentence', label: 'Fix punctuation', run: () => applyTx('Punctuation fixed', async (s) => X.fixPunct(s)) },
@@ -436,7 +475,7 @@ async function openWriteMenu(e) {
         hasDeva ? { icon: 'roman', label: 'Replace with Roman', run: () => applyTx('Romanized', async (s) => X.romanize(s)) } : null,
         { sep: true }, ...clipboardRows(true), { sep: true },
         { icon: 'find', label: 'Find in text', run: openFind },
-        sub('Clean up', 'eraser', txItems.clean()), sub('Digits', 'hash', txItems.digits()),
+        sub('Convert', 'swap', txItems.convert()), sub('Clean up', 'eraser', txItems.clean()), sub('Digits', 'hash', txItems.digits()),
         { icon: 'select', label: 'Select all', run: () => { ta.focus(); ta.select(); } },
         { icon: 'x', label: 'Delete', danger: true, run: () => replace(a, b, '') },
       ].filter(Boolean) });
@@ -522,6 +561,8 @@ C('docs', 'Documents', 'file', openDocs); C('newdoc', 'New document', 'plus', ne
 C('undo', 'Undo', 'undo', undo); C('redo', 'Redo', 'redo', redo);
 C('tx-ne', 'Convert Roman to Nepali', 'wand', () => applyTx('Converted', toNepali));
 C('tx-ro', 'Convert Nepali to Roman', 'roman', () => applyTx('Romanized', async (s) => X.romanize(s)));
+C('tx-p2u', 'Preeti to Unicode', 'swap', () => applyTx('Converted to Unicode', async (s) => preetiToUnicode(s)));
+C('tx-u2p', 'Unicode to Preeti', 'swap', () => applyTx('Converted to Preeti', async (s) => unicodeToPreeti(s)));
 C('tx-fix', 'Fix spelling and spacing', 'spark', () => applyTx('Fixed', textTool('fix')));
 C('tx-formal', 'Make formal (तपाईं)', 'sentence', () => applyTx('Made formal', textTool('formal')));
 C('tx-summary', 'Summarize', 'lines', () => applyTx('Summarized', textTool('summary')));
