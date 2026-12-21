@@ -154,6 +154,15 @@ fn dot_i8_neon(w: &[i8], x: &[i8]) -> i32 {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn mv_i8_avx2(w: &[i8], n: usize, xq: &[i8], b: &[f32], k: f32, y: &mut [f32]) {
+    for (o, row) in w.chunks_exact(n).enumerate() {
+        y[o] = dot_i8_avx2(row, xq) as f32 * k + b[o];
+    }
+}
+
+#[cfg(test)]
 #[inline]
 fn dot_i8(w: &[i8], x: &[i8]) -> i32 {
     #[cfg(target_arch = "x86_64")]
@@ -173,24 +182,65 @@ fn dot_i8(w: &[i8], x: &[i8]) -> i32 {
 
 const MAX_IN: usize = 1024;
 
+struct QuantInput {
+    xq: [i8; MAX_IN],
+    len: usize,
+    scale: f32,
+}
+
+impl QuantInput {
+    #[inline]
+    fn quantize(x: &[f32]) -> Self {
+        let n = x.len();
+        debug_assert!(n <= MAX_IN);
+        let mut xq = [0i8; MAX_IN];
+        let mx = x.iter().fold(0f32, |m, v| m.max(v.abs()));
+        let scale = if mx > 0.0 { mx / 127.0 } else { 1.0 };
+        let inv = 1.0 / scale;
+        for (q, v) in xq[..n].iter_mut().zip(x) {
+            *q = (v * inv).round().clamp(-127.0, 127.0) as i8;
+        }
+        Self { xq, len: n, scale }
+    }
+}
+
 impl Lin {
     #[inline]
-    fn mv(&self, x: &[f32], y: &mut [f32]) {
+    fn mv_quant(&self, qx: &QuantInput, y: &mut [f32]) {
         let n = self.n_in;
+        debug_assert_eq!(qx.len, n);
         let bytes = &self.data[self.off..self.off + self.n_out * n];
         // SAFETY: u8 and i8 have identical layout.
         let w: &[i8] = unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const i8, bytes.len()) };
-        let mut xq = [0i8; MAX_IN];
-        let mx = x[..n].iter().fold(0f32, |m, v| m.max(v.abs()));
-        let sx = if mx > 0.0 { mx / 127.0 } else { 1.0 };
-        let inv = 1.0 / sx;
-        for (q, v) in xq.iter_mut().zip(&x[..n]) {
-            *q = (v * inv).round().clamp(-127.0, 127.0) as i8;
+        let xq = &qx.xq[..n];
+        let k = qx.scale * self.scale;
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::is_x86_feature_detected!("avx2") {
+                // SAFETY: the CPU supports AVX2.
+                unsafe {
+                    mv_i8_avx2(w, n, xq, &self.b, k, y);
+                }
+                return;
+            }
         }
-        let k = sx * self.scale;
+        #[cfg(target_arch = "aarch64")]
+        {
+            for (o, row) in w.chunks_exact(n).enumerate() {
+                y[o] = dot_i8_neon(row, xq) as f32 * k + self.b[o];
+            }
+            return;
+        }
+        #[allow(unreachable_code)]
         for (o, row) in w.chunks_exact(n).enumerate() {
-            y[o] = dot_i8(row, &xq[..n]) as f32 * k + self.b[o];
+            y[o] = dot_i8_scalar(row, xq) as f32 * k + self.b[o];
         }
+    }
+
+    #[inline]
+    fn mv(&self, x: &[f32], y: &mut [f32]) {
+        let qx = QuantInput::quantize(&x[..self.n_in]);
+        self.mv_quant(&qx, y);
     }
 }
 
@@ -337,6 +387,17 @@ pub struct Dec {
     v: Vec<Vec<f32>>,
 }
 
+impl Dec {
+    fn copy_prefix_from(&mut self, src: &Dec, len: usize) {
+        for (dst_k, src_k) in self.k.iter_mut().zip(&src.k) {
+            dst_k[..len].copy_from_slice(&src_k[..len]);
+        }
+        for (dst_v, src_v) in self.v.iter_mut().zip(&src.v) {
+            dst_v[..len].copy_from_slice(&src_v[..len]);
+        }
+    }
+}
+
 /// Per thread temporaries.
 pub struct Scratch {
     x: Vec<f32>,
@@ -453,9 +514,10 @@ impl Seq2Seq {
             for i in 0..s {
                 let r = i * d..(i + 1) * d;
                 l.n1.apply(&x[r.clone()], &mut y[r.clone()]);
-                l.q.mv(&y[r.clone()], &mut q[r.clone()]);
-                l.k.mv(&y[r.clone()], &mut k[r.clone()]);
-                l.v.mv(&y[r.clone()], &mut v[r.clone()]);
+                let qy = QuantInput::quantize(&y[r.clone()]);
+                l.q.mv_quant(&qy, &mut q[r.clone()]);
+                l.k.mv_quant(&qy, &mut k[r.clone()]);
+                l.v.mv_quant(&qy, &mut v[r.clone()]);
             }
             for i in 0..s {
                 let r = i * d..(i + 1) * d;
@@ -483,11 +545,12 @@ impl Seq2Seq {
         }
         let mut ck = vec![vec![0f32; s * d]; self.dec.len()];
         let mut cv = vec![vec![0f32; s * d]; self.dec.len()];
-        for (li, l) in self.dec.iter().enumerate() {
-            for i in 0..s {
-                let r = i * d..(i + 1) * d;
-                l.ck.mv(&mem[r.clone()], &mut ck[li][r.clone()]);
-                l.cv.mv(&mem[r.clone()], &mut cv[li][r]);
+        for i in 0..s {
+            let r = i * d..(i + 1) * d;
+            let qm = QuantInput::quantize(&mem[r.clone()]);
+            for (li, l) in self.dec.iter().enumerate() {
+                l.ck.mv_quant(&qm, &mut ck[li][r.clone()]);
+                l.cv.mv_quant(&qm, &mut cv[li][r.clone()]);
             }
         }
         Enc { ids: src.to_vec(), ck, cv }
@@ -503,9 +566,10 @@ impl Seq2Seq {
         let s = e.ids.len();
         for (li, l) in self.dec.iter().enumerate() {
             l.n1.apply(&r.x, &mut r.y);
-            l.sq.mv(&r.y, &mut r.q);
-            l.sk.mv(&r.y, &mut st.k[li][pos * d..(pos + 1) * d]);
-            l.sv.mv(&r.y, &mut st.v[li][pos * d..(pos + 1) * d]);
+            let qy = QuantInput::quantize(&r.y);
+            l.sq.mv_quant(&qy, &mut r.q);
+            l.sk.mv_quant(&qy, &mut st.k[li][pos * d..(pos + 1) * d]);
+            l.sv.mv_quant(&qy, &mut st.v[li][pos * d..(pos + 1) * d]);
             attend(&r.q, &st.k[li], &st.v[li], pos + 1, &mut r.a, self.heads, d, &mut r.sc);
             l.so.mv(&r.a, &mut r.tmp);
             for j in 0..d {
@@ -571,17 +635,38 @@ impl Seq2Seq {
 
     /// Beam search. Returns `(token ids without BOS/EOS, log-prob)` best first.
     pub fn beam(&self, e: &Enc, k: usize) -> Vec<(Vec<usize>, f32)> {
+        if k == 0 {
+            return Vec::new();
+        }
         let v = self.n_tgt;
-        let mut r = self.scratch();
-        let mut states: Vec<Dec> = (0..k).map(|_| self.new_dec()).collect();
-        let mut ys: Vec<Vec<usize>> = (0..k).map(|_| vec![1]).collect();
-        let mut sc: Vec<f32> = (0..k).map(|i| if i == 0 { 0.0 } else { -1e9 }).collect();
-        let mut fin = vec![false; k];
-        let mut lp = vec![0f32; self.n_tgt.max(self.out.n_out)];
         let max_steps = 34.min(self.max_pos - 1);
+        let mut r = self.scratch();
+        let mut cur: Vec<Dec> = (0..k).map(|_| self.new_dec()).collect();
+        let mut nxt: Vec<Dec> = (0..k).map(|_| self.new_dec()).collect();
+        let mut ys: Vec<Vec<usize>> = (0..k)
+            .map(|_| {
+                let mut seq = Vec::with_capacity(max_steps + 1);
+                seq.push(1);
+                seq
+            })
+            .collect();
+        let mut nys: Vec<Vec<usize>> = (0..k).map(|_| Vec::with_capacity(max_steps + 1)).collect();
+        let mut sc: Vec<f32> = (0..k).map(|i| if i == 0 { 0.0 } else { -1e9 }).collect();
+        let mut nsc: Vec<f32> = vec![-1e9; k];
+        let mut fin = vec![false; k];
+        let mut nfin = vec![false; k];
+        let mut lp = vec![0f32; self.n_tgt.max(self.out.n_out)];
+        let mut cand: Vec<(f32, usize, usize)> = Vec::with_capacity(k * v);
+        let cmp = |a: &(f32, usize, usize), b: &(f32, usize, usize)| {
+            b.0.partial_cmp(&a.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then((a.1 * v + a.2).cmp(&(b.1 * v + b.2)))
+        };
         for _ in 0..max_steps {
             let l = ys[0].len();
-            let mut cand: Vec<(f32, usize, usize)> = Vec::with_capacity(k * v);
+            let pos = l - 1;
+            let prefix_len = (pos + 1) * self.d;
+            cand.clear();
             for b in 0..k {
                 if fin[b] {
                     cand.push((sc[b], b, 0));
@@ -590,7 +675,7 @@ impl Seq2Seq {
                 if sc[b] < -5e8 {
                     continue;
                 }
-                self.step(e, &mut states[b], ys[b][l - 1], l - 1, &mut r, &mut lp);
+                self.step(e, &mut cur[b], ys[b][pos], pos, &mut r, &mut lp);
                 for t in 2..v {
                     cand.push((sc[b] + lp[t], b, t));
                 }
@@ -598,32 +683,33 @@ impl Seq2Seq {
             if cand.is_empty() {
                 break;
             }
-            cand.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal).then((a.1 * v + a.2).cmp(&(b.1 * v + b.2))));
             let n = k.min(cand.len());
-            let mut nys = Vec::with_capacity(k);
-            let mut nst: Vec<Dec> = Vec::with_capacity(k);
-            let mut nfin = Vec::with_capacity(k);
-            let mut nsc = Vec::with_capacity(k);
-            for &(s, b, t) in cand.iter().take(n) {
-                let mut y = ys[b].clone();
-                y.push(t);
-                nys.push(y);
-                nst.push(states[b].clone());
-                nfin.push(fin[b] || t == 2);
-                nsc.push(s);
+            if cand.len() > n {
+                cand.select_nth_unstable_by(n - 1, cmp);
             }
-            while nys.len() < k {
-                let mut y = ys[0].clone();
-                y.push(0);
-                nys.push(y);
-                nst.push(states[0].clone());
-                nfin.push(true);
-                nsc.push(-1e9);
+            cand[..n].sort_by(cmp);
+            for (new_b, &(s, b, t)) in cand[..n].iter().enumerate() {
+                nys[new_b].clear();
+                nys[new_b].extend_from_slice(&ys[b]);
+                nys[new_b].push(t);
+                let is_fin = fin[b] || t == 2;
+                if !is_fin {
+                    nxt[new_b].copy_prefix_from(&cur[b], prefix_len);
+                }
+                nfin[new_b] = is_fin;
+                nsc[new_b] = s;
             }
-            ys = nys;
-            states = nst;
-            fin = nfin;
-            sc = nsc;
+            for new_b in n..k {
+                nys[new_b].clear();
+                nys[new_b].extend_from_slice(&ys[0]);
+                nys[new_b].push(0);
+                nfin[new_b] = true;
+                nsc[new_b] = -1e9;
+            }
+            std::mem::swap(&mut ys, &mut nys);
+            std::mem::swap(&mut cur, &mut nxt);
+            std::mem::swap(&mut fin, &mut nfin);
+            std::mem::swap(&mut sc, &mut nsc);
             if fin.iter().all(|&f| f) {
                 break;
             }
@@ -671,6 +757,162 @@ mod tests {
             let expected: f32 = a.iter().zip(&b).map(|(x, y)| x * y).sum();
             let got = dot(&a, &b);
             assert!((got - expected).abs() < 1e-6, "n={n}: got={got}, expected={expected}");
+        }
+    }
+
+    struct Rng(u32);
+
+    impl Rng {
+        fn next_u8(&mut self) -> u8 {
+            self.0 = self.0.wrapping_mul(1664525).wrapping_add(1013904223);
+            (self.0 >> 24) as u8
+        }
+
+        fn next_f32(&mut self, amp: f32) -> f32 {
+            ((self.next_u8() as f32 / 255.0) * 2.0 - 1.0) * amp
+        }
+
+        fn mk_lin(&mut self, n_out: usize, n_in: usize, scale: f32) -> Lin {
+            let data = Arc::new((0..n_out * n_in).map(|_| self.next_u8()).collect::<Vec<u8>>());
+            let b = (0..n_out).map(|_| self.next_f32(0.1)).collect::<Vec<f32>>();
+            Lin { data, off: 0, scale, n_out, n_in, b }
+        }
+
+        fn mk_norm(&mut self, d: usize) -> LNorm {
+            LNorm {
+                g: (0..d).map(|_| 1.0 + self.next_f32(0.05)).collect(),
+                b: (0..d).map(|_| self.next_f32(0.05)).collect(),
+            }
+        }
+    }
+
+    #[test]
+    fn mv_quant_matches_mv() {
+        let mut rng = Rng(987654321);
+        for (n_out, n_in) in [(7usize, 7usize), (32, 32), (64, 48), (128, 256), (64, 768)] {
+            let data = Arc::new((0..n_out * n_in).map(|_| rng.next_u8()).collect::<Vec<u8>>());
+            let b = (0..n_out).map(|_| rng.next_f32(2.0)).collect::<Vec<f32>>();
+            let lin = Lin { data, off: 0, scale: 0.03125, n_out, n_in, b };
+
+            for all_zero in [false, true] {
+                let x = if all_zero { vec![0.0f32; n_in] } else { (0..n_in).map(|_| rng.next_f32(2.0)).collect() };
+                let mut y_mv = vec![0.0f32; n_out];
+                let mut y_quant = vec![0.0f32; n_out];
+                lin.mv(&x, &mut y_mv);
+                let qx = QuantInput::quantize(&x);
+                lin.mv_quant(&qx, &mut y_quant);
+                for o in 0..n_out {
+                    assert_eq!(
+                        y_quant[o].to_bits(),
+                        y_mv[o].to_bits(),
+                        "n_out={n_out}, n_in={n_in}, all_zero={all_zero}, o={o}: mv_quant={} vs mv={}",
+                        y_quant[o],
+                        y_mv[o]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn beam_matches_deterministic_golden() {
+        let d = 8usize;
+        let heads = 2usize;
+        let n_tgt = 6usize;
+        let max_pos = 12usize;
+        let ff_dim = 16usize;
+        let mut rng = Rng(42);
+
+        let enc_l = EncL {
+            n1: rng.mk_norm(d),
+            q: rng.mk_lin(d, d, 0.01),
+            k: rng.mk_lin(d, d, 0.01),
+            v: rng.mk_lin(d, d, 0.01),
+            o: rng.mk_lin(d, d, 0.01),
+            n2: rng.mk_norm(d),
+            fa: rng.mk_lin(ff_dim, d, 0.01),
+            fb: rng.mk_lin(d, ff_dim, 0.01),
+        };
+        let mut dec = Vec::new();
+        for _ in 0..2 {
+            dec.push(DecL {
+                n1: rng.mk_norm(d),
+                sq: rng.mk_lin(d, d, 0.01),
+                sk: rng.mk_lin(d, d, 0.01),
+                sv: rng.mk_lin(d, d, 0.01),
+                so: rng.mk_lin(d, d, 0.01),
+                n2: rng.mk_norm(d),
+                cq: rng.mk_lin(d, d, 0.01),
+                ck: rng.mk_lin(d, d, 0.01),
+                cv: rng.mk_lin(d, d, 0.01),
+                co: rng.mk_lin(d, d, 0.01),
+                n3: rng.mk_norm(d),
+                fa: rng.mk_lin(ff_dim, d, 0.01),
+                fb: rng.mk_lin(d, ff_dim, 0.01),
+            });
+        }
+
+        let mut out_lin = rng.mk_lin(n_tgt, d, 0.02);
+        // Bias token 2 (EOS) higher so beams terminate cleanly within max_pos.
+        out_lin.b[2] = 1.2;
+        out_lin.b[3] = 0.9;
+        out_lin.b[4] = 0.7;
+        out_lin.b[5] = 0.5;
+
+        let model = Seq2Seq {
+            d,
+            heads,
+            n_tgt,
+            se: (0..8 * d).map(|_| rng.next_f32(0.2)).collect(),
+            sp: (0..max_pos * d).map(|_| rng.next_f32(0.1)).collect(),
+            te: (0..n_tgt * d).map(|_| rng.next_f32(0.2)).collect(),
+            tp: (0..max_pos * d).map(|_| rng.next_f32(0.1)).collect(),
+            ne: rng.mk_norm(d),
+            nd: rng.mk_norm(d),
+            out: out_lin,
+            enc: vec![enc_l],
+            dec,
+            max_pos,
+            ff_dim,
+            gelu: gelu_table(),
+        };
+
+        let enc = model.encode(&[1, 3, 5, 2]);
+        assert!(model.beam(&enc, 0).is_empty());
+
+        let k = 4;
+        let got = model.beam(&enc, k);
+        assert!(!got.is_empty());
+
+        // Verify every beam hypothesis score matches teacher-forced Seq2Seq::score
+        // (proving KV prefix copies across steps and layers are exact).
+        let max_steps = 34.min(max_pos - 1);
+        let seqs: Vec<Vec<usize>> = got
+            .iter()
+            .map(|(toks, _)| {
+                let mut full = Vec::with_capacity(toks.len() + 2);
+                full.push(1);
+                full.extend_from_slice(toks);
+                if toks.len() < max_steps {
+                    full.push(2);
+                }
+                full
+            })
+            .collect();
+        let scored = model.score(&enc, &seqs);
+        for ((toks, beam_lp), &tf_lp) in got.iter().zip(&scored) {
+            assert!(
+                (beam_lp - tf_lp).abs() < 1e-5,
+                "toks={toks:?}: beam_lp={beam_lp} != teacher_forced={tf_lp}"
+            );
+        }
+
+        // Verify deterministic golden outputs across repeated runs.
+        let got2 = model.beam(&enc, k);
+        assert_eq!(got.len(), got2.len());
+        for ((t1, s1), (t2, s2)) in got.iter().zip(&got2) {
+            assert_eq!(t1, t2);
+            assert_eq!(s1.to_bits(), s2.to_bits());
         }
     }
 }
