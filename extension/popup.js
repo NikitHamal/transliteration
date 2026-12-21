@@ -1,4 +1,13 @@
 const $ = (id) => document.getElementById(id);
+document.querySelectorAll('#guide-tabs button').forEach((btn) => btn.addEventListener('click', () => {
+  const tab = btn.dataset.tab;
+  document.querySelectorAll('#guide-tabs button').forEach((b) => {
+    const on = b.dataset.tab === tab;
+    b.classList.toggle('on', on);
+    b.setAttribute('aria-selected', String(on));
+  });
+  document.querySelectorAll('.g-panel').forEach((p) => p.classList.toggle('on', p.id === 'g-' + tab));
+}));
 const call = (m) => new Promise((res) => { try { chrome.runtime.sendMessage(m, (x) => res(chrome.runtime.lastError ? { error: chrome.runtime.lastError.message } : x || {})); } catch (e) { res({ error: String(e) }); } });
 const getCommands = () => new Promise((res) => {
   try {
