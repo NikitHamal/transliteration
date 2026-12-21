@@ -1,7 +1,7 @@
 // Convert view: whole-sentence conversion with Byakaran, per-word alternatives menu, learned choices.
-import { core, whenReady, registerCommand, $ } from './core.js';
+import { core, whenReady, onStatus, registerCommand, $ } from './core.js';
 import { S, set, prefs, doc, onChange } from './store.js';
-import { h, seg, openMenu, openContext, toast, copyText, download } from './ui.js';
+import { h, icon, seg, openMenu, openContext, toast, copyText, download, mountRecoveryBanner } from './ui.js';
 import { romanize, WORD_RE } from './tools.js';
 
 const sin = $('sin'), sout = $('sout');
@@ -93,9 +93,33 @@ function pick(i, node) {
   });
 }
 
+function paintNotice(msg) {
+  segs = [];
+  sout.classList.add('is-notice');
+  sout.replaceChildren(h('div', { class: 'out-notice', role: 'status' }, icon('alert', 'ic'), h('span', {}, msg)));
+  $('s-stat').textContent = '';
+}
+
 export async function run() {
-  if (!core.T || !active) return;
+  if (!active) return;
   const text = sin.value, my = ++rseq, t0 = performance.now();
+  if (S.dir !== 'rev' && !core.T) {
+    if (core.status === 'error') {
+      paintNotice('Devanagari conversion is unavailable until the model loads. Switch to अ → A for romanization, or retry above.');
+    } else if (text.trim()) {
+      paintNotice('Loading model…');
+    } else {
+      segs = [];
+      sout.classList.remove('is-notice');
+      sout.replaceChildren();
+      $('s-stat').textContent = '';
+    }
+    return;
+  }
+  if (sout.classList.contains('is-notice')) {
+    sout.classList.remove('is-notice');
+    sout.replaceChildren();
+  }
   if (!text.trim()) { segs = []; sout.replaceChildren(); $('s-stat').textContent = ''; return; }
   const busyT = setTimeout(() => { if (my === rseq) $('s-stat').textContent = 'Converting…'; }, 120);
   let r;
@@ -124,6 +148,8 @@ registerCommand({ id: 'mode-b', label: 'Mode: Byakaran', icon: 'spark', run: () 
 registerCommand({ id: 'mode-f', label: 'Mode: Fast', icon: 'zap', run: () => { mode.set('fast', true); } });
 
 sin.value = doc.get('convert', ''); skin();
+mountRecoveryBanner($('convert-recovery'), { contextHint: 'Reverse (अ → A) romanization still works.' });
+onStatus(() => { if (active) run(); });
 whenReady(run);
 document.addEventListener('tlm:model', () => { if (active) run(); });
 onChange((p) => { if ('lang' in p) run(); });

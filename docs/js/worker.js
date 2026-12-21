@@ -13,6 +13,15 @@ let tools = null;
 let toolsFor = null;
 let loadGen = 0;
 
+function taggedError(code, message, detail) {
+  const err = new Error(message);
+  err.code = code;
+  if (detail) err.detail = detail;
+  return err;
+}
+
+const isOffline = () => typeof navigator !== 'undefined' && navigator.onLine === false;
+
 async function getOrt() {
   if (!ortPromise) {
     ortPromise = import(ORT_URL + 'ort.wasm.min.mjs').then((m) => {
@@ -20,6 +29,10 @@ async function getOrt() {
       ort.env.wasm.wasmPaths = ORT_URL;
       ort.env.wasm.numThreads = 1;
       return ort;
+    }).catch((e) => {
+      ortPromise = null;
+      const raw = String(e && e.message || e);
+      throw taggedError(isOffline() ? 'offline' : 'cdn', raw, `CDN import failed (${ORT_URL}ort.wasm.min.mjs): ${raw}`);
     });
   }
   return ortPromise;
@@ -46,8 +59,14 @@ async function fetchOne(baseUrl, name) {
       if (hit) return read(hit);
     } catch { /* fall through to network */ }
   }
-  const r = await fetch(url);
-  if (!r.ok) throw new Error(`HTTP ${r.status} ${name}`);
+  let r;
+  try {
+    r = await fetch(url);
+  } catch (e) {
+    const raw = String(e && e.message || e);
+    throw taggedError(isOffline() ? 'offline' : 'http', `Network error ${name}: ${raw}`, `GET ${url} failed: ${raw}`);
+  }
+  if (!r.ok) throw taggedError('http', `HTTP ${r.status} ${name}`, `GET ${url} returned HTTP ${r.status}`);
   fromNetwork++;
   if (cache) {
     try { await cache.put(url, r.clone()); } catch { /* quota or blocked */ }
@@ -143,10 +162,16 @@ async function loadProfile(baseUrl, profile, gen) {
   };
 
   let T;
-  if (!singleSub && baseCfg.arch === 'unitlm_v2') {
-    T = await UniTLM.create({ ort, base: './model', loader: memLoader });
-  } else {
-    T = await Transliterator.create({ ort, base: './model', loader: memLoader, useCtx: wantCtx });
+  try {
+    if (!singleSub && baseCfg.arch === 'unitlm_v2') {
+      T = await UniTLM.create({ ort, base: './model', loader: memLoader });
+    } else {
+      T = await Transliterator.create({ ort, base: './model', loader: memLoader, useCtx: wantCtx });
+    }
+  } catch (e) {
+    if (e && e.code) throw e;
+    const raw = String(e && e.message || e);
+    throw taggedError('wasm', raw, `ONNX/WASM initialization failed (${profile}): ${raw}`);
   }
   if (gen !== loadGen) return null;
   return T;
@@ -210,7 +235,13 @@ async function drain() {
         self.postMessage({ type: 'res', id: job.id, result: res });
       }
     } catch (e) {
-      self.postMessage({ type: 'res', id: job.id, error: String(e && e.message || e) });
+      self.postMessage({
+        type: 'res',
+        id: job.id,
+        error: String(e && e.message || e),
+        code: (e && e.code) || null,
+        detail: (e && e.detail) || String(e && e.message || e),
+      });
     }
   }
   draining = false;
