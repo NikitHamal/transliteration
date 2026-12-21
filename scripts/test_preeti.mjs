@@ -1,0 +1,192 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { performance } from 'node:perf_hooks';
+import { preetiToUnicode, unicodeToPreeti } from '../docs/js/preeti.js';
+
+test('empty and whitespace inputs', () => {
+  assert.equal(preetiToUnicode(''), '');
+  assert.equal(unicodeToPreeti(''), '');
+  assert.equal(preetiToUnicode('   \n\t  '), '   \n\t  ');
+  assert.equal(unicodeToPreeti('   \n\t  '), '   \n\t  ');
+});
+
+test('preetiToUnicode: common Nepali words and sentences', () => {
+  const cases = [
+    ['g]kfn', 'नेपाल'],
+    ['gd:t]', 'नमस्ते'],
+    ['g]kfndf lzIffsf] ljsf;', 'नेपालमा शिक्षाको विकास'],
+    ['g]kfnL', 'नेपाली'],
+    ['sf&df*f}+', 'काठमाडौं'],
+    ['ufpF', 'गाउँ'],
+    ['dnfO{', 'मलाई'],
+    ["ug'{xf];\\", 'गर्नुहोस्'],
+    ['?k}ofF', 'रुपैयाँ'],
+    ['efiff', 'भाषा'],
+    [';+;f/', 'संसार'],
+    ['#/', 'घर'],
+    ['kfgL', 'पानी'],
+    ['vfgf', 'खाना'],
+    ['zAb', 'शब्द'],
+    [':yfg', 'स्थान'],
+    ['t/fO{', 'तराई'],
+    [';do', 'समय'],
+  ];
+  for (const [preeti, expected] of cases) {
+    assert.equal(preetiToUnicode(preeti), expected, `preetiToUnicode(${JSON.stringify(preeti)})`);
+  }
+});
+
+test('preetiToUnicode: short-i reordering past consonants, half forms, and conjuncts', () => {
+  const cases = [
+    ['ljsf;', 'विकास'],
+    ['lzIff', 'शिक्षा'],
+    ['ljifo', 'विषय'],
+    ['l:ylt', 'स्थिति'],
+    ['klZrd', 'पश्चिम'],
+    ['klqsf', 'पत्रिका'],
+    ['lk|o', 'प्रिय'],
+    ['blIf)f', 'दक्षिण'],
+    ['s]lGb|o', 'केन्द्रिय'],
+    ['lkmNd', 'फिल्म'],
+    ['s[lif', 'कृषि'],
+    ['ljBfno', 'विद्यालय'],
+    ['lj!fg', 'विज्ञान'],
+  ];
+  for (const [preeti, expected] of cases) {
+    assert.equal(preetiToUnicode(preeti), expected, `preetiToUnicode(${JSON.stringify(preeti)})`);
+  }
+});
+
+test('preetiToUnicode: reph placement before base syllable and with short-i', () => {
+  const cases = [
+    ['wd{', 'धर्म'],
+    ['k"j{', 'पूर्व'],
+    [';"o{', 'सूर्य'],
+    ['sfo{s|d', 'कार्यक्रम'],
+    ['csf]{', 'अर्को'],
+    ['k%{', 'पर्छ'],
+    ['u%{g\\', 'गर्छन्'],
+    ['wfld{s', 'धार्मिक'],
+    ['ljBfyL{', 'विद्यार्थी'],
+    ['cfzLjf{b', 'आशीर्वाद'],
+    ['lgdf{)f', 'निर्माण'],
+    ['lg)f{o', 'निर्णय'],
+    [';Dk")f{', 'सम्पूर्ण'],
+    ['cGtu{t', 'अन्तर्गत'],
+    ['cy{zf:q', 'अर्थशास्त्र'],
+    ['sd{rf/L', 'कर्मचारी'],
+    [';j]{If)f', 'सर्वेक्षण'],
+    ['cGtlg{lxt', 'अन्तर्निहित'],
+    ['cGt/f{li^¥o', 'अन्तर्राष्ट्रिय'],
+    ['cGt/f{li^|o', 'अन्तर्राष्ट्रिय'],
+  ];
+  for (const [preeti, expected] of cases) {
+    assert.equal(preetiToUnicode(preeti), expected, `preetiToUnicode(${JSON.stringify(preeti)})`);
+  }
+});
+
+test('preetiToUnicode: conjuncts, digits, and punctuation', () => {
+  assert.equal(preetiToUnicode('nIo'), 'लक्ष्य');
+  assert.equal(preetiToUnicode('p@]Zo'), 'उद्देश्य');
+  assert.equal(preetiToUnicode("a'$"), 'बुद्ध');
+  assert.equal(preetiToUnicode('pQ/'), 'उत्तर');
+  assert.equal(preetiToUnicode('>L'), 'श्री');
+  assert.equal(preetiToUnicode('åf/f'), 'द्वारा');
+  assert.equal(preetiToUnicode('0123456789'), '०१२३४५६७८९');
+  assert.equal(preetiToUnicode('2082'), '२०८२');
+  assert.equal(preetiToUnicode('gd:t].'), 'नमस्ते।');
+  assert.equal(preetiToUnicode('s] %<'), 'के छ?');
+  assert.equal(preetiToUnicode('-g]kfn_'), '(नेपाल)');
+  assert.equal(preetiToUnicode('g+='), 'नं.');
+});
+
+test('preetiToUnicode: decomposed vowel normalization', () => {
+  assert.equal(preetiToUnicode('अा'), 'आ');
+  assert.equal(preetiToUnicode('अो'), 'ओ');
+  assert.equal(preetiToUnicode('आे'), 'ओ');
+  assert.equal(preetiToUnicode('र्इ'), 'ई');
+  assert.equal(preetiToUnicode('अौ'), 'औ');
+  assert.equal(preetiToUnicode('आै'), 'औ');
+  assert.equal(preetiToUnicode('एे'), 'ऐ');
+  assert.equal(preetiToUnicode('cf'), 'आ');
+  assert.equal(preetiToUnicode('cf]'), 'ओ');
+  assert.equal(preetiToUnicode('cf}'), 'औ');
+  assert.equal(preetiToUnicode('P]'), 'ऐ');
+  assert.equal(preetiToUnicode('O{'), 'ई');
+  assert.equal(preetiToUnicode('pm'), 'ऊ');
+  // Ensure no decomposed vowel artifacts remain
+  const sample = preetiToUnicode('cf cf] cf} P] O{ pm अा अो आे र्इ');
+  assert.equal(/अा|अो|आे|र्इ|अौ|आै|एे/.test(sample), false);
+});
+
+test('unicodeToPreeti: expected Preeti ASCII sequences', () => {
+  const cases = [
+    ['नेपाल', 'g]kfn'],
+    ['नमस्ते', 'gd:t]'],
+    ['नेपालमा शिक्षाको विकास', 'g]kfndf lzIffsf] ljsf;'],
+    ['विद्यालय', 'ljBfno'],
+    ['विज्ञान', 'lj!fg'],
+    ['पत्रिका', 'klqsf'],
+    ['प्रिय', 'lk|o'],
+    ['पश्चिम', 'klZrd'],
+    ['धर्म', 'wd{'],
+    ['धार्मिक', 'wfld{s'],
+    ['विद्यार्थी', 'ljBfyL{'],
+    ['कार्यक्रम', 'sfo{s|d'],
+    ['गर्नुहोस्', "ug'{xf];\\"],
+    ['०१२३४५६७८९', '0123456789'],
+    ['नमस्ते।', 'gd:t].'],
+    ['के छ?', 's] %<'],
+    ['(नेपाल)', '-g]kfn_'],
+  ];
+  for (const [uni, expected] of cases) {
+    assert.equal(unicodeToPreeti(uni), expected, `unicodeToPreeti(${JSON.stringify(uni)})`);
+  }
+});
+
+test('round-trip fidelity: preetiToUnicode(unicodeToPreeti(s)) === s', () => {
+  const corpus = [
+    'नेपालमा शिक्षाको विकास।',
+    'नमस्ते, तपाईंलाई कस्तो छ?',
+    'काठमाडौं (नेपाल) २०८२ साल।',
+    'धार्मिक, सांस्कृतिक र ऐतिहासिक कार्यक्रम।',
+    'अन्तर्राष्ट्रिय विद्यार्थी संगठनको निर्णय।',
+    'प्रधानमन्त्री कार्यालय, सिंहदरबार।',
+    'कृषि, विज्ञान, प्रविधि र अर्थशास्त्र।',
+    'सूर्य पूर्वबाट उदाउँछ र पश्चिममा अस्ताउँछ।',
+    'सम्पूर्ण कर्मचारीहरूले समयमा काम गर्नुहोस्।',
+    'लक्ष्य, उद्देश्य, बुद्धि, उत्तर, श्री, द्वारा, केन्द्रिय।',
+    'अ आ इ ई उ ऊ ऋ ए ऐ ओ औ।',
+    '०१२३४५६७८९ रुपैयाँ खर्च भयो।',
+    'पहिलो हरफ।\nदोस्रो हरफ।',
+  ];
+  for (const text of corpus) {
+    const preeti = unicodeToPreeti(text);
+    const back = preetiToUnicode(preeti);
+    assert.equal(back, text, `Round-trip failed for ${JSON.stringify(text)} -> ${JSON.stringify(preeti)}`);
+  }
+});
+
+test('performance: 2,000-word document converts in under 10 ms', () => {
+  const sentenceUni = 'नेपालमा शिक्षाको विकास र अन्तर्राष्ट्रिय विद्यार्थी कार्यक्रमको निर्णय समयमा गर्नुहोस्। ';
+  // 10 words per sentence * 200 = 2,000 words
+  const docUni = sentenceUni.repeat(200).trim();
+  const docPreeti = unicodeToPreeti(docUni);
+
+  // Warm up JIT
+  preetiToUnicode(docPreeti);
+  unicodeToPreeti(docUni);
+
+  const t0 = performance.now();
+  const outUni = preetiToUnicode(docPreeti);
+  const dtP2U = performance.now() - t0;
+
+  const t1 = performance.now();
+  const outPreeti = unicodeToPreeti(docUni);
+  const dtU2P = performance.now() - t1;
+
+  assert.equal(outUni, docUni);
+  assert.equal(outPreeti, docPreeti);
+  assert.ok(dtP2U < 10, `preetiToUnicode took ${dtP2U.toFixed(2)} ms (>= 10 ms)`);
+  assert.ok(dtU2P < 10, `unicodeToPreeti took ${dtU2P.toFixed(2)} ms (>= 10 ms)`);
+});
