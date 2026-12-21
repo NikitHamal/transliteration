@@ -1,7 +1,7 @@
 // Check view: benchmark sentences run live in this browser with exact / word accuracy and latency.
-import { core, whenReady, $ } from './core.js';
+import { core, whenReady, onStatus, $ } from './core.js';
 import { cases as store } from './store.js';
-import { h, icon, seg, openDialog, closeDialog } from './ui.js';
+import { h, icon, seg, toast, openDialog, closeDialog, mountRecoveryBanner } from './ui.js';
 
 const BASE = [
   ['ma bholi school aauxu', 'म भोलि स्कुल आउँछु'],
@@ -81,8 +81,21 @@ function kpis() {
 }
 const kpi = (v, l) => h('div', { class: 'kpi' }, h('b', {}, v), h('span', {}, l));
 
+function syncRunBtn() {
+  const btn = $('runall');
+  if (!btn) return;
+  btn.disabled = running || !core.ready;
+  btn.title = !core.ready
+    ? (core.status === 'error' ? 'Checks require a loaded model' : 'Loading model…')
+    : '';
+}
+
 export async function runAll() {
-  if (!core.T || running) return; running = true; started = true; $('runall').disabled = true;
+  if (!core.ready || !core.T || running) {
+    if (!core.ready && !running) toast('Checks require a loaded model');
+    return;
+  }
+  running = true; started = true; syncRunBtn();
   rows = all().map((c) => ({ ...c })); render();
   for (let i = 0; i < rows.length; i++) {
     const c = rows[i], t0 = performance.now();
@@ -91,7 +104,7 @@ export async function runAll() {
     const el = list.children[filter === 'all' ? i : -1]; if (el) el.replaceWith(rowEl(c, 0)); else if (filter !== 'all') render();
     kpis(); await raf();
   }
-  running = false; $('runall').disabled = false;
+  running = false; syncRunBtn();
 }
 
 function addCase() {
@@ -105,5 +118,11 @@ function addCase() {
 seg($('filter-seg'), [{ value: 'all', label: 'All' }, { value: 'fail', label: 'Failing' }], 'all', (v) => { filter = v; render(); });
 $('runall').onclick = runAll; $('add-case').onclick = addCase;
 render();
-whenReady(() => { if (active && !started) runAll(); });
-export function activate(on) { active = on; if (on && !started && core.ready) runAll(); }
+mountRecoveryBanner($('check-recovery'), { contextHint: 'Accuracy checks require a loaded model.' });
+syncRunBtn();
+onStatus(() => {
+  syncRunBtn();
+  if (active && !started && core.ready) runAll();
+});
+whenReady(() => { syncRunBtn(); if (active && !started) runAll(); });
+export function activate(on) { active = on; syncRunBtn(); if (on && !started && core.ready) runAll(); }
