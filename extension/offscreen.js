@@ -18,7 +18,7 @@ chrome.runtime.onMessage.addListener((m, _s, send) => {
     if (!T) return send({ error: 'engine: ' + err });
     try {
       if (m.t === 'off:ping') return send({ ready: true });
-      if (m.t === 'off:cands') return send({ word: m.word, cands: await T.candidates(m.word, { lang: m.lang || 'ne', n: m.n || 5 }) });
+      if (m.t === 'off:cands') return send({ word: m.word, cands: T.isWord && !T.isWord(m.word) ? [] : await T.candidates(m.word, { lang: m.lang || 'ne', n: m.n || 5 }) });
       if (m.t === 'off:texttool') {
         tools ||= await createTextTools({ base: chrome.runtime.getURL('model/'), transliterator: T });
         return send({ out: tools.run(m.tool, m.text) });
