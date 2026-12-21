@@ -1,8 +1,8 @@
 // Write view: caret-anchored IME. Context-aware candidates, learned choices, backspace-to-roman, autosave.
 import { JOIN_DEFAULT } from '../tlm.js';
-import { core, whenReady, registerCommand, $, MOD } from './core.js';
+import { core, whenReady, onStatus, registerCommand, $, MOD } from './core.js';
 import { S, set, prefs, library, onChange } from './store.js';
-import { h, icon, seg, toast, copyText, download, openContext, openDialog, closeDialog } from './ui.js';
+import { h, icon, seg, toast, copyText, download, openContext, openDialog, closeDialog, mountRecoveryBanner } from './ui.js';
 import * as X from './tools.js';
 import { preetiToUnicode, unicodeToPreeti } from './preeti.js';
 
@@ -140,7 +140,30 @@ function paintMirror(t) {
   mirrorCache = { v, ts, te, cs, ce, fo, fc, fr, frLen, mk };
   return mk;
 }
+function syncEngineUi() {
+  const err = core.status === 'error';
+  const toolsBtn = $('ime-tools');
+  if (toolsBtn) {
+    toolsBtn.classList.toggle('degraded', err);
+    toolsBtn.setAttribute('data-tip', err ? 'Tools (model tools unavailable)' : 'Tools');
+  }
+  if (err) {
+    box.classList.remove('show', 'docked', 'fresh');
+    box.style.transform = '';
+    box.classList.add('notice');
+    box.textContent = 'Devanagari suggestions are unavailable until the model loads.';
+  } else if (box.classList.contains('notice')) {
+    box.classList.remove('notice');
+    box.replaceChildren();
+  }
+}
+
 function paintNow(t) {
+  if (core.status === 'error') {
+    paintMirror(null);
+    syncEngineUi();
+    return;
+  }
   const wasShown = box.classList.contains('show');
   const mk = paintMirror(t);
   if (!t || !cands.length) { box.classList.remove('show'); return; }
@@ -282,14 +305,36 @@ function loadDoc(d) {
 }
 function newDoc() { library.setText(ta.value); loadDoc(library.create()); }
 
+function modelUnavailableMsg() {
+  if (core.status === 'error') return 'Model unavailable — retry or switch models to use this tool';
+  return 'Model is still loading — please wait';
+}
+
 async function applyTx(label, fn) {
   let a = ta.selectionStart, b = ta.selectionEnd; if (a === b) { a = 0; b = ta.value.length; }
   const src = ta.value.slice(a, b); if (!src.trim()) { toast('Nothing to change'); return; }
-  let out; try { out = await fn(src); } catch (e) { console.error(e); toast('Failed'); return; }
+  let out;
+  try {
+    out = await fn(src);
+  } catch (e) {
+    console.error(e);
+    toast(e && e.userMessage ? e.userMessage : 'Failed');
+    return;
+  }
   if (out === src) { toast('No changes'); return; }
   replace(a, b, out); toast(label, { action: 'Undo', onAction: undo });
 }
-const toNepali = async (s) => (core.T ? (await core.T.analyze(s, { lang: S.lang, mode: 'byakaran' })).map((x) => x.out).join('') : s);
+const requireModel = () => {
+  if (!core.T) {
+    const err = new Error('Engine not ready');
+    err.userMessage = modelUnavailableMsg();
+    throw err;
+  }
+};
+const toNepali = async (s) => {
+  requireModel();
+  return (await core.T.analyze(s, { lang: S.lang, mode: 'byakaran' })).map((x) => x.out).join('');
+};
 const selOrAll = () => { const a = ta.selectionStart, b = ta.selectionEnd; return a === b ? ta.value : ta.value.slice(a, b); };
 async function exportRoman(kind) {
   const t = X.romanize(selOrAll()); if (!t.trim()) return;
@@ -387,17 +432,26 @@ async function cutSel() { const t = selText(); if (!t) return; if (await copyTex
 const selectRange = (r) => { ta.focus({ preventScroll: true }); ta.setSelectionRange(r.start, r.end); };
 const sub = (label, icon, items) => ({ label, icon, sub: items });
 const textTool = (tool) => async (s) => {
-  if (!core.T || !core.T.textTool) throw new Error('Engine not ready');
+  requireModel();
+  if (!core.T.textTool) {
+    const err = new Error('Writing tools unavailable');
+    err.userMessage = 'Writing tools are not available for this engine';
+    throw err;
+  }
   return core.T.textTool(tool, s);
+};
+const modelToolRun = (label, fn) => () => {
+  if (!core.T) { toast(modelUnavailableMsg()); return; }
+  applyTx(label, fn);
 };
 const txItems = {
   write: () => [
-    { icon: 'spark', label: 'Fix spelling and spacing', run: () => applyTx('Fixed', textTool('fix')) },
-    { icon: 'sentence', label: 'Make formal (तपाईं)', run: () => applyTx('Made formal', textTool('formal')) },
-    { icon: 'lines', label: 'Summarize', run: () => applyTx('Summarized', textTool('summary')) },
+    { icon: 'spark', label: 'Fix spelling and spacing', unavailable: !core.T, run: modelToolRun('Fixed', textTool('fix')) },
+    { icon: 'sentence', label: 'Make formal (तपाईं)', unavailable: !core.T, run: modelToolRun('Made formal', textTool('formal')) },
+    { icon: 'lines', label: 'Summarize', unavailable: !core.T, run: modelToolRun('Summarized', textTool('summary')) },
   ],
   convert: () => [
-    { icon: 'wand', label: 'Roman to Nepali', run: () => applyTx('Converted', toNepali) },
+    { icon: 'wand', label: 'Roman to Nepali', unavailable: !core.T, run: modelToolRun('Converted', toNepali) },
     { icon: 'roman', label: 'Nepali to Roman', run: () => applyTx('Romanized', async (s) => X.romanize(s)) },
     { icon: 'swap', label: 'Preeti to Unicode', run: () => applyTx('Converted to Unicode', async (s) => preetiToUnicode(s)) },
     { icon: 'swap', label: 'Unicode to Preeti', run: () => applyTx('Converted to Preeti', async (s) => unicodeToPreeti(s)) },
@@ -458,7 +512,7 @@ async function openWriteMenu(e) {
     mark(a, b);
     openContext({ ...pos, onClose, header: h('div', { class: 'ctx-head' }, h('span', { class: 'ch-w sm' }, t.length > 28 ? t.slice(0, 26) + '…' : t.replace(/\n/g, ' ')), h('span', { class: 'ch-r' }, `${nl} ${nl === 1 ? 'word' : 'words'}`)),
       items: [
-        hasLatin ? { icon: 'wand', label: 'Convert to Nepali', run: () => applyTx('Converted', toNepali) } : null,
+        hasLatin ? { icon: 'wand', label: 'Convert to Nepali', unavailable: !core.T, run: modelToolRun('Converted', toNepali) } : null,
         hasDeva ? { icon: 'roman', label: 'Copy as Roman', run: async () => toast((await copyText(X.romanize(t))) ? 'Copied' : 'Copy failed') } : null,
         hasDeva ? { icon: 'roman', label: 'Replace with Roman', run: () => applyTx('Romanized', async (s) => X.romanize(s)) } : null,
         { sep: true }, ...clipboardRows(true), { sep: true },
@@ -566,6 +620,12 @@ C('copy-roman', 'Copy as Roman', 'roman', () => exportRoman('copy'));
 /* ---------- boot ---------- */
 ta.value = library.active().text;
 applyFs(); counts();
+mountRecoveryBanner($('write-recovery'), { contextHint: 'Plain English typing still works.' });
+syncEngineUi();
+onStatus(() => {
+  syncEngineUi();
+  if (core.ready) refresh();
+});
 whenReady(refresh);
 onChange((p) => { if ('lang' in p || 'ctx' in p) refresh(); if ('fs' in p) applyFs(); });
 export const focusEditor = () => ta.focus({ preventScroll: true });
