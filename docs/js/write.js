@@ -67,11 +67,16 @@ async function ctxCands(t, plain, beforeText = ta.value.slice(0, t.start)) {
   const words = before.split(/[।?!\n]/).pop().trim().split(/\s+/).filter((w) => DEVA.test(w)).slice(-6);
   if (!words.length) return null;
   try {
-    const segs = await T.analyze(words.join(' ') + ' ' + t.tok, { lang, mode: 'byakaran' });
+    const segs = await T.analyze(words.join(' ') + ' ' + t.tok, { lang, mode: 'byakaran', _ch: 'ime-ctx' });
+    if (!segs || !segs.length) return null;
     const l = segs[segs.length - 1];
     if (!l || !l.word || l.src !== t.tok || !l.alts?.length) return null;
     return [...new Set([l.out, ...l.alts, ...plain])].slice(0, 5);
-  } catch (e) { console.warn('context ranking failed', e); return null; }
+  } catch (e) {
+    if (e?.canceled || e?.name === 'AbortError' || /cancel|supersed/i.test(String(e?.message || e))) return null;
+    console.warn('context ranking failed', e);
+    return null;
+  }
 }
 const withPrefs = (list, t) => {
   list = list.slice(); rawFirst = list[0] || '';
