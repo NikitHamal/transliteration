@@ -194,6 +194,23 @@ kbd { font: 500 10px/1 var(--font-mono); padding: 3px 5px; border-radius: 6px; b
 .krow:last-child { border-bottom: 0; }
 .keys { display: flex; gap: 5px; align-items: center; }
 
+.cs-tabs { position: sticky; top: 0; z-index: 1; display: flex; justify-content: center; padding: 2px 0 10px; background: var(--s1); }
+.cs-tabs .seg { width: 100%; }
+.cs-tabs .seg button { padding: 0 6px; font-size: 11.5px; }
+.cs-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(72px, 1fr)); gap: 6px; }
+.cs-cell { display: grid; place-items: center; gap: 2px; padding: 8px 4px; border-radius: 10px; background: var(--s2); border: 1px solid var(--line); text-align: center; }
+.cs-glyph { display: inline-flex; align-items: baseline; justify-content: center; gap: 3px; }
+.cs-dev { font: 500 20px/1.35 var(--font-dev); color: var(--on); }
+.cs-matra { font: 400 13px/1.2 var(--font-dev); color: var(--on-var); }
+.cs-rom { font: 500 11px/1.2 var(--font-mono); color: var(--pri); }
+.cs-list { display: grid; }
+.cs-row { display: grid; grid-template-columns: 40px minmax(0, 1fr) auto; align-items: center; gap: 10px; min-height: 44px; padding: 6px 4px; border-bottom: 1px solid var(--line); }
+.cs-row:last-child { border-bottom: 0; }
+.cs-row .cs-dev { text-align: center; font-size: 21px; }
+.cs-meta { min-width: 0; }
+.cs-label { font: 600 12.5px/1.3 var(--font-ui); color: var(--on); }
+.cs-ex { font: 400 12px/1.4 var(--font-dev); color: var(--on-var); }
+
 .dict-row { display: flex; align-items: center; gap: 10px; min-height: 45px; padding: 0 3px 0 10px; border-radius: 13px; }
 .dict-row:hover { background: var(--s2); }
 .dict-row .r { font: 500 11px var(--font-mono); color: var(--on-var); min-width: 77px; }
