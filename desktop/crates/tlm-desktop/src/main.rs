@@ -23,35 +23,76 @@ use rdev::{listen, EventType, Key};
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{channel, Receiver};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tlm_core::{Engine, TextTools};
+use tlm_core::{Engine, Lex, TextTools};
 
 static INJECTING: AtomicBool = AtomicBool::new(false);
 /// Ctrl or Alt still physically down (the tools wait for them so the synthetic copy is a plain Ctrl+C).
 static MODS_DOWN: AtomicBool = AtomicBool::new(false);
+/// True while the worker has an active `Engine` loaded in memory.
+static ENGINE_LOADED: AtomicBool = AtomicBool::new(false);
+/// True while a `Job::Warm` request is queued or running on the worker.
+static WARM_PENDING: AtomicBool = AtomicBool::new(false);
 
-struct Shared {
+fn should_queue_warm(loaded: &AtomicBool, warm_pending: &AtomicBool) -> bool {
+    !loaded.load(Ordering::Acquire) && !warm_pending.swap(true, Ordering::AcqRel)
+}
+
+struct WorkerState {
     engine: Option<Engine>,
+    lex: Option<Arc<Lex>>,
+    tools: Option<TextTools>,
     used: Instant,
     user: Vec<(String, String)>,
     dir: Option<PathBuf>,
     warned: bool,
-    tools: Option<TextTools>,
 }
 
-impl Shared {
+impl WorkerState {
+    fn new(user: Vec<(String, String)>, dir: Option<PathBuf>) -> Self {
+        Self {
+            engine: None,
+            lex: None,
+            tools: None,
+            used: Instant::now(),
+            user,
+            dir,
+            warned: false,
+        }
+    }
+
+    fn is_loaded(&self) -> bool {
+        self.engine.is_some() || self.tools.is_some() || self.lex.is_some()
+    }
+
+    fn lex(&mut self) -> Option<Arc<Lex>> {
+        if self.lex.is_none() {
+            let raw = std::fs::read_to_string(self.dir.as_ref()?.join("lex_ne.tsv")).ok()?;
+            self.lex = Some(Arc::new(Lex::parse(&raw)));
+        }
+        self.lex.as_ref().map(Arc::clone)
+    }
+
     fn engine(&mut self) -> Option<&Engine> {
         self.used = Instant::now();
         if self.engine.is_none() {
             let dir = self.dir.clone()?;
-            match Engine::load_dir(&dir) {
+            let loaded = match &self.lex {
+                Some(lex) => Engine::load_dir_with_lex(&dir, Arc::clone(lex)),
+                None => Engine::load_dir(&dir),
+            };
+            match loaded {
                 Ok(mut e) => {
                     for (r, w) in &self.user {
                         e.learn(r, w);
                     }
+                    if self.lex.is_none() {
+                        self.lex = Some(e.lex());
+                    }
                     self.engine = Some(e);
+                    ENGINE_LOADED.store(true, Ordering::Release);
                 }
                 Err(err) => {
                     if !self.warned {
@@ -68,10 +109,18 @@ impl Shared {
     fn tools(&mut self) -> Option<&TextTools> {
         self.used = Instant::now();
         if self.tools.is_none() {
-            let lex = std::fs::read_to_string(self.dir.clone()?.join("lex_ne.tsv")).ok()?;
-            self.tools = TextTools::new(&lex).ok();
+            let lex = self.lex()?;
+            self.tools = TextTools::from_lex(lex).ok();
         }
         self.tools.as_ref()
+    }
+
+    fn reclaim(&mut self) {
+        self.engine = None;
+        self.tools = None;
+        self.lex = None;
+        ENGINE_LOADED.store(false, Ordering::Release);
+        tlm_core::release_memory();
     }
 }
 
@@ -168,7 +217,7 @@ fn chord(enigo: &mut Enigo, c: char) {
 }
 
 /// Copies the selection, runs a writing tool on it and pastes the result over it. The clipboard is restored afterwards.
-fn run_tool(enigo: &mut Enigo, shared: &Arc<Mutex<Shared>>, tool: &str) {
+fn run_tool(enigo: &mut Enigo, state: &mut WorkerState, tool: &str) {
     let t0 = Instant::now();
     while MODS_DOWN.load(Ordering::SeqCst) && t0.elapsed() < Duration::from_millis(1500) {
         std::thread::sleep(Duration::from_millis(15));
@@ -186,7 +235,7 @@ fn run_tool(enigo: &mut Enigo, shared: &Arc<Mutex<Shared>>, tool: &str) {
         src = cb.get_text().unwrap_or_default();
         if !src.is_empty() { break; }
     }
-    let out = if src.trim().is_empty() { None } else { shared.lock().unwrap().tools().and_then(|t| t.run(tool, &src)) };
+    let out = if src.trim().is_empty() { None } else { state.tools().and_then(|t| t.run(tool, &src)) };
     match out {
         Some(out) if out != src => {
             let _ = cb.set_text(out);
@@ -210,30 +259,52 @@ fn with_delim(word: &str, d: char, danda: bool) -> String {
     s
 }
 
-fn worker(rx: Receiver<Job>, shared: Arc<Mutex<Shared>>, danda: bool) {
+fn recv_job(rx: &Receiver<Job>, state: &mut WorkerState, idle: Duration) -> Option<Job> {
+    loop {
+        if state.is_loaded() {
+            let remaining = idle.saturating_sub(state.used.elapsed());
+            if remaining.is_zero() {
+                state.reclaim();
+                continue;
+            }
+            match rx.recv_timeout(remaining) {
+                Ok(job) => return Some(job),
+                Err(RecvTimeoutError::Timeout) => {
+                    if state.used.elapsed() >= idle {
+                        state.reclaim();
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => return None,
+            }
+        } else {
+            return rx.recv().ok();
+        }
+    }
+}
+
+fn worker(rx: Receiver<Job>, mut state: WorkerState, danda: bool, idle: Duration) {
     let Ok(mut enigo) = Enigo::new(&Settings { linux_delay: 1, ..Settings::default() }) else {
         eprintln!("tlm-desktop: cannot create the input injector");
         return;
     };
     let mut last: Option<Last> = None;
-    for job in rx {
+    while let Some(job) = recv_job(&rx, &mut state, idle) {
         match job {
             Job::Warm => {
-                let _ = shared.lock().unwrap().engine();
+                let _ = state.engine();
+                WARM_PENDING.store(false, Ordering::Release);
             }
             Job::Tool(tool) => {
                 last = None;
-                run_tool(&mut enigo, &shared, tool);
+                run_tool(&mut enigo, &mut state, tool);
             }
             Job::Convert { roman, delimiter, typed } => {
                 last = None;
-                let mut g = shared.lock().unwrap();
-                let Some(engine) = g.engine() else { continue };
+                let Some(engine) = state.engine() else { continue };
                 if !engine.is_word(&roman) {
                     continue;
                 }
                 let cands = engine.suggest(&roman, 5);
-                drop(g);
                 let Some(word) = cands.first().cloned() else { continue };
                 // keys typed while the model was working are still on screen after the word: put them back
                 let (extra, abort) = {
@@ -259,13 +330,13 @@ fn worker(rx: Receiver<Job>, shared: Arc<Mutex<Shared>>, danda: bool) {
                 replace(&mut enigo, l.shown, &text);
                 l.shown = text.chars().count();
                 if cycle && l.idx < l.cands.len() {
-                    let mut g = shared.lock().unwrap();
-                    g.user.retain(|(r, _)| *r != l.roman);
-                    g.user.push((l.roman.to_ascii_lowercase(), word.clone()));
-                    if let Some(e) = g.engine.as_mut() {
+                    state.used = Instant::now();
+                    state.user.retain(|(r, _)| *r != l.roman);
+                    state.user.push((l.roman.to_ascii_lowercase(), word.clone()));
+                    if let Some(e) = state.engine.as_mut() {
                         e.learn(&l.roman, &word);
                     }
-                    config::save_user(&g.user);
+                    config::save_user(&state.user);
                 }
             }
         }
@@ -326,31 +397,18 @@ fn main() {
     if dir.is_none() {
         eprintln!("tlm-desktop: model files not found. Set TLM_DATA or reinstall.");
     }
-    let shared = Arc::new(Mutex::new(Shared { engine: None, used: Instant::now(), user: config::load_user(), dir, warned: false, tools: None }));
+    let state = WorkerState::new(config::load_user(), dir);
     let (tx, rx) = channel::<Job>();
 
-    let w = shared.clone();
     let danda = cfg.danda;
-    std::thread::spawn(move || worker(rx, w, danda));
-
-    let s = shared.clone();
     let idle = Duration::from_secs(cfg.idle_secs);
-    std::thread::spawn(move || loop {
-        std::thread::sleep(Duration::from_secs(3));
-        let mut g = s.lock().unwrap();
-        if (g.engine.is_some() || g.tools.is_some()) && g.used.elapsed() > idle {
-            g.engine = None;
-            g.tools = None;
-            tlm_core::release_memory();
-        }
-    });
+    std::thread::spawn(move || worker(rx, state, danda, idle));
 
     let mut enabled = cfg.enabled;
     let (mut shift, mut ctrl, mut alt, mut meta) = (false, false, false, false);
     let mut buf = String::new();
     let mut fresh = false;
     let mut pending: Option<Arc<Mutex<Typed>>> = None;
-    let warm_shared = shared.clone();
 
     let result = listen(move |event| {
         if INJECTING.load(Ordering::SeqCst) {
@@ -422,7 +480,7 @@ fn main() {
                     return;
                 }
                 if let Some(c) = letter(k, shift) {
-                    if buf.is_empty() && warm_shared.try_lock().is_ok_and(|g| g.engine.is_none()) {
+                    if buf.is_empty() && should_queue_warm(&ENGINE_LOADED, &WARM_PENDING) {
                         let _ = tx.send(Job::Warm);
                     }
                     if buf.len() < 40 {
@@ -449,5 +507,85 @@ fn main() {
         eprintln!("macOS: allow this app in System Settings > Privacy & Security > Accessibility and Input Monitoring.");
         eprintln!("Linux: needs an X11 or XWayland session.");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn data_dir() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data")
+    }
+
+    #[test]
+    fn atomic_warm_queue_deduplicates_until_cleared() {
+        let loaded = AtomicBool::new(false);
+        let pending = AtomicBool::new(false);
+
+        assert!(should_queue_warm(&loaded, &pending));
+        assert!(!should_queue_warm(&loaded, &pending));
+
+        loaded.store(true, Ordering::Release);
+        pending.store(false, Ordering::Release);
+        assert!(!should_queue_warm(&loaded, &pending));
+
+        // After idle reclaim resets loaded to false, warm-up queues again.
+        loaded.store(false, Ordering::Release);
+        assert!(should_queue_warm(&loaded, &pending));
+    }
+
+    #[test]
+    fn worker_state_shares_lex_and_reclaims_on_idle() {
+        let src_dir = data_dir();
+        if !src_dir.join("s2s.tlmw").is_file() {
+            return;
+        }
+
+        // Copy model files into a temp dir so we can remove lex_ne.tsv after first load
+        // and prove the second initialization performs zero reads of lex_ne.tsv.
+        let tmp = std::env::temp_dir().join(format!("tlm-desktop-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        for f in ["lex_ne.tsv", "direct_ne.tsv", "model.meta", "s2s.tlmw"] {
+            std::fs::copy(src_dir.join(f), tmp.join(f)).unwrap();
+        }
+
+        // Order 1: engine() first, then remove lex_ne.tsv, then tools()
+        let mut state = WorkerState::new(vec![("kam".into(), "कम".into())], Some(tmp.clone()));
+        assert_eq!(state.engine().expect("engine loads").best("kam"), "कम");
+        assert!(ENGINE_LOADED.load(Ordering::Acquire));
+
+        let lex_arc = state.lex.as_ref().expect("lex cached").clone();
+        let lex_weak = Arc::downgrade(&lex_arc);
+        drop(lex_arc);
+
+        std::fs::remove_file(tmp.join("lex_ne.tsv")).unwrap();
+        let tools = state.tools().expect("tools reuses cached Arc<Lex> without reading lex_ne.tsv");
+        assert_eq!(tools.fix("नेपाल को राजधानी काठमाडौं हो |"), "नेपालको राजधानी काठमाडौं हो।");
+        assert_eq!(Arc::strong_count(state.lex.as_ref().unwrap()), 3); // state.lex + engine + tools
+
+        // Idle timeout in recv_job drops engine, tools, and lex, and resets ENGINE_LOADED
+        let (tx, rx) = channel::<Job>();
+        let idle = Duration::from_millis(20);
+        drop(tx);
+        // Wait for idle to elapse, then recv_job should reclaim and see Disconnected -> None.
+        std::thread::sleep(Duration::from_millis(25));
+        assert!(recv_job(&rx, &mut state, idle).is_none());
+        assert!(!state.is_loaded());
+        assert!(!ENGINE_LOADED.load(Ordering::Acquire));
+        assert!(lex_weak.upgrade().is_none(), "Arc<Lex> must be freed on idle reclaim");
+
+        // Order 2: tools() first, then remove lex_ne.tsv, then engine()
+        std::fs::copy(src_dir.join("lex_ne.tsv"), tmp.join("lex_ne.tsv")).unwrap();
+        let mut state2 = WorkerState::new(Vec::new(), Some(tmp.clone()));
+        assert!(state2.tools().is_some());
+        std::fs::remove_file(tmp.join("lex_ne.tsv")).unwrap();
+        assert_eq!(state2.engine().expect("engine reuses cached Arc<Lex>").best("nepal"), "नेपाल");
+        state2.reclaim();
+        assert!(!state2.is_loaded());
+        assert!(!ENGINE_LOADED.load(Ordering::Acquire));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

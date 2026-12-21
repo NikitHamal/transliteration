@@ -60,6 +60,15 @@ impl Lex {
         self.freq.len()
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.freq.is_empty()
+    }
+
+    /// Iterates over `(word, freq)` pairs in descending frequency, ascending word order.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, u32)> + '_ {
+        (0..self.freq.len()).map(|i| (self.word(i as u32), self.freq[i]))
+    }
+
     pub fn word(&self, i: u32) -> &str {
         &self.words[self.offs[i as usize] as usize..self.offs[i as usize + 1] as usize]
     }

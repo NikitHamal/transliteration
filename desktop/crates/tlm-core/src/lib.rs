@@ -12,11 +12,12 @@ mod texttools;
 
 pub use hybrid::{Hybrid, Kind, Ranked};
 pub use keys::{dkey, rkey};
+pub use lex::Lex;
 pub use texttools::TextTools;
-use lex::Lex;
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 
 const DEV_DIGITS: [char; 10] = ['०', '१', '२', '३', '४', '५', '६', '७', '८', '९'];
 
@@ -44,11 +45,23 @@ impl Engine {
 
     /// Loads `lex_ne.tsv`, `direct_ne.tsv`, `model.meta` and `s2s.tlmw` from a directory.
     pub fn load_dir(dir: &Path) -> Result<Engine, String> {
-        let text = |n: &str| std::fs::read_to_string(dir.join(n)).map_err(|e| format!("{}: {e}", dir.join(n).display()));
+        let lex_path = dir.join("lex_ne.tsv");
         // the lexicon text is parsed and dropped before the weights are read, which keeps the peak low
-        let lex = Lex::parse(&text("lex_ne.tsv")?);
+        let lex = Arc::new(Lex::parse(
+            &std::fs::read_to_string(&lex_path).map_err(|e| format!("{}: {e}", lex_path.display()))?,
+        ));
+        Engine::load_dir_with_lex(dir, lex)
+    }
+
+    /// Loads `direct_ne.tsv`, `model.meta` and `s2s.tlmw` from a directory using an already parsed lexicon.
+    pub fn load_dir_with_lex(dir: &Path, lex: Arc<Lex>) -> Result<Engine, String> {
+        let text = |n: &str| std::fs::read_to_string(dir.join(n)).map_err(|e| format!("{}: {e}", dir.join(n).display()));
         let weights = std::fs::read(dir.join("s2s.tlmw")).map_err(|e| format!("s2s.tlmw: {e}"))?;
         Ok(Engine { h: Hybrid::with_lex(lex, &text("direct_ne.tsv")?, &text("model.meta")?, weights)?, user: HashMap::new() })
+    }
+
+    pub fn lex(&self) -> Arc<Lex> {
+        self.h.lex()
     }
 
     pub fn word_count(&self) -> usize {
