@@ -1,4 +1,5 @@
-// Custom UI primitives: menu, dialog, toast, segmented control, switch, select. No native popups.
+// Custom UI primitives: menu, dialog, toast, segmented control, switch, select, recovery banner.
+import { core, onStatus, retryModel, openEngineSettings } from './core.js';
 export const h = (tag, props = {}, ...kids) => {
   const el = document.createElement(tag);
   for (const [k, v] of Object.entries(props || {})) {
@@ -156,7 +157,7 @@ export function openContext({ x = 0, y = 0, header, chips, items, anchor = null,
   const row = (it) => {
     if (it.sep) return h('div', { class: 'msep' });
     if (it.title) return h('div', { class: 'mgroup' }, it.title);
-    const b = h('button', { type: 'button', role: 'menuitem', class: 'mi' + (it.danger ? ' danger' : '') + (it.sub ? ' has-sub' : ''), disabled: it.disabled || null,
+    const b = h('button', { type: 'button', role: 'menuitem', class: 'mi' + (it.danger ? ' danger' : '') + (it.sub ? ' has-sub' : '') + (it.unavailable ? ' unavailable' : ''), disabled: it.disabled || null, 'aria-disabled': it.unavailable ? 'true' : null,
       onclick: () => { if (it.sub) drill(it); else act(it.run)(); } },
     it.icon ? icon(it.icon, 'ic mi-ic') : null, h('span', { class: 'ml' }, it.label),
     it.kbd ? h('span', { class: 'keys' }, it.kbd.map((k) => h('kbd', {}, k))) : null, it.sub ? icon('chev', 'ic go') : null);
@@ -206,4 +207,48 @@ export function openContext({ x = 0, y = 0, header, chips, items, anchor = null,
   openMenuState = { el: m, anchor, scrim, off: () => { document.removeEventListener('pointerdown', onDown, true); document.removeEventListener('keydown', onKey, true); removeEventListener('resize', close); removeEventListener('blur', close); removeEventListener('scroll', close, true); onClose?.(); } };
   handle = { setChips(list) { if (openMenuState?.el !== m || stack.length) return; const old = body.querySelector('.cx-wrap'); const next = chipRow(list); if (old) old.replaceWith(next); else body.insertBefore(next, body.children[header ? 1 : 0] || null); } };
   return handle;
+}
+
+/* ---- inline model load recovery banner ---- */
+export function mountRecoveryBanner(host, { contextHint = '' } = {}) {
+  if (!host) return () => {};
+  const render = () => {
+    if (core.status !== 'error' || !core.error) {
+      host.hidden = true;
+      host.replaceChildren();
+      return;
+    }
+    const err = core.error;
+    const subText = [err.cause || err.message, contextHint].filter(Boolean).join(' ');
+    const detailsEl = h('div', { class: 'recovery-details', hidden: true },
+      h('code', {}, err.detail || err.message || 'Unknown error'));
+    const detailsBtn = h('button', {
+      type: 'button',
+      class: 'btn sm recovery-details-btn',
+      'aria-expanded': 'false',
+      onclick: () => {
+        const open = detailsEl.hidden;
+        detailsEl.hidden = !open;
+        detailsBtn.setAttribute('aria-expanded', String(open));
+      },
+    }, 'Details');
+
+    const banner = h('div', { class: 'recovery-banner', role: 'alert' },
+      h('div', { class: 'recovery-main' },
+        h('div', { class: 'recovery-info' },
+          icon('alert', 'ic recovery-ic'),
+          h('div', { class: 'recovery-copy' },
+            h('p', { class: 'recovery-title' }, err.title || 'Nepali model could not load'),
+            h('p', { class: 'recovery-sub' }, subText))),
+        h('div', { class: 'recovery-actions' },
+          h('button', { type: 'button', class: 'btn filled sm', onclick: () => retryModel() }, 'Retry'),
+          h('button', { type: 'button', class: 'btn sm recovery-switch', onclick: () => openEngineSettings() }, 'Switch model'),
+          detailsBtn)),
+      detailsEl);
+
+    host.replaceChildren(banner);
+    host.hidden = false;
+  };
+  render();
+  return onStatus(render);
 }

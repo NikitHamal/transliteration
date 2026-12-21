@@ -1,9 +1,10 @@
 // Boot: model loading, navigation, theme, language, command palette, settings, dictionary and shortcuts sheets.
 import { Transliterator, UniTLM } from './tlm.js';
-import { core, setModel, registerCommand, $, MOD } from './js/core.js';
+import { core, setLoading, setModel, setError, setEngineActions, registerCommand, $, MOD } from './js/core.js';
 import { S, set, prefs, onChange } from './js/store.js';
 import { h, icon, select, seg, switchRow, openDialog, closeDialog, closeMenu, toast } from './js/ui.js';
 import { morphLoader } from './js/shapes.js';
+import { renderCheatsheet } from './js/cheatsheet.js';
 import * as write from './js/write.js';
 import * as convert from './js/convert.js';
 
@@ -12,8 +13,64 @@ window.__tlm = core;
 
 /* ---------- model (runs off-thread in Web Worker so UI never blocks) ---------- */
 const status = $('status'), statusT = $('status-t');
-let loader = null, worker = null, rpcSeq = 0;
+let loader = null, worker = null, rpcSeq = 0, loadSeq = 0;
 const rpcPending = new Map();
+
+function classifyLoadError(e, engine = S.engine || 'v6_pro') {
+  const raw = String((e && e.message) || e || 'Unknown error');
+  const detail = String((e && e.detail) || raw);
+  const code = e && e.code;
+  const offline = typeof navigator !== 'undefined' && navigator.onLine === false;
+
+  let category;
+  if (code === 'http' && /HTTP\s+\d+/i.test(raw)) {
+    category = 'http';
+  } else if (code === 'offline' || offline) {
+    category = 'offline';
+  } else if (code === 'http' || /HTTP\s+\d+/i.test(raw)) {
+    category = 'http';
+  } else if (code === 'cdn' || /ort\.wasm|jsdelivr|dynamically imported/i.test(raw)) {
+    category = 'cdn';
+  } else if (code === 'wasm' || /wasm|webassembly|onnx|inferencesession|worker/i.test(raw)) {
+    category = 'wasm';
+  } else if (/failed to fetch|networkerror|network error/i.test(raw)) {
+    category = 'http';
+  } else {
+    category = 'wasm';
+  }
+
+  const copy = {
+    offline: {
+      pill: 'Offline',
+      title: 'You are offline',
+      cause: 'Reconnect to download the Nepali model.',
+    },
+    http: {
+      pill: 'Model unavailable',
+      title: 'Nepali model could not load',
+      cause: 'Could not download model files while online.',
+    },
+    cdn: {
+      pill: 'Runtime unavailable',
+      title: 'Runtime failed to load',
+      cause: 'Could not load the ONNX web runtime from the CDN.',
+    },
+    wasm: {
+      pill: 'Engine error',
+      title: 'Engine failed to start',
+      cause: 'WebAssembly initialization failed for this model.',
+    },
+  }[category];
+
+  return {
+    category,
+    pill: copy.pill,
+    title: copy.title,
+    cause: copy.cause,
+    message: `${copy.title}. ${copy.cause}`,
+    detail: `[${category}] (${engine}) ${detail}`,
+  };
+}
 
 function ensureWorker() {
   if (worker) return worker;
@@ -24,7 +81,7 @@ function ensureWorker() {
       if (status.dataset.state === 'loading') {
         statusT.textContent = m.stage === 'Downloading' && m.total > 1
           ? `Loading ${m.done}/${m.total}`
-          : (m.stage === 'Starting engine' ? 'Starting…' : 'Loading');
+          : (m.stage === 'Starting' || m.stage === 'Starting engine' ? 'Starting…' : 'Loading');
       }
       return;
     }
@@ -33,16 +90,27 @@ function ensureWorker() {
       if (!p) return;
       rpcPending.delete(m.id);
       if (m.canceled) p.resolve(null);
-      else if (m.error) p.reject(new Error(m.error));
-      else p.resolve(m.result);
+      else if (m.error) {
+        const err = new Error(m.error);
+        if (m.code) err.code = m.code;
+        if (m.detail) err.detail = m.detail;
+        p.reject(err);
+      } else p.resolve(m.result);
     }
   };
   worker.onerror = (e) => {
     const err = new Error(e.message || 'Worker failed');
+    err.code = 'wasm';
+    err.detail = `Worker error: ${e.message || 'Unknown worker failure'}`;
+    const hadPending = rpcPending.size > 0;
     for (const p of rpcPending.values()) p.reject(err);
     rpcPending.clear();
     worker = null;
-    setStatus('error', 'Engine error, retry');
+    if (!hadPending) {
+      const info = classifyLoadError(err);
+      setError(info);
+      setStatus('error', info.pill);
+    }
   };
   return worker;
 }
@@ -69,7 +137,8 @@ function makeWorkerProxy(profile) {
 function setStatus(state, msg) {
   status.dataset.state = state;
   if (state === 'loading') { loader ||= morphLoader(status.querySelector('.mload')); } else { loader?.stop(); loader = null; }
-  statusT.textContent = state === 'loading' ? (msg || 'Loading') : state === 'error' ? (msg || 'Failed') : (msg || 'Ready');
+  statusT.textContent = state === 'loading' ? (msg || 'Loading') : state === 'error' ? (msg || 'Model unavailable') : (msg || 'Ready');
+  status.setAttribute('data-tip', state === 'error' ? 'Retry loading model' : state === 'ready' ? 'Switch model' : 'Loading model');
 }
 
 const ENGINE_LABELS = {
@@ -80,28 +149,53 @@ const ENGINE_LABELS = {
   tiny: 'v4 Tiny · 2.9 MB',
 };
 
+const ENGINE_SHORT = {
+  v6_pro: 'v6 Pro',
+  v5_pro: 'v5 Pro',
+  v5_tiny: 'v5 Tiny',
+  full: 'v4 Full',
+  tiny: 'v4 Tiny',
+};
+
 async function loadModel(engine = S.engine || 'v6_pro') {
   if (!ENGINE_LABELS[engine]) engine = 'v6_pro';
+  const myLoad = ++loadSeq;
+  setLoading(engine);
   setStatus('loading', 'Loading');
   try {
     if (typeof Worker !== 'undefined') {
       const info = await callWorker({ op: 'init', baseUrl: document.baseURI, profile: engine, channel: 'init' });
-      if (!info) return;
+      if (!info || myLoad !== loadSeq) return;
       const T = makeWorkerProxy(engine);
-      setModel(T, info.loadMs || 0);
-      setStatus('ready', ENGINE_LABELS[engine]);
+      setModel(T, info.loadMs || 0, engine);
+      setStatus('ready', ENGINE_SHORT[engine]);
       document.dispatchEvent(new CustomEvent('tlm:model', { detail: { engine } }));
       return;
     }
-    const ort = await import(ORT_URL + 'ort.wasm.min.mjs');
+    let ort;
+    try {
+      ort = await import(ORT_URL + 'ort.wasm.min.mjs');
+    } catch (err) {
+      err.code = navigator.onLine === false ? 'offline' : 'cdn';
+      throw err;
+    }
     ort.env.wasm.wasmPaths = ORT_URL; ort.env.wasm.numThreads = 1;
     const t0 = performance.now();
     const T = await Transliterator.create({ ort, base: './model', useCtx: engine !== 'tiny' });
-    setModel(T, performance.now() - t0);
-    setStatus('ready', ENGINE_LABELS[engine]);
-  } catch (e) { console.error(e); setStatus('error', 'Offline, retry'); }
+    if (myLoad !== loadSeq) return;
+    setModel(T, performance.now() - t0, engine);
+    setStatus('ready', ENGINE_SHORT[engine]);
+    document.dispatchEvent(new CustomEvent('tlm:model', { detail: { engine } }));
+  } catch (e) {
+    if (myLoad !== loadSeq) return;
+    console.error(e);
+    const info = classifyLoadError(e, engine);
+    setError(info);
+    setStatus('error', info.pill);
+  }
 }
 status.onclick = () => { if (status.dataset.state === 'error') loadModel(); else openSettings(); };
+setEngineActions({ retry: () => loadModel(), openSettings });
 
 /* ---------- views ---------- */
 const VIEWS = ['write', 'convert'];
@@ -191,13 +285,25 @@ function openSettings() {
     ],
     onChange: pickEng,
   });
+  const fsVal = h('span', { class: 'fs-val', 'aria-live': 'polite' }, `${S.fs}px`);
+  const fsDn = h('button', { class: 'btn sm', type: 'button', 'aria-label': 'Smaller text', onclick: () => stepFs(-2) }, 'A-');
+  const fsUp = h('button', { class: 'btn sm', type: 'button', 'aria-label': 'Larger text', onclick: () => stepFs(2) }, 'A+');
+  const syncFs = () => { fsVal.textContent = `${S.fs}px`; fsDn.disabled = S.fs <= 14; fsUp.disabled = S.fs >= 40; };
+  const stepFs = (d) => { set({ fs: Math.max(14, Math.min(40, S.fs + d)) }); syncFs(); };
+  syncFs();
+  const fsRow = h('div', { class: 'set-row' }, h('span', {}, 'Text size'), h('div', { class: 'fs-step', role: 'group', 'aria-label': 'Text size' }, fsDn, fsVal, fsUp));
+  const actRow = (ic, label, run) => h('button', { class: 'set-act', type: 'button', onclick: run }, icon(ic), h('span', {}, label), icon('chev', 'ic go'));
   const body = h('div', { class: 'sheet-b stack' },
     h('div', { style: 'display:flex;justify-content:center;padding-bottom:6px' }, themeSeg),
     h('div', { class: 'set-row' }, h('span', {}, 'Engine'), engHost),
+    fsRow,
     switchRow('Join vibhakti', S.autojoin, (v) => set({ autojoin: v })),
     switchRow('Use context', S.ctx, (v) => set({ ctx: v })),
     switchRow('Nepali digits', S.digits, (v) => set({ digits: v })),
     switchRow('Learn my choices', S.learn, (v) => set({ learn: v })),
+    h('div', { class: 'msep' }),
+    actRow('book', 'Dictionary', openDict),
+    actRow('keyboard', 'Shortcuts', openKeys),
     h('div', { class: 'sheet-sec' },
       h('div', { class: 'sheet-sec-h' }, 'Developer'),
       h('div', { class: 'sheet-act' },
@@ -216,18 +322,37 @@ function openDict() {
   };
   draw(); openDialog({ title: 'Dictionary', body });
 }
-function openKeys() {
+function openKeys(initialTab = 'shortcuts') {
+  const start = typeof initialTab === 'string' ? initialTab : 'shortcuts';
   const rows = [
     [['Space'], 'Commit'], [['1', '5'], 'Pick'], [['←', '→'], 'Select'], [['Tab'], 'Commit, no space'], [['Backspace'], 'Back to Roman'],
     [['Esc'], 'Dismiss'], [['.'], '।'], [[MOD, 'Space'], 'Nepali / English'], [[MOD, 'K'], 'Actions'], [['Alt', '1-2'], 'Sections'],
   ];
-  const body = h('div', { class: 'sheet-b' }, rows.map(([k, l]) => h('div', { class: 'krow' }, h('span', {}, l), h('span', { class: 'keys' }, k.map((x) => h('kbd', {}, x))))));
-  openDialog({ title: 'Shortcuts', body });
+  const tabHost = h('div', { class: 'seg' });
+  const panel = h('div', { class: 'cs-panel' });
+  const drawTab = (tab) => {
+    if (tab === 'shortcuts') {
+      panel.replaceChildren(...rows.map(([k, l]) => h('div', { class: 'krow' }, h('span', {}, l), h('span', { class: 'keys' }, k.map((x) => h('kbd', {}, x))))));
+    } else {
+      panel.replaceChildren(renderCheatsheet(tab));
+    }
+  };
+  seg(tabHost, [
+    { value: 'shortcuts', label: 'Shortcuts' },
+    { value: 'vowels', label: 'Vowels' },
+    { value: 'consonants', label: 'Consonants' },
+    { value: 'specials', label: 'Specials' },
+  ], start, drawTab);
+  drawTab(start);
+  const body = h('div', { class: 'sheet-b' }, h('div', { class: 'cs-tabs' }, tabHost), panel);
+  openDialog({ title: 'Shortcuts & guide', body });
 }
-$('settings').onclick = openSettings; $('open-dict').onclick = openDict; $('open-keys').onclick = openKeys;
+$('settings').onclick = openSettings; $('open-dict').onclick = openDict; $('open-keys').onclick = () => openKeys();
+document.addEventListener('tlm:dict', openDict);
 registerCommand({ id: 'settings', label: 'Settings', icon: 'tune', run: openSettings });
 registerCommand({ id: 'dict', label: 'Dictionary', icon: 'book', run: openDict });
-registerCommand({ id: 'keys', label: 'Shortcuts', icon: 'keyboard', run: openKeys });
+registerCommand({ id: 'keys', label: 'Shortcuts', icon: 'keyboard', run: () => openKeys('shortcuts') });
+registerCommand({ id: 'guide', label: 'Phonetic guide', icon: 'lang', run: () => openKeys('vowels') });
 for (const v of VIEWS) registerCommand({ id: 'go-' + v, label: v[0].toUpperCase() + v.slice(1), first: true, icon: { write: 'write', convert: 'convert' }[v], kbd: ['Alt', String(VIEWS.indexOf(v) + 1)], run: () => go(v) });
 registerCommand({ id: 'run-checks', label: 'Run checks', icon: 'play', run: () => { go('check'); loadCheck().then((m) => { if (currentView === 'check') m.runAll(); }).catch(() => {}); } });
 
