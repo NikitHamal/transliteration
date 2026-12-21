@@ -13,6 +13,7 @@ chrome.runtime.onMessage.addListener((m, _s, send) => {
   (async () => {
     await ready; if (!T) return send({ error: 'engine: ' + err });
     try {
+      if (m.t === 'tlm:ping') return send({ ready: true });
       if (m.t === 'tlm:cands') return send({ word: m.word, cands: await T.candidates(m.word, { lang: m.lang || 'ne', n: m.n || 5 }) });
       if (m.t === 'tlm:texttool') {
         tools ||= await createTextTools({ base: chrome.runtime.getURL('model/'), transliterator: T });
