@@ -1,0 +1,843 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import vm from 'node:vm';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const ROOT = path.resolve(__dirname, '..');
+
+/* ---------- Lightweight DOM harness ---------- */
+function createClassList(el) {
+  const set = new Set();
+  const sync = () => { el._className = [...set].join(' '); };
+  return {
+    add(...cls) { for (const c of cls) if (c) set.add(c); sync(); },
+    remove(...cls) { for (const c of cls) set.delete(c); sync(); },
+    contains(c) { return set.has(c); },
+    toggle(c, force) {
+      const on = force === undefined ? !set.has(c) : !!force;
+      if (on) set.add(c); else set.delete(c);
+      sync();
+      return on;
+    },
+    _setFromString(s) {
+      set.clear();
+      for (const c of String(s || '').trim().split(/\s+/)) if (c) set.add(c);
+      sync();
+    },
+  };
+}
+
+class MockNode {
+  constructor(nodeType) {
+    this.nodeType = nodeType;
+    this.parentNode = null;
+    this.childNodes = [];
+    this.isConnected = false;
+  }
+  _setConnected(val) {
+    this.isConnected = val;
+    for (const c of this.childNodes) c._setConnected(val);
+  }
+  appendChild(child) {
+    if (child.nodeType === 11) { // DocumentFragment
+      const kids = child.childNodes.slice();
+      for (const k of kids) this.appendChild(k);
+      child.childNodes.length = 0;
+      return child;
+    }
+    if (child.parentNode) child.remove();
+    child.parentNode = this;
+    this.childNodes.push(child);
+    child._setConnected(this.isConnected);
+    return child;
+  }
+  append(...nodes) {
+    for (const n of nodes) {
+      if (n == null) continue;
+      this.appendChild(typeof n === 'string' ? new MockText(n) : n);
+    }
+  }
+  replaceChildren(...nodes) {
+    for (const c of this.childNodes) {
+      c.parentNode = null;
+      c._setConnected(false);
+    }
+    this.childNodes.length = 0;
+    this.append(...nodes);
+  }
+  remove() {
+    if (!this.parentNode) return;
+    const idx = this.parentNode.childNodes.indexOf(this);
+    if (idx >= 0) this.parentNode.childNodes.splice(idx, 1);
+    this.parentNode = null;
+    this._setConnected(false);
+  }
+  contains(node) {
+    let cur = node;
+    while (cur) {
+      if (cur === this) return true;
+      cur = cur.parentNode;
+    }
+    return false;
+  }
+  get lastChild() { return this.childNodes[this.childNodes.length - 1] || null; }
+}
+
+class MockText extends MockNode {
+  constructor(data = '') {
+    super(3);
+    this.data = String(data);
+  }
+  get textContent() { return this.data; }
+  set textContent(v) { this.data = String(v); }
+}
+
+class MockFragment extends MockNode {
+  constructor() { super(11); }
+}
+
+class MockElement extends MockNode {
+  constructor(tag, hooks = {}) {
+    super(1);
+    this.tagName = String(tag).toUpperCase();
+    this._hooks = hooks;
+    this._attrs = new Map();
+    this._listeners = new Map();
+    this._className = '';
+    this.classList = createClassList(this);
+    this.dataset = {};
+    this.style = {
+      cssText: '',
+      setProperty(k, v) { this[k] = v; },
+      removeProperty(k) { delete this[k]; },
+    };
+    this.hidden = false;
+    this.disabled = false;
+    this.readOnly = false;
+    this.isContentEditable = false;
+    this.scrollLeft = 0;
+    this.scrollTop = 0;
+    this.scrollHeight = 40;
+    this.clientWidth = 300;
+    this._offsetLeft = 12;
+    this._offsetTop = 8;
+    this._offsetWidth = 80;
+    this._offsetHeight = 22;
+    this._innerHTML = '';
+    this._shadow = null;
+    this._rect = { left: 20, top: 40, right: 320, bottom: 80, width: 300, height: 40 };
+  }
+  get children() { return this.childNodes.filter((c) => c.nodeType === 1); }
+  get className() { return this._className; }
+  set className(v) { this.classList._setFromString(v); }
+  get textContent() {
+    if (!this.childNodes.length) return '';
+    return this.childNodes.map((c) => c.textContent).join('');
+  }
+  set textContent(v) {
+    const s = v == null ? '' : String(v);
+    this.replaceChildren(s ? new MockText(s) : null);
+  }
+  get innerHTML() { return this._innerHTML; }
+  set innerHTML(v) {
+    this._hooks.onInnerHTML?.(this, v);
+    this._innerHTML = String(v);
+  }
+  get offsetWidth() {
+    this._hooks.onOffsetWidth?.(this);
+    return this._offsetWidth;
+  }
+  get offsetHeight() { return this._offsetHeight; }
+  get offsetLeft() { return this._offsetLeft; }
+  get offsetTop() { return this._offsetTop; }
+  setAttribute(k, v) {
+    const s = String(v);
+    this._attrs.set(k, s);
+    if (k === 'class') this.className = s;
+    if (k.startsWith('data-')) this.dataset[k.slice(5)] = s;
+  }
+  getAttribute(k) { return this._attrs.has(k) ? this._attrs.get(k) : null; }
+  removeAttribute(k) { this._attrs.delete(k); }
+  addEventListener(type, fn) {
+    if (!this._listeners.has(type)) this._listeners.set(type, []);
+    this._listeners.get(type).push(fn);
+  }
+  removeEventListener(type, fn) {
+    const arr = this._listeners.get(type);
+    if (!arr) return;
+    const i = arr.indexOf(fn);
+    if (i >= 0) arr.splice(i, 1);
+  }
+  dispatchEvent(ev) {
+    if (!ev.target) ev.target = this;
+    ev.currentTarget = this;
+    const arr = (this._listeners.get(ev.type) || []).slice();
+    for (const fn of arr) fn(ev);
+    return !ev.defaultPrevented;
+  }
+  focus() {}
+  select() {}
+  click() { if (this.onclick) this.onclick({}); }
+  scrollIntoView() { this._hooks.onScrollIntoView?.(this); }
+  getBoundingClientRect() {
+    this._hooks.onGetBoundingClientRect?.(this);
+    return { ...this._rect };
+  }
+  getClientRects() {
+    this._hooks.onGetClientRects?.(this);
+    return [{ ...this._rect }];
+  }
+  matches(sel) {
+    if (sel.startsWith('.')) return this.classList.contains(sel.slice(1));
+    if (sel.startsWith('[data-v=')) {
+      const m = /\[data-v="([^"]+)"\]/.exec(sel);
+      return m ? this.getAttribute('data-v') === m[1] : false;
+    }
+    return this.tagName === sel.toUpperCase();
+  }
+  closest(sel) {
+    let cur = this;
+    while (cur && cur.nodeType === 1) {
+      if (sel.split(',').some((s) => cur.matches(s.trim()))) return cur;
+      cur = cur.parentNode;
+    }
+    return null;
+  }
+  querySelectorAll(sel) {
+    const out = [];
+    const walk = (n) => {
+      for (const c of n.childNodes) {
+        if (c.nodeType === 1) {
+          if (c.matches(sel)) out.push(c);
+          walk(c);
+        }
+      }
+    };
+    walk(this);
+    return out;
+  }
+  querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+  attachShadow() {
+    const sr = new MockElement('shadow-root', this._hooks);
+    sr.isConnected = true;
+    const bar = new MockElement('div', this._hooks);
+    bar.className = 'bar';
+    const toast = new MockElement('div', this._hooks);
+    toast.className = 't';
+    sr.appendChild(bar);
+    sr.appendChild(toast);
+    this._shadow = sr;
+    return sr;
+  }
+}
+
+class MockInput extends MockElement {
+  constructor(tag, hooks) {
+    super(tag, hooks);
+    this.value = '';
+    this.selectionStart = 0;
+    this.selectionEnd = 0;
+    this.type = 'text';
+  }
+  setSelectionRange(a, b) { this.selectionStart = a; this.selectionEnd = b; }
+  setRangeText(text, a, b) {
+    this.value = this.value.slice(0, a) + text + this.value.slice(b);
+    this.selectionStart = this.selectionEnd = a + text.length;
+  }
+}
+
+class MockTextArea extends MockInput {
+  constructor(hooks) { super('textarea', hooks); }
+}
+
+function createRafController() {
+  let nextId = 1;
+  const q = new Map();
+  let scheduled = 0, cancelled = 0;
+  return {
+    requestAnimationFrame(fn) {
+      const id = nextId++;
+      scheduled++;
+      q.set(id, fn);
+      return id;
+    },
+    cancelAnimationFrame(id) {
+      if (q.delete(id)) cancelled++;
+    },
+    flush() {
+      const entries = [...q.entries()];
+      q.clear();
+      for (const [, fn] of entries) fn(performance.now());
+      return entries.length;
+    },
+    get pending() { return q.size; },
+    get scheduled() { return scheduled; },
+    get cancelled() { return cancelled; },
+  };
+}
+
+function makeEvent(type, props = {}) {
+  return {
+    type,
+    defaultPrevented: false,
+    preventDefault() { this.defaultPrevented = true; },
+    stopPropagation() {},
+    stopImmediatePropagation() {},
+    ...props,
+  };
+}
+
+/* ---------- 1. Tests for docs/js/convert.js & docs/js/write.js ---------- */
+function setupDocsEnv() {
+  const stats = {
+    offsetWidthReads: 0,
+    mirrorReplaces: 0,
+    placeRectReads: 0,
+  };
+  const raf = createRafController();
+  const hooks = {
+    onOffsetWidth(el) {
+      if (el.tagName === 'SPAN') stats.offsetWidthReads++;
+    },
+    onGetClientRects(el) {
+      if (el.tagName === 'MARK') stats.placeRectReads++;
+    },
+  };
+
+  const elements = new Map();
+  const docRoot = new MockElement('html', hooks);
+  docRoot.isConnected = true;
+  const body = new MockElement('body', hooks);
+  docRoot.appendChild(body);
+
+  const register = (id, el) => {
+    el.id = id;
+    elements.set(id, el);
+    body.appendChild(el);
+    return el;
+  };
+
+  // Convert view elements
+  register('sin', new MockTextArea(hooks));
+  register('sout', new MockElement('div', hooks));
+  register('dir-seg', new MockElement('div', hooks));
+  register('mode-seg', new MockElement('div', hooks));
+  register('s-stat', new MockElement('span', hooks));
+  register('s-clear', new MockElement('button', hooks));
+  register('s-paste', new MockElement('button', hooks));
+  register('s-copy', new MockElement('button', hooks));
+  register('s-dl', new MockElement('button', hooks));
+  register('s-send', new MockElement('button', hooks));
+  register('layer', new MockElement('div', hooks));
+
+  // Write view elements
+  register('ime', new MockTextArea(hooks));
+  const mirror = register('mirror', new MockElement('div', hooks));
+  const origReplace = mirror.replaceChildren.bind(mirror);
+  mirror.replaceChildren = (...args) => {
+    stats.mirrorReplaces++;
+    return origReplace(...args);
+  };
+  register('hit', new MockElement('div', hooks));
+  register('cands', new MockElement('div', hooks));
+  register('editor', new MockElement('div', hooks));
+  register('ime-count', new MockElement('span', hooks));
+  register('ime-stat', new MockElement('span', hooks));
+  register('typing-seg', new MockElement('div', hooks));
+  register('fs-dn', new MockElement('button', hooks));
+  register('fs-up', new MockElement('button', hooks));
+  register('f-q', new MockInput('input', hooks));
+  register('f-r', new MockInput('input', hooks));
+  register('findbar', new MockElement('div', hooks));
+  register('f-n', new MockElement('span', hooks));
+  register('f-next', new MockElement('button', hooks));
+  register('f-prev', new MockElement('button', hooks));
+  register('f-x', new MockElement('button', hooks));
+  register('f-one', new MockElement('button', hooks));
+  register('f-all', new MockElement('button', hooks));
+  register('f-case', new MockElement('button', hooks));
+  register('ime-find', new MockElement('button', hooks));
+  register('ime-copy', new MockElement('button', hooks));
+  register('ime-dl', new MockElement('button', hooks));
+  register('ime-undo', new MockElement('button', hooks));
+  register('ime-redo', new MockElement('button', hooks));
+  register('ime-docs', new MockElement('button', hooks));
+  register('ime-tools', new MockElement('button', hooks));
+
+  const docListeners = new Map();
+  const winListeners = new Map();
+  const store = new Map();
+
+  globalThis.localStorage = {
+    getItem: (k) => (store.has(k) ? store.get(k) : null),
+    setItem: (k, v) => store.set(k, String(v)),
+    removeItem: (k) => store.delete(k),
+  };
+  globalThis.document = {
+    documentElement: docRoot,
+    body,
+    activeElement: null,
+    getElementById: (id) => elements.get(id) || null,
+    createElement: (tag) => (tag === 'textarea' ? new MockTextArea(hooks) : tag === 'input' ? new MockInput('input', hooks) : new MockElement(tag, hooks)),
+    createElementNS: (_ns, tag) => new MockElement(tag, hooks),
+    createDocumentFragment: () => new MockFragment(),
+    createTextNode: (t) => new MockText(t),
+    querySelectorAll: () => [],
+    addEventListener: (t, fn) => {
+      if (!docListeners.has(t)) docListeners.set(t, []);
+      docListeners.get(t).push(fn);
+    },
+    removeEventListener: (t, fn) => {
+      const a = docListeners.get(t);
+      if (a) { const i = a.indexOf(fn); if (i >= 0) a.splice(i, 1); }
+    },
+    dispatchEvent: (ev) => {
+      for (const fn of (docListeners.get(ev.type) || []).slice()) fn(ev);
+      return true;
+    },
+    execCommand: () => false,
+  };
+  globalThis.window = globalThis;
+  globalThis.innerWidth = 1280;
+  globalThis.innerHeight = 800;
+  globalThis.scrollX = 0;
+  globalThis.scrollY = 0;
+  globalThis.scrollTo = () => {};
+  globalThis.matchMedia = () => ({ matches: true });
+  globalThis.requestAnimationFrame = raf.requestAnimationFrame;
+  globalThis.cancelAnimationFrame = raf.cancelAnimationFrame;
+  globalThis.addEventListener = (t, fn) => {
+    if (!winListeners.has(t)) winListeners.set(t, []);
+    winListeners.get(t).push(fn);
+  };
+  globalThis.removeEventListener = (t, fn) => {
+    const a = winListeners.get(t);
+    if (a) { const i = a.indexOf(fn); if (i >= 0) a.splice(i, 1); }
+  };
+  if (typeof globalThis.CustomEvent === 'undefined') {
+    globalThis.CustomEvent = class CustomEvent {
+      constructor(type, init = {}) { this.type = type; this.detail = init.detail; }
+    };
+  }
+  if (typeof globalThis.Event === 'undefined') {
+    globalThis.Event = class Event {
+      constructor(type) { this.type = type; }
+    };
+  }
+
+  return { elements, stats, raf, winListeners };
+}
+
+const docsEnv = setupDocsEnv();
+const coreMod = await import('../docs/js/core.js');
+const convertMod = await import('../docs/js/convert.js');
+const writeMod = await import('../docs/js/write.js');
+
+test('convert.js: zero offsetWidth reads, batched rAF flash updates, and cancellation on clear', async () => {
+  const sin = docsEnv.elements.get('sin');
+  const sout = docsEnv.elements.get('sout');
+  let callCount = 0;
+
+  coreMod.setModel({
+    analyze: async () => {
+      callCount++;
+      if (callCount === 1) {
+        return [
+          { src: 'nepal', out: 'नेपाल', word: true, alts: ['नेपाल'] },
+          { src: ' ', out: ' ', word: false },
+          { src: 'desh', out: 'देस', word: true, alts: ['देस', 'देश'] },
+        ];
+      }
+      return [
+        { src: 'nepal', out: 'नेपाल', word: true, alts: ['नेपाल'] },
+        { src: ' ', out: ' ', word: false },
+        { src: 'desh', out: 'देश', word: true, alts: ['देश', 'देस'] },
+      ];
+    },
+    candidates: async () => ['नमस्ते', 'नमस्कार'],
+  });
+
+  docsEnv.raf.flush();
+  docsEnv.stats.offsetWidthReads = 0;
+  convertMod.activate(true);
+
+  // First render: fresh spans should not flash and must not read offsetWidth
+  sin.value = 'nepal desh';
+  await convertMod.run();
+  assert.equal(docsEnv.stats.offsetWidthReads, 0);
+  assert.equal(sout.children.length, 3);
+  assert.equal(sout.children[2].classList.contains('flash'), false);
+  assert.equal(docsEnv.raf.pending, 0);
+
+  // Second render: word 2 changes from देस -> देश
+  sin.value = 'nepal desh!';
+  await convertMod.run();
+  assert.equal(docsEnv.stats.offsetWidthReads, 0, 'paint() must not read offsetWidth');
+  assert.equal(sout.children[2].textContent, 'देश');
+  assert.equal(sout.children[2].classList.contains('flash'), false, 'flash is removed during loop');
+  assert.equal(docsEnv.raf.pending, 1, 'flash re-add is batched into one rAF');
+
+  // Flush rAF -> flash added back
+  docsEnv.raf.flush();
+  assert.equal(sout.children[2].classList.contains('flash'), true, 'flash added in rAF callback');
+
+  // Third render: change again, then clear before rAF fires -> pending rAF must be cancelled
+  callCount = 0;
+  sin.value = 'nepal desh';
+  await convertMod.run();
+  assert.equal(docsEnv.raf.pending, 1);
+  const cancelledBefore = docsEnv.raf.cancelled;
+  sin.value = '   ';
+  await convertMod.run();
+  assert.equal(docsEnv.raf.pending, 0, 'clearing sout cancels pending flash rAF');
+  assert.ok(docsEnv.raf.cancelled > cancelledBefore);
+  assert.equal(sout.children.length, 0);
+});
+
+test('write.js: caches paintMirror, coalesces paint/place in rAF, and updates only .sel on arrow keys', async () => {
+  const ta = docsEnv.elements.get('ime');
+  const box = docsEnv.elements.get('cands');
+  const mirror = docsEnv.elements.get('mirror');
+  const fq = docsEnv.elements.get('f-q');
+
+  let resolveCtx;
+  coreMod.setModel({
+    isWord: () => true,
+    candidates: async (tok) => (tok === 'namaste' ? ['नमस्ते', 'नमस्कार', 'नमास्ते'] : ['नेपाल']),
+    analyze: async (_text) => new Promise((res) => {
+      resolveCtx = () => res([
+        { src: 'मेरो', out: 'मेरो', word: true, alts: ['मेरो'] },
+        { src: 'namaste', out: 'नमस्कार', word: true, alts: ['नमस्कार', 'नमस्ते', 'नमास्ते'] },
+      ]);
+    }),
+  });
+
+  // Flush any boot rAF
+  docsEnv.raf.flush();
+  docsEnv.stats.mirrorReplaces = 0;
+  docsEnv.stats.placeRectReads = 0;
+
+  // Type after a Nepali word so ctxCands also triggers a second paint(t)
+  ta.value = 'मेरो namaste';
+  ta.selectionStart = ta.selectionEnd = ta.value.length;
+  ta.dispatchEvent(makeEvent('input'));
+
+  // Wait for plain candidates microtask
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(docsEnv.raf.pending, 1, 'paint() is scheduled on rAF');
+  assert.equal(docsEnv.stats.mirrorReplaces, 0, 'mirror not rebuilt synchronously before rAF');
+
+  // Resolve ctxCands in the SAME animation frame -> should coalesce into the single pending rAF
+  resolveCtx();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(docsEnv.raf.pending, 1, 'second paint(t) coalesced into the same rAF');
+
+  docsEnv.raf.flush();
+  assert.equal(docsEnv.stats.mirrorReplaces, 1, 'mirror built exactly once for both refresh paint calls');
+  assert.equal(docsEnv.stats.placeRectReads, 1, 'place() read layout once');
+  const btns = box.querySelectorAll('.cand');
+  assert.equal(btns.length, 4); // 3 Devanagari + 1 Roman
+  assert.equal(btns[0].classList.contains('sel'), true);
+  assert.equal(btns[1].classList.contains('sel'), false);
+
+  // ArrowRight updates ONLY .sel classes — no mirror rebuild, no box rebuild, no place() layout reads
+  const firstBtnRef = btns[0];
+  ta.dispatchEvent(makeEvent('keydown', { key: 'ArrowRight' }));
+  assert.equal(docsEnv.raf.pending, 0, 'arrow key does not schedule full paint rAF');
+  assert.equal(docsEnv.stats.mirrorReplaces, 1, 'arrow key does not rebuild mirror');
+  assert.equal(docsEnv.stats.placeRectReads, 1, 'arrow key does not run place()');
+  assert.equal(box.querySelectorAll('.cand')[0], firstBtnRef, 'existing candidate buttons are reused');
+  assert.equal(btns[0].classList.contains('sel'), false);
+  assert.equal(btns[1].classList.contains('sel'), true);
+
+  // ArrowLeft moves selection back without rebuilding
+  ta.dispatchEvent(makeEvent('keydown', { key: 'ArrowLeft' }));
+  assert.equal(btns[0].classList.contains('sel'), true);
+  assert.equal(btns[1].classList.contains('sel'), false);
+  assert.equal(docsEnv.stats.mirrorReplaces, 1);
+
+  // Trigger resize -> paint(t) runs on rAF, but paintMirror hits cache and skips mirror.replaceChildren
+  for (const fn of docsEnv.winListeners.get('resize') || []) fn(makeEvent('resize'));
+  docsEnv.raf.flush();
+  assert.equal(docsEnv.stats.mirrorReplaces, 1, 'paintMirror skipped rebuild when value/token/find/ctxMark unchanged');
+
+  // Open Find and search -> invalidates mirror cache and rebuilds mirror with .fc mark
+  writeMod.openFind();
+  fq.value = 'मेरो';
+  fq.dispatchEvent(makeEvent('input'));
+  assert.ok(docsEnv.stats.mirrorReplaces >= 2, 'findRun invalidated mirror cache and rebuilt mirror');
+  assert.ok(mirror.querySelector('.fc'), 'find highlight mark rendered in mirror');
+
+  // Close Find -> invalidates mirror cache and removes .fc mark
+  const replacesBeforeClose = docsEnv.stats.mirrorReplaces;
+  docsEnv.elements.get('f-x').click();
+  assert.equal(docsEnv.stats.mirrorReplaces, replacesBeforeClose + 1, 'closeFind invalidated mirror cache');
+  assert.equal(mirror.querySelector('.fc'), null, 'find highlight cleared from mirror');
+});
+
+/* ---------- 2. Tests for extension/content.js ---------- */
+function setupExtensionEnv() {
+  const raf = createRafController();
+  const winListeners = new Map();
+  const metrics = {
+    createdDivs: 0,
+    computedStyleCalls: 0,
+    sendMessageCalls: 0,
+    barInnerHTMLWrites: 0,
+    mirrorRemovals: 0,
+  };
+
+  let barElRef = null;
+  const hooks = {
+    onInnerHTML(el) {
+      if (el === barElRef) metrics.barInnerHTMLWrites++;
+    },
+  };
+
+  const docRoot = new MockElement('html', hooks);
+  docRoot.isConnected = true;
+  const body = new MockElement('body', hooks);
+  docRoot.appendChild(body);
+
+  const origRemove = MockElement.prototype.remove;
+
+  const sandbox = {
+    console,
+    setTimeout,
+    clearTimeout,
+    Promise,
+    Set,
+    Map,
+    Array,
+    Object,
+    String,
+    Number,
+    Math,
+    RegExp,
+    parseFloat,
+    innerWidth: 1280,
+    innerHeight: 800,
+    location: { hostname: 'example.com' },
+    Element: MockElement,
+    HTMLInputElement: MockInput,
+    HTMLTextAreaElement: MockTextArea,
+    requestAnimationFrame: raf.requestAnimationFrame,
+    cancelAnimationFrame: raf.cancelAnimationFrame,
+    addEventListener(type, fn) {
+      if (!winListeners.has(type)) winListeners.set(type, []);
+      winListeners.get(type).push(fn);
+    },
+    removeEventListener(type, fn) {
+      const a = winListeners.get(type);
+      if (a) { const i = a.indexOf(fn); if (i >= 0) a.splice(i, 1); }
+    },
+    getComputedStyle(el) {
+      metrics.computedStyleCalls++;
+      return {
+        fontFamily: 'sans-serif',
+        fontSize: el._fontSize || '16px',
+        fontWeight: '400',
+        fontStyle: 'normal',
+        letterSpacing: '0px',
+        textTransform: 'none',
+        wordSpacing: '0px',
+        textIndent: '0px',
+        paddingTop: '4px',
+        paddingRight: '4px',
+        paddingBottom: '4px',
+        paddingLeft: '4px',
+        borderTopWidth: '1px',
+        borderRightWidth: '1px',
+        borderBottomWidth: '1px',
+        borderLeftWidth: '1px',
+        boxSizing: 'border-box',
+        lineHeight: '20px',
+        tabSize: '4',
+      };
+    },
+    getSelection() { return null; },
+    document: {
+      documentElement: docRoot,
+      body,
+      activeElement: null,
+      hasFocus: () => true,
+      createElement(tag) {
+        if (tag === 'div') metrics.createdDivs++;
+        const el = tag === 'textarea' ? new MockTextArea(hooks) : tag === 'input' ? new MockInput('input', hooks) : new MockElement(tag, hooks);
+        if (tag === 'div') {
+          const orig = el.remove.bind(el);
+          el.remove = () => {
+            if (el.style.cssText.includes('visibility:hidden')) metrics.mirrorRemovals++;
+            return orig();
+          };
+        }
+        return el;
+      },
+      createTextNode: (t) => new MockText(t),
+      execCommand: () => false,
+    },
+    chrome: {
+      runtime: {
+        id: 'test-ext-id',
+        lastError: null,
+        sendMessage(msg, cb) {
+          metrics.sendMessageCalls++;
+          if (msg.t === 'tlm:cands') cb({ cands: ['नमस्ते', 'नमस्कार'] });
+          else cb({});
+        },
+        onMessage: { addListener() {} },
+      },
+      storage: {
+        local: {
+          get: () => Promise.resolve({ enabled: true, lang: 'ne', danda: true, bar: true, disabledHosts: [], pref: {}, enWords: {} }),
+          set: () => Promise.resolve(),
+        },
+        onChanged: { addListener() {} },
+      },
+    },
+  };
+  sandbox.window = sandbox;
+  sandbox.window.top = sandbox.window;
+
+  const code = fs.readFileSync(path.join(ROOT, 'extension/content.js'), 'utf8');
+  vm.runInNewContext(code, sandbox, { filename: 'extension/content.js' });
+
+  const dispatchWin = (type, ev) => {
+    for (const fn of (winListeners.get(type) || []).slice()) fn(ev);
+  };
+
+  const captureBarEl = () => {
+    for (const child of docRoot.childNodes) {
+      if (child._shadow) {
+        const b = child._shadow.querySelector('.bar');
+        if (b) { barElRef = b; return b; }
+      }
+    }
+    return null;
+  };
+
+  return { sandbox, raf, metrics, body, docRoot, dispatchWin, captureBarEl, MockInput, MockTextArea, MockElement, MockText };
+}
+
+test('extension/content.js: caches caret mirror, recopies styles lazily, and disposes cleanly', async () => {
+  const env = setupExtensionEnv();
+  await new Promise((r) => setTimeout(r, 10)); // allow chrome.storage.local.get to resolve
+
+  const input1 = new env.MockInput('input');
+  const input2 = new env.MockInput('input');
+  env.body.appendChild(input1);
+  env.body.appendChild(input2);
+
+  // Type "n" then "na" then "nam" in input1
+  input1.value = 'n'; input1.selectionStart = input1.selectionEnd = 1;
+  env.dispatchWin('input', makeEvent('input', { target: input1 }));
+  await new Promise((r) => setTimeout(r, 10));
+
+  const divsAfterFirst = env.metrics.createdDivs;
+  const stylesAfterFirst = env.metrics.computedStyleCalls;
+  assert.equal(stylesAfterFirst, 1, 'computed styles copied once for input1');
+
+  input1.value = 'na'; input1.selectionStart = input1.selectionEnd = 2;
+  env.dispatchWin('input', makeEvent('input', { target: input1 }));
+  await new Promise((r) => setTimeout(r, 10));
+
+  input1.value = 'nam'; input1.selectionStart = input1.selectionEnd = 3;
+  env.dispatchWin('input', makeEvent('input', { target: input1 }));
+  await new Promise((r) => setTimeout(r, 10));
+
+  assert.equal(env.metrics.createdDivs, divsAfterFirst, 'mirror div is reused across renders');
+  assert.equal(env.metrics.computedStyleCalls, stylesAfterFirst, 'computed styles are not recopied for same element/width');
+
+  // Resize input1 width -> styles recopied once
+  input1.clientWidth = 420;
+  input1.value = 'nama'; input1.selectionStart = input1.selectionEnd = 4;
+  env.dispatchWin('input', makeEvent('input', { target: input1 }));
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(env.metrics.computedStyleCalls, stylesAfterFirst + 1, 'styles recopied when element width changes');
+
+  // Switch focus to input2 -> styles recopied once
+  input2.value = 'nepal'; input2.selectionStart = input2.selectionEnd = 5;
+  env.dispatchWin('input', makeEvent('input', { target: input2 }));
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(env.metrics.computedStyleCalls, stylesAfterFirst + 2, 'styles recopied when focused element changes');
+
+  // Window resize invalidates mirror styles
+  const stylesBeforeResize = env.metrics.computedStyleCalls;
+  env.dispatchWin('resize', makeEvent('resize'));
+  env.raf.flush();
+  assert.equal(env.metrics.computedStyleCalls, stylesBeforeResize + 1, 'window resize invalidates mirror styles');
+
+  // Blur invalidates mirror styles
+  const stylesBeforeBlur = env.metrics.computedStyleCalls;
+  env.dispatchWin('blur', makeEvent('blur', { target: input2 }));
+  input2.value = 'nepa'; input2.selectionStart = input2.selectionEnd = 4;
+  env.dispatchWin('input', makeEvent('input', { target: input2 }));
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(env.metrics.computedStyleCalls, stylesBeforeBlur + 1, 'blur invalidates mirror styles');
+
+  // Dispose removes cached mirror div
+  const mirrorRemovalsBefore = env.metrics.mirrorRemovals;
+  env.sandbox.window.__tlmKeyboard.dispose();
+  assert.equal(env.metrics.mirrorRemovals, mirrorRemovalsBefore + 1, 'dispose() removes cached mirror div');
+  assert.equal(env.sandbox.window.__tlmKeyboard, null);
+});
+
+test('extension/content.js: deduplicates keyup after input, allows nav keys and custom editors, and rAF-throttles scroll', async () => {
+  const env = setupExtensionEnv();
+  await new Promise((r) => setTimeout(r, 10));
+
+  const input = new env.MockInput('input');
+  env.body.appendChild(input);
+
+  // 1. Normal input followed by keyup with same prefix -> keyup does NOT call refresh again
+  input.value = 'hello'; input.selectionStart = input.selectionEnd = 5;
+  env.dispatchWin('input', makeEvent('input', { target: input }));
+  await new Promise((r) => setTimeout(r, 10));
+  const barEl = env.captureBarEl();
+  assert.ok(barEl, 'candidate bar created');
+
+  const innerHTMLWritesAfterInput = env.metrics.barInnerHTMLWrites;
+  const sendsAfterInput = env.metrics.sendMessageCalls;
+
+  env.dispatchWin('keyup', makeEvent('keyup', { target: input, key: 'o' }));
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(env.metrics.sendMessageCalls, sendsAfterInput, 'keyup after input with same prefix skipped refresh');
+  assert.equal(env.metrics.barInnerHTMLWrites, innerHTMLWritesAfterInput, 'keyup after input did not re-render bar');
+
+  // 2. Custom editor that does NOT emit input -> keyup DOES run refresh
+  input.value = 'world'; input.selectionStart = input.selectionEnd = 5;
+  env.dispatchWin('keyup', makeEvent('keyup', { target: input, key: 'd' }));
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(env.metrics.sendMessageCalls, sendsAfterInput + 1, 'keyup without prior input runs refresh');
+
+  // 3. Navigation key (Home / Backspace) ALWAYS runs refresh even if prefix matches
+  const writesBeforeNav = env.metrics.barInnerHTMLWrites;
+  input.value = 'worl'; input.selectionStart = input.selectionEnd = 4;
+  env.dispatchWin('input', makeEvent('input', { target: input }));
+  await new Promise((r) => setTimeout(r, 10));
+  const writesAfterBackInput = env.metrics.barInnerHTMLWrites;
+  assert.ok(writesAfterBackInput > writesBeforeNav);
+  env.dispatchWin('keyup', makeEvent('keyup', { target: input, key: 'Backspace' }));
+  await new Promise((r) => setTimeout(r, 10));
+  assert.ok(env.metrics.barInnerHTMLWrites > writesAfterBackInput, 'Backspace keyup is allowed to run refresh');
+
+  // 4. Scroll events are throttled via one rAF and do NOT rewrite barEl.innerHTML
+  const writesBeforeScroll = env.metrics.barInnerHTMLWrites;
+  const scheduledBeforeScroll = env.raf.scheduled;
+  input._rect.top = 120;
+  env.dispatchWin('scroll', makeEvent('scroll'));
+  env.dispatchWin('scroll', makeEvent('scroll'));
+  env.dispatchWin('scroll', makeEvent('scroll'));
+  assert.equal(env.raf.pending, 1, 'multiple scroll events coalesce into one rAF');
+  assert.equal(env.raf.scheduled, scheduledBeforeScroll + 1);
+  assert.equal(env.metrics.barInnerHTMLWrites, writesBeforeScroll, 'scroll never rewrites barEl.innerHTML');
+
+  env.raf.flush();
+  assert.equal(env.metrics.barInnerHTMLWrites, writesBeforeScroll, 'flushed scroll rAF only repositions bar');
+  assert.equal(barEl.style.top, '156px'); // er.top(120) + offsetTop(8) + offsetHeight(22) + 6 = 156px
+
+  env.sandbox.window.__tlmKeyboard.dispose();
+});
