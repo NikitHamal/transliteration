@@ -7,7 +7,16 @@
   if (window.__tlmKeyboard) { if (window.__tlmKeyboard.alive()) return; try { window.__tlmKeyboard.dispose(); } catch { /* orphaned */ } }
   const offs = [];
   const on = (t, f) => { addEventListener(t, f, true); offs.push(() => removeEventListener(t, f, true)); };
-  window.__tlmKeyboard = { alive: aliveNow, dispose: () => { offs.forEach((f) => f()); try { host && host.remove(); toastHost && toastHost.remove(); } catch { /* gone */ } window.__tlmKeyboard = null; } };
+  window.__tlmKeyboard = {
+    alive: aliveNow,
+    dispose: () => {
+      offs.forEach((f) => f());
+      if (scrollRaf) { cancelAnimationFrame(scrollRaf); scrollRaf = 0; }
+      try { host && host.remove(); toastHost && toastHost.remove(); mirrorDiv && mirrorDiv.remove(); } catch { /* gone */ }
+      mirrorDiv = mirrorSpan = mirrorText = mirrorEl = null;
+      window.__tlmKeyboard = null;
+    },
+  };
 
   const S = { enabled: true, lang: 'ne', danda: true, bar: true, off: [], pref: {}, en: {} };   // pref: on-device learned picks, en: words the user keeps in English
   const THEME_CSS = ':host{--p:#185bbb;--onp:#fff;--pc:#d8e2ff;--sc:#dbe2f9;--onsc:#141b2c;--s:#f5f3f7;--s2:#e9e7ec;--on:#1b1b1f;--onv:#44474f;--ol:#75777f;--olv:#c4c6d0;--inv:#303034;--oninv:#f2f0f4}@media (prefers-color-scheme:dark){:host{--p:#aec6ff;--onp:#002e6a;--pc:#004395;--sc:#3f4759;--onsc:#dbe2f9;--s:#1f1f23;--s2:#292a2d;--on:#e3e2e6;--onv:#c4c6d0;--ol:#8e9099;--olv:#44474f;--inv:#e3e2e6;--oninv:#303034}}';
@@ -180,6 +189,30 @@
 
   // ---------------------------------------------------------------- candidate bar (closed shadow root)
   let host = null, root = null, barEl = null;
+  const MIRROR_PROPS = ['fontFamily', 'fontSize', 'fontWeight', 'fontStyle', 'letterSpacing', 'textTransform', 'wordSpacing', 'textIndent', 'paddingTop', 'paddingRight', 'paddingBottom', 'paddingLeft', 'borderTopWidth', 'borderRightWidth', 'borderBottomWidth', 'borderLeftWidth', 'boxSizing', 'lineHeight', 'tabSize'];
+  let mirrorDiv = null, mirrorText = null, mirrorSpan = null;
+  let mirrorEl = null, mirrorWidth = -1, mirrorLineHeight = 20, mirrorStyleDirty = true;
+  let scrollRaf = 0;
+  function ensureMirror() {
+    if (!mirrorDiv) {
+      mirrorDiv = document.createElement('div');
+      mirrorDiv.style.cssText = 'position:fixed;visibility:hidden;pointer-events:none;word-wrap:break-word;overflow:hidden;left:-9999px;top:0';
+      mirrorText = document.createTextNode('');
+      mirrorSpan = document.createElement('span');
+      mirrorSpan.textContent = '\u200b';
+      mirrorDiv.appendChild(mirrorText);
+      mirrorDiv.appendChild(mirrorSpan);
+    }
+    const parent = document.body || document.documentElement;
+    if (!mirrorDiv.isConnected && parent) {
+      parent.appendChild(mirrorDiv);
+      mirrorStyleDirty = true;
+    }
+    return mirrorDiv;
+  }
+  function invalidateMirrorStyle() {
+    mirrorStyleDirty = true;
+  }
   function ensureBar() {
     if (host) return;
     host = document.createElement('div'); host.style.cssText = 'all:initial;position:fixed;z-index:2147483647;left:0;top:0;pointer-events:none';
@@ -209,15 +242,39 @@
   }
   function caretRect(el) {
     if (!('value' in el)) { const sel = getSelection(); if (sel && sel.rangeCount) { const r = sel.getRangeAt(0).cloneRange(); r.collapse(false); const b = r.getClientRects()[0] || r.getBoundingClientRect(); if (b && (b.width || b.height || b.top)) return b; } return el.getBoundingClientRect(); }
-    // mirror technique for input/textarea
-    const cs = getComputedStyle(el), m = document.createElement('div'), sp = document.createElement('span');
-    for (const p of ['fontFamily', 'fontSize', 'fontWeight', 'fontStyle', 'letterSpacing', 'textTransform', 'wordSpacing', 'textIndent', 'paddingTop', 'paddingRight', 'paddingBottom', 'paddingLeft', 'borderTopWidth', 'borderRightWidth', 'borderBottomWidth', 'borderLeftWidth', 'boxSizing', 'lineHeight', 'tabSize']) m.style[p] = cs[p];
-    const ta = el instanceof HTMLTextAreaElement;
-    m.style.cssText += `;position:fixed;visibility:hidden;white-space:${ta ? 'pre-wrap' : 'pre'};word-wrap:break-word;overflow:hidden;width:${el.clientWidth + parseFloat(cs.borderLeftWidth) + parseFloat(cs.borderRightWidth)}px`;
-    m.textContent = el.value.slice(0, el.selectionStart); sp.textContent = '\u200b'; m.appendChild(sp);
-    const er = el.getBoundingClientRect(); m.style.left = er.left + 'px'; m.style.top = er.top + 'px'; document.body.appendChild(m);
-    const x = er.left + sp.offsetLeft - el.scrollLeft, y = er.top + sp.offsetTop - el.scrollTop, h = sp.offsetHeight || parseFloat(cs.lineHeight) || 20;
-    m.remove(); return { left: x, top: y, bottom: y + h, right: x, width: 0, height: h };
+    // cached mirror technique for input/textarea
+    const m = ensureMirror();
+    const cw = el.clientWidth;
+    if (mirrorStyleDirty || mirrorEl !== el || mirrorWidth !== cw) {
+      const cs = getComputedStyle(el);
+      for (const p of MIRROR_PROPS) m.style[p] = cs[p];
+      const ta = el instanceof HTMLTextAreaElement;
+      m.style.whiteSpace = ta ? 'pre-wrap' : 'pre';
+      m.style.width = (cw + parseFloat(cs.borderLeftWidth) + parseFloat(cs.borderRightWidth)) + 'px';
+      mirrorLineHeight = parseFloat(cs.lineHeight) || 20;
+      mirrorEl = el;
+      mirrorWidth = cw;
+      mirrorStyleDirty = false;
+    }
+    const prefix = el.value.slice(0, el.selectionStart);
+    if (mirrorText.data !== prefix) mirrorText.data = prefix;
+    const er = el.getBoundingClientRect();
+    const x = er.left + mirrorSpan.offsetLeft - el.scrollLeft, y = er.top + mirrorSpan.offsetTop - el.scrollTop, h = mirrorSpan.offsetHeight || mirrorLineHeight;
+    return { left: x, top: y, bottom: y + h, right: x, width: 0, height: h };
+  }
+  function positionBar() {
+    if (!st.el || !st.word || !barOpen()) return;
+    const r = caretRect(st.el), bw = barEl.offsetWidth, bh = barEl.offsetHeight;
+    let x = Math.max(4, Math.min(r.left, innerWidth - bw - 4)), y = r.bottom + 6;
+    if (y + bh > innerHeight - 4) y = Math.max(4, r.top - bh - 6);
+    barEl.style.left = x + 'px'; barEl.style.top = y + 'px';
+  }
+  function schedulePosition() {
+    if (scrollRaf || !st.word || !barOpen()) return;
+    scrollRaf = requestAnimationFrame(() => {
+      scrollRaf = 0;
+      positionBar();
+    });
   }
   function render() {
     if (!S.bar || !st.el || !st.word) return hideBar();
@@ -230,12 +287,9 @@
         + `<span class="dv"></span><div class="c en${st.sel === n ? ' s' : ''}" data-i="${n}" title="Keep exactly as typed (English)"><span>${esc(st.word)}</span><i>Esc</i></div>`;
     }
     barEl.style.display = 'flex';
-    const r = caretRect(st.el), bw = barEl.offsetWidth, bh = barEl.offsetHeight;
-    let x = Math.max(4, Math.min(r.left, innerWidth - bw - 4)), y = r.bottom + 6;
-    if (y + bh > innerHeight - 4) y = Math.max(4, r.top - bh - 6);
-    barEl.style.left = x + 'px'; barEl.style.top = y + 'px';
+    positionBar();
   }
-  function hideBar() { if (barEl) barEl.style.display = 'none'; }
+  function hideBar() { if (scrollRaf) { cancelAnimationFrame(scrollRaf); scrollRaf = 0; } if (barEl) barEl.style.display = 'none'; }
   const barOpen = () => !!(barEl && barEl.style.display === 'flex');
 
   // ---------------------------------------------------------------- core logic
@@ -397,10 +451,15 @@
     e.preventDefault(); e.stopImmediatePropagation(); kq.push(k); drain(el);   // rich editors / model still loading
   }, true);
 
+  const NAV_KEYS = new Set(['ArrowLeft', 'ArrowRight', 'Home', 'End', 'Backspace', 'Delete']);
+  let lastInputEl = null, lastInputPrefix = null;
   on('input', (e) => {
     const el = editableOf(e.target);
     if (el && !e.isComposing && !busy) {
-      if (st.last && (st.last.el !== el || !matchOut(el, textBeforeCaret(el), st.last.out))) st.last = null;
+      const before = textBeforeCaret(el);
+      if (st.last && (st.last.el !== el || !matchOut(el, before, st.last.out))) st.last = null;
+      lastInputEl = el;
+      lastInputPrefix = before;
       refresh(el);
     }
   }, true);
@@ -412,8 +471,16 @@
   on('keyup', (e) => { if (e.key === 'Escape' && escHeld) { escHeld = false; e.preventDefault(); e.stopImmediatePropagation(); } }, true);
   on('keyup', (e) => {
     if ((e.key === 'ArrowLeft' || e.key === 'ArrowRight') && st.word && st.cands.length && barOpen()) return;
-    if ((['ArrowLeft', 'ArrowRight', 'Home', 'End', 'Backspace', 'Delete'].includes(e.key) || (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey)) && !busy) {
-      const el = editableOf(e.target); if (el) refresh(el);
+    const isNav = NAV_KEYS.has(e.key);
+    if ((isNav || (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey)) && !busy) {
+      const el = editableOf(e.target);
+      if (!el) return;
+      if (!isNav && lastInputEl === el && textBeforeCaret(el) === lastInputPrefix) {
+        lastInputEl = null; lastInputPrefix = null;
+        return;
+      }
+      lastInputEl = null; lastInputPrefix = null;
+      refresh(el);
     }
   }, true);
   on('click', (e) => {
@@ -422,8 +489,9 @@
     if (st.word) { const el = editableOf(e.target); if (el) refresh(el); else clear(); }
   }, true);
   on('focusin', (e) => { if (st.last && editableOf(e.target) !== st.last.el) st.last = null; }, true);
-  on('blur', () => { if (!busy) { st.last = null; clear(); } }, true);
-  on('scroll', () => { if (st.word) render(); }, true);
+  on('blur', () => { invalidateMirrorStyle(); mirrorEl = null; mirrorWidth = -1; lastInputEl = null; lastInputPrefix = null; if (!busy) { st.last = null; clear(); } }, true);
+  on('resize', () => { invalidateMirrorStyle(); if (st.word && barOpen()) schedulePosition(); }, true);
+  on('scroll', () => { if (st.word && barOpen()) schedulePosition(); }, true);
 
   // ---------------------------------------------------------------- "convert selection" (context menu)
   chrome.runtime.onMessage.addListener((m) => {
