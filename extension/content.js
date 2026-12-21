@@ -10,13 +10,14 @@
   window.__tlmKeyboard = { alive: aliveNow, dispose: () => { offs.forEach((f) => f()); try { host && host.remove(); toastHost && toastHost.remove(); } catch { /* gone */ } window.__tlmKeyboard = null; } };
 
   const S = { enabled: true, lang: 'ne', danda: true, bar: true, off: [], pref: {}, en: {} };   // pref: on-device learned picks, en: words the user keeps in English
+  const THEME_CSS = ':host{--p:#185bbb;--onp:#fff;--pc:#d8e2ff;--sc:#dbe2f9;--onsc:#141b2c;--s:#f5f3f7;--s2:#e9e7ec;--on:#1b1b1f;--onv:#44474f;--ol:#75777f;--olv:#c4c6d0;--inv:#303034;--oninv:#f2f0f4}@media (prefers-color-scheme:dark){:host{--p:#aec6ff;--onp:#002e6a;--pc:#004395;--sc:#3f4759;--onsc:#dbe2f9;--s:#1f1f23;--s2:#292a2d;--on:#e3e2e6;--onv:#c4c6d0;--ol:#8e9099;--olv:#44474f;--inv:#e3e2e6;--oninv:#303034}}';
   let toastHost = null, toastTimer = 0;
   function toast(msg, bad) {
     if (window !== window.top) return;
     if (!toastHost) {
       toastHost = document.createElement('div'); toastHost.style.cssText = 'all:initial;position:fixed;z-index:2147483647;left:50%;bottom:24px;transform:translateX(-50%);pointer-events:none';
       const r = toastHost.attachShadow({ mode: 'closed' });
-      r.innerHTML = '<style>:host{--p:#185bbb;--onp:#fff;--pc:#d8e2ff;--sc:#dbe2f9;--onsc:#141b2c;--s:#f5f3f7;--s2:#e9e7ec;--on:#1b1b1f;--onv:#44474f;--ol:#75777f;--olv:#c4c6d0;--inv:#303034;--oninv:#f2f0f4}@media (prefers-color-scheme:dark){:host{--p:#aec6ff;--onp:#002e6a;--pc:#004395;--sc:#3f4759;--onsc:#dbe2f9;--s:#1f1f23;--s2:#292a2d;--on:#e3e2e6;--onv:#c4c6d0;--ol:#8e9099;--olv:#44474f;--inv:#e3e2e6;--oninv:#303034}}.t{font:400 14px/20px Roboto,system-ui,sans-serif;letter-spacing:.25px;padding:14px 16px;min-width:200px;border-radius:6px;color:var(--oninv);background:var(--inv);box-shadow:0 3px 5px -1px rgba(0,0,0,.2),0 6px 10px rgba(0,0,0,.14),0 1px 18px rgba(0,0,0,.12);opacity:0;transform:translateY(12px);transition:opacity .15s,transform .2s cubic-bezier(.2,0,0,1)}.t.on{opacity:1;transform:none}.t.bad{background:#93000a;color:#ffdad6}</style><div class="t"></div>';
+      r.innerHTML = `<style>${THEME_CSS}.t{font:400 14px/20px Roboto,system-ui,sans-serif;letter-spacing:.25px;padding:14px 16px;min-width:200px;border-radius:6px;color:var(--oninv);background:var(--inv);box-shadow:0 3px 5px -1px rgba(0,0,0,.2),0 6px 10px rgba(0,0,0,.14),0 1px 18px rgba(0,0,0,.12);opacity:0;transform:translateY(12px);transition:opacity .15s,transform .2s cubic-bezier(.2,0,0,1)}.t.on{opacity:1;transform:none}.t.bad{background:#93000a;color:#ffdad6}</style><div class="t"></div>`;
       toastHost.__t = r.querySelector('.t'); (document.documentElement || document).appendChild(toastHost);
     }
     const t = toastHost.__t; t.textContent = msg; t.classList.toggle('bad', !!bad); t.classList.add('on');
@@ -160,8 +161,7 @@
     host = document.createElement('div'); host.style.cssText = 'all:initial;position:fixed;z-index:2147483647;left:0;top:0;pointer-events:none';
     root = host.attachShadow({ mode: 'closed' });
     root.innerHTML = `<style>
-      :host{--p:#185bbb;--onp:#fff;--pc:#d8e2ff;--sc:#dbe2f9;--onsc:#141b2c;--s:#f5f3f7;--s2:#e9e7ec;--on:#1b1b1f;--onv:#44474f;--ol:#75777f;--olv:#c4c6d0;--inv:#303034;--oninv:#f2f0f4}
-      @media (prefers-color-scheme:dark){:host{--p:#aec6ff;--onp:#002e6a;--pc:#004395;--sc:#3f4759;--onsc:#dbe2f9;--s:#1f1f23;--s2:#292a2d;--on:#e3e2e6;--onv:#c4c6d0;--ol:#8e9099;--olv:#44474f;--inv:#e3e2e6;--oninv:#303034}}
+      ${THEME_CSS}
       .bar{pointer-events:auto;display:none;align-items:center;gap:2px;padding:4px;border-radius:16px;position:fixed;max-width:94vw;flex-wrap:wrap;
         font:400 20px/24px 'Noto Sans Devanagari','Nirmala UI','Mangal','Kohinoor Devanagari','Roboto',system-ui,sans-serif;
         background:var(--s);color:var(--on);box-shadow:0 1px 2px rgba(0,0,0,.3),0 2px 6px 2px rgba(0,0,0,.15);-webkit-font-smoothing:antialiased}

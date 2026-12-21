@@ -36,6 +36,17 @@ function sentences(toks) {
   return out;
 }
 
+export function parseLexiconFreq(tsv) {
+  const freq = new Map();
+  for (const l of tsv.split('\n')) { const p = l.split('\t'); if (p.length >= 2) freq.set(p[0], parseInt(p[1], 10)); }
+  return freq;
+}
+
+export async function createTextToolsFrom({ rules, transliterator, loadLexicon }) {
+  const freq = transliterator?.lex?.ne?.freq || parseLexiconFreq(await loadLexicon());
+  return new TextTools(rules, freq);
+}
+
 export class TextTools {
   /** rules: parsed texttools.json; freq: Map word -> count (the lexicon's). */
   constructor(rules, freq) {
