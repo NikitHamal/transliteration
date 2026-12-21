@@ -4,7 +4,7 @@ Type Romanized Nepali in any text field and get Devanagari as you type. The v6 P
 
 ## What it does
 
-- A small candidate bar follows the caret. Space, Enter or punctuation commits the highlighted word, `1`-`5` picks another candidate, the arrow keys move, `Esc` keeps what you typed, and `.` becomes `।`.
+- A small candidate bar follows the caret. Space, Enter or punctuation commits the highlighted word, `1`-`5` picks another candidate, `←`/`→` and `↑`/`↓` move through candidates, `Backspace` right after a commit reverts the word back to Roman, `Esc` keeps what you typed, and `.` becomes `।`.
 - `Ctrl+Space` turns the keyboard on or off on any page. `Alt+Shift+K` does the same from the browser shortcut (rebind it at `chrome://extensions/shortcuts`).
 - Right click a selection and choose *Convert selection to Devanagari* to convert whole sentences with the grammar rules applied.
 - The popup has the language (Nepali or Hinglish), a per-site switch and a switch for the candidate bar.
