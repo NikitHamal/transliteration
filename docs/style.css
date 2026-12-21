@@ -405,8 +405,11 @@ kbd { font: 500 10px/1 var(--font-mono); padding: 3px 5px; border-radius: 6px; b
 
 /* convert */
 .out.rom { font: 400 calc(var(--fs) * .8)/1.9 var(--font-ui); }
+.out.preeti { font: 400 calc(var(--fs) * .8)/1.9 var(--font-mono); }
 .pane textarea.rom-in { font-family: var(--font-dev); }
+.pane textarea.preeti-in { font: 400 calc(var(--fs) * .8)/1.8 var(--font-mono); }
 #mode-seg[hidden], #dir-seg[hidden] { display: none; }
+#dir-seg { max-width: 100%; }
 .bar { gap: 6px 10px; }
 
 @media (max-width: 839px) {
