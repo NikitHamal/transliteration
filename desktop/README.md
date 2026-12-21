@@ -70,7 +70,7 @@ cargo test -p tlm-core --release
 cargo build --release
 ```
 
-Linux needs `libx11-dev libxtst-dev libxi-dev libxdo-dev pkg-config`. The CLI embeds the model; the desktop app reads it from `data/` next to the binary, `/usr/share/tlm`, `~/.local/share/tlm` or the platform equivalents (override with `TLM_DATA`).
+Linux needs `libx11-dev libxtst-dev libxi-dev libxdo-dev pkg-config libgtk-3-dev libayatana-appindicator3-dev`. The CLI embeds the model; the desktop app reads it from `data/` next to the binary, `/usr/share/tlm`, `~/.local/share/tlm` or the platform equivalents (override with `TLM_DATA`).
 
 `tools/pack_model.py` converts an ONNX model into the packed `s2s.tlmw` and `model.meta`:
 

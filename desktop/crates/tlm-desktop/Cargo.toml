@@ -15,3 +15,7 @@ tlm-core = { path = "../tlm-core", default-features = false }
 rdev = "0.5"
 enigo = "0.2"
 arboard = { version = "3", default-features = false }
+tray-icon = "0.28"
+muda = "0.22"
+tao = "0.38"
+notify-rust = "4"
