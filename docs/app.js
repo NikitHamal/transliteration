@@ -6,7 +6,6 @@ import { h, icon, select, seg, switchRow, openDialog, closeDialog, closeMenu, to
 import { morphLoader } from './js/shapes.js';
 import * as write from './js/write.js';
 import * as convert from './js/convert.js';
-import * as check from './js/check.js';
 
 const ORT_URL = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/';
 window.__tlm = core;
@@ -105,11 +104,21 @@ async function loadModel(engine = S.engine || 'v6_pro') {
 status.onclick = () => { if (status.dataset.state === 'error') loadModel(); else openSettings(); };
 
 /* ---------- views ---------- */
-const VIEWS = ['write', 'convert', 'check'];
+const VIEWS = ['write', 'convert'];
+const ALL_VIEWS = [...VIEWS, 'check'];
+let currentView = 'write', checkMod = null, checkPromise = null;
+function loadCheck() {
+  if (checkMod) return Promise.resolve(checkMod);
+  if (!checkPromise) {
+    checkPromise = import('./js/check.js').then((m) => { checkMod = m; return m; }).catch((e) => { checkPromise = null; throw e; });
+  }
+  return checkPromise;
+}
 function go(view, { focus = true } = {}) {
-  if (!VIEWS.includes(view)) view = 'write';
+  if (!ALL_VIEWS.includes(view)) view = 'write';
+  currentView = view;
   closeMenu(false);
-  for (const v of VIEWS) {
+  for (const v of ALL_VIEWS) {
     const sec = $('v-' + v), tab = $('tab-' + v), on = v === view;
     if (tab) { tab.toggleAttribute('aria-current', on); if (on) tab.setAttribute('aria-current', 'page'); }
     if (sec) {
@@ -117,12 +126,19 @@ function go(view, { focus = true } = {}) {
       else if (!on) sec.classList.remove('on');
     }
   }
-  convert.activate(view === 'convert'); check.activate(view === 'check');
+  convert.activate(view === 'convert');
+  if (view === 'check') {
+    loadCheck().then((m) => { if (currentView === 'check') m.activate(true); }).catch((e) => { console.error(e); toast('Failed to load diagnostics'); });
+  } else if (checkMod) {
+    checkMod.activate(false);
+  }
   if (view === 'write') { write.refit(); if (focus) write.focusEditor(); }
-  if (S.view !== view) set({ view });
+  if (VIEWS.includes(view) && S.view !== view) set({ view });
   if (location.hash !== '#' + view) history.replaceState(null, '', '#' + view);
 }
 for (const v of VIEWS) $('tab-' + v).onclick = () => go(v);
+$('check-back').onclick = () => go('write');
+addEventListener('hashchange', () => { const v = location.hash.slice(1); if (ALL_VIEWS.includes(v) && v !== currentView) go(v, { focus: false }); });
 document.addEventListener('tlm:view', (e) => go(e.detail));
 document.addEventListener('tlm:send', (e) => { write.appendToDoc(e.detail); go('write'); toast('Added to editor'); });
 
@@ -155,8 +171,7 @@ registerCommand({ id: 'lang-hi', label: 'Language: Hinglish', icon: 'lang', run:
 function openSettings() {
   const themeSeg = h('div', { class: 'seg' }); seg(themeSeg, [{ value: 'light', label: 'Light', icon: 'sun' }, { value: 'dark', label: 'Dark', icon: 'moon' }], isDark() ? 'dark' : 'light', (v) => setTheme(v === 'dark'));
   const curEng = ENGINE_LABELS[S.engine] ? S.engine : 'v6_pro';
-  const engRow1 = h('div', { class: 'seg' });
-  const engRow2 = h('div', { class: 'seg' });
+  const engHost = h('div');
   const pickEng = (v) => {
     if (v === S.engine) return;
     set({ engine: v });
@@ -164,23 +179,30 @@ function openSettings() {
     toast(`Switched to ${ENGINE_LABELS[v]}`);
     closeDialog();
   };
-  seg(engRow1, [
-    { value: 'v6_pro', label: 'v6 Pro (6.1 MB)', icon: 'spark' },
-    { value: 'v5_pro', label: 'v5 Pro (6.1 MB)', icon: 'spark' },
-    { value: 'v5_tiny', label: 'v5 Tiny (3.2 MB)', icon: 'zap' },
-  ], curEng, pickEng);
-  seg(engRow2, [
-    { value: 'full', label: 'v4 Full (22 MB)', icon: 'spark' },
-    { value: 'tiny', label: 'v4 Tiny (2.9 MB)', icon: 'zap' },
-  ], curEng, pickEng);
+  select(engHost, {
+    ic: 'spark',
+    value: curEng,
+    items: [
+      { value: 'v6_pro', label: ENGINE_LABELS.v6_pro, icon: 'spark' },
+      { value: 'v5_pro', label: ENGINE_LABELS.v5_pro, icon: 'spark' },
+      { value: 'v5_tiny', label: ENGINE_LABELS.v5_tiny, icon: 'zap' },
+      { value: 'full', label: ENGINE_LABELS.full, icon: 'spark' },
+      { value: 'tiny', label: ENGINE_LABELS.tiny, icon: 'zap' },
+    ],
+    onChange: pickEng,
+  });
   const body = h('div', { class: 'sheet-b stack' },
     h('div', { style: 'display:flex;justify-content:center;padding-bottom:6px' }, themeSeg),
-    h('div', { style: 'display:flex;justify-content:center;padding-bottom:4px' }, engRow1),
-    h('div', { style: 'display:flex;justify-content:center;padding-bottom:8px' }, engRow2),
+    h('div', { class: 'set-row' }, h('span', {}, 'Engine'), engHost),
     switchRow('Join vibhakti', S.autojoin, (v) => set({ autojoin: v })),
     switchRow('Use context', S.ctx, (v) => set({ ctx: v })),
     switchRow('Nepali digits', S.digits, (v) => set({ digits: v })),
-    switchRow('Learn my choices', S.learn, (v) => set({ learn: v })));
+    switchRow('Learn my choices', S.learn, (v) => set({ learn: v })),
+    h('div', { class: 'sheet-sec' },
+      h('div', { class: 'sheet-sec-h' }, 'Developer'),
+      h('div', { class: 'sheet-act' },
+        h('span', {}, 'Model diagnostics'),
+        h('button', { class: 'btn tonal sm', id: 'open-diagnostics', type: 'button', onclick: () => { closeDialog(); go('check'); } }, 'Open benchmarks'))));
   openDialog({ title: 'Settings', body });
 }
 function openDict() {
@@ -197,7 +219,7 @@ function openDict() {
 function openKeys() {
   const rows = [
     [['Space'], 'Commit'], [['1', '5'], 'Pick'], [['←', '→'], 'Select'], [['Tab'], 'Commit, no space'], [['Backspace'], 'Back to Roman'],
-    [['Esc'], 'Dismiss'], [['.'], '।'], [[MOD, 'Space'], 'Nepali / English'], [[MOD, 'K'], 'Actions'], [['Alt', '1-3'], 'Sections'],
+    [['Esc'], 'Dismiss'], [['.'], '।'], [[MOD, 'Space'], 'Nepali / English'], [[MOD, 'K'], 'Actions'], [['Alt', '1-2'], 'Sections'],
   ];
   const body = h('div', { class: 'sheet-b' }, rows.map(([k, l]) => h('div', { class: 'krow' }, h('span', {}, l), h('span', { class: 'keys' }, k.map((x) => h('kbd', {}, x))))));
   openDialog({ title: 'Shortcuts', body });
@@ -206,7 +228,8 @@ $('settings').onclick = openSettings; $('open-dict').onclick = openDict; $('open
 registerCommand({ id: 'settings', label: 'Settings', icon: 'tune', run: openSettings });
 registerCommand({ id: 'dict', label: 'Dictionary', icon: 'book', run: openDict });
 registerCommand({ id: 'keys', label: 'Shortcuts', icon: 'keyboard', run: openKeys });
-for (const v of VIEWS) registerCommand({ id: 'go-' + v, label: v[0].toUpperCase() + v.slice(1), first: true, icon: { write: 'write', convert: 'convert', check: 'check' }[v], kbd: ['Alt', String(VIEWS.indexOf(v) + 1)], run: () => go(v) });
+for (const v of VIEWS) registerCommand({ id: 'go-' + v, label: v[0].toUpperCase() + v.slice(1), first: true, icon: { write: 'write', convert: 'convert' }[v], kbd: ['Alt', String(VIEWS.indexOf(v) + 1)], run: () => go(v) });
+registerCommand({ id: 'run-checks', label: 'Run checks', icon: 'play', run: () => { go('check'); loadCheck().then((m) => { if (currentView === 'check') m.runAll(); }).catch(() => {}); } });
 
 /* ---------- command palette ---------- */
 function openPalette() {
@@ -241,7 +264,7 @@ addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); installEvt 
 registerCommand({ id: 'install', label: 'Install app', icon: 'download', run: async () => { if (!installEvt) { toast('Use the browser menu to install'); return; } installEvt.prompt(); installEvt = null; } });
 document.addEventListener('keydown', (e) => {
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); openPalette(); return; }
-  if (e.altKey && /^[1-3]$/.test(e.key)) { e.preventDefault(); go(VIEWS[+e.key - 1]); return; }
+  if (e.altKey && /^[1-2]$/.test(e.key)) { e.preventDefault(); go(VIEWS[+e.key - 1]); return; }
   const tag = document.activeElement?.tagName;
   if (e.key === '?' && tag !== 'TEXTAREA' && tag !== 'INPUT') { e.preventDefault(); openKeys(); }
 });

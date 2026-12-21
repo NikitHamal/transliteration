@@ -264,7 +264,7 @@ fn run_tool(enigo: &mut Enigo, shared: &Arc<Mutex<Shared>>, tool: &str) {
 
 fn with_delim(word: &str, d: char, danda: bool) -> String {
     let mut s = word.to_string();
-    s.push(if d == '.' && danda && word.chars().last().map_or(false, |c| ('\u{0900}'..='\u{097F}').contains(&c)) { '।' } else { d });
+    s.push(if d == '.' && danda && word.chars().last().is_some_and(|c| ('\u{0900}'..='\u{097F}').contains(&c)) { '।' } else { d });
     s
 }
 
@@ -423,7 +423,7 @@ fn utf8_locale() {
     const LC_ALL: c_int = 6;
     let empty = CString::new("").unwrap();
     let c_utf8 = CString::new("C.UTF-8").unwrap();
-    let env_utf8 = ["LC_ALL", "LC_CTYPE", "LANG"].iter().filter_map(|k| std::env::var(k).ok()).find(|v| !v.is_empty()).map_or(false, |v| v.to_lowercase().contains("utf"));
+    let env_utf8 = ["LC_ALL", "LC_CTYPE", "LANG"].iter().filter_map(|k| std::env::var(k).ok()).find(|v| !v.is_empty()).is_some_and(|v| v.to_lowercase().contains("utf"));
     // SAFETY: both strings outlive the calls.
     unsafe {
         if !env_utf8 || setlocale(LC_ALL, empty.as_ptr()).is_null() {
@@ -633,7 +633,7 @@ fn main() {
                         return;
                     }
                     if let Some(c) = letter(k, shift) {
-                        if buf.is_empty() && listener_shared.try_lock().map_or(false, |g| g.engine.is_none()) {
+                        if buf.is_empty() && listener_shared.try_lock().is_ok_and(|g| g.engine.is_none()) {
                             let _ = listener_tx.send(Job::Warm);
                         }
                         if buf.len() < 40 {

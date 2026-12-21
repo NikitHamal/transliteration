@@ -7,8 +7,15 @@ const defaults = { lang: 'ne', theme: null, autojoin: true, ctx: true, digits: t
 export const S = { ...defaults, ...load('settings', {}) };
 // migrate the old 26px default (only if the user never changed the size themselves)
 if (S.fs === 26 || S.fs === 22) S.fs = defaults.fs;
+if (S.view !== 'write' && S.view !== 'convert') S.view = defaults.view;
 const subs = new Set();
-export function set(patch) { Object.assign(S, patch); save('settings', S); subs.forEach((f) => f(patch)); }
+export function set(patch) {
+  if ('view' in patch && patch.view !== 'write' && patch.view !== 'convert') {
+    const { view: _ignored, ...rest } = patch;
+    patch = rest;
+  }
+  Object.assign(S, patch); save('settings', S); subs.forEach((f) => f(patch));
+}
 export const onChange = (f) => { subs.add(f); return () => subs.delete(f); };
 
 let learned = load('prefs', {});

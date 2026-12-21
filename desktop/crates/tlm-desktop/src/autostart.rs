@@ -1,6 +1,7 @@
 //! Start at login, using each platform's own mechanism and nothing but the standard library.
 
 use std::path::PathBuf;
+#[cfg(target_os = "windows")]
 use std::process::Command;
 
 fn exe() -> Result<PathBuf, String> {
@@ -72,7 +73,6 @@ pub fn install() -> Result<String, String> {
             format!("[Desktop Entry]\nType=Application\nName=TransliterationLM\nComment=Roman to Devanagari typing\nExec={}\nTerminal=false\nX-GNOME-Autostart-enabled=true\n", exe.display())
         };
         std::fs::write(&path, text).map_err(|e| e.to_string())?;
-        let _ = Command::new("true").status();
         Ok(format!("wrote {}", path.display()))
     }
 }
