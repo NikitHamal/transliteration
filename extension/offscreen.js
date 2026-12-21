@@ -53,7 +53,7 @@ async function drain() {
         if (m.t === 'off:ping') {
           job.send({ ready: true });
         } else if (m.t === 'off:cands') {
-          const cands = await T.candidates(m.word, { lang: m.lang || 'ne', n: m.n || 5 });
+          const cands = T.isWord && !T.isWord(m.word) ? [] : await T.candidates(m.word, { lang: m.lang || 'ne', n: m.n || 5 });
           if (job.channel && latestByChannel.get(job.channel) !== job.id) {
             job.send({ canceled: true });
             continue;

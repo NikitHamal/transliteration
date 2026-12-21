@@ -1,6 +1,6 @@
 // Content script: Romanized -> Devanagari typing in any <input>, <textarea> or contenteditable, on every site.
 // Flow: type roman letters -> candidate bar under the caret (top choice pre-selected) ->
-//       Space / Enter / punctuation commits the selected candidate; 1-5 pick; Up/Down move; Esc / 0 / the Aa chip keep the English word as typed (Esc is swallowed so apps like WhatsApp Web do not close the chat).
+//       Space / Enter / punctuation commits the selected candidate; 1-5 pick; Up/Down move; Esc / 0 / the typed-word Esc chip keep the English word as typed (Esc is swallowed so apps like WhatsApp Web do not close the chat).
 (() => {
   // Re-injection (extension reloaded / installed while the tab was open): a live instance wins, an orphaned one is disposed.
   const aliveNow = () => { try { return !!chrome.runtime.id; } catch { return false; } };
@@ -21,13 +21,16 @@
       toastHost.__t = r.querySelector('.t'); (document.documentElement || document).appendChild(toastHost);
     }
     const t = toastHost.__t; t.textContent = msg; t.classList.toggle('bad', !!bad); t.classList.add('on');
-    clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.remove('on'), 1800);
+    clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.remove('on'), bad ? 4000 : 1800);
   }
+  const toggleMsg = () => S.lang === 'hi'
+    ? (S.enabled ? 'हिन्दी ON' : 'Hinglish typing OFF')
+    : (S.enabled ? 'नेपाली ON' : 'Nepali typing OFF');
   let first = true;
   const load = () => chrome.storage.local.get(['enabled', 'lang', 'danda', 'bar', 'disabledHosts', 'pref', 'enWords']).then((v) => {
     const was = S.enabled;
     S.enabled = v.enabled !== false; S.lang = v.lang || 'ne'; S.danda = v.danda !== false; S.bar = v.bar !== false; S.off = v.disabledHosts || []; S.pref = v.pref || {}; S.en = v.enWords || {};
-    if (!first && was !== S.enabled && document.hasFocus()) toast(S.enabled ? 'नेपाली  ON' : 'Nepali typing OFF');
+    if (!first && was !== S.enabled && document.hasFocus()) toast(toggleMsg());
     first = false; if (!S.enabled) clear();
   }).catch(() => {});
   load(); chrome.storage.onChanged.addListener(load);
@@ -37,7 +40,28 @@
   const WORD_RE = /[A-Za-z][A-Za-z0-9']*$/;
   const SKIP_TYPES = new Set(['password', 'email', 'url', 'number', 'tel', 'date', 'time', 'color', 'range', 'file', 'checkbox', 'radio', 'hidden']);
   const CODE_ED = '.monaco-editor,.cm-editor,.CodeMirror,.ace_editor,.jp-CodeCell,[data-language]';
-  const DELIMS = new Set([' ', 'Enter', ',', '.', '!', '?', ';', ':', ')', '(', '"', '/', '-']);
+  const DELIMS = new Set([' ', 'Enter', ',', '.', '!', '?', ';', ':', ')', '(', '"', '-']);
+  const SCHEME_RE = /^(?:https?|ftp|mailto|file)$/i;
+  function spanBefore(before) {
+    const m = /\S+$/.exec(before || '');
+    return m ? m[0] : '';
+  }
+  function isGuardedSpan(span) {
+    if (!span) return false;
+    const s = span.replace(/^[\(\[\{<"']+/, '');
+    if (!s) return false;
+    if (/^(?:https?:\/\/|www\.|[#@])/i.test(s)) return true;
+    if (/^(?:https?|ftp|mailto|file):/i.test(s)) return true;
+    if (/:\/\/|[@/]/.test(s)) return true;
+    if (/[A-Za-z0-9]\.[A-Za-z]/.test(s)) return true;
+    return false;
+  }
+  function isSchemePrefix(span) {
+    return SCHEME_RE.test((span || '').replace(/^[\(\[\{<"']+/, ''));
+  }
+  function isWwwPrefix(span) {
+    return /^www$/i.test((span || '').replace(/^[\(\[\{<"']+/, ''));
+  }
 
   const st = { el: null, word: '', lang: '', cands: [], sel: 0, seq: 0, skip: '', converted: false, loading: false, pending: null };
   const cache = new Map();           // `${lang}|${word}` -> cands
@@ -131,8 +155,8 @@
     if (inflight.has(key)) return inflight.get(key);
     const p = ask({ t: 'tlm:cands', word, lang, n: 5 }).then((r) => {
       if (r && r.canceled) return null;
-      if (r && r.error && !errShown && /engine|timeout|Extension context/i.test(r.error)) { errShown = true; toast('Nepali keyboard: model not loaded, reload the extension', true); }
-      if (r && r.cands && r.cands.length) { cache.set(key, r.cands); if (cache.size > 800) cache.delete(cache.keys().next().value); return r.cands; }
+      if (r && r.error && !errShown && /engine|timeout|Extension context/i.test(r.error)) { errShown = true; toast('Keyboard engine unavailable — open the extension popup and click Restart engine', true); }
+      if (r && r.cands && r.cands.length) { errShown = false; cache.set(key, r.cands); if (cache.size > 800) cache.delete(cache.keys().next().value); return r.cands; }
       return null;
     }).finally(() => {
       if (inflight.get(key) === p) inflight.delete(key);
@@ -226,7 +250,9 @@
 
   async function refresh(el) {
     if (!active()) return clear();
-    const before = textBeforeCaret(el); const m = before && before.match(WORD_RE);
+    const before = textBeforeCaret(el);
+    if (isGuardedSpan(spanBefore(before))) { st.skip = ''; st.converted = false; return clear(); }
+    const m = before && before.match(WORD_RE);
     if (!m) { st.skip = ''; return clear(); }
     if (st.skip && m[0].startsWith(st.skip)) return clear();      // Esc / English chip: this word stays Latin until a delimiter
     st.skip = '';
@@ -240,7 +266,7 @@
     const pend = candidatesFor(word); st.pending = pend;
     const c = await pend;
     if (seq !== st.seq) return;                 // a newer keystroke superseded this request
-    st.loading = false; if (c) { st.cands = rank(word, c); st.sel = Math.min(st.sel, c.length); }
+    st.loading = false; if (c) { st.cands = rank(word, c); st.sel = Math.min(st.sel, c.length); } else { st.cands = []; }
     render();
   }
 
@@ -261,12 +287,22 @@
   async function feed(el, k) {   // replay one held key, strictly in order
     if (!el.isConnected) return;
     if (DELIMS.has(k)) {
+      const before = textBeforeCaret(el), span = spanBefore(before);
+      if (isGuardedSpan(span) || (k === ':' && isSchemePrefix(span)) || (k === '.' && isWwwPrefix(span))) {
+        st.converted = false; clear();
+        if (k === 'Enter') { await pressEnter(el); return; }
+        await replaceAsync(el, 0, k); return;
+      }
       if (st.word && !st.cands.length && st.pending) await race(st.pending, 3000);
-      const delim = k === 'Enter' ? '' : (k === '.' && S.danda && st.converted ? '।' : k);
       const had = !!(st.word && st.cands[st.sel]);
+      const delim = k === 'Enter' ? '' : (k === '.' && S.danda && (had || st.converted) ? '।' : k);
       const conv = await commitAsync(el, delim);
       if (k === 'Enter') { await pressEnter(el); st.converted = false; return; }
-      if (!conv || !had) await replaceAsync(el, 0, k === '.' && S.danda && st.converted ? '।' : k);
+      if (!conv || !had) {
+        const b = textBeforeCaret(el);
+        const danda = k === '.' && S.danda && st.converted && b && !isGuardedSpan(spanBefore(b)) && /[\u0900-\u097F]$/.test(b);
+        await replaceAsync(el, 0, danda ? '।' : k);
+      }
       st.converted = k === '.' ? false : conv;
     } else { await replaceAsync(el, 0, k); await refresh(el); }
   }
@@ -285,20 +321,19 @@
 
   on('keydown', (e) => {
     if (e.__tlmReplay) return;
-    if (e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey && (e.code === 'Space' || e.key === ' ')) {   // Ctrl+Space: toggle (works on every page, no browser-level shortcut clash)
-      e.preventDefault(); e.stopImmediatePropagation();
-      chrome.storage.local.set({ enabled: !S.enabled }); chrome.runtime.sendMessage({ t: 'bg:badge', enabled: !S.enabled }).catch(() => {});
-      return;
-    }
     if (!active() || e.isComposing || e.ctrlKey || e.metaKey || e.altKey) return;
     const el = editableOf(e.composedPath ? e.composedPath()[0] : e.target); if (!el) return;
     const k = e.key;
     if (busy) { if (k === 'Escape' && st.word) { e.preventDefault(); e.stopImmediatePropagation(); escHeld = true; return; } if (k.length === 1 || k === 'Enter') { e.preventDefault(); e.stopImmediatePropagation(); kq.push(k); } return; }
     if (!st.word || st.el !== el) {
       if (k === '.' && S.danda && st.converted) {   // Nepali full stop after a converted word
-        const b = textBeforeCaret(el); if (b && /[\u0900-\u097F]$/.test(b)) { e.preventDefault(); e.stopImmediatePropagation(); replaceAsync(el, 0, '।'); st.converted = false; }
+        const b = textBeforeCaret(el); if (b && !isGuardedSpan(spanBefore(b)) && /[\u0900-\u097F]$/.test(b)) { e.preventDefault(); e.stopImmediatePropagation(); replaceAsync(el, 0, '।'); st.converted = false; }
       } else if (k === ' ' || k === 'Enter') st.converted = false;
       return;
+    }
+    const before = textBeforeCaret(el), span = spanBefore(before);
+    if (isGuardedSpan(span) || (k === ':' && isSchemePrefix(span)) || (k === '.' && isWwwPrefix(span)) || k === '/') {
+      st.converted = false; clear(); return;
     }
     const ready = st.cands.length > 0;
     if (ready && k >= '1' && k <= '5' && st.cands[+k - 1] && /^[A-Za-z']+$/.test(st.word) && barEl && barEl.style.display === 'flex') {
@@ -311,6 +346,7 @@
       learnEn(st.word); st.skip = st.word; st.converted = false; clear(); return;
     }
     if (!DELIMS.has(k)) return;
+    if (!ready && !st.loading) { st.converted = false; clear(); return; }
     if (ready && st.sel === st.cands.length) learnEn(st.word);     // chose the English chip, then Space: remember it
     if (ready && isVal(el)) {                     // fast synchronous path for plain inputs
       if (k === '.' && S.danda) { if (commitSync(el)) { e.preventDefault(); e.stopImmediatePropagation(); replaceSync(el, 0, '।'); st.converted = false; } return; }

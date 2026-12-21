@@ -264,7 +264,8 @@ async function drain() {
       } else if (!engine) {
         self.postMessage({ type: 'res', id: job.id, error: 'Model not loaded' });
       } else if (job.op === 'candidates') {
-        const res = await engine.candidates(job.word, job.opts || {});
+        const opts = job.opts || {};
+        const res = (!opts.force && engine.isWord && !engine.isWord(job.word)) ? [] : await engine.candidates(job.word, opts);
         if (job.channel && latestByChannel.get(job.channel) !== job.id) {
           self.postMessage({ type: 'res', id: job.id, canceled: true });
           continue;
