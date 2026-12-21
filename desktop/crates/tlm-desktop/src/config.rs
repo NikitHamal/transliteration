@@ -1,11 +1,19 @@
 use std::fs;
-use std::path::PathBuf;
+use std::io;
+use std::path::{Path, PathBuf};
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     pub enabled: bool,
     pub danda: bool,
     /// Seconds without typing before the model is released from memory.
     pub idle_secs: u64,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self { enabled: true, danda: true, idle_secs: 30 }
+    }
 }
 
 pub fn path() -> PathBuf {
@@ -19,21 +27,44 @@ pub fn path() -> PathBuf {
 
 /// Plain `key=value` lines. Missing file means defaults.
 pub fn load() -> Config {
-    let mut c = Config { enabled: true, danda: true, idle_secs: 30 };
-    if let Ok(text) = fs::read_to_string(path()) {
+    load_from(&path())
+}
+
+pub fn load_from(p: &Path) -> Config {
+    let mut c = Config::default();
+    if let Ok(text) = fs::read_to_string(p) {
         for line in text.lines() {
             if let Some((k, v)) = line.split_once('=') {
-                let on = matches!(v.trim(), "1" | "true" | "on" | "yes");
+                let val = v.split('#').next().unwrap_or("").trim();
+                let on = matches!(val, "1" | "true" | "on" | "yes");
                 match k.trim() {
                     "enabled" => c.enabled = on,
                     "danda" => c.danda = on,
-                    "idle_secs" => c.idle_secs = v.trim().parse().unwrap_or(30).clamp(5, 3600),
+                    "idle_secs" => c.idle_secs = val.parse().unwrap_or(30).clamp(5, 3600),
                     _ => {}
                 }
             }
         }
     }
     c
+}
+
+/// Persists settings back to `tlm/config` in plain `key=value` format.
+pub fn save(cfg: &Config) -> io::Result<()> {
+    save_to(&path(), cfg)
+}
+
+pub fn save_to(p: &Path, cfg: &Config) -> io::Result<()> {
+    if let Some(dir) = p.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let text = format!(
+        "enabled={}\ndanda={}\nidle_secs={}\n",
+        if cfg.enabled { 1 } else { 0 },
+        if cfg.danda { 1 } else { 0 },
+        cfg.idle_secs.clamp(5, 3600),
+    );
+    fs::write(p, text)
 }
 
 fn user_path() -> PathBuf {
@@ -53,4 +84,43 @@ pub fn save_user(list: &[(String, String)]) {
     }
     let text: String = list.iter().map(|(a, b)| format!("{a}\t{b}\n")).collect();
     let _ = fs::write(p, text);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn save_and_load_round_trip() {
+        let dir = std::env::temp_dir().join(format!("tlm-cfg-test-{}", std::process::id()));
+        let file = dir.join("tlm").join("config");
+        let _ = fs::remove_dir_all(&dir);
+
+        assert_eq!(load_from(&file), Config::default());
+
+        let custom = Config { enabled: false, danda: false, idle_secs: 300 };
+        save_to(&file, &custom).expect("save_to should succeed");
+        assert_eq!(load_from(&file), custom);
+
+        let clamped = Config { enabled: true, danda: true, idle_secs: 99999 };
+        save_to(&file, &clamped).expect("save_to should clamp");
+        assert_eq!(load_from(&file).idle_secs, 3600);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_ignores_inline_comments() {
+        let dir = std::env::temp_dir().join(format!("tlm-cfg-comment-{}", std::process::id()));
+        let file = dir.join("config");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&file, "enabled=0 # start disabled\ndanda=true # danda on\nidle_secs=60 # 1 min\n").unwrap();
+
+        let loaded = load_from(&file);
+        assert!(!loaded.enabled);
+        assert!(loaded.danda);
+        assert_eq!(loaded.idle_secs, 60);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
