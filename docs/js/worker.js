@@ -13,6 +13,15 @@ let tools = null;
 let toolsFor = null;
 let loadGen = 0;
 
+function taggedError(code, message, detail) {
+  const err = new Error(message);
+  err.code = code;
+  if (detail) err.detail = detail;
+  return err;
+}
+
+const isOffline = () => typeof navigator !== 'undefined' && navigator.onLine === false;
+
 async function getOrt() {
   if (!ortPromise) {
     ortPromise = import(ORT_URL + 'ort.wasm.min.mjs').then((m) => {
@@ -20,6 +29,10 @@ async function getOrt() {
       ort.env.wasm.wasmPaths = ORT_URL;
       ort.env.wasm.numThreads = 1;
       return ort;
+    }).catch((e) => {
+      ortPromise = null;
+      const raw = String(e && e.message || e);
+      throw taggedError(isOffline() ? 'offline' : 'cdn', raw, `CDN import failed (${ORT_URL}ort.wasm.min.mjs): ${raw}`);
     });
   }
   return ortPromise;
@@ -46,8 +59,14 @@ async function fetchOne(baseUrl, name) {
       if (hit) return read(hit);
     } catch { /* fall through to network */ }
   }
-  const r = await fetch(url);
-  if (!r.ok) throw new Error(`HTTP ${r.status} ${name}`);
+  let r;
+  try {
+    r = await fetch(url);
+  } catch (e) {
+    const raw = String(e && e.message || e);
+    throw taggedError(isOffline() ? 'offline' : 'http', `Network error ${name}: ${raw}`, `GET ${url} failed: ${raw}`);
+  }
+  if (!r.ok) throw taggedError('http', `HTTP ${r.status} ${name}`, `GET ${url} returned HTTP ${r.status}`);
   fromNetwork++;
   if (cache) {
     try { await cache.put(url, r.clone()); } catch { /* quota or blocked */ }
@@ -143,10 +162,16 @@ async function loadProfile(baseUrl, profile, gen) {
   };
 
   let T;
-  if (!singleSub && baseCfg.arch === 'unitlm_v2') {
-    T = await UniTLM.create({ ort, base: './model', loader: memLoader });
-  } else {
-    T = await Transliterator.create({ ort, base: './model', loader: memLoader, useCtx: wantCtx });
+  try {
+    if (!singleSub && baseCfg.arch === 'unitlm_v2') {
+      T = await UniTLM.create({ ort, base: './model', loader: memLoader });
+    } else {
+      T = await Transliterator.create({ ort, base: './model', loader: memLoader, useCtx: wantCtx });
+    }
+  } catch (e) {
+    if (e && e.code) throw e;
+    const raw = String(e && e.message || e);
+    throw taggedError('wasm', raw, `ONNX/WASM initialization failed (${profile}): ${raw}`);
   }
   if (gen !== loadGen) return null;
   return T;
@@ -164,58 +189,91 @@ async function getTools() {
 }
 
 // Serialized execution queue with latest-only coalescing per channel so rapid typing never piles up.
-const queue = [];
-const latestByChannel = new Map();
-let draining = false;
+export function createJobQueue({ runJob, postMessage }) {
+  const queue = [];
+  const latestByChannel = new Map();
+  let draining = false;
 
-async function drain() {
-  if (draining) return;
-  draining = true;
-  while (queue.length) {
-    const job = queue.shift();
-    if (job.channel && latestByChannel.get(job.channel) !== job.id) {
-      self.postMessage({ type: 'res', id: job.id, canceled: true });
-      continue;
-    }
-    try {
-      if (job.op === 'init') {
-        const t0 = performance.now();
-        const myGen = ++loadGen;
-        const T = await loadProfile(job.baseUrl, job.profile, myGen);
-        if (myGen !== loadGen || !T) {
-          self.postMessage({ type: 'res', id: job.id, canceled: true });
-          continue;
-        }
-        engine = T;
-        baseUrlLoaded = job.baseUrl;
-        self.postMessage({ type: 'res', id: job.id, result: { loadMs: performance.now() - t0, profile: job.profile } });
-      } else if (!engine) {
-        self.postMessage({ type: 'res', id: job.id, error: 'Model not loaded' });
-      } else if (job.op === 'candidates') {
-        const opts = job.opts || {};
-        const res = (!opts.force && engine.isWord && !engine.isWord(job.word)) ? [] : await engine.candidates(job.word, opts);
-        self.postMessage({ type: 'res', id: job.id, result: res });
-      } else if (job.op === 'analyze') {
-        const res = await engine.analyze(job.text, job.opts || {});
-        self.postMessage({ type: 'res', id: job.id, result: res });
-      } else if (job.op === 'texttool') {
-        const T = await getTools();
-        self.postMessage({ type: 'res', id: job.id, result: T.run(job.tool, job.text) });
-      } else if (job.op === 'transliterate') {
-        const res = await engine.transliterate(job.text, job.opts || {});
-        self.postMessage({ type: 'res', id: job.id, result: res });
+  async function drain() {
+    if (draining) return;
+    draining = true;
+    while (queue.length) {
+      const job = queue.shift();
+      if (job.channel && latestByChannel.get(job.channel) !== job.id) {
+        postMessage({ type: 'res', id: job.id, canceled: true });
+        continue;
       }
-    } catch (e) {
-      self.postMessage({ type: 'res', id: job.id, error: String(e && e.message || e) });
+      try {
+        await runJob(job);
+      } catch (e) {
+        postMessage({
+          type: 'res',
+          id: job.id,
+          error: String(e && e.message || e),
+          code: (e && e.code) || null,
+          detail: (e && e.detail) || String(e && e.message || e),
+        });
+      }
     }
+    draining = false;
   }
-  draining = false;
+
+  function enqueue(m) {
+    if (m.channel) {
+      latestByChannel.set(m.channel, m.id);
+      for (let i = 0; i < queue.length; ) {
+        if (queue[i].channel === m.channel) {
+          const [stale] = queue.splice(i, 1);
+          postMessage({ type: 'res', id: stale.id, canceled: true });
+        } else {
+          i++;
+        }
+      }
+    }
+    queue.push(m);
+    drain();
+  }
+
+  return { enqueue, queue, latestByChannel };
 }
 
-self.onmessage = (e) => {
-  const m = e.data;
-  if (m.op === 'init') loadGen++;
-  if (m.channel) latestByChannel.set(m.channel, m.id);
-  queue.push(m);
-  drain();
-};
+const scheduler = createJobQueue({
+  postMessage: (msg) => self.postMessage(msg),
+  runJob: async (job) => {
+    if (job.op === 'init') {
+      const t0 = performance.now();
+      const myGen = ++loadGen;
+      const T = await loadProfile(job.baseUrl, job.profile, myGen);
+      if (myGen !== loadGen || !T) {
+        self.postMessage({ type: 'res', id: job.id, canceled: true });
+        return;
+      }
+      engine = T;
+      baseUrlLoaded = job.baseUrl;
+      self.postMessage({ type: 'res', id: job.id, result: { loadMs: performance.now() - t0, profile: job.profile } });
+    } else if (!engine) {
+      self.postMessage({ type: 'res', id: job.id, error: 'Model not loaded' });
+    } else if (job.op === 'candidates') {
+      const opts = job.opts || {};
+      const res = (!opts.force && engine.isWord && !engine.isWord(job.word)) ? [] : await engine.candidates(job.word, opts);
+      self.postMessage({ type: 'res', id: job.id, result: res });
+    } else if (job.op === 'analyze') {
+      const res = await engine.analyze(job.text, job.opts || {});
+      self.postMessage({ type: 'res', id: job.id, result: res });
+    } else if (job.op === 'texttool') {
+      const T = await getTools();
+      self.postMessage({ type: 'res', id: job.id, result: T.run(job.tool, job.text) });
+    } else if (job.op === 'transliterate') {
+      const res = await engine.transliterate(job.text, job.opts || {});
+      self.postMessage({ type: 'res', id: job.id, result: res });
+    }
+  },
+});
+
+if (typeof self !== 'undefined') {
+  self.onmessage = (e) => {
+    const m = e.data;
+    if (m.op === 'init') loadGen++;
+    scheduler.enqueue(m);
+  };
+}

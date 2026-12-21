@@ -28,18 +28,22 @@ use rdev::{listen, EventType, Key};
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{channel, Receiver};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tao::event::{Event, StartCause};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
-use tlm_core::{Engine, TextTools};
+use tlm_core::{Engine, Lex, TextTools};
 use tray_icon::{TrayIcon, TrayIconBuilder};
 
 static INJECTING: AtomicBool = AtomicBool::new(false);
 /// Ctrl or Alt still physically down (the tools wait for them so the synthetic copy is a plain Ctrl+C).
 static MODS_DOWN: AtomicBool = AtomicBool::new(false);
 static QUITTING: AtomicBool = AtomicBool::new(false);
+/// True while the worker has an active `Engine` loaded in memory.
+static ENGINE_LOADED: AtomicBool = AtomicBool::new(false);
+/// True while a `Job::Warm` request is queued or running on the worker.
+static WARM_PENDING: AtomicBool = AtomicBool::new(false);
 
 const IDLE_PRESETS: &[(&str, u64)] = &[
     ("15 seconds", 15),
@@ -56,17 +60,68 @@ enum AppEvent {
     ClearError,
 }
 
-struct Shared {
+fn should_queue_warm(loaded: &AtomicBool, warm_pending: &AtomicBool) -> bool {
+    !loaded.load(Ordering::Acquire) && !warm_pending.swap(true, Ordering::AcqRel)
+}
+
+struct WorkerState {
     engine: Option<Engine>,
+    lex: Option<Arc<Lex>>,
+    tools: Option<TextTools>,
     used: Instant,
     user: Vec<(String, String)>,
     dir: Option<PathBuf>,
-    tools: Option<TextTools>,
     errors: Arc<ErrorGate>,
-    proxy: EventLoopProxy<AppEvent>,
+    proxy: Option<EventLoopProxy<AppEvent>>,
 }
 
-impl Shared {
+impl WorkerState {
+    fn new(
+        user: Vec<(String, String)>,
+        dir: Option<PathBuf>,
+        errors: Arc<ErrorGate>,
+        proxy: Option<EventLoopProxy<AppEvent>>,
+    ) -> Self {
+        Self {
+            engine: None,
+            lex: None,
+            tools: None,
+            used: Instant::now(),
+            user,
+            dir,
+            errors,
+            proxy,
+        }
+    }
+
+    fn send_event(&self, ev: AppEvent) {
+        if let Some(proxy) = &self.proxy {
+            let _ = proxy.send_event(ev);
+        }
+    }
+
+    fn is_loaded(&self) -> bool {
+        self.engine.is_some() || self.tools.is_some() || self.lex.is_some()
+    }
+
+    fn lex(&mut self) -> Option<Arc<Lex>> {
+        if self.lex.is_none() {
+            let Some(dir) = self.dir.as_ref() else {
+                self.errors.notify_missing_model();
+                return None;
+            };
+            match std::fs::read_to_string(dir.join("lex_ne.tsv")) {
+                Ok(raw) => self.lex = Some(Arc::new(Lex::parse(&raw))),
+                Err(err) => {
+                    self.errors.notify_model_load(&err.to_string());
+                    self.send_event(AppEvent::ErrorState("Cannot load lexicon".into()));
+                    return None;
+                }
+            }
+        }
+        self.lex.as_ref().map(Arc::clone)
+    }
+
     fn engine(&mut self) -> Option<&Engine> {
         self.used = Instant::now();
         if self.engine.is_none() {
@@ -74,18 +129,26 @@ impl Shared {
                 self.errors.notify_missing_model();
                 return None;
             };
-            match Engine::load_dir(&dir) {
+            let loaded = match &self.lex {
+                Some(lex) => Engine::load_dir_with_lex(&dir, Arc::clone(lex)),
+                None => Engine::load_dir(&dir),
+            };
+            match loaded {
                 Ok(mut e) => {
                     for (r, w) in &self.user {
                         e.learn(r, w);
                     }
+                    if self.lex.is_none() {
+                        self.lex = Some(e.lex());
+                    }
                     self.engine = Some(e);
+                    ENGINE_LOADED.store(true, Ordering::Release);
                     self.errors.clear_model_load();
-                    let _ = self.proxy.send_event(AppEvent::ClearError);
+                    self.send_event(AppEvent::ClearError);
                 }
                 Err(err) => {
                     self.errors.notify_model_load(&err.to_string());
-                    let _ = self.proxy.send_event(AppEvent::ErrorState("Cannot load model".into()));
+                    self.send_event(AppEvent::ErrorState("Cannot load model".into()));
                     return None;
                 }
             }
@@ -96,27 +159,25 @@ impl Shared {
     fn tools(&mut self) -> Option<&TextTools> {
         self.used = Instant::now();
         if self.tools.is_none() {
-            let Some(dir) = self.dir.clone() else {
-                self.errors.notify_missing_model();
-                return None;
-            };
-            match std::fs::read_to_string(dir.join("lex_ne.tsv")) {
-                Ok(lex) => match TextTools::new(&lex) {
-                    Ok(t) => self.tools = Some(t),
-                    Err(err) => {
-                        self.errors.notify_model_load(&err.to_string());
-                        let _ = self.proxy.send_event(AppEvent::ErrorState("Cannot load lexicon".into()));
-                        return None;
-                    }
-                },
+            let lex = self.lex()?;
+            match TextTools::from_lex(lex) {
+                Ok(t) => self.tools = Some(t),
                 Err(err) => {
                     self.errors.notify_model_load(&err.to_string());
-                    let _ = self.proxy.send_event(AppEvent::ErrorState("Cannot load lexicon".into()));
+                    self.send_event(AppEvent::ErrorState("Cannot load lexicon".into()));
                     return None;
                 }
             }
         }
         self.tools.as_ref()
+    }
+
+    fn reclaim(&mut self) {
+        self.engine = None;
+        self.tools = None;
+        self.lex = None;
+        ENGINE_LOADED.store(false, Ordering::Release);
+        tlm_core::release_memory();
     }
 }
 
@@ -134,6 +195,8 @@ enum Job {
     Revert,
     Warm,
     Tool(&'static str),
+    IdleUpdated,
+    Quit,
 }
 
 struct Last {
@@ -213,7 +276,7 @@ fn chord(enigo: &mut Enigo, c: char) {
 }
 
 /// Copies the selection, runs a writing tool on it and pastes the result over it. The clipboard is restored afterwards.
-fn run_tool(enigo: &mut Enigo, shared: &Arc<Mutex<Shared>>, tool: &str) {
+fn run_tool(enigo: &mut Enigo, state: &mut WorkerState, tool: &str) {
     let t0 = Instant::now();
     while MODS_DOWN.load(Ordering::SeqCst) && t0.elapsed() < Duration::from_millis(1500) {
         std::thread::sleep(Duration::from_millis(15));
@@ -237,11 +300,7 @@ fn run_tool(enigo: &mut Enigo, shared: &Arc<Mutex<Shared>>, tool: &str) {
     if src.trim().is_empty() {
         notify::notify_tool_empty(tool);
     } else {
-        let result = {
-            let mut g = shared.lock().unwrap();
-            g.tools().map(|t| t.run(tool, &src))
-        };
-        match result {
+        match state.tools().map(|t| t.run(tool, &src)) {
             Some(Some(out)) if out != src => {
                 let _ = cb.set_text(out);
                 INJECTING.store(true, Ordering::SeqCst);
@@ -268,41 +327,81 @@ fn with_delim(word: &str, d: char, danda: bool) -> String {
     s
 }
 
+fn recv_job_with_idle<F: Fn() -> Duration>(
+    rx: &Receiver<Job>,
+    state: &mut WorkerState,
+    idle_fn: F,
+) -> Option<Job> {
+    loop {
+        if QUITTING.load(Ordering::SeqCst) {
+            return None;
+        }
+        if state.is_loaded() {
+            let idle = idle_fn();
+            let remaining = idle.saturating_sub(state.used.elapsed());
+            if remaining.is_zero() {
+                state.reclaim();
+                continue;
+            }
+            match rx.recv_timeout(remaining) {
+                Ok(Job::IdleUpdated) => continue,
+                Ok(Job::Quit) => return None,
+                Ok(job) => return Some(job),
+                Err(RecvTimeoutError::Timeout) => {
+                    if state.used.elapsed() >= idle_fn() {
+                        state.reclaim();
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => return None,
+            }
+        } else {
+            match rx.recv() {
+                Ok(Job::IdleUpdated) => continue,
+                Ok(Job::Quit) => return None,
+                Ok(job) => return Some(job),
+                Err(_) => return None,
+            }
+        }
+    }
+}
+
 fn worker(
     rx: Receiver<Job>,
-    shared: Arc<Mutex<Shared>>,
+    mut state: WorkerState,
     danda: Arc<AtomicBool>,
-    errors: Arc<ErrorGate>,
-    proxy: EventLoopProxy<AppEvent>,
+    idle_secs: Arc<AtomicU64>,
 ) {
     let Ok(mut enigo) = Enigo::new(&Settings { linux_delay: 1, ..Settings::default() }) else {
-        errors.notify_injector();
-        let _ = proxy.send_event(AppEvent::ErrorState("Input injector unavailable".into()));
+        state.errors.notify_injector();
+        state.send_event(AppEvent::ErrorState("Input injector unavailable".into()));
         return;
     };
     let mut last: Option<Last> = None;
-    for job in rx {
+    while let Some(job) = recv_job_with_idle(&rx, &mut state, || {
+        Duration::from_secs(idle_secs.load(Ordering::SeqCst))
+    }) {
         if QUITTING.load(Ordering::SeqCst) {
             break;
         }
         let use_danda = danda.load(Ordering::SeqCst);
         match job {
+            Job::IdleUpdated => {}
+            Job::Quit => break,
             Job::Warm => {
-                let _ = shared.lock().unwrap().engine();
+                let _ = state.engine();
+                WARM_PENDING.store(false, Ordering::Release);
             }
             Job::Tool(tool) => {
                 last = None;
-                run_tool(&mut enigo, &shared, tool);
+                run_tool(&mut enigo, &mut state, tool);
             }
             Job::Convert { roman, delimiter, typed } => {
                 last = None;
-                let mut g = shared.lock().unwrap();
-                let Some(engine) = g.engine() else { continue };
+                let Some(engine) = state.engine() else { continue };
                 if !engine.is_word(&roman) {
                     continue;
                 }
                 let cands = engine.suggest(&roman, 5);
-                drop(g);
                 let Some(word) = cands.first().cloned() else { continue };
                 // keys typed while the model was working are still on screen after the word: put them back
                 let (extra, abort) = {
@@ -328,13 +427,13 @@ fn worker(
                 replace(&mut enigo, l.shown, &text);
                 l.shown = text.chars().count();
                 if cycle && l.idx < l.cands.len() {
-                    let mut g = shared.lock().unwrap();
-                    g.user.retain(|(r, _)| *r != l.roman);
-                    g.user.push((l.roman.to_ascii_lowercase(), word.clone()));
-                    if let Some(e) = g.engine.as_mut() {
+                    state.used = Instant::now();
+                    state.user.retain(|(r, _)| *r != l.roman);
+                    state.user.push((l.roman.to_ascii_lowercase(), word.clone()));
+                    if let Some(e) = state.engine.as_mut() {
                         e.learn(&l.roman, &word);
                     }
-                    config::save_user(&g.user);
+                    config::save_user(&state.user);
                 }
             }
         }
@@ -473,7 +572,6 @@ fn main() {
         errors.notify_missing_model();
         initial_error = Some("Model files not found".into());
     }
-
     #[allow(unused_mut)]
     let mut event_loop = EventLoopBuilder::<AppEvent>::with_user_event().build();
     #[cfg(target_os = "macos")]
@@ -493,61 +591,22 @@ fn main() {
     let idle_secs_flag = Arc::new(AtomicU64::new(cfg.idle_secs));
     let reset_buf = Arc::new(AtomicBool::new(false));
 
-    let shared = Arc::new(Mutex::new(Shared {
-        engine: None,
-        used: Instant::now(),
-        user: config::load_user(),
-        dir,
-        tools: None,
-        errors: errors.clone(),
-        proxy: proxy.clone(),
-    }));
+    let state = WorkerState::new(config::load_user(), dir, errors.clone(), Some(proxy.clone()));
     let (tx, rx) = channel::<Job>();
 
-    let w_shared = shared.clone();
     let w_danda = danda_flag.clone();
-    let w_errors = errors.clone();
-    let w_proxy = proxy.clone();
+    let w_idle_secs = idle_secs_flag.clone();
     let mut worker_handle = Some(
         std::thread::Builder::new()
             .name("tlm-worker".into())
-            .spawn(move || worker(rx, w_shared, w_danda, w_errors, w_proxy))
+            .spawn(move || worker(rx, state, w_danda, w_idle_secs))
             .expect("spawn worker thread"),
-    );
-
-    let idle_stop = Arc::new((Mutex::new(false), Condvar::new()));
-    let idle_stop_bg = idle_stop.clone();
-    let idle_shared = shared.clone();
-    let idle_secs_bg = idle_secs_flag.clone();
-    let mut idle_handle = Some(
-        std::thread::Builder::new()
-            .name("tlm-idle".into())
-            .spawn(move || {
-                let (lock, cvar) = &*idle_stop_bg;
-                let mut stop = lock.lock().unwrap();
-                while !*stop {
-                    let (guard, _) = cvar.wait_timeout(stop, Duration::from_secs(3)).unwrap();
-                    stop = guard;
-                    if *stop {
-                        break;
-                    }
-                    let idle = Duration::from_secs(idle_secs_bg.load(Ordering::SeqCst));
-                    let mut g = idle_shared.lock().unwrap();
-                    if (g.engine.is_some() || g.tools.is_some()) && g.used.elapsed() > idle {
-                        g.engine = None;
-                        g.tools = None;
-                        tlm_core::release_memory();
-                    }
-                }
-            })
-            .expect("spawn idle thread"),
     );
 
     // Move rdev::listen to a dedicated listener thread so the main thread runs the native UI event loop.
     let listener_tx = tx.clone();
     let listener_enabled = enabled_flag.clone();
     let listener_reset = reset_buf.clone();
-    let listener_shared = shared.clone();
     let listener_errors = errors.clone();
     let listener_proxy = proxy.clone();
     let _ = std::thread::Builder::new().name("tlm-listener".into()).spawn(move || {
@@ -633,7 +692,7 @@ fn main() {
                         return;
                     }
                     if let Some(c) = letter(k, shift) {
-                        if buf.is_empty() && listener_shared.try_lock().is_ok_and(|g| g.engine.is_none()) {
+                        if buf.is_empty() && should_queue_warm(&ENGINE_LOADED, &WARM_PENDING) {
                             let _ = listener_tx.send(Job::Warm);
                         }
                         if buf.len() < 40 {
@@ -727,17 +786,11 @@ fn main() {
                         }
                     } else if ev.id == h.quit_id {
                         QUITTING.store(true, Ordering::SeqCst);
-                        {
-                            let (lock, cvar) = &*idle_stop;
-                            *lock.lock().unwrap() = true;
-                            cvar.notify_all();
+                        if let Some(tx) = job_tx.take() {
+                            let _ = tx.send(Job::Quit);
                         }
-                        job_tx.take();
                         if let Some(wh) = worker_handle.take() {
                             let _ = wh.join();
-                        }
-                        if let Some(ih) = idle_handle.take() {
-                            let _ = ih.join();
                         }
                         tcp_lock.take();
                         tray_icon.take();
@@ -747,6 +800,9 @@ fn main() {
                             item.set_checked(*s == secs);
                         }
                         idle_secs_flag.store(secs, Ordering::SeqCst);
+                        if let Some(ref tx) = job_tx {
+                            let _ = tx.send(Job::IdleUpdated);
+                        }
                         cfg.idle_secs = secs;
                         let _ = config::save(&cfg);
                     }
@@ -760,6 +816,10 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn data_dir() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data")
+    }
 
     #[test]
     fn tray_state_and_tooltip_reflects_mode_and_error() {
@@ -775,5 +835,87 @@ mod tests {
         assert_eq!(st, TrayState::Error);
         assert!(tip.contains("Error"));
         assert!(tip.contains("Model files not found"));
+    }
+
+    #[test]
+    fn atomic_warm_queue_deduplicates_until_cleared() {
+        let loaded = AtomicBool::new(false);
+        let pending = AtomicBool::new(false);
+
+        assert!(should_queue_warm(&loaded, &pending));
+        assert!(!should_queue_warm(&loaded, &pending));
+
+        loaded.store(true, Ordering::Release);
+        pending.store(false, Ordering::Release);
+        assert!(!should_queue_warm(&loaded, &pending));
+
+        // After idle reclaim resets loaded to false, warm-up queues again.
+        loaded.store(false, Ordering::Release);
+        assert!(should_queue_warm(&loaded, &pending));
+    }
+
+    #[test]
+    fn worker_state_shares_lex_and_reclaims_on_idle() {
+        std::env::set_var("TLM_NO_NOTIFY", "1");
+        let src_dir = data_dir();
+        if !src_dir.join("s2s.tlmw").is_file() {
+            return;
+        }
+
+        // Copy model files into a temp dir so we can remove lex_ne.tsv after first load
+        // and prove the second initialization performs zero reads of lex_ne.tsv.
+        let tmp = std::env::temp_dir().join(format!("tlm-desktop-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        for f in ["lex_ne.tsv", "direct_ne.tsv", "model.meta", "s2s.tlmw"] {
+            std::fs::copy(src_dir.join(f), tmp.join(f)).unwrap();
+        }
+
+        // Order 1: engine() first, then remove lex_ne.tsv, then tools()
+        let mut state = WorkerState::new(
+            vec![("kam".into(), "कम".into())],
+            Some(tmp.clone()),
+            Arc::new(ErrorGate::new()),
+            None,
+        );
+        assert_eq!(state.engine().expect("engine loads").best("kam"), "कम");
+        assert!(ENGINE_LOADED.load(Ordering::Acquire));
+
+        let lex_arc = state.lex.as_ref().expect("lex cached").clone();
+        let lex_weak = Arc::downgrade(&lex_arc);
+        drop(lex_arc);
+
+        std::fs::remove_file(tmp.join("lex_ne.tsv")).unwrap();
+        let tools = state.tools().expect("tools reuses cached Arc<Lex> without reading lex_ne.tsv");
+        assert_eq!(tools.fix("नेपाल को राजधानी काठमाडौं हो |"), "नेपालको राजधानी काठमाडौं हो।");
+        assert_eq!(Arc::strong_count(state.lex.as_ref().unwrap()), 3); // state.lex + engine + tools
+
+        // Idle timeout in recv_job_with_idle drops engine, tools, and lex, and resets ENGINE_LOADED
+        let (tx, rx) = channel::<Job>();
+        let idle = Duration::from_millis(20);
+        drop(tx);
+        // Wait for idle to elapse, then recv_job_with_idle should reclaim and see Disconnected -> None.
+        std::thread::sleep(Duration::from_millis(25));
+        assert!(recv_job_with_idle(&rx, &mut state, || idle).is_none());
+        assert!(!state.is_loaded());
+        assert!(!ENGINE_LOADED.load(Ordering::Acquire));
+        assert!(lex_weak.upgrade().is_none(), "Arc<Lex> must be freed on idle reclaim");
+
+        // Order 2: tools() first, then remove lex_ne.tsv, then engine()
+        std::fs::copy(src_dir.join("lex_ne.tsv"), tmp.join("lex_ne.tsv")).unwrap();
+        let mut state2 = WorkerState::new(
+            Vec::new(),
+            Some(tmp.clone()),
+            Arc::new(ErrorGate::new()),
+            None,
+        );
+        assert!(state2.tools().is_some());
+        std::fs::remove_file(tmp.join("lex_ne.tsv")).unwrap();
+        assert_eq!(state2.engine().expect("engine reuses cached Arc<Lex>").best("nepal"), "नेपाल");
+        state2.reclaim();
+        assert!(!state2.is_loaded());
+        assert!(!ENGINE_LOADED.load(Ordering::Acquire));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
