@@ -67,11 +67,16 @@ async function ctxCands(t, plain, beforeText = ta.value.slice(0, t.start)) {
   const words = before.split(/[।?!\n]/).pop().trim().split(/\s+/).filter((w) => DEVA.test(w)).slice(-6);
   if (!words.length) return null;
   try {
-    const segs = await T.analyze(words.join(' ') + ' ' + t.tok, { lang, mode: 'byakaran' });
+    const segs = await T.analyze(words.join(' ') + ' ' + t.tok, { lang, mode: 'byakaran', _ch: 'ime-ctx' });
+    if (!segs || !segs.length) return null;
     const l = segs[segs.length - 1];
     if (!l || !l.word || l.src !== t.tok || !l.alts?.length) return null;
     return [...new Set([l.out, ...l.alts, ...plain])].slice(0, 5);
-  } catch (e) { console.warn('context ranking failed', e); return null; }
+  } catch (e) {
+    if (e?.canceled || e?.name === 'AbortError' || /cancel|supersed/i.test(String(e?.message || e))) return null;
+    console.warn('context ranking failed', e);
+    return null;
+  }
 }
 const withPrefs = (list, t) => {
   list = list.slice(); rawFirst = list[0] || '';
@@ -248,7 +253,7 @@ const typing = seg($('typing-seg'), [{ value: 'ne', label: 'अ' }, { value: 'en
 $('typing-seg').querySelector('[data-v="ne"]').setAttribute('data-tip', `Nepali  ${MOD}+Space`);
 $('typing-seg').querySelector('[data-v="en"]').setAttribute('data-tip', 'English');
 const applyFs = () => { document.documentElement.style.setProperty('--fs', S.fs + 'px'); fit(); };
-const bump = (d) => { set({ fs: Math.max(14, Math.min(40, S.fs + d)) }); applyFs(); };
+const bump = (d) => { set({ fs: Math.max(14, Math.min(40, S.fs + d)) }); };
 $('fs-dn').onclick = () => bump(-2); $('fs-up').onclick = () => bump(2);
 
 /* ---------- document actions ---------- */
@@ -295,10 +300,7 @@ const requireModel = () => {
     throw err;
   }
 };
-const toNepali = async (s) => {
-  requireModel();
-  return (await core.T.analyze(s, { lang: S.lang, mode: 'byakaran' })).map((x) => x.out).join('');
-};
+const toNepali = async (s) => (core.T ? (await core.T.analyze(s, { lang: S.lang, mode: 'byakaran' })).map((x) => x.out).join('') : requireModel());
 const selOrAll = () => { const a = ta.selectionStart, b = ta.selectionEnd; return a === b ? ta.value : ta.value.slice(a, b); };
 async function exportRoman(kind) {
   const t = X.romanize(selOrAll()); if (!t.trim()) return;
@@ -446,6 +448,12 @@ const txItems = {
 const toolsItems = () => [
   { icon: 'find', label: 'Find and replace', kbd: [MOD, 'F'], run: openFind },
   { icon: 'file', label: 'Documents', run: openDocs },
+  { icon: 'book', label: 'Dictionary', run: () => document.dispatchEvent(new CustomEvent('tlm:dict')) },
+  sub(`Text size (${S.fs}px)`, 'case', [
+    { icon: 'plus', label: 'Larger text', run: () => bump(2), disabled: S.fs >= 40 },
+    { icon: 'minus', label: 'Smaller text', run: () => bump(-2), disabled: S.fs <= 14 },
+    { icon: 'tune', label: 'Default (18px)', run: () => set({ fs: 18 }), disabled: S.fs === 18 },
+  ]),
   { icon: 'chart', label: 'Statistics', run: openStats },
   { sep: true },
   sub('Write', 'spark', txItems.write()), sub('Convert', 'swap', txItems.convert()), sub('Clean up', 'eraser', txItems.clean()), sub('Digits', 'hash', txItems.digits()),
@@ -585,6 +593,6 @@ onStatus(() => {
   if (core.ready) refresh();
 });
 whenReady(refresh);
-onChange((p) => { if ('lang' in p || 'ctx' in p) refresh(); });
+onChange((p) => { if ('lang' in p || 'ctx' in p) refresh(); if ('fs' in p) applyFs(); });
 export const focusEditor = () => ta.focus({ preventScroll: true });
 export const refit = fit;
