@@ -753,6 +753,7 @@ export class UniTLM {
     this.src = vocab.src; this.tgt = vocab.tgt;
     this.s2i = new Map(this.src.map((c, i) => [c, i]));
     this.maxSrc = cfg.max_src || 64; this.maxTgt = 34;
+    this.keep = new Set(cfg.keep || []);
     this.cache = new Map();
   }
   static async create({ ort, base = './model', loader, sessionOptions = { executionProviders: ['wasm'], graphOptimizationLevel: 'all' }, quant = 'int8' }) {
@@ -836,6 +837,11 @@ export class UniTLM {
       res.push(out);
     }
     return res;
+  }
+  isWord(t) {
+    if (!/^[A-Za-z][A-Za-z0-9_']*$/.test(t)) return false;
+    if (/\d/.test(t) || this.keep.has(t.toLowerCase().replace(/'+$/, '')) || (t.length >= 2 && t === t.toUpperCase())) return false;
+    return true;
   }
   async candidates(tok, { lang = 'ne', n = 5 } = {}) {
     const key = `${lang}|${n}|${tok}`;
