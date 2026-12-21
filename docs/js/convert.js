@@ -3,19 +3,55 @@ import { core, whenReady, registerCommand, $ } from './core.js';
 import { S, set, prefs, doc, onChange } from './store.js';
 import { h, seg, openMenu, openContext, toast, copyText, download } from './ui.js';
 import { romanize, WORD_RE } from './tools.js';
+import { preetiToUnicode, unicodeToPreeti } from './preeti.js';
 
 const sin = $('sin'), sout = $('sout');
 let segs = [], timer = 0, rseq = 0, active = false, saveT = 0;
 const outText = () => segs.map((s) => s.out).join('');
+const dlName = () => {
+  if (S.dir === 'preeti2uni') return 'nepali-unicode.txt';
+  if (S.dir === 'uni2preeti') return 'nepali-preeti.txt';
+  if (S.dir === 'rev') return 'nepali-roman.txt';
+  return 'nepali-converted.txt';
+};
 
-const dir = seg($('dir-seg'), [{ value: 'fwd', label: 'A → अ' }, { value: 'rev', label: 'अ → A' }], S.dir || 'fwd', (v) => {
+const dir = seg($('dir-seg'), [
+  { value: 'fwd', label: 'A → अ' },
+  { value: 'rev', label: 'अ → A' },
+  { value: 'preeti2uni', label: 'Preeti → अ' },
+  { value: 'uni2preeti', label: 'अ → Preeti' },
+], S.dir || 'fwd', (v) => {
   set({ dir: v }); sin.value = ''; doc.set('convert', ''); skin(); run(); sin.focus();
 });
 function skin() {
-  const rev = S.dir === 'rev';
-  $('mode-seg').hidden = rev; sin.classList.toggle('rom-in', rev); sin.classList.toggle('dev-in', !rev); sout.classList.toggle('rom', rev);
-  sin.placeholder = rev ? 'नेपालमा शिक्षाको विकास' : 'yo prashna ko uttar k xa? nepalma shiksha ko bikash';
-  sout.dataset.ph = rev ? 'nepalma shiksha ko bikash' : 'नमस्ते';
+  const d = S.dir || 'fwd';
+  const devaIn = d === 'rev' || d === 'uni2preeti';
+  const preetiIn = d === 'preeti2uni';
+  const romOut = d === 'rev' || d === 'uni2preeti';
+  const preetiOut = d === 'uni2preeti';
+  $('mode-seg').hidden = d !== 'fwd';
+  sin.classList.toggle('rom-in', devaIn);
+  sin.classList.toggle('dev-in', !devaIn);
+  sin.classList.toggle('preeti-in', preetiIn);
+  sout.classList.toggle('rom', romOut);
+  sout.classList.toggle('preeti', preetiOut);
+  if (d === 'rev') {
+    sin.placeholder = 'नेपालमा शिक्षाको विकास';
+    sout.dataset.ph = 'nepalma shiksha ko bikash';
+    sin.setAttribute('aria-label', 'Devanagari text');
+  } else if (d === 'preeti2uni') {
+    sin.placeholder = 'g]kfndf lzIffsf] ljsf;';
+    sout.dataset.ph = 'नेपालमा शिक्षाको विकास';
+    sin.setAttribute('aria-label', 'Preeti text');
+  } else if (d === 'uni2preeti') {
+    sin.placeholder = 'नेपालमा शिक्षाको विकास';
+    sout.dataset.ph = 'g]kfndf lzIffsf] ljsf;';
+    sin.setAttribute('aria-label', 'Devanagari text');
+  } else {
+    sin.placeholder = 'yo prashna ko uttar k xa? nepalma shiksha ko bikash';
+    sout.dataset.ph = 'नमस्ते';
+    sin.setAttribute('aria-label', 'Roman text');
+  }
 }
 const mode = seg($('mode-seg'), [{ value: 'byakaran', label: 'Byakaran', icon: 'spark' }, { value: 'fast', label: 'Fast', icon: 'zap' }], S.mode, (v) => { set({ mode: v }); run(); });
 
@@ -65,7 +101,7 @@ function outMenu(e) {
   openContext({ x: e.clientX, y: e.clientY, items: [
     { icon: 'copy', label: 'Copy all', run: copyOut, disabled: !has },
     { icon: 'send', label: 'Add to editor', run: () => document.dispatchEvent(new CustomEvent('tlm:send', { detail: outText() })), disabled: !has },
-    { icon: 'download', label: 'Download', run: () => { if (has) { download('nepali-converted.txt', outText()); toast('Downloaded'); } }, disabled: !has },
+    { icon: 'download', label: 'Download', run: () => { if (has) { download(dlName(), outText()); toast('Downloaded'); } }, disabled: !has },
   ] });
 }
 function inMenu(e) {
@@ -91,17 +127,23 @@ function pick(i, node) {
 }
 
 export async function run() {
-  if (!core.T || !active) return;
+  if (!active) return;
+  const d = S.dir || 'fwd';
+  const local = d === 'rev' || d === 'preeti2uni' || d === 'uni2preeti';
+  if (!local && !core.T) return;
   const text = sin.value, my = ++rseq, t0 = performance.now();
   if (!text.trim()) { segs = []; sout.replaceChildren(); $('s-stat').textContent = ''; return; }
   const busyT = setTimeout(() => { if (my === rseq) $('s-stat').textContent = 'Converting…'; }, 120);
   let r;
-  if (S.dir === 'rev') r = [{ src: text, out: romanize(text), word: false }];
+  if (d === 'rev') r = [{ src: text, out: romanize(text), word: false }];
+  else if (d === 'preeti2uni') r = [{ src: text, out: preetiToUnicode(text), word: false }];
+  else if (d === 'uni2preeti') r = [{ src: text, out: unicodeToPreeti(text), word: false }];
   else { try { r = await core.T.analyze(text, { lang: S.lang, mode: S.mode, _ch: 'convert' }); } catch (e) { clearTimeout(busyT); console.error(e); return; } }
   clearTimeout(busyT);
   if (my !== rseq || !r || !r.length) return;
-  segs = r; if (S.dir !== 'rev') applyPrefs(); paint();
-  const dt = performance.now() - t0, nw = S.dir === 'rev' ? (text.match(WORD_RE) || []).length : segs.filter((s) => s.word).length;
+  segs = r; if (!local) applyPrefs(); paint();
+  const dt = performance.now() - t0;
+  const nw = d === 'preeti2uni' ? (r[0].out.match(WORD_RE) || []).length : local ? (text.match(WORD_RE) || []).length : segs.filter((s) => s.word).length;
   $('s-stat').textContent = `${nw} words  ${dt.toFixed(1)} ms`;
 }
 export function activate(on) { active = on; if (on) run(); }
@@ -113,7 +155,7 @@ $('s-paste').onclick = async () => {
 };
 export const copyOut = async () => { if (!segs.length) return; toast((await copyText(outText())) ? 'Copied' : 'Copy failed'); };
 $('s-copy').onclick = copyOut;
-$('s-dl').onclick = () => { if (segs.length) { download('nepali-converted.txt', outText()); toast('Downloaded'); } };
+$('s-dl').onclick = () => { if (segs.length) { download(dlName(), outText()); toast('Downloaded'); } };
 $('s-send').onclick = () => { if (!segs.length) return; document.dispatchEvent(new CustomEvent('tlm:send', { detail: outText() })); };
 
 registerCommand({ id: 'copy-out', label: 'Copy converted text', icon: 'copy', run: copyOut });
