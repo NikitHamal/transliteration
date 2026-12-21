@@ -1,6 +1,6 @@
 // Content script: Romanized -> Devanagari typing in any <input>, <textarea> or contenteditable, on every site.
 // Flow: type roman letters -> candidate bar under the caret (top choice pre-selected) ->
-//       Space / Enter / punctuation commits the selected candidate; 1-5 pick; Left/Right/Up/Down move; Backspace right after a commit reverts to Roman; Esc / 0 / the Aa chip keep the English word as typed (Esc is swallowed so apps like WhatsApp Web do not close the chat).
+//       Space / Enter / punctuation commits the selected candidate; 1-5 pick; Left/Right/Up/Down move; Backspace right after a commit reverts to Roman; Esc / 0 / the typed-word Esc chip keep the English word as typed (Esc is swallowed so apps like WhatsApp Web do not close the chat).
 (() => {
   // Re-injection (extension reloaded / installed while the tab was open): a live instance wins, an orphaned one is disposed.
   const aliveNow = () => { try { return !!chrome.runtime.id; } catch { return false; } };
@@ -21,13 +21,16 @@
       toastHost.__t = r.querySelector('.t'); (document.documentElement || document).appendChild(toastHost);
     }
     const t = toastHost.__t; t.textContent = msg; t.classList.toggle('bad', !!bad); t.classList.add('on');
-    clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.remove('on'), 1800);
+    clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.remove('on'), bad ? 4000 : 1800);
   }
+  const toggleMsg = () => S.lang === 'hi'
+    ? (S.enabled ? 'हिन्दी ON' : 'Hinglish typing OFF')
+    : (S.enabled ? 'नेपाली ON' : 'Nepali typing OFF');
   let first = true;
   const load = () => chrome.storage.local.get(['enabled', 'lang', 'danda', 'bar', 'disabledHosts', 'pref', 'enWords']).then((v) => {
     const was = S.enabled;
     S.enabled = v.enabled !== false; S.lang = v.lang || 'ne'; S.danda = v.danda !== false; S.bar = v.bar !== false; S.off = v.disabledHosts || []; S.pref = v.pref || {}; S.en = v.enWords || {};
-    if (!first && was !== S.enabled && document.hasFocus()) toast(S.enabled ? 'नेपाली  ON' : 'Nepali typing OFF');
+    if (!first && was !== S.enabled && document.hasFocus()) toast(toggleMsg());
     first = false; if (!active()) { st.last = null; clear(); }
   }).catch(() => {});
   load(); chrome.storage.onChanged.addListener(load);
@@ -148,8 +151,8 @@
     const key = S.lang + '|' + word;
     if (cache.has(key)) return cache.get(key);
     const r = await ask({ t: 'tlm:cands', word, lang: S.lang, n: 5 });
-    if (r && r.error && !errShown && /engine|timeout|Extension context/i.test(r.error)) { errShown = true; toast('Nepali keyboard: model not loaded, reload the extension', true); }
-    if (r && r.cands && r.cands.length) { cache.set(key, r.cands); if (cache.size > 800) cache.delete(cache.keys().next().value); return r.cands; }
+    if (r && r.error && !errShown && /engine|timeout|Extension context/i.test(r.error)) { errShown = true; toast('Keyboard engine unavailable — open the extension popup and click Restart engine', true); }
+    if (r && r.cands && r.cands.length) { errShown = false; cache.set(key, r.cands); if (cache.size > 800) cache.delete(cache.keys().next().value); return r.cands; }
     return null;
   }
 
@@ -348,11 +351,6 @@
 
   on('keydown', (e) => {
     if (e.__tlmReplay) return;
-    if (e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey && (e.code === 'Space' || e.key === ' ')) {   // Ctrl+Space: toggle (works on every page, no browser-level shortcut clash)
-      e.preventDefault(); e.stopImmediatePropagation();
-      chrome.storage.local.set({ enabled: !S.enabled }); chrome.runtime.sendMessage({ t: 'bg:badge', enabled: !S.enabled }).catch(() => {});
-      return;
-    }
     if (!active() || e.isComposing || e.ctrlKey || e.metaKey || e.altKey) return;
     const el = editableOf(e.composedPath ? e.composedPath()[0] : e.target); if (!el) return;
     const k = e.key;

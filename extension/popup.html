@@ -56,8 +56,9 @@
   kbd{display:inline-block;min-width:20px;padding:0 6px;border:1px solid var(--outline);border-radius:4px;font:500 11px/18px Roboto,sans-serif;text-align:center;color:var(--on-surface);background:var(--surface)}
   /* tonal tip card */
   .tip{display:flex;gap:10px;padding:10px 12px;border-radius:10px;background:var(--tertiary-container);color:var(--on-tertiary-container)}
-  .tip b{font-weight:500}.tip .ic{font:500 15px/20px Roboto,sans-serif;width:28px;height:28px;border-radius:50%;background:var(--on-tertiary-container);color:var(--tertiary-container);display:grid;place-items:center;flex:none}
+  .tip b{font-weight:500}.tip .ic{font:500 11px/16px Roboto,sans-serif;width:28px;height:28px;border-radius:50%;background:var(--on-tertiary-container);color:var(--tertiary-container);display:grid;place-items:center;flex:none}
   .tip p{margin:0;font-size:12px;line-height:18px}
+  [hidden]{display:none!important}
   /* diag */
   .diag{display:none;padding:12px 16px;border-radius:12px;background:var(--error-container);color:var(--on-error-container);font-size:13px}
   .diag.on{display:block}
@@ -80,35 +81,37 @@
   /* shortcuts */
   .keys{display:grid;grid-template-columns:auto 1fr;gap:6px 12px;align-items:center;padding:4px 16px 0;font-size:12px;line-height:16px;letter-spacing:.4px;color:var(--on-surface-variant)}
   .keys div:nth-child(odd){text-align:right}
+  .keys .sub{display:block;font-size:11px;line-height:15px;opacity:.85}
   footer{font-size:11px;line-height:16px;letter-spacing:.5px;color:var(--on-surface-variant);text-align:center;padding:4px 0 8px}
 </style></head><body>
 <div class="app">
-  <div class="bar"><div class="mark">न</div><div class="grow"><h1>Nepali keyboard</h1><p>Roman → देवनागरी · fully on-device</p></div>
+  <div class="bar"><div class="mark" id="mark">न</div><div class="grow"><h1 id="title">Nepali keyboard</h1><p>Roman → देवनागरी · fully on-device</p></div>
     <label class="sw" title="Turn typing on / off"><input type="checkbox" id="enabled" role="switch"><span class="trk"></span><span class="thm">✓</span></label></div>
 
   <div><span class="chip"><span class="dot" id="dot"></span><span id="stat">Starting…</span></span></div>
   <div class="diag" id="diag"><b>The model did not start.</b><div id="why"></div><button class="btn" id="retry">Restart engine</button></div>
 
   <div>
-    <div class="field"><input id="try" placeholder=" " autocomplete="off" spellcheck="false"><label for="try">Try it, type “ma ghar jaanchhu”</label></div>
+    <div class="field"><input id="try" placeholder=" " autocomplete="off" spellcheck="false"><label for="try" id="tryLabel">Try it, type “ma ghar jaanchhu”</label></div>
     <div class="support"><kbd>Space</kbd> converts the word. Works on every website.</div>
   </div>
 
-  <div class="tip"><div class="ic">Aa</div><p><b>Need an English word?</b> Press <kbd>Esc</kbd> (or <kbd>0</kbd>, or tap the <b>Aa</b> chip) while typing it, the text stays exactly as typed. <kbd>Ctrl</kbd>+<kbd>Space</kbd> turns the keyboard off.</p></div>
+  <div class="tip"><div class="ic">Esc</div><p><b>Need an English word?</b> Press <kbd>Esc</kbd> (or <kbd>0</kbd>, or tap the typed-word <kbd>Esc</kbd> chip) while typing it, the text stays exactly as typed.</p></div>
 
   <div class="list">
     <div class="item"><div class="t">Language</div><div class="seg" id="lang"><button data-v="ne">Nepali</button><button data-v="hi">Hinglish</button></div></div>
     <div class="item"><div class="t">Suggestions<small>Show choices under the caret</small></div><label class="sw sm"><input type="checkbox" id="bar" role="switch"><span class="trk"></span><span class="thm"></span></label></div>
-    <div class="item"><div class="t">Full stop → ।<small>Press “.” after a Nepali word</small></div><label class="sw sm"><input type="checkbox" id="danda" role="switch"><span class="trk"></span><span class="thm"></span></label></div>
-    <div class="item"><div class="t">Learned on this device<small id="learned">0 choices · 0 English words</small></div><button class="btn tonal" id="forget">Forget</button></div>
+    <div class="item"><div class="t">Full stop → ।<small id="dandaHint">Press “.” after a Nepali word</small></div><label class="sw sm"><input type="checkbox" id="danda" role="switch"><span class="trk"></span><span class="thm"></span></label></div>
+    <div class="item"><div class="t">Learned on this device<small id="learned">0 choices · 0 English words</small></div><button class="btn tonal" id="forget">Forget</button><button class="btn tonal" id="undo" hidden>Undo</button></div>
     <div class="item"><div class="t">Off on <b id="host">this site</b><small>Remember per website</small></div><label class="sw sm"><input type="checkbox" id="siteoff" role="switch"><span class="trk"></span><span class="thm"></span></label></div>
   </div>
 
   <div class="keys">
     <div><kbd>1</kbd>–<kbd>5</kbd></div><div>pick a suggestion</div>
-    <div><kbd>←</kbd> <kbd>→</kbd> <kbd>↑</kbd> <kbd>↓</kbd></div><div>move through suggestions and the Aa chip</div>
+    <div><kbd>←</kbd> <kbd>→</kbd> <kbd>↑</kbd> <kbd>↓</kbd></div><div>move through suggestions and the typed-word <kbd>Esc</kbd> chip</div>
     <div><kbd>Backspace</kbd></div><div>revert last committed word to Roman</div>
     <div><kbd>Esc</kbd> / <kbd>0</kbd></div><div>keep the English word as typed</div>
+    <div id="toggleKey"><kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>K</kbd></div><div>turn keyboard on / off<span class="sub">Customize in browser extension shortcuts</span></div>
   </div>
 </div>
 <footer id="ver"></footer>

@@ -225,7 +225,7 @@ const typing = seg($('typing-seg'), [{ value: 'ne', label: 'अ' }, { value: 'en
 $('typing-seg').querySelector('[data-v="ne"]').setAttribute('data-tip', `Nepali  ${MOD}+Space`);
 $('typing-seg').querySelector('[data-v="en"]').setAttribute('data-tip', 'English');
 const applyFs = () => { document.documentElement.style.setProperty('--fs', S.fs + 'px'); fit(); };
-const bump = (d) => { set({ fs: Math.max(14, Math.min(40, S.fs + d)) }); applyFs(); };
+const bump = (d) => { set({ fs: Math.max(14, Math.min(40, S.fs + d)) }); };
 $('fs-dn').onclick = () => bump(-2); $('fs-up').onclick = () => bump(2);
 
 /* ---------- document actions ---------- */
@@ -392,6 +392,12 @@ const txItems = {
 const toolsItems = () => [
   { icon: 'find', label: 'Find and replace', kbd: [MOD, 'F'], run: openFind },
   { icon: 'file', label: 'Documents', run: openDocs },
+  { icon: 'book', label: 'Dictionary', run: () => document.dispatchEvent(new CustomEvent('tlm:dict')) },
+  sub(`Text size (${S.fs}px)`, 'case', [
+    { icon: 'plus', label: 'Larger text', run: () => bump(2), disabled: S.fs >= 40 },
+    { icon: 'minus', label: 'Smaller text', run: () => bump(-2), disabled: S.fs <= 14 },
+    { icon: 'tune', label: 'Default (18px)', run: () => set({ fs: 18 }), disabled: S.fs === 18 },
+  ]),
   { icon: 'chart', label: 'Statistics', run: openStats },
   { sep: true },
   sub('Write', 'spark', txItems.write()), sub('Convert', 'swap', txItems.convert()), sub('Clean up', 'eraser', txItems.clean()), sub('Digits', 'hash', txItems.digits()),
@@ -525,6 +531,6 @@ C('copy-roman', 'Copy as Roman', 'roman', () => exportRoman('copy'));
 ta.value = library.active().text;
 applyFs(); counts();
 whenReady(refresh);
-onChange((p) => { if ('lang' in p || 'ctx' in p) refresh(); });
+onChange((p) => { if ('lang' in p || 'ctx' in p) refresh(); if ('fs' in p) applyFs(); });
 export const focusEditor = () => ta.focus({ preventScroll: true });
 export const refit = fit;
