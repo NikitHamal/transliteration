@@ -1,5 +1,5 @@
 import { Transliterator, UniTLM } from '../tlm.js';
-import { TextTools } from '../texttools.js';
+import { createTextToolsFrom } from '../texttools.js';
 
 const ORT_URL = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/';
 // Model files are immutable per release. Bump MODEL_VERSION when they change.
@@ -158,12 +158,7 @@ async function getTools() {
   const r = await fetch(new URL('texttools.json', baseUrlLoaded).href);
   if (!r.ok) throw new Error(`HTTP ${r.status} texttools.json`);
   const rules = await r.json();
-  let freq = engine && engine.lex && engine.lex.ne && engine.lex.ne.freq;
-  if (!freq) {
-    freq = new Map();
-    for (const l of (await fetchOne(baseUrlLoaded, 'lex_ne.tsv')).split('\n')) { const p = l.split('\t'); if (p.length >= 2) freq.set(p[0], parseInt(p[1], 10)); }
-  }
-  tools = new TextTools(rules, freq);
+  tools = await createTextToolsFrom({ rules, transliterator: engine, loadLexicon: () => fetchOne(baseUrlLoaded, 'lex_ne.tsv') });
   toolsFor = engine;
   return tools;
 }
@@ -197,7 +192,8 @@ async function drain() {
       } else if (!engine) {
         self.postMessage({ type: 'res', id: job.id, error: 'Model not loaded' });
       } else if (job.op === 'candidates') {
-        const res = await engine.candidates(job.word, job.opts || {});
+        const opts = job.opts || {};
+        const res = (!opts.force && engine.isWord && !engine.isWord(job.word)) ? [] : await engine.candidates(job.word, opts);
         self.postMessage({ type: 'res', id: job.id, result: res });
       } else if (job.op === 'analyze') {
         const res = await engine.analyze(job.text, job.opts || {});

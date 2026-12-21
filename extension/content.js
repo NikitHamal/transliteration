@@ -10,13 +10,14 @@
   window.__tlmKeyboard = { alive: aliveNow, dispose: () => { offs.forEach((f) => f()); try { host && host.remove(); toastHost && toastHost.remove(); } catch { /* gone */ } window.__tlmKeyboard = null; } };
 
   const S = { enabled: true, lang: 'ne', danda: true, bar: true, off: [], pref: {}, en: {} };   // pref: on-device learned picks, en: words the user keeps in English
+  const THEME_CSS = ':host{--p:#185bbb;--onp:#fff;--pc:#d8e2ff;--sc:#dbe2f9;--onsc:#141b2c;--s:#f5f3f7;--s2:#e9e7ec;--on:#1b1b1f;--onv:#44474f;--ol:#75777f;--olv:#c4c6d0;--inv:#303034;--oninv:#f2f0f4}@media (prefers-color-scheme:dark){:host{--p:#aec6ff;--onp:#002e6a;--pc:#004395;--sc:#3f4759;--onsc:#dbe2f9;--s:#1f1f23;--s2:#292a2d;--on:#e3e2e6;--onv:#c4c6d0;--ol:#8e9099;--olv:#44474f;--inv:#e3e2e6;--oninv:#303034}}';
   let toastHost = null, toastTimer = 0;
   function toast(msg, bad) {
     if (window !== window.top) return;
     if (!toastHost) {
       toastHost = document.createElement('div'); toastHost.style.cssText = 'all:initial;position:fixed;z-index:2147483647;left:50%;bottom:24px;transform:translateX(-50%);pointer-events:none';
       const r = toastHost.attachShadow({ mode: 'closed' });
-      r.innerHTML = '<style>:host{--p:#185bbb;--onp:#fff;--pc:#d8e2ff;--sc:#dbe2f9;--onsc:#141b2c;--s:#f5f3f7;--s2:#e9e7ec;--on:#1b1b1f;--onv:#44474f;--ol:#75777f;--olv:#c4c6d0;--inv:#303034;--oninv:#f2f0f4}@media (prefers-color-scheme:dark){:host{--p:#aec6ff;--onp:#002e6a;--pc:#004395;--sc:#3f4759;--onsc:#dbe2f9;--s:#1f1f23;--s2:#292a2d;--on:#e3e2e6;--onv:#c4c6d0;--ol:#8e9099;--olv:#44474f;--inv:#e3e2e6;--oninv:#303034}}.t{font:400 14px/20px Roboto,system-ui,sans-serif;letter-spacing:.25px;padding:14px 16px;min-width:200px;border-radius:6px;color:var(--oninv);background:var(--inv);box-shadow:0 3px 5px -1px rgba(0,0,0,.2),0 6px 10px rgba(0,0,0,.14),0 1px 18px rgba(0,0,0,.12);opacity:0;transform:translateY(12px);transition:opacity .15s,transform .2s cubic-bezier(.2,0,0,1)}.t.on{opacity:1;transform:none}.t.bad{background:#93000a;color:#ffdad6}</style><div class="t"></div>';
+      r.innerHTML = `<style>${THEME_CSS}.t{font:400 14px/20px Roboto,system-ui,sans-serif;letter-spacing:.25px;padding:14px 16px;min-width:200px;border-radius:6px;color:var(--oninv);background:var(--inv);box-shadow:0 3px 5px -1px rgba(0,0,0,.2),0 6px 10px rgba(0,0,0,.14),0 1px 18px rgba(0,0,0,.12);opacity:0;transform:translateY(12px);transition:opacity .15s,transform .2s cubic-bezier(.2,0,0,1)}.t.on{opacity:1;transform:none}.t.bad{background:#93000a;color:#ffdad6}</style><div class="t"></div>`;
       toastHost.__t = r.querySelector('.t'); (document.documentElement || document).appendChild(toastHost);
     }
     const t = toastHost.__t; t.textContent = msg; t.classList.toggle('bad', !!bad); t.classList.add('on');
@@ -36,7 +37,28 @@
   const WORD_RE = /[A-Za-z][A-Za-z0-9']*$/;
   const SKIP_TYPES = new Set(['password', 'email', 'url', 'number', 'tel', 'date', 'time', 'color', 'range', 'file', 'checkbox', 'radio', 'hidden']);
   const CODE_ED = '.monaco-editor,.cm-editor,.CodeMirror,.ace_editor,.jp-CodeCell,[data-language]';
-  const DELIMS = new Set([' ', 'Enter', ',', '.', '!', '?', ';', ':', ')', '(', '"', '/', '-']);
+  const DELIMS = new Set([' ', 'Enter', ',', '.', '!', '?', ';', ':', ')', '(', '"', '-']);
+  const SCHEME_RE = /^(?:https?|ftp|mailto|file)$/i;
+  function spanBefore(before) {
+    const m = /\S+$/.exec(before || '');
+    return m ? m[0] : '';
+  }
+  function isGuardedSpan(span) {
+    if (!span) return false;
+    const s = span.replace(/^[\(\[\{<"']+/, '');
+    if (!s) return false;
+    if (/^(?:https?:\/\/|www\.|[#@])/i.test(s)) return true;
+    if (/^(?:https?|ftp|mailto|file):/i.test(s)) return true;
+    if (/:\/\/|[@/]/.test(s)) return true;
+    if (/[A-Za-z0-9]\.[A-Za-z]/.test(s)) return true;
+    return false;
+  }
+  function isSchemePrefix(span) {
+    return SCHEME_RE.test((span || '').replace(/^[\(\[\{<"']+/, ''));
+  }
+  function isWwwPrefix(span) {
+    return /^www$/i.test((span || '').replace(/^[\(\[\{<"']+/, ''));
+  }
 
   const st = { el: null, word: '', cands: [], sel: 0, seq: 0, skip: '', converted: false, loading: false, pending: null, last: null };
   const cache = new Map();           // `${lang}|${word}` -> cands
@@ -160,8 +182,7 @@
     host = document.createElement('div'); host.style.cssText = 'all:initial;position:fixed;z-index:2147483647;left:0;top:0;pointer-events:none';
     root = host.attachShadow({ mode: 'closed' });
     root.innerHTML = `<style>
-      :host{--p:#185bbb;--onp:#fff;--pc:#d8e2ff;--sc:#dbe2f9;--onsc:#141b2c;--s:#f5f3f7;--s2:#e9e7ec;--on:#1b1b1f;--onv:#44474f;--ol:#75777f;--olv:#c4c6d0;--inv:#303034;--oninv:#f2f0f4}
-      @media (prefers-color-scheme:dark){:host{--p:#aec6ff;--onp:#002e6a;--pc:#004395;--sc:#3f4759;--onsc:#dbe2f9;--s:#1f1f23;--s2:#292a2d;--on:#e3e2e6;--onv:#c4c6d0;--ol:#8e9099;--olv:#44474f;--inv:#e3e2e6;--oninv:#303034}}
+      ${THEME_CSS}
       .bar{pointer-events:auto;display:none;align-items:center;gap:2px;padding:4px;border-radius:16px;position:fixed;max-width:94vw;flex-wrap:wrap;
         font:400 20px/24px 'Noto Sans Devanagari','Nirmala UI','Mangal','Kohinoor Devanagari','Roboto',system-ui,sans-serif;
         background:var(--s);color:var(--on);box-shadow:0 1px 2px rgba(0,0,0,.3),0 2px 6px 2px rgba(0,0,0,.15);-webkit-font-smoothing:antialiased}
@@ -174,8 +195,6 @@
       .c.en.s i{border-color:var(--onsc)}
       .dv{width:1px;height:24px;background:var(--olv);margin:0 4px;flex:none}
       .hint{padding:8px 12px;color:var(--onv);font:400 13px/20px Roboto,system-ui,sans-serif}
-      .tip{flex-basis:100%;padding:2px 12px 4px;color:var(--onv);font:400 11px/16px Roboto,system-ui,sans-serif;letter-spacing:.4px;border-top:1px solid var(--olv);margin-top:2px}
-      .tip b{font-weight:500;color:var(--on)}
     </style><div class="bar" part="bar"></div>`;
     barEl = root.querySelector('.bar');
     barEl.addEventListener('mousedown', (e) => {
@@ -225,7 +244,9 @@
 
   async function refresh(el) {
     if (!active()) { st.last = null; return clear(); }
-    const before = textBeforeCaret(el); const m = before && before.match(WORD_RE);
+    const before = textBeforeCaret(el);
+    if (isGuardedSpan(spanBefore(before))) { st.skip = ''; st.converted = false; st.last = null; return clear(); }
+    const m = before && before.match(WORD_RE);
     if (!m) { st.skip = ''; return clear(); }
     if (st.skip && m[0].startsWith(st.skip)) return clear();      // Esc / English chip: this word stays Latin until a delimiter
     st.skip = ''; st.last = null;
@@ -237,7 +258,7 @@
     const pend = candidatesFor(word); st.pending = pend;
     const c = await pend;
     if (seq !== st.seq) return;                 // a newer keystroke superseded this request
-    st.loading = false; if (c) { st.cands = rank(word, c); st.sel = Math.min(st.sel, c.length); }
+    st.loading = false; if (c) { st.cands = rank(word, c); st.sel = Math.min(st.sel, c.length); } else { st.cands = []; }
     render();
   }
 
@@ -292,12 +313,23 @@
   async function feed(el, k) {   // replay one held key, strictly in order
     if (!el.isConnected) return;
     if (DELIMS.has(k)) {
+      const before = textBeforeCaret(el), span = spanBefore(before);
+      if (isGuardedSpan(span) || (k === ':' && isSchemePrefix(span)) || (k === '.' && isWwwPrefix(span))) {
+        st.converted = false; st.last = null; clear();
+        if (k === 'Enter') { await pressEnter(el); return; }
+        await replaceAsync(el, 0, k); return;
+      }
       if (st.word && !st.cands.length && st.pending) await race(st.pending, 3000);
-      const delim = k === 'Enter' ? '' : (k === '.' && S.danda && st.converted ? '।' : k);
       const had = !!(st.word && st.cands[st.sel]);
+      const delim = k === 'Enter' ? '' : (k === '.' && S.danda && (had || st.converted) ? '।' : k);
       const conv = await commitAsync(el, delim);
       if (k === 'Enter') { await pressEnter(el); st.converted = false; st.last = null; return; }
-      if (!conv || !had) { st.last = null; await replaceAsync(el, 0, k === '.' && S.danda && st.converted ? '।' : k); }
+      if (!conv || !had) {
+        st.last = null;
+        const b = textBeforeCaret(el);
+        const danda = k === '.' && S.danda && st.converted && b && !isGuardedSpan(spanBefore(b)) && /[\u0900-\u097F]$/.test(b);
+        await replaceAsync(el, 0, danda ? '।' : k);
+      }
       st.converted = k === '.' ? false : conv;
     } else { st.last = null; await replaceAsync(el, 0, k); await refresh(el); }
   }
@@ -332,10 +364,14 @@
         return;
       }
       if (k === '.' && S.danda && st.converted) {   // Nepali full stop after a converted word
-        const b = textBeforeCaret(el); if (b && /[\u0900-\u097F]$/.test(b)) { e.preventDefault(); e.stopImmediatePropagation(); st.last = null; replaceAsync(el, 0, '।'); st.converted = false; }
+        const b = textBeforeCaret(el); if (b && !isGuardedSpan(spanBefore(b)) && /[\u0900-\u097F]$/.test(b)) { e.preventDefault(); e.stopImmediatePropagation(); st.last = null; replaceAsync(el, 0, '।'); st.converted = false; }
       } else if (k === ' ' || k === 'Enter') { st.converted = false; st.last = null; }
       else if (k === 'Backspace' || k === 'Delete' || k === 'Tab' || k === 'Home' || k === 'End' || k === 'PageUp' || k === 'PageDown' || k.startsWith('Arrow')) { st.last = null; }
       return;
+    }
+    const before = textBeforeCaret(el), span = spanBefore(before);
+    if (isGuardedSpan(span) || (k === ':' && isSchemePrefix(span)) || (k === '.' && isWwwPrefix(span)) || k === '/') {
+      st.converted = false; st.last = null; clear(); return;
     }
     const ready = st.cands.length > 0;
     if (ready && k >= '1' && k <= '5' && st.cands[+k - 1] && /^[A-Za-z']+$/.test(st.word) && barOpen()) {
@@ -354,6 +390,7 @@
       learnEn(st.word); st.skip = st.word; st.converted = false; st.last = null; clear(); return;
     }
     if (!DELIMS.has(k)) return;
+    if (!ready && !st.loading) { st.converted = false; clear(); return; }
     if (ready && st.sel === st.cands.length) learnEn(st.word);     // chose the English chip, then Space: remember it
     if (ready && isVal(el)) {                     // fast synchronous path for plain inputs
       if (k === '.' && S.danda) { if (commitSync(el, '।', true)) { e.preventDefault(); e.stopImmediatePropagation(); st.converted = false; } return; }
