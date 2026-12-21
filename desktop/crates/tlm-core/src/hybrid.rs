@@ -260,7 +260,7 @@ fn fsm_ok(w: &str) -> bool {
         } else {
             'O'
         };
-        let ok = FSM_OK.iter().find(|(a, _)| *a == p).map_or(false, |(_, s)| s.contains(k));
+        let ok = FSM_OK.iter().find(|(a, _)| *a == p).is_some_and(|(_, s)| s.contains(k));
         if !ok {
             return false;
         }
@@ -562,7 +562,7 @@ impl Hybrid {
         for s in ["र", "को", "का", "की", "कै", "न", "पछि", "मा", "छ", "थियो", ""] {
             if let Some(rest) = n.strip_suffix(s) {
                 if let Some(head) = rest.strip_suffix("ये") {
-                    if head.chars().last().map_or(false, |c| "ािीुूगभआ".contains(c)) {
+                    if head.chars().last().is_some_and(|c| "ािीुूगभआ".contains(c)) {
                         let alt = format!("{head}ए{s}");
                         if self.freq0(&alt) >= self.freq0(&n) {
                             n = alt;

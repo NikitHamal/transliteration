@@ -262,7 +262,7 @@ fn gelu_in_place(t: &[f32], a: &mut [f32]) {
 
 fn dot(a: &[f32], b: &[f32]) -> f32 {
     let mut s = [0f32; 4];
-    for (ac, bc) in a.chunks_exact(4).zip(b.chunks_exact(4)) {
+    for (ac, bc) in a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0) {
         for k in 0..4 {
             s[k] += ac[k] * bc[k];
         }
@@ -929,6 +929,17 @@ mod tests {
             let argmax_got = got.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0;
             let argmax_exp = expected.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0;
             assert_eq!(argmax_got, argmax_exp, "case {ci}: argmax mismatch");
+        }
+    }
+
+    #[test]
+    fn dot_matches_scalar() {
+        for n in [0usize, 3, 4, 7] {
+            let a: Vec<f32> = (0..n).map(|i| (i as f32) * 0.75 - 1.5).collect();
+            let b: Vec<f32> = (0..n).map(|i| (i as f32) * -0.5 + 2.25).collect();
+            let expected: f32 = a.iter().zip(&b).map(|(x, y)| x * y).sum();
+            let got = dot(&a, &b);
+            assert!((got - expected).abs() < 1e-6, "n={n}: got={got}, expected={expected}");
         }
     }
 }

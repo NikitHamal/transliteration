@@ -106,10 +106,7 @@ function pick(i, node) {
   if (!items.some((x) => x.value === s.src)) items.push({ sep: true }, { value: s.src, label: s.src });
   openMenu(node, items, {
     selected: s.out,
-    onPick: (v) => {
-      s.out = v; node.textContent = v; node.classList.remove('low');
-      if (S.learn && !s.src.includes(' ') && v !== s.src) { if (v !== s.alts?.[0]) prefs.put(S.lang, s.src, v); else prefs.remove(S.lang, s.src); }
-    },
+    onPick: (v) => setWord(i, node, v),
   });
 }
 

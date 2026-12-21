@@ -819,7 +819,7 @@ impl Engine {
                 i = j;
             } else if cs[i].is_ascii_digit() {
                 let mut j = i;
-                while j < cs.len() && (cs[j].is_ascii_digit() || ((cs[j] == '.' || cs[j] == ',') && cs.get(j + 1).map_or(false, |c| c.is_ascii_digit()))) {
+                while j < cs.len() && (cs[j].is_ascii_digit() || ((cs[j] == '.' || cs[j] == ',') && cs.get(j + 1).is_some_and(|c| c.is_ascii_digit()))) {
                     j += 1;
                 }
                 raw_toks.push((cs[i..j].iter().collect(), false));
@@ -844,14 +844,14 @@ impl Engine {
                     pick
                 };
                 segs.push(post::Seg { src: tok.clone(), out, word: true });
-            } else if devanagari_digits && !*is_alpha && tok.chars().next().map_or(false, |c| c.is_ascii_digit()) {
+            } else if devanagari_digits && !*is_alpha && tok.chars().next().is_some_and(|c| c.is_ascii_digit()) {
                 let out: String = tok.chars().map(|c| if c.is_ascii_digit() { DEV_DIGITS[(c as u8 - b'0') as usize] } else { c }).collect();
                 segs.push(post::Seg { src: tok.clone(), out, word: false });
             } else if tok == "." {
-                let nxt_ws = raw_toks.get(idx + 1).map_or(true, |(n, _)| n.chars().all(|c| c.is_whitespace()));
+                let nxt_ws = raw_toks.get(idx + 1).is_none_or(|(n, _)| n.chars().all(|c| c.is_whitespace()));
                 let prev_deva = segs.iter().rev().take_while(|g| !g.out.contains('\n'))
                     .find(|g| !g.out.chars().all(|c| c.is_whitespace()))
-                    .map_or(false, |g| g.out.chars().last().map_or(false, |p| ('\u{0900}'..='\u{097F}').contains(&p)));
+                    .is_some_and(|g| g.out.chars().last().is_some_and(|p| ('\u{0900}'..='\u{097F}').contains(&p)));
                 let out = if nxt_ws && prev_deva { "।".to_string() } else { ".".to_string() };
                 segs.push(post::Seg { src: tok.clone(), out, word: false });
             } else {

@@ -943,31 +943,25 @@ export class Seq2Seq {
       for (let k = 0; k < K; k++) for (let j = 0; j < L; j++) tg[k * L + j] = BigInt(ys[k][j]);
       const lp = (await this.dec.run({ mem: memT, src: srcT, tgt: new T('int64', tg, [K, L]) })).logp.data;
       const topS = new Float64Array(K).fill(-1e30), topK = new Int32Array(K), topV = new Int32Array(K);
+      const insertTop = (s, k, v) => {
+        const tie = k * V + v;
+        if (s > topS[K - 1] || (s === topS[K - 1] && tie < topK[K - 1] * V + topV[K - 1])) {
+          let p = K - 1;
+          while (p > 0 && (s > topS[p - 1] || (s === topS[p - 1] && tie < topK[p - 1] * V + topV[p - 1]))) {
+            topS[p] = topS[p - 1]; topK[p] = topK[p - 1]; topV[p] = topV[p - 1]; p--;
+          }
+          topS[p] = s; topK[p] = k; topV[p] = v;
+        }
+      };
       for (let k = 0; k < K; k++) {
         const base = (k * L + L - 1) * V;
         if (fin[k]) {
-          const s = sc[k], tie = k * V;
-          if (s > topS[K - 1] || (s === topS[K - 1] && tie < topK[K - 1] * V + topV[K - 1])) {
-            let p = K - 1;
-            while (p > 0 && (s > topS[p - 1] || (s === topS[p - 1] && tie < topK[p - 1] * V + topV[p - 1]))) {
-              topS[p] = topS[p - 1]; topK[p] = topK[p - 1]; topV[p] = topV[p - 1]; p--;
-            }
-            topS[p] = s; topK[p] = k; topV[p] = 0;
-          }
+          insertTop(sc[k], k, 0);
           continue;
         }
         const sk = sc[k];
         if (sk <= -1e8) continue;
-        for (let v = 2; v < V; v++) {
-          const s = sk + lp[base + v], tie = k * V + v;
-          if (s > topS[K - 1] || (s === topS[K - 1] && tie < topK[K - 1] * V + topV[K - 1])) {
-            let p = K - 1;
-            while (p > 0 && (s > topS[p - 1] || (s === topS[p - 1] && tie < topK[p - 1] * V + topV[p - 1]))) {
-              topS[p] = topS[p - 1]; topK[p] = topK[p - 1]; topV[p] = topV[p - 1]; p--;
-            }
-            topS[p] = s; topK[p] = k; topV[p] = v;
-          }
-        }
+        for (let v = 2; v < V; v++) insertTop(sk + lp[base + v], k, v);
       }
       const top = Array.from({ length: K }, (_, j) => [topS[j], topK[j], topV[j]]);
       ys = top.map(([, k, v]) => ys[k].concat([v])); fin = top.map(([, k, v]) => fin[k] || v === 2); sc = Float32Array.from(top, (x) => x[0]);
