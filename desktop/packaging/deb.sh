@@ -22,7 +22,7 @@ Version: $VERSION
 Section: utils
 Priority: optional
 Architecture: $ARCH
-Depends: libc6, libx11-6, libxtst6, libxi6, libxdo3
+Depends: libc6, libx11-6, libxtst6, libxi6, libxdo3, libgtk-3-0, libayatana-appindicator3-1
 Maintainer: Nikit Hamal <iamnikithamal@gmail.com>
 Description: Type Nepali in Roman letters, anywhere
  System-wide Roman to Devanagari typing with an on-device model.
