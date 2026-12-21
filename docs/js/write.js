@@ -4,6 +4,7 @@ import { core, whenReady, registerCommand, $, MOD } from './core.js';
 import { S, set, prefs, library, onChange } from './store.js';
 import { h, icon, seg, toast, copyText, download, openContext, openDialog, closeDialog } from './ui.js';
 import * as X from './tools.js';
+import { preetiToUnicode, unicodeToPreeti } from './preeti.js';
 
 const JOIN = new Set(JOIN_DEFAULT);
 const DEVA = /[\u0900-\u097F]/;
@@ -326,6 +327,8 @@ const txItems = {
   convert: () => [
     { icon: 'wand', label: 'Roman to Nepali', run: () => applyTx('Converted', toNepali) },
     { icon: 'roman', label: 'Nepali to Roman', run: () => applyTx('Romanized', async (s) => X.romanize(s)) },
+    { icon: 'swap', label: 'Preeti to Unicode', run: () => applyTx('Converted to Unicode', async (s) => preetiToUnicode(s)) },
+    { icon: 'swap', label: 'Unicode to Preeti', run: () => applyTx('Converted to Preeti', async (s) => unicodeToPreeti(s)) },
   ],
   clean: () => [
     { icon: 'sentence', label: 'Fix punctuation', run: () => applyTx('Punctuation fixed', async (s) => X.fixPunct(s)) },
@@ -382,7 +385,7 @@ async function openWriteMenu(e) {
         hasDeva ? { icon: 'roman', label: 'Replace with Roman', run: () => applyTx('Romanized', async (s) => X.romanize(s)) } : null,
         { sep: true }, ...clipboardRows(true), { sep: true },
         { icon: 'find', label: 'Find in text', run: openFind },
-        sub('Clean up', 'eraser', txItems.clean()), sub('Digits', 'hash', txItems.digits()),
+        sub('Convert', 'swap', txItems.convert()), sub('Clean up', 'eraser', txItems.clean()), sub('Digits', 'hash', txItems.digits()),
         { icon: 'select', label: 'Select all', run: () => { ta.focus(); ta.select(); } },
         { icon: 'x', label: 'Delete', danger: true, run: () => replace(a, b, '') },
       ].filter(Boolean) });
@@ -468,6 +471,8 @@ C('docs', 'Documents', 'file', openDocs); C('newdoc', 'New document', 'plus', ne
 C('undo', 'Undo', 'undo', undo); C('redo', 'Redo', 'redo', redo);
 C('tx-ne', 'Convert Roman to Nepali', 'wand', () => applyTx('Converted', toNepali));
 C('tx-ro', 'Convert Nepali to Roman', 'roman', () => applyTx('Romanized', async (s) => X.romanize(s)));
+C('tx-p2u', 'Preeti to Unicode', 'swap', () => applyTx('Converted to Unicode', async (s) => preetiToUnicode(s)));
+C('tx-u2p', 'Unicode to Preeti', 'swap', () => applyTx('Converted to Preeti', async (s) => unicodeToPreeti(s)));
 C('tx-fix', 'Fix spelling and spacing', 'spark', () => applyTx('Fixed', textTool('fix')));
 C('tx-formal', 'Make formal (तपाईं)', 'sentence', () => applyTx('Made formal', textTool('formal')));
 C('tx-summary', 'Summarize', 'lines', () => applyTx('Summarized', textTool('summary')));
