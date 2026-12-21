@@ -20,7 +20,7 @@
 //   tools.formal('तिमी कहाँ जान्छौ?');                   // -> "तपाईं कहाँ जानुहुन्छ?"
 //   tools.summary(longParagraph);                       // -> the sentences that carry the main words
 import { Transliterator, UniTLM } from './tlm.js';
-import { TextTools } from './texttools.js';
+import { TextTools, createTextToolsFrom } from './texttools.js';
 
 export { Transliterator, UniTLM, TextTools };
 
@@ -97,12 +97,7 @@ export async function createTextTools({ base, loader, transliterator } = {}) {
   base = base || new URL('../model/', import.meta.url).href;
   const L = loader || (await defaultLoader(base));
   const rules = JSON.parse(await toText(await L('texttools.json')));
-  let freq = transliterator && transliterator.lex && transliterator.lex.ne && transliterator.lex.ne.freq;
-  if (!freq) {
-    freq = new Map();
-    for (const l of (await toText(await L('lex_ne.tsv'))).split('\n')) { const p = l.split('\t'); if (p.length >= 2) freq.set(p[0], parseInt(p[1], 10)); }
-  }
-  return new TextTools(rules, freq);
+  return createTextToolsFrom({ rules, transliterator, loadLexicon: async () => toText(await L('lex_ne.tsv')) });
 }
 
 async function toText(x) { return typeof x === 'string' ? x : new TextDecoder().decode(x); }
