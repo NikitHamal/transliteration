@@ -177,8 +177,6 @@
       .c.en.s i{border-color:var(--onsc)}
       .dv{width:1px;height:24px;background:var(--olv);margin:0 4px;flex:none}
       .hint{padding:8px 12px;color:var(--onv);font:400 13px/20px Roboto,system-ui,sans-serif}
-      .tip{flex-basis:100%;padding:2px 12px 4px;color:var(--onv);font:400 11px/16px Roboto,system-ui,sans-serif;letter-spacing:.4px;border-top:1px solid var(--olv);margin-top:2px}
-      .tip b{font-weight:500;color:var(--on)}
     </style><div class="bar" part="bar"></div>`;
     barEl = root.querySelector('.bar');
     barEl.addEventListener('mousedown', (e) => { e.preventDefault(); const c = e.target.closest('.c'); if (c) pick(+c.dataset.i); });
