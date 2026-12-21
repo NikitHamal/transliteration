@@ -170,7 +170,7 @@ pub fn alt_roman(w: &str) -> String {
         return w.to_string();
     }
     let b = w.as_bytes();
-    let lower = |i: usize| b.get(i).map_or(false, |c| c.is_ascii_lowercase());
+    let lower = |i: usize| b.get(i).is_some_and(|c| c.is_ascii_lowercase());
     let mut a = w.to_string();
     if w.starts_with("ye") && lower(2) && lower(3) {
         a = format!("ya{}", &w[2..]);
