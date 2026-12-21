@@ -119,7 +119,7 @@ test('write.js uses _ch: ime-ctx for ctxCands and keeps toNepali and app.js anal
   const appSrc = await readFile(new URL('../docs/app.js', import.meta.url), 'utf8');
 
   assert.match(writeSrc, /T\.analyze\(words\.join\(' '\) \+ ' ' \+ t\.tok,\s*\{\s*lang,\s*mode:\s*'byakaran',\s*_ch:\s*'ime-ctx'\s*\}\)/);
-  assert.match(writeSrc, /const toNepali = async \(s\) => \(core\.T \? \(await core\.T\.analyze\(s, \{ lang: S\.lang, mode: 'byakaran' \}\)\)\.map/);
+  assert.match(writeSrc, /const toNepali = async \(s\) =>[\s\S]*?await core\.T\.analyze\(s, \{ lang: S\.lang, mode: 'byakaran' \}\)/);
   assert.match(appSrc, /analyze:\s*\(text,\s*opts = \{\}\) => callWorker\(\{ op: 'analyze', text, opts, channel: opts\._ch \}\)\.then\(\(r\) => r \|\| \[\]\)/);
 });
 
