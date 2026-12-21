@@ -5,12 +5,13 @@
 //! beam search or a teacher forced score cost one single-token step per character.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 struct Raw {
     dims: Vec<usize>,
     kind: u8,
     scale: f32,
+    scales_off: usize,
     off: usize,
 }
 
@@ -53,26 +54,37 @@ impl Weights {
                 o += 4;
             }
             let cnt: usize = dims.iter().product();
-            let (scale, size) = match kind {
-                0 => (1.0, cnt * 4),
+            let (scale, scales_off, size) = match kind {
+                0 => (1.0, 0, cnt * 4),
                 1 => {
+                    if o + 4 > b.len() {
+                        return Err("truncated weight file".into());
+                    }
                     let s = rd_f32(b, o);
                     o += 4;
-                    (s, cnt)
+                    (s, 0, cnt)
                 }
                 _ => {
                     let rows = dims[0];
+                    let so = o;
+                    if o + rows * 4 > b.len() {
+                        return Err("truncated weight file".into());
+                    }
                     o += rows * 4;
-                    (1.0, cnt)
+                    (1.0, so, cnt)
                 }
             };
             if o + size > b.len() {
                 return Err("truncated weight file".into());
             }
-            t.insert(name, Raw { dims, kind, scale, off: o });
+            t.insert(name, Raw { dims, kind, scale, scales_off, off: o });
             o += size;
         }
         Ok(Weights { data: Arc::new(bytes), t })
+    }
+
+    fn has(&self, name: &str) -> bool {
+        self.t.contains_key(name)
     }
 
     fn raw(&self, name: &str) -> &Raw {
@@ -263,8 +275,8 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
     t
 }
 
-/// Single query multi head attention over `n` cached keys/values.
-fn attend(q: &[f32], k: &[f32], v: &[f32], n: usize, out: &mut [f32], heads: usize, d: usize, sc: &mut [f32]) {
+/// Single query multi head attention over `n` cached keys/values, with optional masked key positions.
+fn attend(q: &[f32], k: &[f32], v: &[f32], n: usize, out: &mut [f32], heads: usize, d: usize, sc: &mut [f32], skip: Option<&[bool]>) {
     let dk = d / heads;
     let scale = 1.0 / (dk as f32).sqrt();
     for h in 0..heads {
@@ -272,6 +284,10 @@ fn attend(q: &[f32], k: &[f32], v: &[f32], n: usize, out: &mut [f32], heads: usi
         let qh = &q[ho..ho + dk];
         let mut mx = f32::MIN;
         for j in 0..n {
+            if skip.map_or(false, |sk| sk[j]) {
+                sc[j] = f32::MIN;
+                continue;
+            }
             let s = dot(qh, &k[j * d + ho..j * d + ho + dk]) * scale;
             sc[j] = s;
             if s > mx {
@@ -279,15 +295,23 @@ fn attend(q: &[f32], k: &[f32], v: &[f32], n: usize, out: &mut [f32], heads: usi
             }
         }
         let mut z = 0.0;
-        for s in sc.iter_mut().take(n) {
-            *s = (*s - mx).exp();
-            z += *s;
+        for j in 0..n {
+            if skip.map_or(false, |sk| sk[j]) {
+                sc[j] = 0.0;
+                continue;
+            }
+            let e = (sc[j] - mx).exp();
+            sc[j] = e;
+            z += e;
         }
-        let inv = 1.0 / z;
+        let inv = if z > 0.0 { 1.0 / z } else { 0.0 };
         let o = &mut out[ho..ho + dk];
         o.fill(0.0);
         for j in 0..n {
             let p = sc[j] * inv;
+            if p == 0.0 {
+                continue;
+            }
             let vv = &v[j * d + ho..j * d + ho + dk];
             for i in 0..dk {
                 o[i] += p * vv[i];
@@ -459,7 +483,7 @@ impl Seq2Seq {
             }
             for i in 0..s {
                 let r = i * d..(i + 1) * d;
-                attend(&q[r.clone()], &k, &v, s, &mut a[r.clone()], self.heads, d, &mut sc);
+                attend(&q[r.clone()], &k, &v, s, &mut a[r.clone()], self.heads, d, &mut sc, None);
                 l.o.mv(&a[r.clone()], &mut tmp);
                 for j in 0..d {
                     x[i * d + j] += tmp[j];
@@ -506,14 +530,14 @@ impl Seq2Seq {
             l.sq.mv(&r.y, &mut r.q);
             l.sk.mv(&r.y, &mut st.k[li][pos * d..(pos + 1) * d]);
             l.sv.mv(&r.y, &mut st.v[li][pos * d..(pos + 1) * d]);
-            attend(&r.q, &st.k[li], &st.v[li], pos + 1, &mut r.a, self.heads, d, &mut r.sc);
+            attend(&r.q, &st.k[li], &st.v[li], pos + 1, &mut r.a, self.heads, d, &mut r.sc, None);
             l.so.mv(&r.a, &mut r.tmp);
             for j in 0..d {
                 r.x[j] += r.tmp[j];
             }
             l.n2.apply(&r.x, &mut r.y);
             l.cq.mv(&r.y, &mut r.q);
-            attend(&r.q, &e.ck[li], &e.cv[li], s, &mut r.a, self.heads, d, &mut r.sc);
+            attend(&r.q, &e.ck[li], &e.cv[li], s, &mut r.a, self.heads, d, &mut r.sc, None);
             l.co.mv(&r.a, &mut r.tmp);
             for j in 0..d {
                 r.x[j] += r.tmp[j];
@@ -645,6 +669,204 @@ impl Seq2Seq {
     }
 }
 
+struct CtxBlk {
+    ln1: LNorm,
+    qkv: Lin,
+    o: Lin,
+    ln2: LNorm,
+    f1: Lin,
+    f2: Lin,
+}
+
+/// Stage 2: 3-layer, d=96, 4-head bidirectional context scorer over an 11-token window (centre = `<mask>`).
+pub struct CtxNet {
+    data: Arc<Vec<u8>>,
+    emb_off: usize,
+    emb_scales_off: usize,
+    vocab_size: usize,
+    d: usize,
+    heads: usize,
+    w: usize,
+    centre: usize,
+    ff_dim: usize,
+    pos: Vec<f32>,
+    cbias: Vec<f32>,
+    blocks: Vec<CtxBlk>,
+    ln: LNorm,
+    proj: Lin,
+    gelu: Vec<f32>,
+    vocab: HashMap<String, usize>,
+    h_cache: Mutex<HashMap<Vec<usize>, Vec<f32>>>,
+}
+
+impl CtxNet {
+    pub fn new(w: &Weights, vocab_text: &str) -> Result<CtxNet, String> {
+        let emb = w.t.get("emb").ok_or_else(|| "ctx.tlmw missing emb".to_string())?;
+        if emb.kind != 2 || emb.dims.len() != 2 {
+            return Err("ctx.tlmw emb must be 2D per-row int8".into());
+        }
+        let vocab_size = emb.dims[0];
+        let d = emb.dims[1];
+        let pos = w.floats("pos");
+        if d == 0 || pos.len() % d != 0 {
+            return Err("ctx.tlmw invalid pos shape".into());
+        }
+        let win_len = pos.len() / d;
+        let centre = win_len / 2;
+        let cbias = w.floats("cbias");
+        if cbias.len() != vocab_size {
+            return Err("ctx.tlmw cbias size mismatch".into());
+        }
+        let n_l = (0..16).take_while(|l| w.has(&format!("blocks.{l}.qkv.weight"))).count();
+        if n_l == 0 {
+            return Err("ctx.tlmw has no transformer blocks".into());
+        }
+        let blocks: Vec<CtxBlk> = (0..n_l)
+            .map(|l| {
+                let p = format!("blocks.{l}");
+                CtxBlk {
+                    ln1: w.norm(&format!("{p}.ln1")),
+                    qkv: w.lin(&format!("{p}.qkv")),
+                    o: w.lin(&format!("{p}.o")),
+                    ln2: w.norm(&format!("{p}.ln2")),
+                    f1: w.lin(&format!("{p}.f1")),
+                    f2: w.lin(&format!("{p}.f2")),
+                }
+            })
+            .collect();
+        let ff_dim = blocks[0].f1.n_out;
+        let heads = 4;
+        let mut vocab = HashMap::with_capacity(vocab_size);
+        for (i, line) in vocab_text.lines().enumerate() {
+            if !line.is_empty() || i < vocab_size {
+                vocab.insert(line.to_string(), i);
+            }
+        }
+        Ok(CtxNet {
+            data: w.data.clone(),
+            emb_off: emb.off,
+            emb_scales_off: emb.scales_off,
+            vocab_size,
+            d,
+            heads,
+            w: win_len,
+            centre,
+            ff_dim,
+            pos,
+            cbias,
+            blocks,
+            ln: w.norm("ln"),
+            proj: w.lin("proj"),
+            gelu: gelu_table(),
+            vocab,
+            h_cache: Mutex::new(HashMap::new()),
+        })
+    }
+
+    pub fn vocab_id(&self, tok: &str) -> Option<usize> {
+        self.vocab.get(tok).copied()
+    }
+
+    #[inline]
+    fn emb_row(&self, id: usize, out: &mut [f32]) {
+        let idx = if id < self.vocab_size { id } else { 1 };
+        let scale = rd_f32(&self.data, self.emb_scales_off + idx * 4);
+        let base = self.emb_off + idx * self.d;
+        for j in 0..self.d {
+            out[j] = self.data[base + j] as i8 as f32 * scale;
+        }
+    }
+
+    fn encode_window(&self, win: &[usize]) -> Vec<f32> {
+        let d = self.d;
+        let n = self.w;
+        let mut skip = vec![false; n];
+        let mut x = vec![0f32; n * d];
+        for i in 0..n {
+            let id = win.get(i).copied().unwrap_or(0);
+            if id == 0 {
+                skip[i] = true;
+                continue;
+            }
+            self.emb_row(id, &mut x[i * d..(i + 1) * d]);
+            for j in 0..d {
+                x[i * d + j] += self.pos[i * d + j];
+            }
+        }
+        let mut y = vec![0f32; n * d];
+        let mut qkv = vec![0f32; n * 3 * d];
+        let mut k = vec![0f32; n * d];
+        let mut v = vec![0f32; n * d];
+        let mut a = vec![0f32; d];
+        let mut tmp = vec![0f32; d];
+        let mut ff = vec![0f32; self.ff_dim];
+        let mut sc = vec![0f32; n.max(1)];
+        let n_l = self.blocks.len();
+        for (bi, b) in self.blocks.iter().enumerate() {
+            let last = bi + 1 == n_l;
+            for i in 0..n {
+                if skip[i] {
+                    continue;
+                }
+                let r = i * d..(i + 1) * d;
+                b.ln1.apply(&x[r.clone()], &mut y[r.clone()]);
+                b.qkv.mv(&y[r.clone()], &mut qkv[i * 3 * d..(i + 1) * 3 * d]);
+                k[r.clone()].copy_from_slice(&qkv[i * 3 * d + d..i * 3 * d + 2 * d]);
+                v[r].copy_from_slice(&qkv[i * 3 * d + 2 * d..i * 3 * d + 3 * d]);
+            }
+            for i in 0..n {
+                if (last && i != self.centre) || skip[i] {
+                    continue;
+                }
+                let r = i * d..(i + 1) * d;
+                attend(&qkv[i * 3 * d..i * 3 * d + d], &k, &v, n, &mut a, self.heads, d, &mut sc, Some(&skip));
+                b.o.mv(&a, &mut tmp);
+                for j in 0..d {
+                    x[i * d + j] += tmp[j];
+                }
+                b.ln2.apply(&x[r.clone()], &mut y[r.clone()]);
+                b.f1.mv(&y[r], &mut ff);
+                gelu_in_place(&self.gelu, &mut ff);
+                b.f2.mv(&ff, &mut tmp);
+                for j in 0..d {
+                    x[i * d + j] += tmp[j];
+                }
+            }
+        }
+        let mut hn = vec![0f32; d];
+        let mut h = vec![0f32; d];
+        self.ln.apply(&x[self.centre * d..(self.centre + 1) * d], &mut hn);
+        self.proj.mv(&hn, &mut h);
+        h
+    }
+
+    /// Returns contextual logits for each candidate vocabulary id given an 11-token context window.
+    pub fn score(&self, win: &[usize], cand: &[usize]) -> Vec<f32> {
+        let key = win.to_vec();
+        let cached = self.h_cache.lock().unwrap().get(&key).cloned();
+        let h = match cached {
+            Some(h) => h,
+            None => {
+                let computed = self.encode_window(win);
+                let mut cache = self.h_cache.lock().unwrap();
+                if cache.len() >= 512 {
+                    cache.clear();
+                }
+                cache.insert(key, computed.clone());
+                computed
+            }
+        };
+        let mut e = vec![0f32; self.d];
+        cand.iter()
+            .map(|&id| {
+                let idx = if id < self.vocab_size { id } else { 1 };
+                self.emb_row(idx, &mut e);
+                dot(&h, &e) + self.cbias[idx]
+            })
+            .collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -660,6 +882,53 @@ mod tests {
             let w: Vec<i8> = (0..n).map(|_| next() as i8).collect();
             let x: Vec<i8> = (0..n).map(|_| (next() as i8).max(-127)).collect();
             assert_eq!(dot_i8(&w, &x), dot_i8_scalar(&w, &x), "n={n}");
+        }
+    }
+
+    #[cfg(feature = "bundled")]
+    #[test]
+    fn ctx_net_matches_ort_logits() {
+        let w = Weights::parse(include_bytes!("../../../data/ctx.tlmw").to_vec()).expect("valid ctx.tlmw");
+        let ctx = CtxNet::new(&w, include_str!("../../../data/ctx_vocab.txt")).expect("valid CtxNet");
+        // Golden logits from docs/model/ctx.int8.onnx via onnxruntime (including right-padded and both-side-padded windows).
+        let cases: [([usize; 11], [usize; 5], [f32; 5]); 5] = [
+            (
+                [2552, 1911, 1534, 811, 925, 2, 228, 52, 528, 2440, 1949],
+                [2738, 1512, 1821, 2912, 2189],
+                [-5.1186, -6.2159, -3.9617, -6.0123, -1.7943],
+            ),
+            (
+                [1897, 1632, 1681, 2805, 834, 2, 0, 0, 0, 0, 0],
+                [103, 2295, 2189, 2540, 529],
+                [6.5841, 1.0122, -1.4009, -4.1857, -0.1091],
+            ),
+            (
+                [0, 0, 0, 1625, 243, 2, 1444, 1269, 0, 0, 0],
+                [375, 27, 2012, 1578, 1942],
+                [-1.6674, 4.9818, -4.0663, 1.2519, -2.8196],
+            ),
+            (
+                [774, 1847, 2292, 1152, 1384, 2, 2415, 2942, 1140, 2057, 2850],
+                [1952, 2521, 2066, 2112, 1168],
+                [-5.0414, -3.8853, -1.2464, -0.7482, 3.7662],
+            ),
+            (
+                [2625, 407, 1737, 2165, 2536, 2, 1128, 932, 1270, 1459, 2157],
+                [2668, 221, 2802, 1595, 1075],
+                [-4.6648, -1.1593, -4.0527, -2.8762, -1.1326],
+            ),
+        ];
+        for (ci, (win, cand, expected)) in cases.iter().enumerate() {
+            let got = ctx.score(win, cand);
+            assert_eq!(got.len(), expected.len());
+            let mut max_diff = 0.0f32;
+            for (g, e) in got.iter().zip(expected.iter()) {
+                max_diff = max_diff.max((g - e).abs());
+            }
+            assert!(max_diff < 0.25, "case {ci}: max |dlogit| = {max_diff}, got={got:?}, expected={expected:?}");
+            let argmax_got = got.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0;
+            let argmax_exp = expected.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0;
+            assert_eq!(argmax_got, argmax_exp, "case {ci}: argmax mismatch");
         }
     }
 }

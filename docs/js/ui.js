@@ -166,7 +166,11 @@ export function openContext({ x = 0, y = 0, header, chips, items, anchor = null,
     if (label) wrap.append(h('div', { class: 'mgroup' }, label));
     const rowEl = h('div', { class: 'cx-row' });
     if (list === 'loading') for (let i = 0; i < 4; i++) rowEl.append(h('span', { class: 'cx sk', style: `--k:${i}` }));
-    else list.forEach((c, i) => rowEl.append(h('button', { type: 'button', class: 'cx' + (c.on ? ' on' : '') + (c.rom ? ' rom' : ''), style: `--k:${i}`, role: 'menuitem', onclick: act(c.run) }, c.label)));
+    else list.forEach((c, i) => rowEl.append(h('button', { type: 'button', class: 'cx' + (c.on ? ' on' : '') + (c.rom ? ' rom' : ''), style: `--k:${i}`, role: 'menuitem', onclick: c.inline ? async e => {
+      const button = e.currentTarget;
+      button.disabled = true; button.setAttribute('aria-busy', 'true');
+      try { await c.run(); } finally { button.disabled = false; button.removeAttribute('aria-busy'); }
+    } : act(c.run) }, c.label)));
     wrap.append(rowEl); return wrap;
   };
   const draw = (level) => {
@@ -203,6 +207,6 @@ export function openContext({ x = 0, y = 0, header, chips, items, anchor = null,
   document.addEventListener('pointerdown', onDown, true); document.addEventListener('keydown', onKey, true);
   addEventListener('resize', close); addEventListener('blur', close); addEventListener('scroll', close, true);
   openMenuState = { el: m, anchor, scrim, off: () => { document.removeEventListener('pointerdown', onDown, true); document.removeEventListener('keydown', onKey, true); removeEventListener('resize', close); removeEventListener('blur', close); removeEventListener('scroll', close, true); onClose?.(); } };
-  handle = { setChips(list) { if (openMenuState?.el !== m || stack.length) return; const old = body.querySelector('.cx-wrap'); const next = chipRow(list); if (old) old.replaceWith(next); else body.insertBefore(next, body.children[header ? 1 : 0] || null); } };
+  handle = { setChips(list) { if (openMenuState?.el !== m) return; chips = list; if (stack.length) return; const old = body.querySelector('.cx-wrap'); const next = chipRow(list); if (old) old.replaceWith(next); else body.insertBefore(next, body.children[header ? 1 : 0] || null); } };
   return handle;
 }

@@ -1,0 +1,61 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Launcher foreground, drawn from scratch inside the 66dp adaptive safe zone (centre 54,54):
+  a flat cream keycap (face + lip, no shadow) carrying a geometric Devanagari "ka" built from round-capped strokes,
+  and a saffron Roman "a" keycap tucked into its lower-right corner. Everything is flat fills and strokes.
+-->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- keycap lip (the visible side wall) -->
+    <path
+        android:fillColor="#FFD9B98D"
+        android:pathData="M40,34H62A11,11 0 0 1 73,45V61A11,11 0 0 1 62,72H40A11,11 0 0 1 29,61V45A11,11 0 0 1 40,34Z" />
+    <!-- keycap face -->
+    <path
+        android:fillColor="#FFFFF2DE"
+        android:pathData="M40,28H62A11,11 0 0 1 73,39V55A11,11 0 0 1 62,66H40A11,11 0 0 1 29,55V39A11,11 0 0 1 40,28Z" />
+
+    <!-- Devanagari ka: shirorekha, stem, looped bowl -->
+    <path
+        android:pathData="M35.5,36.5H63"
+        android:strokeColor="#FF8A1733"
+        android:strokeWidth="4.2"
+        android:strokeLineCap="round" />
+    <path
+        android:pathData="M57,36.5V58.5"
+        android:strokeColor="#FF8A1733"
+        android:strokeWidth="4.2"
+        android:strokeLineCap="round" />
+    <path
+        android:pathData="M57,46C50,43.2 40.5,45 40.5,50.8C40.5,56.4 49.6,57.6 52.8,52.2"
+        android:strokeColor="#FF8A1733"
+        android:strokeWidth="4.2"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+
+    <!-- separation ring cut into the field, then the saffron "a" keycap -->
+    <path
+        android:fillColor="#FF9A1E3D"
+        android:pathData="M64,52.5H73A9.5,9.5 0 0 1 82.5,62V68A9.5,9.5 0 0 1 73,77.5H64A9.5,9.5 0 0 1 54.5,68V62A9.5,9.5 0 0 1 64,52.5Z" />
+    <path
+        android:fillColor="#FFC97A12"
+        android:pathData="M63.5,58.5H72.5A7,7 0 0 1 79.5,65.5V70.5A7,7 0 0 1 72.5,77.5H63.5A7,7 0 0 1 56.5,70.5V65.5A7,7 0 0 1 63.5,58.5Z" />
+    <path
+        android:fillColor="#FFF6B03E"
+        android:pathData="M63.5,55H72.5A7,7 0 0 1 79.5,62V67A7,7 0 0 1 72.5,74H63.5A7,7 0 0 1 56.5,67V62A7,7 0 0 1 63.5,55Z" />
+
+    <!-- Roman a: bowl + stem -->
+    <path
+        android:pathData="M64.4,64.5m-3.5,0a3.5,3.5 0 1 1 7,0a3.5,3.5 0 1 1 -7,0"
+        android:strokeColor="#FF5A1124"
+        android:strokeWidth="2.4" />
+    <path
+        android:pathData="M67.9,60.4V68.6"
+        android:strokeColor="#FF5A1124"
+        android:strokeWidth="2.4"
+        android:strokeLineCap="round" />
+</vector>

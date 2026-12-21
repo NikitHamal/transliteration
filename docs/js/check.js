@@ -32,6 +32,7 @@ const BASE = [
 ].map(([r, e]) => ({ r, e }));
 
 let rows = [], filter = 'all', running = false, started = false, active = false;
+let runGeneration = 0;
 const custom = () => store.get();
 const all = () => [...BASE, ...custom().map((c) => ({ ...c, custom: true }))];
 const raf = () => new Promise((r) => requestAnimationFrame(r));
@@ -83,16 +84,19 @@ const kpi = (v, l) => h('div', { class: 'kpi' }, h('b', {}, v), h('span', {}, l)
 
 export async function runAll() {
   if (!core.T || running) return; running = true; started = true; $('runall').disabled = true;
+  const generation = ++runGeneration;
   rows = all().map((c) => ({ ...c })); render();
-  for (let i = 0; i < rows.length; i++) {
+  for (let i = 0; i < rows.length && generation === runGeneration; i++) {
     const c = rows[i], t0 = performance.now();
     try { const segs = await core.T.analyze(c.r, { lang: 'ne', mode: 'byakaran' }); c.out = segs.map((s) => s.out).join(''); } catch (e) { c.out = String(e); }
+    if (generation !== runGeneration) break;
     c.ms = performance.now() - t0; c.status = isPass(c.out, c.e) ? 'pass' : 'fail';
     const el = list.children[filter === 'all' ? i : -1]; if (el) el.replaceWith(rowEl(c, 0)); else if (filter !== 'all') render();
     kpis(); await raf();
   }
-  running = false; $('runall').disabled = false;
+  if (generation === runGeneration) { running = false; $('runall').disabled = false; }
 }
+document.addEventListener('tlm:loading', () => { runGeneration++; running = false; $('runall').disabled = false; });
 
 function addCase() {
   const r = h('input', { class: 'field-input mono', placeholder: 'roman', autocapitalize: 'off', spellcheck: 'false', 'aria-label': 'Roman input' });

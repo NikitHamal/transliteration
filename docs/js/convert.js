@@ -6,10 +6,11 @@ import { romanize, WORD_RE } from './tools.js';
 
 const sin = $('sin'), sout = $('sout');
 let segs = [], timer = 0, rseq = 0, active = false, saveT = 0;
+document.addEventListener('tlm:loading', () => { rseq++; clearTimeout(timer); });
 const outText = () => segs.map((s) => s.out).join('');
 
 const dir = seg($('dir-seg'), [{ value: 'fwd', label: 'A → अ' }, { value: 'rev', label: 'अ → A' }], S.dir || 'fwd', (v) => {
-  set({ dir: v }); sin.value = ''; doc.set('convert', ''); skin(); run(); sin.focus();
+  set({ dir: v }); clipboardSeq++; sin.value = ''; doc.set('convert', ''); skin(); run(); sin.focus();
 });
 function skin() {
   const rev = S.dir === 'rev';
@@ -23,7 +24,10 @@ function applyPrefs() {
   for (const s of segs) {
     if (!s.word || s.src.includes(' ')) continue;
     const p = prefs.get(S.lang, s.src);
-    if (p && s.alts?.includes(p)) s.out = p;
+    if (p) {
+      s.out = p;
+      if (!s.alts?.includes(p)) s.alts = [...(s.alts || []), p];
+    }
   }
 }
 
@@ -68,13 +72,29 @@ function outMenu(e) {
     { icon: 'download', label: 'Download', run: () => { if (has) { download('nepali-converted.txt', outText()); toast('Downloaded'); } }, disabled: !has },
   ] });
 }
+// Clipboard permission prompts can outlive the selection or even the draft.
+let clipboardSeq = 0;
+function clipboardTarget() {
+  const id = ++clipboardSeq, { value, selectionStart: a, selectionEnd: b } = sin;
+  const current = () => id === clipboardSeq && value === sin.value && a === sin.selectionStart && b === sin.selectionEnd;
+  const put = (text, all = false) => {
+    if (!current()) return;
+    if (all) sin.value = text;
+    else { sin.focus(); sin.setRangeText(text, a, b, 'end'); }
+    sin.dispatchEvent(new Event('input'));
+  };
+  const paste = async (all = false) => {
+    try { const text = await navigator.clipboard.readText(); if (text) put(text, all); }
+    catch { if (current()) { toast('Clipboard unavailable'); sin.focus(); } }
+  };
+  return { selected: value.slice(a, b), put, paste };
+}
 function inMenu(e) {
-  e.preventDefault(); const a = sin.selectionStart, b = sin.selectionEnd, has = a !== b;
-  const put = (t) => { sin.focus(); sin.setRangeText(t, sin.selectionStart, sin.selectionEnd, 'end'); sin.dispatchEvent(new Event('input')); };
+  e.preventDefault(); const { selected, put, paste } = clipboardTarget();
   openContext({ x: e.clientX, y: e.clientY, items: [
-    { icon: 'cut', label: 'Cut', run: async () => { await copyText(sin.value.slice(a, b)); put(''); }, disabled: !has },
-    { icon: 'copy', label: 'Copy', run: () => copyText(sin.value.slice(a, b)), disabled: !has },
-    { icon: 'paste', label: 'Paste', run: async () => { try { put(await navigator.clipboard.readText()); } catch { toast('Clipboard unavailable'); } } },
+    { icon: 'cut', label: 'Cut', run: async () => { if (await copyText(selected)) put(''); else toast('Copy failed'); }, disabled: !selected },
+    { icon: 'copy', label: 'Copy', run: () => copyText(selected), disabled: !selected },
+    { icon: 'paste', label: 'Paste', run: paste },
     { icon: 'select', label: 'Select all', run: () => { sin.focus(); sin.select(); } },
     { sep: true }, { icon: 'x', label: 'Clear', danger: true, run: () => $('s-clear').click(), disabled: !sin.value },
   ] });
@@ -107,13 +127,11 @@ export async function run() {
   const dt = performance.now() - t0, nw = S.dir === 'rev' ? (text.match(WORD_RE) || []).length : segs.filter((s) => s.word).length;
   $('s-stat').textContent = `${nw} words  ${dt.toFixed(1)} ms`;
 }
-export function activate(on) { active = on; if (on) run(); }
+export function activate(on) { active = on; if (on) run(); else { clipboardSeq++; rseq++; } }
 
-sin.addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(run, 45); clearTimeout(saveT); saveT = setTimeout(() => doc.set('convert', sin.value), 300); });
-$('s-clear').onclick = () => { sin.value = ''; doc.set('convert', ''); run(); sin.focus(); };
-$('s-paste').onclick = async () => {
-  try { const t = await navigator.clipboard.readText(); if (t) { sin.value = t; sin.dispatchEvent(new Event('input')); } } catch { toast('Clipboard unavailable'); sin.focus(); }
-};
+sin.addEventListener('input', () => { clipboardSeq++; rseq++; clearTimeout(timer); timer = setTimeout(run, 45); clearTimeout(saveT); saveT = setTimeout(() => doc.set('convert', sin.value), 300); });
+$('s-clear').onclick = () => { clipboardSeq++; sin.value = ''; doc.set('convert', ''); run(); sin.focus(); };
+$('s-paste').onclick = () => clipboardTarget().paste(true);
 export const copyOut = async () => { if (!segs.length) return; toast((await copyText(outText())) ? 'Copied' : 'Copy failed'); };
 $('s-copy').onclick = copyOut;
 $('s-dl').onclick = () => { if (segs.length) { download('nepali-converted.txt', outText()); toast('Downloaded'); } };

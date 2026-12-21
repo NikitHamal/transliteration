@@ -13,7 +13,7 @@ const origMap = new Map();
 let ctxMark = null;
 const F = { open: false, q: '', cs: false, ranges: [], cur: 0 };
 
-let cands = [], candsFor = '', rawFirst = '', sel = 0, seq = 0, pending = Promise.resolve(), last = null, freshT = 0, saveT = 0;
+let cands = [], candsFor = '', rawFirst = '', sel = 0, seq = 0, pending = null, last = null, freshT = 0, saveT = 0, documentRevision = 0;
 
 /* ---------- helpers ---------- */
 function getTok() {
@@ -35,7 +35,7 @@ function counts() {
 }
 
 /* ---------- candidates ---------- */
-async function ctxCands(t, plain, beforeText = ta.value.slice(0, t.start)) {
+async function ctxCands(t, plain, beforeText = ta.value.slice(0, t.start), channel = 'ime-ctx') {
   const T = core.T, lang = S.lang;
   if (!S.ctx || lang !== 'ne') return null;
   const before = beforeText;
@@ -43,36 +43,51 @@ async function ctxCands(t, plain, beforeText = ta.value.slice(0, t.start)) {
   const words = before.split(/[।?!\n]/).pop().trim().split(/\s+/).filter((w) => DEVA.test(w)).slice(-6);
   if (!words.length) return null;
   try {
-    const segs = await T.analyze(words.join(' ') + ' ' + t.tok, { lang, mode: 'byakaran' });
+    const segs = await T.analyze(words.join(' ') + ' ' + t.tok, { lang, mode: 'byakaran', _ch: channel });
     const l = segs[segs.length - 1];
-    if (!l || !l.word || l.src !== t.tok || !l.alts?.length) return null;
-    return [...new Set([l.out, ...l.alts, ...plain])].slice(0, 5);
+    if (!l || !l.word) return null;
+    if (l.src === t.tok) {
+      if (!l.alts?.length && !l.out) return null;
+      return [...new Set([l.out, ...(l.alts || []), ...plain])].slice(0, 5);
+    }
+    // Joined postposition (Padayog): e.g. prev='स्कूल', tok='ma' -> l.src='स्कूल ma', l.out='स्कूलमा'
+    const prevW = words[words.length - 1];
+    if (l.src && l.src.endsWith(' ' + t.tok) && l.out && prevW && l.out.startsWith(prevW) && l.out.length > prevW.length) {
+      const joinedTok = l.out.slice(prevW.length);
+      return [...new Set([joinedTok, ...plain])].slice(0, 5);
+    }
+    return null;
   } catch (e) { console.warn('context ranking failed', e); return null; }
 }
-const withPrefs = (list, t) => {
+const CTX_AMBIG = new Set(['ma', 'ki', 'pani', 'khana', 'para', 'paraa', 'baba']);
+const withPrefs = (list, t, hasCtx = false) => {
   list = list.slice(); rawFirst = list[0] || '';
-  const p = prefs.get(S.lang, t.tok);
-  if (p) { const i = list.indexOf(p); if (i > 0) { list.splice(i, 1); list.unshift(p); } }
+  const p = (hasCtx && CTX_AMBIG.has(t.tok.toLowerCase())) ? null : prefs.get(S.lang, t.tok);
+  if (p && p !== t.tok) list = [p, ...list.filter(w => w !== p)].slice(0, 5);
   if (!list.includes(t.tok)) list.push(t.tok);
   return list;
 };
 
 async function refresh() {
-  const my = ++seq, t = getTok();
-  if (!t || !core.T) { cands = []; candsFor = ''; sel = 0; paint(null); return; }
-  const run = (async () => {
-    const t0 = performance.now(); let plain = [];
-    try { plain = await core.T.candidates(t.tok, { lang: S.lang, n: 5 }); } catch (e) { console.error(e); }
-    if (my !== seq) return;
-    cands = withPrefs(plain, t); candsFor = t.tok; if (sel >= cands.length) sel = 0;
-    paint(t);
-    $('ime-stat').textContent = `${(performance.now() - t0).toFixed(1)} ms`;
-    const better = await ctxCands(t, plain);
-    if (my !== seq || !better) return;
-    const next = withPrefs(better, t);
-    if (next.join('|') !== cands.join('|')) { cands = next; sel = Math.min(sel, cands.length - 1); paint(t); }
-  })();
-  pending = run; await run;
+  const my = ++seq, t = getTok(), T = core.T;
+  pending = null;
+  if (!t || !T || candsFor !== t.tok) { cands = []; candsFor = ''; sel = 0; paint(null); }
+  if (!t || !T) return;
+  const t0 = performance.now();
+  const request = { ...t, plain: T.candidates(t.tok, { lang: S.lang, n: 5 }).catch(() => []) };
+  pending = request;
+  const current = () => my === seq && T === core.T && getTok()?.end === t.end;
+  const plain = await request.plain;
+  if (!current()) return;
+  request.ctxDone = !S.ctx || S.lang !== 'ne';
+  cands = withPrefs(plain, t); candsFor = t.tok; sel = Math.min(sel, cands.length - 1);
+  paint(t);
+  $('ime-stat').textContent = `${(performance.now() - t0).toFixed(1)} ms`;
+  const better = await ctxCands(t, plain);
+  request.ctxDone = true;
+  if (!current() || !better || sel !== 0) return;
+  const next = withPrefs(better, t, true);
+  if (next.join('|') !== cands.join('|')) { cands = next; paint(t); }
 }
 
 /* ---------- rendering ---------- */
@@ -117,16 +132,17 @@ function place(mk) {
 }
 
 /* ---------- commit ---------- */
-function learn(tok, word, i) {
+function learn(tok, word, first = rawFirst) {
   if (!S.learn || word === tok) return;
-  if (word !== rawFirst) prefs.put(S.lang, tok, word); else prefs.remove(S.lang, tok);
+  if (word !== first) prefs.put(S.lang, tok, word); else prefs.remove(S.lang, tok);
 }
 function commit(i, suffix) {
   const t = getTok(); if (!t || !cands.length || candsFor !== t.tok) return false;
+  if (i === 0 && suffix && S.ctx && S.lang === 'ne' && CTX_AMBIG.has(t.tok.toLowerCase()) && pending?.tok === t.tok && !pending.ctxDone) return false;
   const w = cands[i] ?? cands[0]; let start = t.start;
   if (S.autojoin && S.lang === 'ne' && JOIN.has(w) && DEVA.test(ta.value[start - 2] || '') && ta.value[start - 1] === ' ') start -= 1;
   const orig = ta.value.slice(start, t.end), out = w + suffix;
-  learn(t.tok, w, i); if (w !== t.tok && DEVA.test(w)) origMap.set(w, t.tok);
+  learn(t.tok, w); if (w !== t.tok && DEVA.test(w)) origMap.set(w, t.tok);
   replace(start, t.end, out);
   last = { from: start, to: start + out.length, out, orig };
   sel = 0; cands = []; candsFor = ''; seq++; paint(null);
@@ -144,8 +160,68 @@ function suffixFor(k) {
   return null;
 }
 
+// Write the separator immediately. A slow model can only replace the sealed
+// Roman range. Edits inside that prefix cancel it and all dependent requests.
+const commits = [];
+let applying = false;
+function cancelCommits() { commits.length = 0; }
+function deferCommit(t, suffix) {
+  const request = pending?.tok === t.tok && pending.end === t.end ? pending : null;
+  // Only this word owns its preview. A later arrow key must not change a queued choice.
+  const choice = request && candsFor === t.tok ? cands[sel] : undefined;
+  const job = { ...t, suffix, T: core.T, lang: S.lang, plain: request?.plain, choice, first: rawFirst };
+  if (suffix) replace(t.end, t.end, suffix);
+  else { seq++; cands = []; candsFor = ''; paint(null); }
+  job.prefix = ta.value.slice(0, t.end + suffix.length);
+  commits.push(job);
+  if (commits.length === 1) drainCommits();
+}
+async function drainCommits() {
+  while (commits.length) {
+    const job = commits[0], { T, lang, tok, suffix } = job;
+    const valid = () => commits[0] === job && T === core.T && S.lang === lang && S.typing === 'ne';
+    try {
+      let plain = await job.plain;
+      if (!valid()) return;
+      // The worker may have coalesced the preview while the next word was typed.
+      if (!plain?.length) plain = await T.candidates(tok, { lang, n: 5, _ch: 'ime-commit' });
+      if (!valid()) return;
+      const { start, end } = job;
+      const isAmbig = CTX_AMBIG.has(tok.toLowerCase());
+      const better = (job.choice && !isAmbig) ? null : await ctxCands(job, plain, ta.value.slice(0, start), 'ime-commit-context');
+      if (!valid()) return;
+      const pref = (better && isAmbig) ? null : prefs.get(lang, tok);
+      const word = (better && isAmbig) ? better[0] : (job.choice || pref || (better || plain)[0]);
+      const stop = end + suffix.length;
+      if (!word || word === tok || ta.value.slice(start, stop) !== tok + suffix ||
+          !ta.value.startsWith(job.prefix) || document.activeElement !== ta || ta.selectionStart < stop) continue;
+      const from = S.autojoin && lang === 'ne' && JOIN.has(word) && DEVA.test(ta.value[start - 2] || '') && ta.value[start - 1] === ' ' ? start - 1 : start;
+      const a = ta.selectionStart, b = ta.selectionEnd, dir = ta.selectionDirection;
+      const orig = ta.value.slice(from, end), delta = word.length - orig.length;
+      applying = true;
+      try { replace(from, end, word); } finally { applying = false; }
+      ta.setSelectionRange(a + delta, b + delta, dir);
+      if (job.choice) learn(tok, word, job.first);
+      if (DEVA.test(word)) origMap.set(word, tok);
+      for (const later of commits.slice(1)) {
+        later.start += delta; later.end += delta;
+        later.prefix = ta.value.slice(0, later.end + later.suffix.length);
+      }
+      if (a === stop && a === b) last = { from, to: stop + delta, out: word + suffix, orig };
+      refresh();
+    } catch (error) { if (valid()) console.warn('Kept Roman input', error); }
+    finally { if (commits[0] === job) commits.shift(); }
+  }
+}
+ta.addEventListener('beforeinput', e => {
+  if (applying || !commits.length) return;
+  const lastJob = commits[commits.length - 1], stop = lastJob.end + lastJob.suffix.length;
+  if (ta.selectionStart < stop || (ta.selectionStart === stop && e.inputType?.startsWith('delete')) ||
+      e.inputType?.startsWith('history') || e.isComposing) cancelCommits();
+});
+
 /* ---------- events ---------- */
-ta.addEventListener('keydown', async (e) => {
+ta.addEventListener('keydown', (e) => {
   if (e.isComposing) return;
   if ((e.ctrlKey || e.metaKey) && e.code === 'Space') { e.preventDefault(); typing.set(S.typing === 'ne' ? 'en' : 'ne', true); return; }
   if ((e.ctrlKey || e.metaKey) && !e.altKey && (e.key.toLowerCase() === 'f' || e.key.toLowerCase() === 'h')) { e.preventDefault(); openFind(); return; }
@@ -154,16 +230,21 @@ ta.addEventListener('keydown', async (e) => {
   if (t && core.T) {
     const sfx = suffixFor(k);
     if (sfx !== null) {
-      e.preventDefault(); await pending;
-      if (!commit(sel, sfx)) replace(ta.selectionStart, ta.selectionEnd, sfx || '');
-      refresh(); return;
+      e.preventDefault();
+      if (!pending && candsFor === t.tok && !cands.length) { if (sfx) replace(t.end, t.end, sfx); }
+      else if (commits.length || !commit(sel, sfx)) deferCommit(t, sfx);
+      return;
     }
-    if (k === 'ArrowRight' || k === 'ArrowDown') { if (cands.length) { e.preventDefault(); sel = (sel + 1) % cands.length; paint(t); } return; }
-    if (k === 'ArrowLeft' || k === 'ArrowUp') { if (cands.length) { e.preventDefault(); sel = (sel - 1 + cands.length) % cands.length; paint(t); } return; }
-    if (k === 'Escape') { e.preventDefault(); cands = []; paint(null); return; }
+    if (k === 'ArrowRight' || k === 'ArrowDown') { if (cands.length) {
+      e.preventDefault(); sel = (sel + 1) % cands.length; paint(t);
+    } return; }
+    if (k === 'ArrowLeft' || k === 'ArrowUp') { if (cands.length) {
+      e.preventDefault(); sel = (sel - 1 + cands.length) % cands.length; paint(t);
+    } return; }
+    if (k === 'Escape') { e.preventDefault(); seq++; pending = null; cands = []; candsFor = t.tok; paint(null); return; }
     if (/^[0-9]$/.test(k)) {
       const idx = k === '0' ? cands.length - 1 : +k - 1;
-      if (idx >= 0 && idx < cands.length) { e.preventDefault(); await pending; commit(idx, ''); refresh(); return; }
+      if (idx >= 0 && idx < cands.length) { e.preventDefault(); commit(idx, ''); refresh(); return; }
     }
   } else {
     if (k === 'Backspace' && revert()) { e.preventDefault(); return; }
@@ -173,7 +254,11 @@ ta.addEventListener('keydown', async (e) => {
     }
   }
 });
-ta.addEventListener('input', () => { last = null; sel = 0; fit(); counts(); refresh(); clearTimeout(saveT); saveT = setTimeout(() => library.setText(ta.value), 300); if (F.open) findRun(false); });
+ta.addEventListener('input', () => { documentRevision++; last = null; sel = 0; fit(); counts(); if (!applying) refresh(); clearTimeout(saveT); saveT = setTimeout(() => library.setText(ta.value), 300); if (F.open) findRun(false); });
+const saveDocument = () => { clearTimeout(saveT); library.setText(ta.value); };
+addEventListener('pagehide', saveDocument);
+document.addEventListener('visibilitychange', () => { if (document.hidden) saveDocument(); });
+document.addEventListener('tlm:loading', () => { cancelCommits(); seq++; cands = []; candsFor = ''; sel = 0; paint(null); });
 ta.addEventListener('click', refresh);
 ta.addEventListener('keyup', (e) => { if (e.key.startsWith('Arrow') && !(getTok() && cands.length)) refresh(); });
 ta.addEventListener('blur', () => { setTimeout(() => { if (document.activeElement !== ta) { cands = []; paint(null); } }, 120); });
@@ -200,23 +285,35 @@ export async function copyDoc() { if (!ta.value) return; toast((await copyText(t
 export function downloadDoc() { if (!ta.value) return; download(`nepali-${stamp()}.txt`, ta.value); toast('Downloaded'); }
 export function clearDoc() {
   const prev = ta.value; if (!prev) return;
-  ta.value = ''; sync(); ta.focus();
-  toast('Cleared', { action: 'Undo', onAction: () => { ta.value = prev; sync(); ta.focus(); } });
+  cancelCommits(); ta.value = ''; sync(); ta.focus();
+  const revision = documentRevision;
+  toast('Cleared', { action: 'Undo', onAction: () => {
+    if (revision !== documentRevision) { toast('Text changed'); return; }
+    ta.value = prev; sync(); ta.focus();
+  } });
 }
 export function appendToDoc(text) { const v = ta.value; ta.value = v && !/\s$/.test(v) ? v + '\n' + text : v + text; sync(); }
 function loadDoc(d) {
-  library.setText(ta.value); ta.value = d.text; last = null; cands = []; F.ranges = []; sync(); ta.focus({ preventScroll: true });
+  // The library has already switched its active id. Never save the old text here.
+  clearTimeout(saveT); cancelCommits(); origMap.clear();
+  ta.value = d.text; last = null; cands = []; F.ranges = []; sync(); ta.focus({ preventScroll: true });
 }
-function newDoc() { library.setText(ta.value); loadDoc(library.create()); }
+function newDoc() { saveDocument(); loadDoc(library.create()); }
 
 async function applyTx(label, fn) {
   let a = ta.selectionStart, b = ta.selectionEnd; if (a === b) { a = 0; b = ta.value.length; }
-  const src = ta.value.slice(a, b); if (!src.trim()) { toast('Nothing to change'); return; }
+  const original = ta.value, revision = documentRevision, selection = [ta.selectionStart, ta.selectionEnd], src = original.slice(a, b); if (!src.trim()) { toast('Nothing to change'); return; }
   let out; try { out = await fn(src); } catch (e) { console.error(e); toast('Failed'); return; }
+  if (revision !== documentRevision || ta.value !== original || ta.selectionStart !== selection[0] || ta.selectionEnd !== selection[1]) { toast('Text changed; try again'); return; }
   if (out === src) { toast('No changes'); return; }
   replace(a, b, out); toast(label, { action: 'Undo', onAction: undo });
 }
-const toNepali = async (s) => (core.T ? (await core.T.analyze(s, { lang: S.lang, mode: 'byakaran' })).map((x) => x.out).join('') : s);
+async function toNepali(s, diacritics = false) {
+  if (!core.T) throw new Error('Engine not ready');
+  const parts = await core.T.analyze(s, { lang: S.lang, mode: 'byakaran', diacritics });
+  if (!parts?.length) throw new Error('No conversion returned');
+  return parts.map(x => x.out).join('');
+}
 const selOrAll = () => { const a = ta.selectionStart, b = ta.selectionEnd; return a === b ? ta.value : ta.value.slice(a, b); };
 async function exportRoman(kind) {
   const t = X.romanize(selOrAll()); if (!t.trim()) return;
@@ -236,7 +333,7 @@ function findRun(jump = true) {
   if (q) scan(q);
   if (q && !F.ranges.length && /^[a-z']+$/.test(q) && core.T) {
     const my = ++findSeq;
-    core.T.candidates(q, { lang: S.lang, n: 2 }).then((c) => { if (my !== findSeq || !F.open || fq.value.toLowerCase() !== q || F.ranges.length) return; for (const alt of c) { scan(alt); if (F.ranges.length) break; } if (F.ranges.length) { F.cur = 0; $('f-n').textContent = `1/${F.ranges.length}`; fbar.classList.remove('none'); paintMirror(getTok()); showCur(); } }).catch(() => {});
+    core.T.candidates(q, { lang: S.lang, n: 2, _ch: 'find' }).then((c) => { if (my !== findSeq || !F.open || fq.value.toLowerCase() !== q || F.ranges.length) return; for (const alt of c) { scan(alt); if (F.ranges.length) break; } if (F.ranges.length) { F.cur = 0; $('f-n').textContent = `1/${F.ranges.length}`; fbar.classList.remove('none'); paintMirror(getTok()); showCur(); } }).catch(() => {});
   }
   if (F.cur >= F.ranges.length) F.cur = 0;
   $('f-n').textContent = !q ? '' : F.ranges.length ? `${F.cur + 1}/${F.ranges.length}` : '0';
@@ -298,19 +395,28 @@ const romanOf = (w) => {
 };
 async function altsFor(roman, before) {
   const T = core.T; if (!T) return [];
-  const plain = await T.candidates(roman, { lang: S.lang, n: 6 }).catch(() => []);
+  const plain = await T.candidates(roman, { lang: S.lang, n: 6, _ch: 'word-menu' }).catch(() => []);
   const sentence = before.split(/[।?!\n]/).pop();
-  const better = !sentence.trim() || /\s$/.test(sentence) ? await ctxCands({ tok: roman }, plain, before).catch(() => null) : null;
+  const better = !sentence.trim() || /\s$/.test(sentence) ? await ctxCands({ tok: roman }, plain, before, 'word-menu-ctx').catch(() => null) : null;
   return { plain, list: [...new Set([...(better || []), ...plain])] };
 }
 function replaceRange(a, b, text) { replace(a, b, text); ta.setSelectionRange(a + text.length, a + text.length); }
+function clipboardRange() {
+  const a = ta.selectionStart, b = ta.selectionEnd, revision = documentRevision;
+  return { a, b, current: () => revision === documentRevision && ta.selectionStart === a && ta.selectionEnd === b && S.view === 'write' };
+}
 async function pasteAt() {
-  try { const t = await navigator.clipboard.readText(); if (t) replace(ta.selectionStart, ta.selectionEnd, t); }
+  const target = clipboardRange();
+  try { const t = await navigator.clipboard.readText(); if (t && target.current()) replace(target.a, target.b, t); }
   catch { ta.focus(); toast(`Press ${MOD}+V`); }
 }
 const selText = () => ta.value.slice(ta.selectionStart, ta.selectionEnd);
 async function copySel() { const t = selText(); if (t) toast((await copyText(t)) ? 'Copied' : 'Copy failed'); }
-async function cutSel() { const t = selText(); if (!t) return; if (await copyText(t)) { replace(ta.selectionStart, ta.selectionEnd, ''); toast('Cut', { action: 'Undo', onAction: undo }); } }
+async function cutSel() {
+  const t = selText(), target = clipboardRange(); if (!t) return;
+  if (!await copyText(t)) { toast('Copy failed'); return; }
+  if (target.current()) { replace(target.a, target.b, ''); toast('Cut', { action: 'Undo', onAction: undo }); }
+}
 const selectRange = (r) => { ta.focus({ preventScroll: true }); ta.setSelectionRange(r.start, r.end); };
 const sub = (label, icon, items) => ({ label, icon, sub: items });
 const textTool = (tool) => async (s) => {
@@ -325,6 +431,7 @@ const txItems = {
   ],
   convert: () => [
     { icon: 'wand', label: 'Roman to Nepali', run: () => applyTx('Converted', toNepali) },
+    { icon: 'wand', label: 'Roman with diacritics', run: () => applyTx('Converted', s => toNepali(s, true)) },
     { icon: 'roman', label: 'Nepali to Roman', run: () => applyTx('Romanized', async (s) => X.romanize(s)) },
   ],
   clean: () => [
@@ -364,7 +471,7 @@ function clipboardRows(has) {
   return [{ icon: 'cut', label: 'Cut', kbd: [MOD, 'X'], run: cutSel, disabled: !has }, { icon: 'copy', label: 'Copy', kbd: [MOD, 'C'], run: copySel, disabled: !has }, { icon: 'paste', label: 'Paste', kbd: [MOD, 'V'], run: pasteAt }];
 }
 async function openWriteMenu(e) {
-  e.preventDefault(); ta.focus({ preventScroll: true });
+  e.preventDefault();
   const v = ta.value, kb = e.clientX === 0 && e.clientY === 0 && e.button !== 2;
   let a = ta.selectionStart, b = ta.selectionEnd;
   const found = hitTest(kb ? { idx: a } : { x: e.clientX, y: e.clientY });
@@ -411,12 +518,33 @@ async function openWriteMenu(e) {
         ].filter(Boolean)),
         { icon: 'trash', label: 'Delete word', danger: true, run: () => replace(s > 0 && v[s - 1] === ' ' ? s - 1 : s, t, '') },
       ].filter(Boolean) });
+    const revision = documentRevision, T = core.T, lang = S.lang;
+    const current = () => revision === documentRevision && ta.value.slice(s, t) === w && T === core.T && lang === S.lang;
     const r = await altsFor(roman, before);
-    if (!r || !r.list) { h1.setChips([]); return; }
-    const list = [w, ...r.list.filter((x) => x !== w)].slice(0, 7);
-    const chips = list.map((x, i) => ({ label: x, on: i === 0, run: () => { rawFirst = r.plain[0] || ''; learn(roman, x, 0); if (DEVA.test(x)) origMap.set(x, roman); replaceRange(s, t, x); refresh(); } }));
-    if (isDeva && roman !== w) chips.push({ label: roman, rom: true, run: () => { replaceRange(s, t, roman); refresh(); } });
-    h1.setChips(chips);
+    if (!current() || !r?.list) { h1.setChips([]); return; }
+    const list = [w, ...r.list.filter(x => x !== w)].slice(0, 7);
+    const show = (choices, more) => {
+      const chips = choices.map((x, i) => ({ label: x, on: i === 0, run: () => {
+        if (!current()) return;
+        learn(roman, x, r.plain[0]);
+        if (DEVA.test(x)) origMap.set(x, roman);
+        replaceRange(s, t, x); refresh();
+      } }));
+      if (isDeva && roman !== w) chips.push({ label: roman, rom: true, run: () => { if (current()) replaceRange(s, t, roman); } });
+      if (more) chips.push({ label: 'More spellings', rom: true, inline: true, run: expand });
+      h1.setChips(chips);
+    };
+    async function expand() {
+      if (!current()) return;
+      try {
+        const extra = await T.candidates(roman, { lang, n: 12, expand: true, _ch: 'word-menu' });
+        if (!current()) return;
+        const all = [...new Set([...list, ...extra])];
+        show(all, false);
+        if (all.length === list.length) toast('No more spellings');
+      } catch { if (current()) toast('Could not load more spellings'); }
+    }
+    show(list, lang === 'ne' && /^[a-z']+$/i.test(roman));
     return;
   }
   openContext({ ...pos, onClose, items: [
@@ -435,9 +563,9 @@ function openDocs() {
     library.list().forEach((d) => {
       const first = (d.text.trim().split('\n')[0] || '').slice(0, 64), wc = (d.text.match(X.WORD_RE) || []).length;
       list.append(h('div', { class: 'doc-row' + (d.id === act.id ? ' on' : '') },
-        h('button', { class: 'doc-main', type: 'button', onclick: () => { if (d.id !== act.id) loadDoc(library.open(d.id)); closeDialog(); } },
+        h('button', { class: 'doc-main', type: 'button', onclick: () => { if (d.id !== act.id) { saveDocument(); loadDoc(library.open(d.id)); } closeDialog(); } },
           h('span', { class: 'dt' }, first || 'Untitled'), h('span', { class: 'dm' }, `${wc} ${wc === 1 ? 'word' : 'words'}  ${X.ago(d.t)}`)),
-        h('button', { class: 'icon-btn', type: 'button', 'aria-label': 'Delete', onclick: () => { const was = d.id === library.active().id; const next = library.remove(d.id); if (was) { ta.value = next.text; last = null; sync(); } draw(); } }, icon('trash'))));
+        h('button', { class: 'icon-btn', type: 'button', 'aria-label': 'Delete', onclick: () => { const was = d.id === library.active().id; const next = library.remove(d.id); if (was) loadDoc(next); draw(); } }, icon('trash'))));
     });
   };
   draw();
@@ -484,6 +612,7 @@ C('copy-roman', 'Copy as Roman', 'roman', () => exportRoman('copy'));
 ta.value = library.active().text;
 applyFs(); counts();
 whenReady(refresh);
-onChange((p) => { if ('lang' in p || 'ctx' in p) refresh(); });
+document.addEventListener('tlm:model', () => refresh());
+onChange((p) => { if ('lang' in p || 'typing' in p || 'view' in p) cancelCommits(); if ('lang' in p || 'ctx' in p || 'typing' in p || 'learn' in p) refresh(); });
 export const focusEditor = () => ta.focus({ preventScroll: true });
 export const refit = fit;

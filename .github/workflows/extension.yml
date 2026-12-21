@@ -3,7 +3,7 @@ name: Extension and package
 on:
   push:
     branches: [main]
-    paths: ['extension/**', 'packages/**', 'docs/tlm.js', 'scripts/build_*.mjs', '.github/workflows/extension.yml']
+    paths: ['extension/**', 'packages/**', 'docs/tlm.js', 'scripts/build_*.mjs', 'scripts/fetch-models.sh', 'scripts/models-manifest.json', 'scripts/check-model-parity.mjs', '.github/workflows/extension.yml']
     tags: ['v*']
   workflow_dispatch:
 
@@ -22,9 +22,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: ./scripts/fetch-models.sh
+      - name: Check model parity
+        run: node scripts/check-model-parity.mjs --mode=extension
       - run: npm i --no-save --prefix /tmp/ort onnxruntime-web@1.20.1
       - run: ORT_DIR=/tmp/ort node scripts/build_extension.mjs
       - run: node scripts/build_package.mjs && cd packages/tlm-nepali && npm pack
+      - name: Check built bundle parity
+        run: node scripts/check-model-parity.mjs --mode=extension --check-built
       - uses: actions/upload-artifact@v4
         with:
           name: extension-and-package

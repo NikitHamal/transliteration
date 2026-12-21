@@ -4,6 +4,7 @@ import { core, setModel, registerCommand, $, MOD } from './js/core.js';
 import { S, set, prefs, onChange } from './js/store.js';
 import { h, icon, select, seg, switchRow, openDialog, closeDialog, closeMenu, toast } from './js/ui.js';
 import { morphLoader } from './js/shapes.js';
+import { EngineClient } from './js/engine-client.js';
 import * as write from './js/write.js';
 import * as convert from './js/convert.js';
 import * as check from './js/check.js';
@@ -13,57 +14,26 @@ window.__tlm = core;
 
 /* ---------- model (runs off-thread in Web Worker so UI never blocks) ---------- */
 const status = $('status'), statusT = $('status-t');
-let loader = null, worker = null, rpcSeq = 0;
-const rpcPending = new Map();
-
-function ensureWorker() {
-  if (worker) return worker;
-  worker = new Worker(new URL('./js/worker.js', import.meta.url), { type: 'module' });
-  worker.onmessage = (e) => {
-    const m = e.data;
-    if (m.type === 'progress') {
-      if (status.dataset.state === 'loading') {
-        statusT.textContent = m.stage === 'Downloading' && m.total > 1
-          ? `Loading ${m.done}/${m.total}`
-          : (m.stage === 'Starting engine' ? 'Starting…' : 'Loading');
-      }
-      return;
-    }
-    if (m.type === 'res') {
-      const p = rpcPending.get(m.id);
-      if (!p) return;
-      rpcPending.delete(m.id);
-      if (m.canceled) p.resolve(null);
-      else if (m.error) p.reject(new Error(m.error));
-      else p.resolve(m.result);
-    }
-  };
-  worker.onerror = (e) => {
-    const err = new Error(e.message || 'Worker failed');
-    for (const p of rpcPending.values()) p.reject(err);
-    rpcPending.clear();
-    worker = null;
-    setStatus('error', 'Engine error, retry');
-  };
-  return worker;
-}
-
-function callWorker(msg) {
-  const w = ensureWorker();
-  const id = ++rpcSeq;
-  return new Promise((resolve, reject) => {
-    rpcPending.set(id, { resolve, reject });
-    w.postMessage({ ...msg, id });
-  });
-}
+let loader = null, modelGeneration = 0;
+const client = new EngineClient({
+  createWorker: () => new Worker(new URL('./js/worker.js', import.meta.url), { type: 'module' }),
+  onProgress: (m) => {
+    if (status.dataset.state !== 'loading') return;
+    statusT.textContent = m.total > 1 ? `Loading ${m.done}/${m.total}` : 'Loading';
+  },
+  onError: () => {
+    setModel(null);
+    setStatus('error', 'Engine stopped, click to retry');
+  },
+});
 
 function makeWorkerProxy(profile) {
   return {
     profile,
-    candidates: (word, opts = {}) => callWorker({ op: 'candidates', word, opts, channel: opts._ch || 'ime' }).then((r) => r || []),
-    analyze: (text, opts = {}) => callWorker({ op: 'analyze', text, opts, channel: opts._ch }).then((r) => r || []),
-    transliterate: (text, opts = {}) => callWorker({ op: 'transliterate', text, opts }).then((r) => r || ''),
-    textTool: (tool, text) => callWorker({ op: 'texttool', tool, text }),
+    candidates: (word, opts = {}) => client.call({ op: 'candidates', word, opts, channel: opts._ch || 'ime' }, { timeoutMs: 15000 }).then((r) => r || []),
+    analyze: (text, opts = {}) => client.call({ op: 'analyze', text, opts, channel: opts._ch }, { timeoutMs: 120000 }).then((r) => r || []),
+    transliterate: (text, opts = {}) => client.call({ op: 'transliterate', text, opts }, { timeoutMs: 120000 }).then((r) => r || ''),
+    textTool: (tool, text) => client.call({ op: 'texttool', tool, text }, { timeoutMs: 120000 }),
   };
 }
 
@@ -74,6 +44,9 @@ function setStatus(state, msg) {
 }
 
 const ENGINE_LABELS = {
+  v8_compact: 'v8 Compact · 6.6 MB',
+  v8_pro: 'v8 Pro · 12.6 MB',
+  v7_ultra_tiny: 'v7 Tiny · 3.2 MB',
   v6_pro: 'v6 Pro · 6.1 MB',
   v5_pro: 'v5 Pro · 6.1 MB',
   v5_tiny: 'v5 Tiny · 3.2 MB',
@@ -81,13 +54,18 @@ const ENGINE_LABELS = {
   tiny: 'v4 Tiny · 2.9 MB',
 };
 
-async function loadModel(engine = S.engine || 'v6_pro') {
-  if (!ENGINE_LABELS[engine]) engine = 'v6_pro';
+async function loadModel(engine = S.engine || 'v8_compact') {
+  if (!ENGINE_LABELS[engine]) engine = 'v8_compact';
+  const generation = ++modelGeneration;
+  if (status.dataset.state === 'error') client.reset();
+  else client.cancelPending();
+  setModel(null);
+  document.dispatchEvent(new Event('tlm:loading'));
   setStatus('loading', 'Loading');
   try {
     if (typeof Worker !== 'undefined') {
-      const info = await callWorker({ op: 'init', baseUrl: document.baseURI, profile: engine, channel: 'init' });
-      if (!info) return;
+      const info = await client.call({ op: 'init', baseUrl: document.baseURI, profile: engine, channel: 'init' }, { timeoutMs: 300000 });
+      if (generation !== modelGeneration || !info) return;
       const T = makeWorkerProxy(engine);
       setModel(T, info.loadMs || 0);
       setStatus('ready', ENGINE_LABELS[engine]);
@@ -95,12 +73,19 @@ async function loadModel(engine = S.engine || 'v6_pro') {
       return;
     }
     const ort = await import(ORT_URL + 'ort.wasm.min.mjs');
+    if (generation !== modelGeneration) return;
     ort.env.wasm.wasmPaths = ORT_URL; ort.env.wasm.numThreads = 1;
     const t0 = performance.now();
     const T = await Transliterator.create({ ort, base: './model', useCtx: engine !== 'tiny' });
+    if (generation !== modelGeneration) return;
     setModel(T, performance.now() - t0);
     setStatus('ready', ENGINE_LABELS[engine]);
-  } catch (e) { console.error(e); setStatus('error', 'Offline, retry'); }
+  } catch (e) {
+    if (generation !== modelGeneration) return;
+    console.error(e);
+    setModel(null);
+    setStatus('error', 'Engine unavailable, click to retry');
+  }
 }
 status.onclick = () => { if (status.dataset.state === 'error') loadModel(); else openSettings(); };
 
@@ -154,7 +139,7 @@ registerCommand({ id: 'lang-hi', label: 'Language: Hinglish', icon: 'lang', run:
 /* ---------- sheets ---------- */
 function openSettings() {
   const themeSeg = h('div', { class: 'seg' }); seg(themeSeg, [{ value: 'light', label: 'Light', icon: 'sun' }, { value: 'dark', label: 'Dark', icon: 'moon' }], isDark() ? 'dark' : 'light', (v) => setTheme(v === 'dark'));
-  const curEng = ENGINE_LABELS[S.engine] ? S.engine : 'v6_pro';
+  const curEng = ENGINE_LABELS[S.engine] ? S.engine : 'v8_compact';
   const engRow1 = h('div', { class: 'seg' });
   const engRow2 = h('div', { class: 'seg' });
   const pickEng = (v) => {
@@ -165,12 +150,13 @@ function openSettings() {
     closeDialog();
   };
   seg(engRow1, [
-    { value: 'v6_pro', label: 'v6 Pro (6.1 MB)', icon: 'spark' },
-    { value: 'v5_pro', label: 'v5 Pro (6.1 MB)', icon: 'spark' },
-    { value: 'v5_tiny', label: 'v5 Tiny (3.2 MB)', icon: 'zap' },
+    { value: 'v8_compact', label: 'v8 Compact (6.6 MB)', icon: 'spark' },
+    { value: 'v8_pro', label: 'v8 Pro (12.6 MB)', icon: 'spark' },
+    { value: 'v7_ultra_tiny', label: 'v7 Tiny (3.2 MB)', icon: 'zap' },
   ], curEng, pickEng);
   seg(engRow2, [
-    { value: 'full', label: 'v4 Full (22 MB)', icon: 'spark' },
+    { value: 'v6_pro', label: 'v6 Pro (6.1 MB)', icon: 'spark' },
+    { value: 'v5_tiny', label: 'v5 Tiny (3.2 MB)', icon: 'zap' },
     { value: 'tiny', label: 'v4 Tiny (2.9 MB)', icon: 'zap' },
   ], curEng, pickEng);
   const body = h('div', { class: 'sheet-b stack' },

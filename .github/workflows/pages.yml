@@ -22,10 +22,15 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
       - name: Fetch models
         env:
           GH_TOKEN: ${{ github.token }}
         run: ./scripts/fetch-models.sh
+      - name: Check model parity
+        run: node scripts/check-model-parity.mjs --mode=web
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:

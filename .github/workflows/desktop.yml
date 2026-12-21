@@ -3,7 +3,7 @@ name: Desktop
 on:
   push:
     branches: [main]
-    paths: ['desktop/**', '.github/workflows/desktop.yml']
+    paths: ['desktop/**', 'scripts/models-manifest.json', 'scripts/check-model-parity.mjs', '.github/workflows/desktop.yml']
     tags: ['v*']
   workflow_dispatch:
 
@@ -34,7 +34,11 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libx11-dev libxtst-dev libxi-dev libxdo-dev pkg-config
       - name: Model data
-        run: test -f data/s2s.tlmw || ./scripts/fetch-data.sh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: (test -f data/s2s.tlmw && test -f data/ctx.tlmw && test -f data/ctx_vocab.txt && test -f data/subword_lm.tsv) || ./scripts/fetch-data.sh
+      - name: Check model parity
+        run: node ../scripts/check-model-parity.mjs --mode=desktop
       - run: cargo test -p tlm-core --release
         if: matrix.target != 'x86_64-apple-darwin'
       - run: cargo build --release --target ${{ matrix.target }} -p tlm-cli -p tlm-desktop

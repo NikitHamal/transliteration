@@ -1,6 +1,9 @@
 // Service worker: owns the offscreen document that hosts the ONNX engine, relays requests, toggles state.
 const OFFSCREEN = 'offscreen.html';
 let creating = null;
+let engineReady = false;
+let ensuring = null;
+let engineGen = 0;
 
 async function hasOffscreen() {
   const ctx = await chrome.runtime.getContexts({ contextTypes: ['OFFSCREEN_DOCUMENT'] });
@@ -8,32 +11,63 @@ async function hasOffscreen() {
 }
 
 async function ensureEngine() {
-  if (!(await hasOffscreen())) {
-    if (!creating) {
-      creating = chrome.offscreen.createDocument({ url: OFFSCREEN, reasons: ['WORKERS'], justification: 'Run the on-device ONNX transliteration model (WASM)' })
-        .finally(() => { creating = null; });
+  if (engineReady) return;
+  if (ensuring) return ensuring;
+  const gen = engineGen;
+  ensuring = (async () => {
+    if (!(await hasOffscreen())) {
+      if (!creating) {
+        creating = chrome.offscreen.createDocument({ url: OFFSCREEN, reasons: ['WORKERS'], justification: 'Run the on-device ONNX transliteration model (WASM)' })
+          .finally(() => { creating = null; });
+      }
+      await creating;
     }
-    await creating;
-  }
-  // wait until the engine finished loading the model
-  const t0 = Date.now();
-  for (;;) {
-    try { const r = await chrome.runtime.sendMessage({ t: 'off:ping' }); if (r && r.ready) return; if (r && r.error) { try { await chrome.offscreen.closeDocument(); } catch {} throw new Error(r.error); } } catch (e) { if (String(e.message || e).includes('engine')) throw e; }
-    if (Date.now() - t0 > 40000) throw new Error('engine load timeout');
-    await new Promise((r) => setTimeout(r, 120));
+    // wait until the engine finished loading the model
+    const t0 = Date.now();
+    for (;;) {
+      try {
+        const r = await chrome.runtime.sendMessage({ t: 'off:ping' });
+        if (r && r.ready) { if (gen === engineGen) engineReady = true; return; }
+        if (r && r.error) { engineReady = false; try { await chrome.offscreen.closeDocument(); } catch {} throw new Error(r.error); }
+      } catch (e) { if (String(e.message || e).includes('engine')) throw e; }
+      if (Date.now() - t0 > 40000) throw new Error('engine load timeout');
+      await new Promise((r) => setTimeout(r, 120));
+    }
+  })().finally(() => { ensuring = null; });
+  return ensuring;
+}
+
+async function forwardToOffscreen(offMsg) {
+  if (!engineReady) await ensureEngine();
+  try {
+    const r = await chrome.runtime.sendMessage(offMsg);
+    if (r === undefined || r === null) throw new Error('offscreen transport closed');
+    return r;
+  } catch {
+    engineReady = false;
+    await ensureEngine();
+    const r = await chrome.runtime.sendMessage(offMsg);
+    if (r === undefined || r === null) throw new Error('offscreen transport closed');
+    return r;
   }
 }
 
 chrome.runtime.onMessage.addListener((m, _s, send) => {
-  if (m && m.t === 'bg:restart') { (async () => { try { await chrome.offscreen.closeDocument(); } catch { /* none open */ } send({ ok: true }); })(); return true; }
+  if (m && m.t === 'bg:restart') {
+    engineGen++;
+    engineReady = false;
+    (async () => { try { await chrome.offscreen.closeDocument(); } catch { /* none open */ } engineReady = false; send({ ok: true }); })();
+    return true;
+  }
   if (m && m.t === 'bg:badge') { chrome.action.setBadgeText({ text: m.enabled ? '' : 'off' }); chrome.action.setBadgeBackgroundColor({ color: '#64748b' }); }
 });
 chrome.runtime.onMessage.addListener((m, sender, send) => {
   if (!m || typeof m.t !== 'string' || !m.t.startsWith('tlm:')) return;
+  const channel = m.t === 'tlm:cands' && sender && sender.tab && sender.tab.id != null ? `${sender.tab.id}:${sender.frameId ?? 0}` : undefined;
+  const offMsg = channel ? { ...m, t: 'off:' + m.t.slice(4), channel } : { ...m, t: 'off:' + m.t.slice(4) };
   (async () => {
     try {
-      await ensureEngine();
-      send(await chrome.runtime.sendMessage({ ...m, t: 'off:' + m.t.slice(4) }));
+      send(await forwardToOffscreen(offMsg));
     } catch (e) { send({ error: String(e.message || e) }); }
   })();
   return true;

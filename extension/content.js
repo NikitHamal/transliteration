@@ -38,8 +38,9 @@
   const CODE_ED = '.monaco-editor,.cm-editor,.CodeMirror,.ace_editor,.jp-CodeCell,[data-language]';
   const DELIMS = new Set([' ', 'Enter', ',', '.', '!', '?', ';', ':', ')', '(', '"', '/', '-']);
 
-  const st = { el: null, word: '', cands: [], sel: 0, seq: 0, skip: '', converted: false, loading: false, pending: null };
+  const st = { el: null, word: '', lang: '', cands: [], sel: 0, seq: 0, skip: '', converted: false, loading: false, pending: null };
   const cache = new Map();           // `${lang}|${word}` -> cands
+  const inflight = new Map();        // `${lang}|${word}` -> Promise<string[]|null>
 
   // ---------------------------------------------------------------- editable helpers
   function editableOf(t) {
@@ -122,13 +123,21 @@
       catch (e) { res({ error: String(e) }); }
     });
   }
-  async function candidatesFor(word) {
-    const key = S.lang + '|' + word;
-    if (cache.has(key)) return cache.get(key);
-    const r = await ask({ t: 'tlm:cands', word, lang: S.lang, n: 5 });
-    if (r && r.error && !errShown && /engine|timeout|Extension context/i.test(r.error)) { errShown = true; toast('Nepali keyboard: model not loaded, reload the extension', true); }
-    if (r && r.cands && r.cands.length) { cache.set(key, r.cands); if (cache.size > 800) cache.delete(cache.keys().next().value); return r.cands; }
-    return null;
+  function candidatesFor(word) {
+    const lang = S.lang;
+    const key = lang + '|' + word;
+    if (cache.has(key)) return Promise.resolve(cache.get(key));
+    if (inflight.has(key)) return inflight.get(key);
+    const p = ask({ t: 'tlm:cands', word, lang, n: 5 }).then((r) => {
+      if (r && r.canceled) return null;
+      if (r && r.error && !errShown && /engine|timeout|Extension context/i.test(r.error)) { errShown = true; toast('Nepali keyboard: model not loaded, reload the extension', true); }
+      if (r && r.cands && r.cands.length) { cache.set(key, r.cands); if (cache.size > 800) cache.delete(cache.keys().next().value); return r.cands; }
+      return null;
+    }).finally(() => {
+      if (inflight.get(key) === p) inflight.delete(key);
+    });
+    inflight.set(key, p);
+    return p;
   }
 
   // ---------------------------------------------------------------- on-device learning (never leaves the browser)
@@ -214,7 +223,7 @@
   // ---------------------------------------------------------------- core logic
   let busy = false; const kq = [];                  // keys typed while an async commit is in flight are replayed in order
   const race = (p, ms) => Promise.race([p, new Promise((r) => setTimeout(() => r(null), ms))]);
-  function clear() { st.word = ''; st.cands = []; st.sel = 0; st.seq++; hideBar(); }
+  function clear() { st.word = ''; st.lang = ''; st.cands = []; st.sel = 0; st.seq++; st.loading = false; st.pending = null; hideBar(); }
   function active() { return S.enabled && !siteOff(); }
 
   async function refresh(el) {
@@ -223,9 +232,11 @@
     if (!m) { st.skip = ''; return clear(); }
     if (st.skip && m[0].startsWith(st.skip)) return clear();      // Esc / English chip: this word stays Latin until a delimiter
     st.skip = '';
-    st.el = el; const word = m[0], seq = ++st.seq;
-    if (word !== st.word) { st.sel = S.en[lw(word)] ? 99 : 0; if (!cache.has(S.lang + '|' + word)) st.cands = []; }
-    st.word = word; st.loading = true;
+    const word = m[0];
+    if (el === st.el && word === st.word && st.lang === S.lang && (st.loading || st.cands.length)) return;
+    st.el = el; const seq = ++st.seq;
+    if (word !== st.word || st.lang !== S.lang) { st.sel = S.en[lw(word)] ? 99 : 0; if (!cache.has(S.lang + '|' + word)) st.cands = []; }
+    st.word = word; st.lang = S.lang; st.loading = true;
     const hit = cache.get(S.lang + '|' + word); if (hit) { st.cands = rank(word, hit); st.loading = false; render(); }
     else if (S.bar) render();
     const pend = candidatesFor(word); st.pending = pend;

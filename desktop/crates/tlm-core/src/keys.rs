@@ -83,6 +83,33 @@ pub fn dkey(w: &str) -> String {
     finish(&out)
 }
 
+/// Phonetic skeleton key stripping only nasal diacritics (`ं`, `ँ`) while keeping nasal consonants.
+pub fn dkey_nodiac(w: &str) -> String {
+    let cs: Vec<char> = w.chars().collect();
+    let mut out = String::with_capacity(cs.len());
+    let mut i = 0;
+    while i < cs.len() {
+        let c = cs[i];
+        if c == 'क' && cs.get(i + 1) == Some(&'्') && cs.get(i + 2) == Some(&'ष') {
+            out.push('C');
+            i += 3;
+            continue;
+        }
+        if c == 'ज' && cs.get(i + 1) == Some(&'्') && cs.get(i + 2) == Some(&'ञ') {
+            out.push('J');
+            i += 3;
+            continue;
+        }
+        if let Some(k) = dev_char(c) {
+            out.push_str(k);
+        } else if c == 'ः' {
+            out.push('h');
+        }
+        i += 1;
+    }
+    finish(&out)
+}
+
 const RCL: &[(&str, &str)] = &[
     ("kshy", "C"), ("ksh", "C"), ("chh", "C"), ("ch", "C"), ("gny", "J"), ("gy", "J"), ("jny", "J"), ("jn", "J"),
     ("sh", "s"), ("kh", "K"), ("gh", "G"), ("th", "T"), ("dh", "D"), ("ph", "P"), ("bh", "B"), ("jh", "Z"),
@@ -108,11 +135,6 @@ pub fn rkey(r: &str) -> String {
         })
         .collect();
     finish(&s)
-}
-
-/// Key with nasals removed, used for the looser second lookup.
-pub fn nokey(k: &str) -> String {
-    k.replace('n', "")
 }
 
 /// Spelling-variant key: long/short vowels, sibilants and nasals are folded together.
@@ -211,5 +233,17 @@ mod tests {
         assert_eq!(norm_roman("hellooo"), "hellooo");
         assert_eq!(alt_roman("yesto"), "yasto");
         assert_eq!(alt_roman("vayo"), "bhayo");
+    }
+
+    #[test]
+    fn dkey_nodiac_preserves_nasal_consonants_and_strips_diacritics() {
+        assert_eq!(dkey_nodiac("नजाने"), rkey("najane"));
+        assert_ne!(dkey_nodiac("नजाने"), dkey_nodiac("जाने"));
+        assert_eq!(dkey_nodiac("नगरेका"), rkey("nagareka"));
+        assert_ne!(dkey_nodiac("नगरेका"), dkey_nodiac("गरेका"));
+        assert_eq!(dkey_nodiac("नभनी"), rkey("nabhani"));
+        assert_ne!(dkey_nodiac("नभनी"), dkey_nodiac("भनी"));
+        assert_eq!(dkey_nodiac("आउँछु"), rkey("aauxu"));
+        assert_eq!(dkey_nodiac("आँगन"), rkey("aagan"));
     }
 }

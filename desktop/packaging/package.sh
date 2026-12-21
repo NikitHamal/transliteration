@@ -10,7 +10,7 @@ STAGE="$(mktemp -d)/$NAME"
 mkdir -p "$STAGE/data" "$OUT"
 EXT=""; case "$TARGET" in *windows*) EXT=".exe";; esac
 cp "$BIN/tlm-desktop$EXT" "$BIN/tlm$EXT" "$STAGE/"
-cp "$ROOT"/data/{lex_ne.tsv,direct_ne.tsv,model.meta,s2s.tlmw} "$STAGE/data/"
+cp "$ROOT"/data/{lex_ne.tsv,direct_ne.tsv,model.meta,s2s.tlmw,ctx.tlmw,ctx_vocab.txt} "$STAGE/data/"
 cp "$ROOT/README.md" "$STAGE/README.md"
 case "$TARGET" in
   *windows*)

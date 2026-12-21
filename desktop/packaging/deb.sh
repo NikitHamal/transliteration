@@ -7,7 +7,7 @@ ARCH="$(dpkg --print-architecture)"
 P="$(mktemp -d)/pkg"
 mkdir -p "$P/DEBIAN" "$P/usr/bin" "$P/usr/share/tlm" "$P/etc/xdg/autostart" "$OUT"
 install -m755 "$ROOT/target/release/tlm-desktop" "$ROOT/target/release/tlm" "$P/usr/bin/"
-install -m644 "$ROOT"/data/{lex_ne.tsv,direct_ne.tsv,model.meta,s2s.tlmw} "$P/usr/share/tlm/"
+install -m644 "$ROOT"/data/{lex_ne.tsv,direct_ne.tsv,model.meta,s2s.tlmw,ctx.tlmw,ctx_vocab.txt} "$P/usr/share/tlm/"
 cat > "$P/etc/xdg/autostart/tlm-desktop.desktop" <<D
 [Desktop Entry]
 Type=Application

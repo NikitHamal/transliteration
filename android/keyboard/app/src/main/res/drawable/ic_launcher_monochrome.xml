@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Themed (Material You) launcher layer: the same keycap, ka and a, expressed as outlines and strokes so the
+  system can tint it with one colour. Same geometry and safe zone as the full-colour foreground.
+-->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <path
+        android:pathData="M56.5,64.5H40A9.5,9.5 0 0 1 30.5,55V39A9.5,9.5 0 0 1 40,29.5H62A9.5,9.5 0 0 1 71.5,39V55"
+        android:strokeColor="#FF000000"
+        android:strokeWidth="3"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+    <path
+        android:pathData="M35.5,37H63"
+        android:strokeColor="#FF000000"
+        android:strokeWidth="4"
+        android:strokeLineCap="round" />
+    <path
+        android:pathData="M57,37V58"
+        android:strokeColor="#FF000000"
+        android:strokeWidth="4"
+        android:strokeLineCap="round" />
+    <path
+        android:pathData="M57,46.2C50,43.5 40.8,45.2 40.8,50.8C40.8,56.2 49.4,57.4 52.6,52.2"
+        android:strokeColor="#FF000000"
+        android:strokeWidth="4"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+    <path
+        android:pathData="M63.5,56.2H72.5A6,6 0 0 1 78.5,62.2V66.8A6,6 0 0 1 72.5,72.8H63.5A6,6 0 0 1 57.5,66.8V62.2A6,6 0 0 1 63.5,56.2Z"
+        android:strokeColor="#FF000000"
+        android:strokeWidth="2.4"
+        android:strokeLineJoin="round" />
+    <path
+        android:pathData="M65.3,64.5m-2.5,0a2.5,2.5 0 1 1 5,0a2.5,2.5 0 1 1 -5,0"
+        android:strokeColor="#FF000000"
+        android:strokeWidth="1.8" />
+    <path
+        android:pathData="M67.8,61.2V67.8"
+        android:strokeColor="#FF000000"
+        android:strokeWidth="1.8"
+        android:strokeLineCap="round" />
+</vector>

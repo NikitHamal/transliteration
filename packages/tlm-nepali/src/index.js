@@ -19,10 +19,10 @@
 //   tools.fix('नेपाल को राजधानी काठमाडौं हो |');      // -> "नेपालको राजधानी काठमाडौं हो।"
 //   tools.formal('तिमी कहाँ जान्छौ?');                   // -> "तपाईं कहाँ जानुहुन्छ?"
 //   tools.summary(longParagraph);                       // -> the sentences that carry the main words
-import { Transliterator, UniTLM } from './tlm.js';
+import { Transliterator, UniTLM, UnigramTokenizer, SubwordCtxScorer, BlendedSubwordCtxScorer } from './tlm.js';
 import { TextTools } from './texttools.js';
 
-export { Transliterator, UniTLM, TextTools };
+export { Transliterator, UniTLM, UnigramTokenizer, SubwordCtxScorer, BlendedSubwordCtxScorer, TextTools };
 
 const isNode = typeof process !== 'undefined' && !!process.versions?.node && typeof window === 'undefined' && typeof importScripts === 'undefined';
 
@@ -38,12 +38,44 @@ export const PROFILES = {
   legacy: { useCtx: false, strip: true },
 };
 
+const DEFAULT_SUBWORD_CTX_FILES = [
+  'subword_ctx/subword_ctx_v1.int8.onnx',
+  'subword_ctx/subword_ctx_v2.int8.onnx',
+  'subword_ctx/sp_ne_8k.tsv',
+];
+
+function subwordCtxFiles(cfg) {
+  if (!cfg) return DEFAULT_SUBWORD_CTX_FILES.slice();
+  if (!cfg.subword_ctx) return [];
+  const out = [];
+  if (Array.isArray(cfg.subword_ctx)) {
+    for (const entry of cfg.subword_ctx) {
+      const m = typeof entry === 'string' ? entry : (Array.isArray(entry) ? entry[0] : (entry && (entry.model || entry.path)));
+      if (m) out.push(m);
+    }
+  } else if (typeof cfg.subword_ctx === 'string') {
+    out.push(cfg.subword_ctx);
+  } else {
+    out.push('subword_ctx/subword_ctx.int8.onnx');
+  }
+  out.push(cfg.subword_ctx_vocab || 'subword_ctx/sp_ne_8k.tsv');
+  return out;
+}
+
 /** Files a profile needs (for pre-caching / service-worker precache lists). */
 export function profileFiles(profile = 'pro', cfg = null) {
   const sub = PROFILES[profile]?.sub;
   if (sub) {
     const f = LITE_FILES.map((n) => (PRO_FILES.includes(n) ? `${sub}/${n}` : n));
-    return PROFILES[profile].useCtx ? f.concat(['ctx.int8.onnx', 'ctx_vocab.txt']) : f;
+    if (!PROFILES[profile].useCtx) return f;
+    const extra = ['ctx.int8.onnx', 'ctx_vocab.txt'];
+    if (cfg) {
+      if (cfg.lm_file) extra.push(cfg.lm_file);
+      extra.push(...subwordCtxFiles(cfg));
+    } else {
+      extra.push('subword_lm.tsv', ...DEFAULT_SUBWORD_CTX_FILES);
+    }
+    return f.concat(extra);
   }
   if (profile === 'legacy') return LITE_FILES.slice();
   const f = LITE_FILES.concat(['ctx.int8.onnx', 'ctx_vocab.txt', 'subword_lm.tsv']);
@@ -70,7 +102,7 @@ async function defaultLoader(base) {
   return async (n) => { const r = await fetch(root + n); if (!r.ok) throw new Error(`tlm-nepali: cannot load ${n} (${r.status})`); return n.endsWith('.onnx') ? new Uint8Array(await r.arrayBuffer()) : r.text(); };
 }
 
-export async function createTransliterator({ profile = 'pro', ort, base, loader, sessionOptions, onProgress } = {}) {
+export async function createTransliterator({ profile = 'pro', ort, base, loader, sessionOptions, onProgress, instant = false, lazyCtx = false, onNeuralReady = null, onCtxReady = null } = {}) {
   const P = PROFILES[profile];
   if (!P) throw new Error(`tlm-nepali: unknown profile "${profile}" (use ${Object.keys(PROFILES).join(' | ')})`);
   ort = ort || (await defaultOrt());
@@ -81,13 +113,14 @@ export async function createTransliterator({ profile = 'pro', ort, base, loader,
   const L = async (n) => {
     if (P.strip && n === 'config.json') {   // lite: single seq2seq member, no ctx scorer, no subword LM; balanced: drop ensemble only
       const c = JSON.parse(await toText(await raw(n))); delete c.ensemble;
-      if (P.strip === true) { delete c.lm_file; c.ctx = false; delete c.rerank; }
+      if (P.strip === true) { delete c.lm_file; c.ctx = false; delete c.rerank; delete c.subword_ctx; delete c.subword_ctx_vocab; }
       return JSON.stringify(c);
     }
     const r = await raw(n); if (onProgress) onProgress(++done, total, n); return r;
   };
   const so = sessionOptions || { executionProviders: [isNode && ort.InferenceSession && !ort.env?.wasm?.wasmPaths ? 'cpu' : 'wasm'], graphOptimizationLevel: 'all' };
-  const t = await Transliterator.create({ ort, base, loader: L, sessionOptions: so, useCtx: P.useCtx });
+  const opts = { ort, base, loader: L, sessionOptions: so, useCtx: P.useCtx, lazyCtx, onNeuralReady, onCtxReady };
+  const t = instant ? await Transliterator.createInstant(opts) : await Transliterator.create(opts);
   t.profile = profile;
   return t;
 }

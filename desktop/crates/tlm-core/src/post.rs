@@ -3,7 +3,9 @@
 
 use crate::hybrid::Hybrid;
 use crate::keys::norm_roman;
+use std::collections::HashMap;
 
+#[derive(Clone)]
 pub(crate) struct Seg {
     pub src: String,
     pub out: String,
@@ -19,6 +21,12 @@ const SUBJ1P: &[&str] = &["हामी", "हामीले"];
 const SUBJ1S: &[&str] = &["म", "मैले"];
 const SUBJ2: &[&str] = &["तिमी", "तिमीले"];
 const RESET: &[&str] = &["ऊ", "उनी", "उसले", "उनले", "यसले", "त्यसले", "तिनीहरू", "उनीहरू", "यो", "त्यो", "तपाईं", "तपाईंले"];
+const DEM_RESET: &[&str] = &["यो", "त्यो"];
+const COND_MARKERS: &[&str] = &["यदि", "कदाचित", "सायद"];
+const CONC_PARTICLES: &[&str] = &["पनि", "भने", "तापनि", "मात्र", "मात्रै"];
+const CLAUSE_END_PUNCT: &[&str] = &["", "।", "?", "!", ",", ";", "\"", "”", "’"];
+const HARU_12: &[&str] = &["हामीहरू", "हामीहरु", "तिमीहरू", "तिमीहरु", "तपाईंहरू", "तपाईंहरु", "तपाईँहरू", "तपाईँहरु"];
+const CLAUSE_BREAK_PUNCT: &[&str] = &["।", "?", "!", ",", ";", "\"", "'", "“", "”", "‘", "’", "(", ")", ":", "-", "—"];
 const NOT_SUBJ_NEXT: &[&str] = &["लाई", "को", "का", "की", "सँग", "बाट", "देखि", "भन्दा", "सित", "प्रति"];
 const POSS: &[&str] = &["मेरो", "तिम्रो", "हाम्रो", "उसको", "यसको", "उनको", "तपाईंको", "तिनको", "उहाँको"];
 const KHAN_NEXT: &[&str] = &[
@@ -35,7 +43,7 @@ const VERBISH: &[&str] = &[
 const PARTICLES: &[&str] = &[
     "र", "तर", "कि", "अनि", "भने", "जब", "अब", "त", "नि", "पनि", "के", "कसरी", "किन",
     "भोलि", "आज", "हिजो", "अहिले", "फेरि", "चाहिँ", "बिना", "लागि", "त्यसैले", "किनभने",
-    "किनकि", "जसले", "तैपनि", "अर्थात्", "पछि", "अगाडि", "अघि", "गर्दा", "हुँदा", "भनेर",
+    "किनकि", "जसले", "तैपनि", "अर्थात्", "पछि", "अगाडि", "अघि", "गर्दा", "हुँदा", "भनेर", "यदि",
 ];
 const PANI_PREV: &[&str] = &["यहाँ", "त्यहाँ", "कहाँ", "धारामा", "तातो", "चिसो", "सफा", "फोहोर"];
 const PANI_NEXT: &[&str] = &["छ", "छैन", "थियो", "थिएन", "पर्यो", "पर्‍यो", "पर्छ"];
@@ -49,12 +57,12 @@ const HON: &[&str] = &[
 const SAK_PREFIXES: &[&str] = &[
     "सकेको", "सकेका", "सक्यो", "सकियो", "सकेँ", "सक्यौं", "सकेछ", "सक्छ", "सक्छु", "सकेन",
 ];
-const SANGAI_NOT: &[&str] = &["मा", "देखि", "बाट", "सम्म", "लाई", "भन्दा", "एर"];
+const SANGAI_NOT: &[&str] = &["मा", "देखि", "बाट", "सम्म", "लाई", "भन्दा", "एर", "हरू"];
 const PRATI_NOT: &[&str] = &[
     "एक", "दुई", "तीन", "चार", "पाँच", "छ", "सात", "आठ", "नौ", "दस",
     "अन्तिम", "डिजिटल", "नयाँ", "अर्को", "पहिलो", "सक्कल", "छाया",
 ];
-const BHANDA_NOT: &[&str] = &["राम्ररी", "भनेर", "गरेर"];
+const BHANDA_NOT: &[&str] = &["राम्ररी", "भनेर", "गरेर", "पहिले"];
 const MA_JOIN_NOT: &[&str] = &["ले", "लाई", "बाट", "देखि", "सम्म", "होस्", "नुस्", "पछि"];
 
 fn is_ws(s: &str) -> bool {
@@ -65,17 +73,34 @@ fn is_devl(c: char) -> bool {
     ('\u{0900}'..='\u{0963}').contains(&c) || ('\u{0971}'..='\u{097F}').contains(&c)
 }
 
-fn prev_of(segs: &[Seg], i: usize) -> &str {
+fn prev_idx(segs: &[Seg], i: usize) -> Option<usize> {
     for j in (0..i).rev() {
         let o = &segs[j].out;
         if o.contains('\n') {
-            return "";
+            return None;
         }
         if !is_ws(o) {
-            return o.as_str();
+            return Some(j);
         }
     }
-    ""
+    None
+}
+
+fn next_idx(segs: &[Seg], i: usize) -> Option<usize> {
+    for j in (i + 1)..segs.len() {
+        let o = &segs[j].out;
+        if o.contains('\n') {
+            return None;
+        }
+        if !is_ws(o) {
+            return Some(j);
+        }
+    }
+    None
+}
+
+fn prev_of(segs: &[Seg], i: usize) -> &str {
+    prev_idx(segs, i).map_or("", |j| segs[j].out.as_str())
 }
 
 fn next_out(segs: &[Seg], i: usize) -> &str {
@@ -104,16 +129,95 @@ fn drop_last_char(s: &str) -> &str {
     }
 }
 
-fn agree(segs: &mut [Seg], h: &Hybrid) {
+fn is_e_past_verb(t: &str, prev: &str, nx: &str, h: &Hybrid) -> bool {
+    let cs: Vec<char> = t.chars().collect();
+    if cs.len() < 3 || !t.ends_with('े') || matches!(t, "ले" | "बारे" | "बजे") || t.ends_with("ये") {
+        return false;
+    }
+    if t.ends_with("ने") {
+        if t == "जाने" || cs[cs.len() - 3] == '्' {
+            return false;
+        }
+        if t == "भने" {
+            return matches!(nx, "" | "।" | "?" | "!" | "," | ";" | "र")
+                && !VERBISH.iter().any(|v| prev.ends_with(v));
+        }
+        if h.lex_freq(t) >= 50 && h.lex_freq(&format!("{}्यो", drop_last_char(t))) < 1 {
+            return false;
+        }
+    }
+    h.lex_freq(&format!("{t}ँ")) >= 1
+        || (h.lex_freq(&format!("{t}र")) >= 1 && h.lex_freq(&format!("{t}को")) >= 1)
+}
+
+pub(crate) fn agree(segs: &mut [Seg], h: &Hybrid) {
+    agree_with_disc(segs, h, None, false);
+}
+
+pub(crate) fn agree_with_disc(
+    segs: &mut [Seg],
+    h: &Hybrid,
+    init_disc: Option<&'static str>,
+    record_disc: bool,
+) -> (HashMap<usize, Option<&'static str>>, Option<&'static str>) {
     let mut subj: Option<&'static str> = None;
+    let mut disc: Option<&'static str> = init_disc;
     let mut teach = false;
+    let mut cond = false;
     let mut last_subj: isize = -9;
+    let mut qstack: Vec<(Option<&'static str>, isize, bool, bool)> = Vec::new();
+    let mut straight_q = false;
+    let mut disc_map: HashMap<usize, Option<&'static str>> = if record_disc {
+        HashMap::with_capacity(segs.len())
+    } else {
+        HashMap::new()
+    };
 
     for i in 0..segs.len() {
         if !segs[i].word {
-            if CLAUSE_PUNCT.contains(&segs[i].out.as_str()) || segs[i].out.contains('\n') {
+            let o = segs[i].out.as_str();
+            if o.contains('\n') {
+                subj = None;
+                disc = None;
+                teach = false;
+                cond = false;
+                last_subj = -9;
+                qstack.clear();
+                straight_q = false;
+            } else if o == "\"" {
+                if !straight_q {
+                    qstack.push((subj, last_subj, teach, cond));
+                    subj = None;
+                    teach = false;
+                    cond = false;
+                    last_subj = -9;
+                    straight_q = true;
+                } else {
+                    if let Some((s, ls, te, co)) = qstack.pop() {
+                        subj = s;
+                        last_subj = ls;
+                        teach = te;
+                        cond = co;
+                    }
+                    straight_q = false;
+                }
+            } else if o == "“" || o == "‘" {
+                qstack.push((subj, last_subj, teach, cond));
                 subj = None;
                 teach = false;
+                cond = false;
+                last_subj = -9;
+            } else if o == "”" || o == "’" {
+                if let Some((s, ls, te, co)) = qstack.pop() {
+                    subj = s;
+                    last_subj = ls;
+                    teach = te;
+                    cond = co;
+                }
+            } else if CLAUSE_PUNCT.contains(&o) {
+                subj = None;
+                teach = false;
+                cond = false;
             }
             continue;
         }
@@ -175,35 +279,110 @@ fn agree(segs: &mut [Seg], h: &Hybrid) {
             t = format!("पढाउ{}", &t["पठाउ".len()..]);
             segs[i].out = t.clone();
         }
+        if COND_MARKERS.contains(&t.as_str()) {
+            cond = true;
+        }
+
+        let ni = next_idx(segs, i);
+        let nx = ni.map_or("", |j| segs[j].out.as_str()).to_string();
+        if record_disc {
+            disc_map.insert(i, subj.or(disc));
+        }
 
         if t == "र" && subj == Some("1s") && last_subj == (i as isize) - 2 {
             subj = Some("1p");
+            disc = Some("1p");
             continue;
         }
         if SUBJ1P.contains(&t.as_str()) {
-            subj = Some("1p");
-            last_subj = i as isize;
-            continue;
-        }
-        if SUBJ1S.contains(&t.as_str()) {
-            subj = Some("1s");
-            last_subj = i as isize;
-            continue;
-        }
-        if SUBJ2.contains(&t.as_str()) {
-            subj = Some("2");
-            last_subj = i as isize;
-            continue;
-        }
-        if RESET.contains(&t.as_str()) {
-            let nx = next_out(segs, i);
-            if !NOT_SUBJ_NEXT.contains(&nx) {
-                subj = None;
+            if !NOT_SUBJ_NEXT.contains(&nx.as_str()) {
+                subj = Some("1p");
+                disc = Some("1p");
+                last_subj = i as isize;
             }
             continue;
         }
+        if SUBJ1S.contains(&t.as_str()) {
+            if !NOT_SUBJ_NEXT.contains(&nx.as_str()) {
+                if let Some(pi) = prev_idx(segs, i) {
+                    if segs[pi].out == "र" {
+                        if let Some(p2i) = prev_idx(segs, pi) {
+                            let prev2 = segs[p2i].out.as_str();
+                            if !prev2.is_empty()
+                                && !CLAUSE_BREAK_PUNCT.contains(&prev2)
+                                && !PARTICLES.contains(&prev2)
+                                && !VERBISH.iter().any(|v| prev2.ends_with(v))
+                            {
+                                subj = Some("1p");
+                                disc = Some("1p");
+                                last_subj = i as isize;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                subj = Some("1s");
+                disc = Some("1s");
+                last_subj = i as isize;
+            }
+            continue;
+        }
+        if SUBJ2.contains(&t.as_str()) {
+            if !NOT_SUBJ_NEXT.contains(&nx.as_str()) {
+                subj = Some("2");
+                disc = Some("2");
+                last_subj = i as isize;
+            }
+            continue;
+        }
+        if t == "हाम्रो" && subj.is_none() {
+            let nx2 = ni.and_then(|j| next_idx(segs, j)).map_or("", |j| segs[j].out.as_str());
+            if !nx.is_empty() && !NOT_SUBJ_NEXT.contains(&nx.as_str()) && !NOT_SUBJ_NEXT.contains(&nx2) {
+                subj = Some("1p");
+                disc = Some("1p");
+                last_subj = i as isize;
+            }
+            continue;
+        }
+        if RESET.contains(&t.as_str()) {
+            if !NOT_SUBJ_NEXT.contains(&nx.as_str()) {
+                if DEM_RESET.contains(&t.as_str()) {
+                    if subj.is_none() {
+                        subj = Some("3");
+                        last_subj = i as isize;
+                    }
+                } else {
+                    subj = Some("3");
+                    disc = Some("3");
+                    last_subj = i as isize;
+                }
+            }
+            continue;
+        }
+        if (t.ends_with("हरू") || t.ends_with("हरु")) && t.chars().count() >= 5 && !HARU_12.contains(&t.as_str()) {
+            if !NOT_SUBJ_NEXT.contains(&nx.as_str()) {
+                subj = Some("3");
+                disc = Some("3");
+                last_subj = i as isize;
+            }
+            continue;
+        }
+        if subj.is_none()
+            && t.chars().count() >= 4
+            && t.ends_with("ले")
+            && !PARTICLES.contains(&t.as_str())
+            && !["काले", "कोले", "नाले", "ैले", "िले", "उले"].iter().any(|s| t.ends_with(s))
+            && h.lex_freq(&format!("{t}र")) == 0
+            && h.lex_freq(&format!("{t}को")) == 0
+        {
+            subj = Some("3");
+            last_subj = i as isize;
+        }
 
-        if subj == Some("1p") && (t.ends_with("छौ") || t.ends_with("यौ") || t.ends_with("ेनौ")) {
+        let eff = subj.or(disc);
+        let prev = prev_of(segs, i).to_string();
+
+        if eff == Some("1p") && (t.ends_with("छौ") || t.ends_with("यौ") || t.ends_with("ेनौ")) {
             segs[i].out = format!("{t}ँ");
         } else if subj == Some("2")
             && (t.ends_with("छौं")
@@ -214,48 +393,63 @@ fn agree(segs: &mut [Seg], h: &Hybrid) {
                 || t.ends_with("ेनौँ"))
         {
             segs[i].out = drop_last_char(&t).to_string();
-        } else if subj == Some("1s") && t.ends_with("ए") && h.lex_freq(&t) >= 3 && h.lex_freq(&format!("{t}ँ")) >= 1 {
-            segs[i].out = format!("{t}ँ");
-        } else if (subj == Some("1s") || next_word_src_lower(segs, i).as_deref() == Some("ma"))
+        } else if subj == Some("3")
             && t.chars().count() >= 3
-            && t.ends_with("े")
-            && t != "ले"
-            && h.lex_freq(&format!("{t}ँ")) >= 1
+            && (t.ends_with("एँ") || t.ends_with("ेँ"))
+            && t != "येँ"
+            && h.lex_freq(drop_last_char(&t)) >= 1
+            && !segs[i].src.to_ascii_lowercase().ends_with(['n', 'm'])
         {
-            let ok_ne = if t.ends_with("ने") {
-                let cs: Vec<char> = t.chars().collect();
-                cs[cs.len() - 3] != '्' && h.lex_freq(&t) < 50
-            } else {
-                true
-            };
-            if ok_ne {
+            segs[i].out = drop_last_char(&t).to_string();
+        } else if eff == Some("1s") && t.ends_with("ए") && h.lex_freq(&t) >= 3 && h.lex_freq(&format!("{t}ँ")) >= 1 {
+            if !CONC_PARTICLES.contains(&nx.as_str())
+                && !(t == "भए" && (cond || !CLAUSE_END_PUNCT.contains(&nx.as_str())))
+            {
                 segs[i].out = format!("{t}ँ");
             }
-        } else if subj == Some("1s") && t.chars().count() >= 3 && t.ends_with("थे") {
+        } else if (eff == Some("1s") || next_word_src_lower(segs, i).as_deref() == Some("ma"))
+            && is_e_past_verb(&t, &prev, &nx, h)
+        {
             segs[i].out = format!("{t}ँ");
-        } else if subj == Some("1s") && t.ends_with("ये") {
+        } else if eff == Some("1s") && t.chars().count() >= 3 && t.ends_with("थे") {
+            segs[i].out = format!("{t}ँ");
+        } else if eff == Some("1s") && t.ends_with("ये") {
             let cand = format!("{}एँ", &t[..t.len() - "ये".len()]);
             if h.lex_freq(&cand) >= 20 {
                 segs[i].out = cand;
             }
         }
 
+        if qstack.is_empty() {
+            let cur_t = segs[i].out.as_str();
+            if cur_t.ends_with("छु")
+                || cur_t.ends_with("रहेछु")
+                || (subj != Some("3") && cur_t.chars().count() >= 3 && (cur_t.ends_with("एँ") || cur_t.ends_with("ेँ")))
+            {
+                disc = Some("1s");
+            } else if ["छौं", "छौँ", "यौं", "यौँ", "ेनौं", "ेनौँ"].iter().any(|s| cur_t.ends_with(s)) {
+                disc = Some("1p");
+            }
+        }
+
         if t == "की" || t == "कि" {
-            let prev = prev_of(segs, i);
-            let nx = next_out(segs, i);
             let is_ki = KI_VERB.iter().any(|v| prev.ends_with(v))
-                || ((prev.is_empty() || CLAUSE_PUNCT.contains(&prev)) && KI_SUBJ.contains(&nx));
+                || ((prev.is_empty() || CLAUSE_PUNCT.contains(&prev.as_str())) && KI_SUBJ.contains(&nx.as_str()));
             segs[i].out = if is_ki { "कि".to_string() } else { "की".to_string() };
         }
     }
+    (disc_map, disc)
 }
 
-fn join_segs(segs: &[Seg], h: &Hybrid) -> String {
+pub(crate) fn join_tracked(segs: &[Seg], h: &Hybrid) -> (Vec<String>, HashMap<usize, usize>, HashMap<usize, usize>) {
     let mut res: Vec<String> = Vec::with_capacity(segs.len());
+    let mut where_map: HashMap<usize, usize> = HashMap::with_capacity(segs.len());
+    let mut head_map: HashMap<usize, usize> = HashMap::with_capacity(segs.len());
     for (i, g) in segs.iter().enumerate() {
         let n = res.len();
         let t = g.out.as_str();
-        if g.word
+        if h.join_hon()
+            && g.word
             && HON.contains(&t)
             && n >= 2
             && res[n - 1] == " "
@@ -270,6 +464,7 @@ fn join_segs(segs: &[Seg], h: &Hybrid) -> String {
                 pv.push('ु');
             }
             pv.push_str(t);
+            where_map.insert(i, res.len() - 1);
         } else if g.word
             && SAK_PREFIXES.iter().any(|p| t.starts_with(p))
             && n >= 2
@@ -286,6 +481,7 @@ fn join_segs(segs: &[Seg], h: &Hybrid) -> String {
             } else {
                 pv.push_str(t);
             }
+            where_map.insert(i, res.len() - 1);
         } else if g.word
             && h.is_join(t)
             && n >= 2
@@ -307,19 +503,31 @@ fn join_segs(segs: &[Seg], h: &Hybrid) -> String {
                         || prev.ends_with("एका")
                         || prev.ends_with("एकी")
                         || PARTICLES.contains(&prev)))
-                || (t == "भन्दा" && (PARTICLES.contains(&prev) || BHANDA_NOT.contains(&prev) || prev.ends_with("एर")))
-                || (t == "मा" && (PARTICLES.contains(&prev) || MA_JOIN_NOT.iter().any(|x| prev.ends_with(x))));
+                || (t == "भन्दा" && (PARTICLES.contains(&prev) || BHANDA_NOT.contains(&prev) || prev.ends_with("एर") || prev.ends_with("नु")))
+                || (t == "मा" && (PARTICLES.contains(&prev) || MA_JOIN_NOT.iter().any(|x| prev.ends_with(x))))
+                || (t == "सम्म" && (prev == "कहिले" || prev.ends_with("दा") || prev.ends_with("जेल")));
             if block {
                 res.push(g.out.clone());
+                let idx = res.len() - 1;
+                where_map.insert(i, idx);
+                head_map.insert(idx, i);
             } else {
                 res.pop();
                 res.last_mut().unwrap().push_str(t);
+                where_map.insert(i, res.len() - 1);
             }
         } else {
             res.push(g.out.clone());
+            let idx = res.len() - 1;
+            where_map.insert(i, idx);
+            head_map.insert(idx, i);
         }
     }
-    res.concat()
+    (res, where_map, head_map)
+}
+
+fn join_segs(segs: &[Seg], h: &Hybrid) -> String {
+    join_tracked(segs, h).0.concat()
 }
 
 pub(crate) fn postprocess(segs: &mut [Seg], h: &Hybrid) -> String {

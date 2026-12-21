@@ -87,6 +87,7 @@ enum Job {
     Convert { roman: String, delimiter: char, typed: Arc<Mutex<Typed>> },
     Cycle,
     Revert,
+    ClearContext,
     Warm,
     Tool(&'static str),
 }
@@ -216,13 +217,18 @@ fn worker(rx: Receiver<Job>, shared: Arc<Mutex<Shared>>, danda: bool) {
         return;
     };
     let mut last: Option<Last> = None;
+    let mut recent: Vec<String> = Vec::with_capacity(5);
     for job in rx {
         match job {
             Job::Warm => {
                 let _ = shared.lock().unwrap().engine();
             }
+            Job::ClearContext => {
+                recent.clear();
+            }
             Job::Tool(tool) => {
                 last = None;
+                recent.clear();
                 run_tool(&mut enigo, &shared, tool);
             }
             Job::Convert { roman, delimiter, typed } => {
@@ -230,9 +236,10 @@ fn worker(rx: Receiver<Job>, shared: Arc<Mutex<Shared>>, danda: bool) {
                 let mut g = shared.lock().unwrap();
                 let Some(engine) = g.engine() else { continue };
                 if !engine.is_word(&roman) {
+                    recent.clear();
                     continue;
                 }
-                let cands = engine.suggest(&roman, 5);
+                let cands = engine.suggest_with_context(&roman, &recent, 5);
                 drop(g);
                 let Some(word) = cands.first().cloned() else { continue };
                 // keys typed while the model was working are still on screen after the word: put them back
@@ -242,12 +249,21 @@ fn worker(rx: Receiver<Job>, shared: Arc<Mutex<Shared>>, danda: bool) {
                     (std::mem::take(&mut t.extra), t.abort)
                 };
                 if abort {
+                    recent.clear();
                     continue;
                 }
                 let text = with_delim(&word, delimiter, danda);
                 let shown = text.chars().count();
                 if std::env::var_os("TLM_DEBUG").is_some() { eprintln!("convert {roman:?} -> {text:?} extra={extra:?}"); }
                 replace(&mut enigo, roman.chars().count() + 1 + extra.chars().count(), &format!("{text}{extra}"));
+                if matches!(delimiter, '.' | '?' | '!') {
+                    recent.clear();
+                } else {
+                    recent.push(word);
+                    if recent.len() > 5 {
+                        recent.remove(0);
+                    }
+                }
                 last = Some(Last { roman, cands, idx: 0, delimiter, shown });
             }
             Job::Cycle | Job::Revert => {
@@ -258,6 +274,15 @@ fn worker(rx: Receiver<Job>, shared: Arc<Mutex<Shared>>, danda: bool) {
                 let text = with_delim(&word, l.delimiter, danda);
                 replace(&mut enigo, l.shown, &text);
                 l.shown = text.chars().count();
+                if !matches!(l.delimiter, '.' | '?' | '!') {
+                    if cycle && l.idx < l.cands.len() {
+                        if let Some(prev) = recent.last_mut() {
+                            *prev = word.clone();
+                        }
+                    } else {
+                        recent.pop();
+                    }
+                }
                 if cycle && l.idx < l.cands.len() {
                     let mut g = shared.lock().unwrap();
                     g.user.retain(|(r, _)| *r != l.roman);
@@ -396,6 +421,7 @@ fn main() {
                             enabled = !enabled;
                             buf.clear();
                             fresh = false;
+                            let _ = tx.send(Job::ClearContext);
                         }
                         Key::KeyJ if enabled && fresh => {
                             let _ = tx.send(Job::Cycle);
@@ -439,6 +465,7 @@ fn main() {
                     }
                 } else {
                     buf.clear();
+                    let _ = tx.send(Job::ClearContext);
                 }
             }
             _ => {}

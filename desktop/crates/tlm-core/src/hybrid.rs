@@ -2,7 +2,7 @@
 //! orthography rules settles spelling variants. This follows the reference implementation used by the web
 //! playground and the browser extension, so the three give the same answers.
 
-use crate::keys::{alt_roman, dkey, hdkey, nokey, norm_roman, rkey};
+use crate::keys::{alt_roman, dkey, hdkey, norm_roman, rkey};
 use crate::lex::Lex;
 use crate::net::{Seq2Seq, Weights};
 use std::collections::{HashMap, HashSet};
@@ -56,11 +56,24 @@ struct Params {
     sh_att: f64,
     sh_beam: f64,
     sh_lock: f64,
+    ctx_beta: f64,
+    ctx_margin: f64,
+    ctx_unk: f64,
+    ctx_temp: f64,
+    ctx_min_lp: Option<f64>,
+    lm_mu: f64,
+    lm_skel: f64,
+    lm_margin: f64,
+    lm_lam: f64,
+    join_hon: bool,
 }
 
 impl Params {
     fn from(m: &HashMap<String, f64>) -> Params {
         let g = |k: &str, d: f64| m.get(k).copied().unwrap_or(d);
+        let raw_temp = g("ctx_temp", 1.0);
+        let ctx_temp = if raw_temp.is_finite() && raw_temp > 0.0 { raw_temp } else { 1.0 };
+        let ctx_min_lp = m.get("ctx_min_lp").copied().filter(|x| x.is_finite());
         Params {
             lam: g("lam", 0.5),
             mu: g("mu", 2.0),
@@ -91,6 +104,16 @@ impl Params {
             sh_att: g("sh_att", 0.0),
             sh_beam: g("sh_beam", -0.3),
             sh_lock: g("sh_lock", 15.0),
+            ctx_beta: g("ctx_beta", 1.0),
+            ctx_margin: g("ctx_margin", 8.0),
+            ctx_unk: g("ctx_unk", 2.0),
+            ctx_temp,
+            ctx_min_lp,
+            lm_mu: g("lm_mu", 0.0),
+            lm_skel: g("lm_skel", 0.0),
+            lm_margin: g("lm_margin", 4.0),
+            lm_lam: g("lm_lam", 0.85),
+            join_hon: g("join_hon", 1.0) != 0.0,
         }
     }
 }
@@ -101,12 +124,22 @@ struct Meta {
     enc: usize,
     dec: usize,
     max_src: usize,
+    rev: bool,
+    rev_src: bool,
     params: HashMap<String, f64>,
     suffixes: Vec<(String, String)>,
     join: HashSet<String>,
     keep: HashSet<String>,
     src: Vec<String>,
     tgt: Vec<String>,
+}
+
+fn parse_bool(v: &str) -> Result<bool, &'static str> {
+    match v.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" => Ok(true),
+        "0" | "false" => Ok(false),
+        _ => Err("bad bool"),
+    }
 }
 
 fn parse_meta(text: &str) -> Result<Meta, String> {
@@ -116,6 +149,8 @@ fn parse_meta(text: &str) -> Result<Meta, String> {
         enc: 0,
         dec: 0,
         max_src: 34,
+        rev: false,
+        rev_src: false,
         params: HashMap::new(),
         suffixes: vec![],
         join: HashSet::new(),
@@ -123,6 +158,7 @@ fn parse_meta(text: &str) -> Result<Meta, String> {
         src: vec![],
         tgt: vec![],
     };
+    let mut rev_src_opt: Option<bool> = None;
     let mut sec = "";
     for line in text.lines() {
         if line == "#src" || line == "#tgt" {
@@ -140,9 +176,13 @@ fn parse_meta(text: &str) -> Result<Meta, String> {
                     ["enc", v] => m.enc = v.parse().map_err(|_| "bad enc")?,
                     ["dec", v] => m.dec = v.parse().map_err(|_| "bad dec")?,
                     ["max_src", v] => m.max_src = v.parse().map_err(|_| "bad max_src")?,
+                    ["rev", v] => m.rev = parse_bool(v).map_err(|_| "bad rev")?,
+                    ["rev_src", v] => rev_src_opt = Some(parse_bool(v).map_err(|_| "bad rev_src")?),
                     ["p", k, v] => {
                         if let Ok(x) = v.parse::<f64>() {
                             m.params.insert(k.to_string(), x);
+                        } else if let Ok(b) = parse_bool(v) {
+                            m.params.insert(k.to_string(), if b { 1.0 } else { 0.0 });
                         }
                     }
                     ["s", k, v] => m.suffixes.push((k.to_string(), v.to_string())),
@@ -160,6 +200,7 @@ fn parse_meta(text: &str) -> Result<Meta, String> {
     if m.d == 0 || m.src.is_empty() || m.tgt.is_empty() {
         return Err("incomplete model.meta".into());
     }
+    m.rev_src = rev_src_opt.unwrap_or(m.rev);
     Ok(m)
 }
 
@@ -204,7 +245,7 @@ fn fsm_ok(w: &str) -> bool {
             'C'
         } else if "अआइईउऊऋएऐओऔ".contains(c) {
             'V'
-        } else if "ािीुूृेैोौॉ".contains(c) {
+        } else if "ािीुूृेैोौ".contains(c) {
             'M'
         } else if c == '्' {
             'H'
@@ -250,6 +291,9 @@ pub struct Hybrid {
     t2i: HashMap<char, usize>,
     tgt: Vec<String>,
     max_src: usize,
+    rev: bool,
+    rev_src: bool,
+    lower: bool,
     cache: Mutex<HashMap<String, Vec<Ranked>>>,
 }
 
@@ -279,6 +323,7 @@ impl Hybrid {
             }
             direct.insert(r.to_string(), v);
         }
+        let lower = m.src.len() < 50;
         let s2i = m.src.iter().enumerate().map(|(i, c)| (c.clone(), i)).collect();
         let mut t2i = HashMap::new();
         for (i, t) in m.tgt.iter().enumerate() {
@@ -300,6 +345,9 @@ impl Hybrid {
             t2i,
             tgt: m.tgt,
             max_src: m.max_src,
+            rev: m.rev,
+            rev_src: m.rev_src,
+            lower,
             cache: Mutex::new(HashMap::new()),
         })
     }
@@ -312,16 +360,26 @@ impl Hybrid {
         self.definitive.contains(roman)
     }
 
+    pub(crate) fn direct_first(&self, roman: &str) -> Option<&str> {
+        self.direct.get(roman).and_then(|v| v.first()).map(String::as_str)
+    }
+
+    pub(crate) fn ctx_params(&self) -> (f64, f64, f64, f64, Option<f64>) {
+        (self.p.ctx_beta, self.p.ctx_margin, self.p.ctx_unk, self.p.ctx_temp, self.p.ctx_min_lp)
+    }
+
+    pub(crate) fn lm_params(&self) -> (f64, f64, f64, f64) {
+        (self.p.lm_mu, self.p.lm_skel, self.p.lm_margin, self.p.lm_lam)
+    }
+
     // ------------------------------------------------------------ neural primitives
 
+    fn encode_ids(&self, word: &str) -> Vec<usize> {
+        encode_src_ids(&self.s2i, word, "<ne>", self.lower, self.rev_src, self.max_src)
+    }
+
     fn encode(&self, word: &str) -> crate::net::Enc {
-        let mut ids = vec![self.s2i["<ne>"]];
-        for c in word.to_lowercase().chars() {
-            if let Some(&i) = self.s2i.get(c.to_string().as_str()) {
-                ids.push(i);
-            }
-        }
-        ids.truncate(self.max_src);
+        let ids = self.encode_ids(word);
         self.net.encode(&ids)
     }
 
@@ -330,24 +388,7 @@ impl Hybrid {
         let mut seqs: Vec<Vec<usize>> = Vec::new();
         let mut at: Vec<usize> = Vec::new();
         for (i, c) in cands.iter().enumerate() {
-            let cs: Vec<char> = c.chars().collect();
-            if cs.len() > 32 {
-                continue;
-            }
-            let mut t = Vec::with_capacity(cs.len() + 2);
-            t.push(1);
-            let mut ok = true;
-            for ch in &cs {
-                match self.t2i.get(ch) {
-                    Some(&id) => t.push(id),
-                    None => {
-                        ok = false;
-                        break;
-                    }
-                }
-            }
-            if ok {
-                t.push(2);
+            if let Some(t) = encode_tgt_ids(&self.t2i, c, self.rev) {
                 seqs.push(t);
                 at.push(i);
             }
@@ -365,7 +406,7 @@ impl Hybrid {
         self.net
             .beam(e, k)
             .into_iter()
-            .map(|(ids, s)| (ids.iter().map(|&t| self.tgt[t].as_str()).collect::<String>(), s as f64))
+            .map(|(ids, s)| (decode_tgt_ids(&self.tgt, &ids, self.rev), s as f64))
             .collect()
     }
 
@@ -392,7 +433,7 @@ impl Hybrid {
                 out.push((w.to_string(), Kind::Lex, self.lex.freq(w).unwrap_or(0) as f64));
             }
         }
-        for w in self.lex.nn(&nokey(&k)).take(p.n_nn) {
+        for w in self.lex.nn(&k).take(p.n_nn) {
             if seen.insert(w.to_string()) {
                 out.push((w.to_string(), Kind::LexNn, self.lex.freq(w).unwrap_or(0) as f64));
             }
@@ -406,7 +447,7 @@ impl Hybrid {
                     continue;
                 }
                 let mut stems: Vec<&str> = self.lex.full(&sk).take(p.n_stem).collect();
-                for w in self.lex.nn(&nokey(&sk)).take(2) {
+                for w in self.lex.nn(&sk).take(2) {
                     if !stems.contains(&w) {
                         stems.push(w);
                     }
@@ -466,9 +507,30 @@ impl Hybrid {
         self.lex.freq(w).unwrap_or(0) as f64
     }
 
+    fn cb_snap(&self, n: &str, w: &str) -> String {
+        if !w.is_empty() && n.chars().count() >= 3 && !n.contains('ँ') && !n.contains('ं') {
+            if let Some(cb) = self.lex.cbsnap(n) {
+                const VERB_END: [&str; 8] = ["छौँ", "यौँ", "ेनौँ", "एँ", "ेँ", "थेँ", "ऊँ", "औँ"];
+                if cb != n && !VERB_END.iter().any(|s| cb.ends_with(s)) {
+                    if let Some(fa) = self.lex.freq(cb) {
+                        let fb = self.lex.freq(n).unwrap_or(0).max(1) as f64;
+                        if fa as f64 >= self.p.snap_min && (fa as f64) >= 2.5 * fb {
+                            let rk_n = rkey(w).chars().filter(|&c| c == 'n' || c == 'm').count();
+                            let dk_n = dkey(n).chars().filter(|&c| c == 'n' || c == 'm').count();
+                            if rk_n <= dk_n {
+                                return cb.to_string();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        n.to_string()
+    }
+
     fn canon(&self, n0: &str, kind: Kind, w: &str, lp: f64) -> String {
         if kind == Kind::Direct {
-            return n0.to_string();
+            return self.cb_snap(n0, w);
         }
         let mut n = n0.to_string();
         if n == "गरो" {
@@ -548,7 +610,7 @@ impl Hybrid {
                 }
             }
         }
-        n
+        self.cb_snap(&n, w)
     }
 
     fn base(&self, f: f64) -> f64 {
@@ -801,6 +863,14 @@ impl Hybrid {
         self.join.contains(w)
     }
 
+    pub(crate) fn join_hon(&self) -> bool {
+        self.p.join_hon
+    }
+
+    pub(crate) fn set_join_hon(&mut self, join_hon: bool) {
+        self.p.join_hon = join_hon;
+    }
+
     /// Words that should be converted: letters only, not an acronym and not a known English word.
     pub fn is_word(&self, t: &str) -> bool {
         let mut cs = t.chars();
@@ -815,5 +885,201 @@ impl Hybrid {
             return false;
         }
         !(t.chars().count() >= 2 && t == t.to_uppercase())
+    }
+}
+
+fn encode_src_ids(
+    s2i: &HashMap<String, usize>,
+    word: &str,
+    lang_tag: &str,
+    lower: bool,
+    rev_src: bool,
+    max_src: usize,
+) -> Vec<usize> {
+    let w = if lower { word.to_lowercase() } else { word.to_string() };
+    let mut chars = Vec::new();
+    for c in w.chars() {
+        if let Some(&i) = s2i.get(c.to_string().as_str()) {
+            chars.push(i);
+        }
+    }
+    if rev_src {
+        chars.reverse();
+    }
+    let mut ids = Vec::with_capacity(chars.len() + 1);
+    ids.push(s2i[lang_tag]);
+    ids.extend(chars);
+    ids.truncate(max_src);
+    ids
+}
+
+fn encode_tgt_ids(t2i: &HashMap<char, usize>, cand: &str, rev: bool) -> Option<Vec<usize>> {
+    let mut cs: Vec<char> = cand.chars().collect();
+    if rev {
+        cs.reverse();
+    }
+    if cs.len() > 32 {
+        return None;
+    }
+    let mut t = Vec::with_capacity(cs.len() + 2);
+    t.push(1);
+    for ch in &cs {
+        t.push(*t2i.get(ch)?);
+    }
+    t.push(2);
+    Some(t)
+}
+
+fn decode_tgt_ids(tgt: &[String], ids: &[usize], rev: bool) -> String {
+    let w: String = ids.iter().map(|&t| tgt[t].as_str()).collect();
+    if rev {
+        w.chars().rev().collect()
+    } else {
+        w
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_meta(extra: &str) -> String {
+        let mut lines = vec![
+            "d\t256".to_string(),
+            "h\t8".to_string(),
+            "enc\t6".to_string(),
+            "dec\t2".to_string(),
+            "max_src\t34".to_string(),
+        ];
+        if !extra.is_empty() {
+            lines.push(extra.to_string());
+        }
+        lines.push("#src".to_string());
+        for s in ["<pad>", "<ne>", "<hi>"] {
+            lines.push(s.to_string());
+        }
+        for c in 'a'..='z' {
+            lines.push(c.to_string());
+        }
+        lines.push("#tgt".to_string());
+        for s in ["<pad>", "<bos>", "<eos>"] {
+            lines.push(s.to_string());
+        }
+        for c in "नमस्तेपालरोधन्यबदवि्ािु".chars() {
+            let s = c.to_string();
+            if !lines.contains(&s) {
+                lines.push(s);
+            }
+        }
+        lines.join("\n")
+    }
+
+    #[test]
+    fn parse_meta_rev_defaults_and_overrides() {
+        let m_default = parse_meta(&sample_meta("")).unwrap();
+        assert!(!m_default.rev);
+        assert!(!m_default.rev_src);
+
+        let m_rev = parse_meta(&sample_meta("rev\ttrue")).unwrap();
+        assert!(m_rev.rev);
+        assert!(m_rev.rev_src);
+
+        let m_legacy = parse_meta(&sample_meta("rev\ttrue\nrev_src\tfalse")).unwrap();
+        assert!(m_legacy.rev);
+        assert!(!m_legacy.rev_src);
+
+        let m_num = parse_meta(&sample_meta("rev\t1\nrev_src\t0")).unwrap();
+        assert!(m_num.rev);
+        assert!(!m_num.rev_src);
+    }
+
+    #[test]
+    fn r2l_source_and_target_reversal_parity() {
+        let m = parse_meta(&sample_meta("rev\ttrue")).unwrap();
+        let s2i: HashMap<String, usize> = m.src.iter().enumerate().map(|(i, c)| (c.clone(), i)).collect();
+        let mut t2i = HashMap::new();
+        for (i, t) in m.tgt.iter().enumerate() {
+            let mut it = t.chars();
+            if let (Some(c), None) = (it.next(), it.next()) {
+                t2i.insert(c, i);
+            }
+        }
+        let words = [
+            ("namaste", "नमस्ते"),
+            ("nepal", "नेपाल"),
+            ("ramro", "राम्रो"),
+            ("dhanyabad", "धन्यवाद"),
+            ("bidyalaya", "विद्यालय"),
+        ];
+        for (roman, dev) in words {
+            let ids = encode_src_ids(&s2i, roman, "<ne>", true, true, 34);
+            let toks: Vec<&str> = ids.iter().map(|&i| m.src[i].as_str()).collect();
+            let mut expected = vec!["<ne>".to_string()];
+            for c in roman.chars().rev() {
+                expected.push(c.to_string());
+            }
+            let expected_refs: Vec<&str> = expected.iter().map(String::as_str).collect();
+            assert_eq!(toks, expected_refs, "src tokens for {roman}");
+
+            let tgt_ids = encode_tgt_ids(&t2i, dev, true).unwrap();
+            assert_eq!(tgt_ids[0], 1);
+            assert_eq!(*tgt_ids.last().unwrap(), 2);
+            let inner = &tgt_ids[1..tgt_ids.len() - 1];
+            assert_eq!(decode_tgt_ids(&m.tgt, inner, true), dev, "tgt roundtrip for {dev}");
+        }
+
+        // Exact token check for namaste + uppercase/filter/truncation consistency
+        let ids_namaste = encode_src_ids(&s2i, "Namaste!", "<ne>", true, true, 34);
+        let toks_namaste: Vec<&str> = ids_namaste.iter().map(|&i| m.src[i].as_str()).collect();
+        assert_eq!(toks_namaste, vec!["<ne>", "e", "t", "s", "a", "m", "a", "n"]);
+
+        let ids_trunc = encode_src_ids(&s2i, "Namaste!", "<ne>", true, true, 5);
+        let toks_trunc: Vec<&str> = ids_trunc.iter().map(|&i| m.src[i].as_str()).collect();
+        assert_eq!(toks_trunc, vec!["<ne>", "e", "t", "s", "a"]);
+
+        // Legacy rev=true, rev_src=false keeps source forward while reversing target
+        let ids_legacy = encode_src_ids(&s2i, "namaste", "<ne>", true, false, 34);
+        let toks_legacy: Vec<&str> = ids_legacy.iter().map(|&i| m.src[i].as_str()).collect();
+        assert_eq!(toks_legacy, vec!["<ne>", "n", "a", "m", "a", "s", "t", "e"]);
+    }
+
+    #[test]
+    fn fsm_rejects_hindi_candra_o_in_nepali() {
+        for bad in ["डॉक्टर", "ऑफिस", "रॉयल", "कॉलेज", "जॉन", "ऑस्ट्रेलिया"] {
+            assert!(!fsm_ok(bad), "Nepali fsm_ok should reject {bad}");
+        }
+        for good in ["डोक्टर", "ओफिस", "रोयल", "कलेज", "भिक्टोरिया", "काठमाडौँ"] {
+            assert!(fsm_ok(good), "Nepali fsm_ok should accept {good}");
+        }
+    }
+
+    #[test]
+    fn params_ctx_calibration_and_lm_defaults_and_guards() {
+        let m_empty = parse_meta(&sample_meta("")).unwrap();
+        let p_def = Params::from(&m_empty.params);
+        assert_eq!(p_def.ctx_temp, 1.0);
+        assert_eq!(p_def.ctx_min_lp, None);
+        assert_eq!(p_def.lm_mu, 0.0);
+        assert_eq!(p_def.lm_skel, 0.0);
+        assert_eq!(p_def.lm_margin, 4.0);
+        assert_eq!(p_def.lm_lam, 0.85);
+
+        let m_cal = parse_meta(&sample_meta(
+            "p\tctx_margin\t4.5\np\tctx_temp\t1.25\np\tctx_min_lp\t-4.5\np\tlm_mu\t0.3\np\tlm_skel\t0.2\np\tlm_margin\t5.0\np\tlm_lam\t0.9",
+        ))
+        .unwrap();
+        let p_cal = Params::from(&m_cal.params);
+        assert_eq!(p_cal.ctx_margin, 4.5);
+        assert_eq!(p_cal.ctx_temp, 1.25);
+        assert_eq!(p_cal.ctx_min_lp, Some(-4.5));
+        assert_eq!(p_cal.lm_mu, 0.3);
+        assert_eq!(p_cal.lm_skel, 0.2);
+        assert_eq!(p_cal.lm_margin, 5.0);
+        assert_eq!(p_cal.lm_lam, 0.9);
+
+        let m_zero = parse_meta(&sample_meta("p\tctx_temp\t0.0")).unwrap();
+        assert_eq!(Params::from(&m_zero.params).ctx_temp, 1.0);
+        let m_neg = parse_meta(&sample_meta("p\tctx_temp\t-2.5")).unwrap();
+        assert_eq!(Params::from(&m_neg.params).ctx_temp, 1.0);
     }
 }
