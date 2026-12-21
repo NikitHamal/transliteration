@@ -4,6 +4,7 @@ import { core, setModel, registerCommand, $, MOD } from './js/core.js';
 import { S, set, prefs, onChange } from './js/store.js';
 import { h, icon, select, seg, switchRow, openDialog, closeDialog, closeMenu, toast } from './js/ui.js';
 import { morphLoader } from './js/shapes.js';
+import { renderCheatsheet } from './js/cheatsheet.js';
 import * as write from './js/write.js';
 import * as convert from './js/convert.js';
 import * as check from './js/check.js';
@@ -194,18 +195,36 @@ function openDict() {
   };
   draw(); openDialog({ title: 'Dictionary', body });
 }
-function openKeys() {
+function openKeys(initialTab = 'shortcuts') {
+  const start = typeof initialTab === 'string' ? initialTab : 'shortcuts';
   const rows = [
     [['Space'], 'Commit'], [['1', '5'], 'Pick'], [['←', '→'], 'Select'], [['Tab'], 'Commit, no space'], [['Backspace'], 'Back to Roman'],
     [['Esc'], 'Dismiss'], [['.'], '।'], [[MOD, 'Space'], 'Nepali / English'], [[MOD, 'K'], 'Actions'], [['Alt', '1-3'], 'Sections'],
   ];
-  const body = h('div', { class: 'sheet-b' }, rows.map(([k, l]) => h('div', { class: 'krow' }, h('span', {}, l), h('span', { class: 'keys' }, k.map((x) => h('kbd', {}, x))))));
-  openDialog({ title: 'Shortcuts', body });
+  const tabHost = h('div', { class: 'seg' });
+  const panel = h('div', { class: 'cs-panel' });
+  const drawTab = (tab) => {
+    if (tab === 'shortcuts') {
+      panel.replaceChildren(...rows.map(([k, l]) => h('div', { class: 'krow' }, h('span', {}, l), h('span', { class: 'keys' }, k.map((x) => h('kbd', {}, x))))));
+    } else {
+      panel.replaceChildren(renderCheatsheet(tab));
+    }
+  };
+  seg(tabHost, [
+    { value: 'shortcuts', label: 'Shortcuts' },
+    { value: 'vowels', label: 'Vowels' },
+    { value: 'consonants', label: 'Consonants' },
+    { value: 'specials', label: 'Specials' },
+  ], start, drawTab);
+  drawTab(start);
+  const body = h('div', { class: 'sheet-b' }, h('div', { class: 'cs-tabs' }, tabHost), panel);
+  openDialog({ title: 'Shortcuts & guide', body });
 }
-$('settings').onclick = openSettings; $('open-dict').onclick = openDict; $('open-keys').onclick = openKeys;
+$('settings').onclick = openSettings; $('open-dict').onclick = openDict; $('open-keys').onclick = () => openKeys();
 registerCommand({ id: 'settings', label: 'Settings', icon: 'tune', run: openSettings });
 registerCommand({ id: 'dict', label: 'Dictionary', icon: 'book', run: openDict });
-registerCommand({ id: 'keys', label: 'Shortcuts', icon: 'keyboard', run: openKeys });
+registerCommand({ id: 'keys', label: 'Shortcuts', icon: 'keyboard', run: () => openKeys('shortcuts') });
+registerCommand({ id: 'guide', label: 'Phonetic guide', icon: 'lang', run: () => openKeys('vowels') });
 for (const v of VIEWS) registerCommand({ id: 'go-' + v, label: v[0].toUpperCase() + v.slice(1), first: true, icon: { write: 'write', convert: 'convert', check: 'check' }[v], kbd: ['Alt', String(VIEWS.indexOf(v) + 1)], run: () => go(v) });
 
 /* ---------- command palette ---------- */
