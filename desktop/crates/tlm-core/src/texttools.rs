@@ -8,7 +8,9 @@
 //! Rules are embedded (`texttools.json`, shared with the web app, extension, npm package and Android keyboard);
 //! word frequencies come from the lexicon. Output is byte-identical to the other engines (tests/texttools.rs).
 
+use crate::lex::Lex;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 const RULES: &str = include_str!("../texttools.json");
 
@@ -366,8 +368,22 @@ fn endings(j: &J) -> Vec<Ending> {
     v
 }
 
+enum FreqSource {
+    Map(HashMap<String, u32>),
+    Lex(Arc<Lex>),
+}
+
+impl FreqSource {
+    fn get(&self, w: &str) -> u32 {
+        match self {
+            FreqSource::Map(m) => m.get(w).copied().unwrap_or(0),
+            FreqSource::Lex(l) => l.freq(w).unwrap_or(0),
+        }
+    }
+}
+
 pub struct TextTools {
-    freq: HashMap<String, u32>,
+    freq: FreqSource,
     best: HashMap<String, String>,
     pron2: Vec<(String, String)>,
     pron2_special: HashMap<String, String>,
@@ -419,6 +435,16 @@ impl TextTools {
         TextTools::with_rules(RULES, freq)
     }
 
+    /// Tools over the embedded rules and an already parsed shared lexicon.
+    pub fn from_lex(lex: Arc<Lex>) -> Result<TextTools, String> {
+        TextTools::with_rules_and_lex(RULES, lex)
+    }
+
+    /// Tools over custom rules and an already parsed shared lexicon.
+    pub fn with_rules_and_lex(rules: &str, lex: Arc<Lex>) -> Result<TextTools, String> {
+        TextTools::from_rules(rules, FreqSource::Lex(lex))
+    }
+
     /// Tools over the lexicon embedded in the binary (feature `bundled`).
     #[cfg(feature = "bundled")]
     pub fn bundled() -> TextTools {
@@ -426,6 +452,10 @@ impl TextTools {
     }
 
     pub fn with_rules(rules: &str, freq: HashMap<String, u32>) -> Result<TextTools, String> {
+        TextTools::from_rules(rules, FreqSource::Map(freq))
+    }
+
+    fn from_rules(rules: &str, freq: FreqSource) -> Result<TextTools, String> {
         let r = parse_json(rules)?;
         let (f, x, s) = (r.get("formal"), r.get("fix"), r.get("summary"));
         let set = |j: &J| j.strs().into_iter().collect::<HashSet<String>>();
@@ -468,18 +498,34 @@ impl TextTools {
         };
         // fixkey -> most frequent spelling; only words that can win a snap or out-rank a halanta candidate matter
         let floor = t.snap_min_tgt.min(t.halanta_min);
-        let mut rows: Vec<(&String, u32)> = t.freq.iter().filter(|(_, &c)| c >= floor).map(|(w, &c)| (w, c)).collect();
-        rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
-        let mut best = HashMap::with_capacity(rows.len());
-        for (w, _) in rows {
-            best.entry(fixkey(w)).or_insert_with(|| w.clone());
-        }
+        let best = match &t.freq {
+            FreqSource::Map(freq) => {
+                let mut rows: Vec<(&String, u32)> = freq.iter().filter(|(_, &c)| c >= floor).map(|(w, &c)| (w, c)).collect();
+                rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+                let mut best = HashMap::with_capacity(rows.len());
+                for (w, _) in rows {
+                    best.entry(fixkey(w)).or_insert_with(|| w.clone());
+                }
+                best
+            }
+            FreqSource::Lex(lex) => {
+                // Lex is already sorted by descending frequency, then ascending word.
+                let mut best = HashMap::with_capacity(lex.len() / 5);
+                for (w, c) in lex.iter() {
+                    if c < floor {
+                        break;
+                    }
+                    best.entry(fixkey(w)).or_insert_with(|| w.to_string());
+                }
+                best
+            }
+        };
         t.best = best;
         Ok(t)
     }
 
     fn f(&self, w: &str) -> u32 {
-        self.freq.get(w).copied().unwrap_or(0)
+        self.freq.get(w)
     }
 
     pub fn run(&self, tool: &str, text: &str) -> Option<String> {

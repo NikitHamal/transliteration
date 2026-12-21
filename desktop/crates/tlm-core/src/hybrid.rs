@@ -6,7 +6,7 @@ use crate::keys::{alt_roman, dkey, hdkey, nokey, norm_roman, rkey};
 use crate::lex::Lex;
 use crate::net::{Seq2Seq, Weights};
 use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
@@ -238,7 +238,7 @@ fn drop_last(s: &str, n: usize) -> &str {
 }
 
 pub struct Hybrid {
-    lex: Lex,
+    lex: Arc<Lex>,
     direct: HashMap<String, Vec<String>>,
     definitive: HashSet<String>,
     net: Seq2Seq,
@@ -257,10 +257,11 @@ const VERB_CHHU: [&str; 5] = ["छौं", "छौँ", "छौ", "छु", "छ
 
 impl Hybrid {
     pub fn new(lex_tsv: &str, direct_tsv: &str, meta: &str, weights: Vec<u8>) -> Result<Hybrid, String> {
-        Hybrid::with_lex(Lex::parse(lex_tsv), direct_tsv, meta, weights)
+        Hybrid::with_lex(Arc::new(Lex::parse(lex_tsv)), direct_tsv, meta, weights)
     }
 
-    pub fn with_lex(lex: Lex, direct_tsv: &str, meta: &str, weights: Vec<u8>) -> Result<Hybrid, String> {
+    pub fn with_lex(lex: impl Into<Arc<Lex>>, direct_tsv: &str, meta: &str, weights: Vec<u8>) -> Result<Hybrid, String> {
+        let lex = lex.into();
         let m = parse_meta(meta)?;
         let w = Weights::parse(weights)?;
         let net = Seq2Seq::new(&w, m.d, m.h, m.enc, m.dec, m.tgt.len());
@@ -306,6 +307,10 @@ impl Hybrid {
 
     pub fn word_count(&self) -> usize {
         self.lex.len()
+    }
+
+    pub fn lex(&self) -> Arc<Lex> {
+        Arc::clone(&self.lex)
     }
 
     pub fn is_definitive(&self, roman: &str) -> bool {
