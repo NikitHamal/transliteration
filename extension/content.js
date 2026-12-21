@@ -37,7 +37,28 @@
   const WORD_RE = /[A-Za-z][A-Za-z0-9']*$/;
   const SKIP_TYPES = new Set(['password', 'email', 'url', 'number', 'tel', 'date', 'time', 'color', 'range', 'file', 'checkbox', 'radio', 'hidden']);
   const CODE_ED = '.monaco-editor,.cm-editor,.CodeMirror,.ace_editor,.jp-CodeCell,[data-language]';
-  const DELIMS = new Set([' ', 'Enter', ',', '.', '!', '?', ';', ':', ')', '(', '"', '/', '-']);
+  const DELIMS = new Set([' ', 'Enter', ',', '.', '!', '?', ';', ':', ')', '(', '"', '-']);
+  const SCHEME_RE = /^(?:https?|ftp|mailto|file)$/i;
+  function spanBefore(before) {
+    const m = /\S+$/.exec(before || '');
+    return m ? m[0] : '';
+  }
+  function isGuardedSpan(span) {
+    if (!span) return false;
+    const s = span.replace(/^[\(\[\{<"']+/, '');
+    if (!s) return false;
+    if (/^(?:https?:\/\/|www\.|[#@])/i.test(s)) return true;
+    if (/^(?:https?|ftp|mailto|file):/i.test(s)) return true;
+    if (/:\/\/|[@/]/.test(s)) return true;
+    if (/[A-Za-z0-9]\.[A-Za-z]/.test(s)) return true;
+    return false;
+  }
+  function isSchemePrefix(span) {
+    return SCHEME_RE.test((span || '').replace(/^[\(\[\{<"']+/, ''));
+  }
+  function isWwwPrefix(span) {
+    return /^www$/i.test((span || '').replace(/^[\(\[\{<"']+/, ''));
+  }
 
   const st = { el: null, word: '', cands: [], sel: 0, seq: 0, skip: '', converted: false, loading: false, pending: null };
   const cache = new Map();           // `${lang}|${word}` -> cands
@@ -217,7 +238,9 @@
 
   async function refresh(el) {
     if (!active()) return clear();
-    const before = textBeforeCaret(el); const m = before && before.match(WORD_RE);
+    const before = textBeforeCaret(el);
+    if (isGuardedSpan(spanBefore(before))) { st.skip = ''; st.converted = false; return clear(); }
+    const m = before && before.match(WORD_RE);
     if (!m) { st.skip = ''; return clear(); }
     if (st.skip && m[0].startsWith(st.skip)) return clear();      // Esc / English chip: this word stays Latin until a delimiter
     st.skip = '';
@@ -229,7 +252,7 @@
     const pend = candidatesFor(word); st.pending = pend;
     const c = await pend;
     if (seq !== st.seq) return;                 // a newer keystroke superseded this request
-    st.loading = false; if (c) { st.cands = rank(word, c); st.sel = Math.min(st.sel, c.length); }
+    st.loading = false; if (c) { st.cands = rank(word, c); st.sel = Math.min(st.sel, c.length); } else { st.cands = []; }
     render();
   }
 
@@ -250,12 +273,22 @@
   async function feed(el, k) {   // replay one held key, strictly in order
     if (!el.isConnected) return;
     if (DELIMS.has(k)) {
+      const before = textBeforeCaret(el), span = spanBefore(before);
+      if (isGuardedSpan(span) || (k === ':' && isSchemePrefix(span)) || (k === '.' && isWwwPrefix(span))) {
+        st.converted = false; clear();
+        if (k === 'Enter') { await pressEnter(el); return; }
+        await replaceAsync(el, 0, k); return;
+      }
       if (st.word && !st.cands.length && st.pending) await race(st.pending, 3000);
-      const delim = k === 'Enter' ? '' : (k === '.' && S.danda && st.converted ? '।' : k);
       const had = !!(st.word && st.cands[st.sel]);
+      const delim = k === 'Enter' ? '' : (k === '.' && S.danda && (had || st.converted) ? '।' : k);
       const conv = await commitAsync(el, delim);
       if (k === 'Enter') { await pressEnter(el); st.converted = false; return; }
-      if (!conv || !had) await replaceAsync(el, 0, k === '.' && S.danda && st.converted ? '।' : k);
+      if (!conv || !had) {
+        const b = textBeforeCaret(el);
+        const danda = k === '.' && S.danda && st.converted && b && !isGuardedSpan(spanBefore(b)) && /[\u0900-\u097F]$/.test(b);
+        await replaceAsync(el, 0, danda ? '।' : k);
+      }
       st.converted = k === '.' ? false : conv;
     } else { await replaceAsync(el, 0, k); await refresh(el); }
   }
@@ -285,9 +318,13 @@
     if (busy) { if (k === 'Escape' && st.word) { e.preventDefault(); e.stopImmediatePropagation(); escHeld = true; return; } if (k.length === 1 || k === 'Enter') { e.preventDefault(); e.stopImmediatePropagation(); kq.push(k); } return; }
     if (!st.word || st.el !== el) {
       if (k === '.' && S.danda && st.converted) {   // Nepali full stop after a converted word
-        const b = textBeforeCaret(el); if (b && /[\u0900-\u097F]$/.test(b)) { e.preventDefault(); e.stopImmediatePropagation(); replaceAsync(el, 0, '।'); st.converted = false; }
+        const b = textBeforeCaret(el); if (b && !isGuardedSpan(spanBefore(b)) && /[\u0900-\u097F]$/.test(b)) { e.preventDefault(); e.stopImmediatePropagation(); replaceAsync(el, 0, '।'); st.converted = false; }
       } else if (k === ' ' || k === 'Enter') st.converted = false;
       return;
+    }
+    const before = textBeforeCaret(el), span = spanBefore(before);
+    if (isGuardedSpan(span) || (k === ':' && isSchemePrefix(span)) || (k === '.' && isWwwPrefix(span)) || k === '/') {
+      st.converted = false; clear(); return;
     }
     const ready = st.cands.length > 0;
     if (ready && k >= '1' && k <= '5' && st.cands[+k - 1] && /^[A-Za-z']+$/.test(st.word) && barEl && barEl.style.display === 'flex') {
@@ -300,6 +337,7 @@
       learnEn(st.word); st.skip = st.word; st.converted = false; clear(); return;
     }
     if (!DELIMS.has(k)) return;
+    if (!ready && !st.loading) { st.converted = false; clear(); return; }
     if (ready && st.sel === st.cands.length) learnEn(st.word);     // chose the English chip, then Space: remember it
     if (ready && isVal(el)) {                     // fast synchronous path for plain inputs
       if (k === '.' && S.danda) { if (commitSync(el)) { e.preventDefault(); e.stopImmediatePropagation(); replaceSync(el, 0, '।'); st.converted = false; } return; }
