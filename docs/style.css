@@ -550,13 +550,28 @@ kbd { font-size: 10.5px; padding: 3px 5px; border-radius: 6px; }
   .foot .btn { width: 34px; padding: 0; border-radius: 10px; }
   .foot .btn.filled { width: auto; padding: 0 14px; }
   .field { padding: 6px 14px 10px; }
+  .pane { min-height: 208px; }
   .pane textarea, .out { padding: 14px 14px 6px; }
-  .sheet { border-radius: 16px 16px 0 0; }
-  .sheet.palette { border-radius: 0 0 16px 16px; }
+  .sheet { width: 100%; border-radius: 16px 16px 0 0; }
+  .sheet.palette { width: 100%; border-radius: 0 0 16px 16px; }
   .kpi { border-radius: 12px; }
   .nav-ic { width: 44px; }
   .rail { background: color-mix(in srgb, var(--bg) 92%, transparent); backdrop-filter: blur(14px); padding-top: 6px; }
 }
+@media (max-width: 480px) {
+  .sheet-b .seg { max-width: 100%; }
+  .sheet-b .seg button { padding: 0 7px; font-size: 11px; gap: 4px; }
+}
+
+/* settings rows */
+.sheet-b.stack { grid-template-columns: minmax(0, 1fr); gap: 6px; }
+.set-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; width: 100%; min-height: 44px; padding: 0 3px 0 6px; border-radius: 10px; font-weight: 500; font-size: 13px; }
+.fs-step { display: inline-flex; align-items: center; gap: 4px; }
+.fs-val { min-width: 40px; text-align: center; font: 500 12px var(--font-mono); color: var(--on-var); font-variant-numeric: tabular-nums; }
+.set-act { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 44px; padding: 0 6px; border-radius: 10px; text-align: left; font-weight: 500; font-size: 13px; }
+.set-act:hover { background: var(--s2); }
+.set-act .ic { width: 17px; height: 17px; color: var(--on-var); }
+.set-act .go { width: 14px; height: 14px; rotate: -90deg; margin-left: auto; }
 
 /* flat toolbar buttons */
 .grp { gap: 1px; padding: 2px; border-radius: 10px; background: var(--s2); }

@@ -6,9 +6,9 @@ const save = (k, v) => { try { localStorage.setItem(K + k, JSON.stringify(v)); }
 const defaults = { lang: 'ne', theme: null, autojoin: true, ctx: true, digits: true, learn: true, mode: 'byakaran', engine: 'v6_pro', fs: 18, typing: 'ne', view: 'write' };
 export const S = { ...defaults, ...load('settings', {}) };
 // migrate the old 26px default (only if the user never changed the size themselves)
-if (S.fs === 26 || S.fs === 22) S.fs = defaults.fs;
+if (!S.fsSet && (S.fs === 26 || S.fs === 22)) S.fs = defaults.fs;
 const subs = new Set();
-export function set(patch) { Object.assign(S, patch); save('settings', S); subs.forEach((f) => f(patch)); }
+export function set(patch) { Object.assign(S, patch); if ('fs' in patch) S.fsSet = true; save('settings', S); subs.forEach((f) => f(patch)); }
 export const onChange = (f) => { subs.add(f); return () => subs.delete(f); };
 
 let learned = load('prefs', {});
