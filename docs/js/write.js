@@ -15,6 +15,8 @@ let ctxMark = null;
 const F = { open: false, q: '', cs: false, ranges: [], cur: 0 };
 
 let cands = [], candsFor = '', rawFirst = '', sel = 0, seq = 0, pending = Promise.resolve(), last = null, freshT = 0, saveT = 0;
+let mirrorCache = null, paintRaf = 0, paintTok = null;
+function invalidateMirror() { mirrorCache = null; }
 
 /* ---------- helpers ---------- */
 const SCHEME_RE = /^(?:https?|ftp|mailto|file)$/i;
@@ -67,11 +69,16 @@ async function ctxCands(t, plain, beforeText = ta.value.slice(0, t.start)) {
   const words = before.split(/[।?!\n]/).pop().trim().split(/\s+/).filter((w) => DEVA.test(w)).slice(-6);
   if (!words.length) return null;
   try {
-    const segs = await T.analyze(words.join(' ') + ' ' + t.tok, { lang, mode: 'byakaran' });
+    const segs = await T.analyze(words.join(' ') + ' ' + t.tok, { lang, mode: 'byakaran', _ch: 'ime-ctx' });
+    if (!segs || !segs.length) return null;
     const l = segs[segs.length - 1];
     if (!l || !l.word || l.src !== t.tok || !l.alts?.length) return null;
     return [...new Set([l.out, ...l.alts, ...plain])].slice(0, 5);
-  } catch (e) { console.warn('context ranking failed', e); return null; }
+  } catch (e) {
+    if (e?.canceled || e?.name === 'AbortError' || /cancel|supersed/i.test(String(e?.message || e))) return null;
+    console.warn('context ranking failed', e);
+    return null;
+  }
 }
 const withPrefs = (list, t) => {
   list = list.slice(); rawFirst = list[0] || '';
@@ -106,10 +113,23 @@ async function refresh() {
 
 /* ---------- rendering ---------- */
 function paintMirror(t) {
-  const v = ta.value, marks = [];
-  if (F.open) F.ranges.forEach((r, i) => marks.push({ s: r[0], e: r[1], c: i === F.cur ? 'fc' : 'fm' }));
-  if (ctxMark) marks.push({ s: ctxMark[0], e: ctxMark[1], c: 'tg' });
-  if (t) marks.push({ s: t.start, e: t.end, c: 'cm' });
+  const v = ta.value;
+  const ts = t ? t.start : -1, te = t ? t.end : -1;
+  const cs = ctxMark ? ctxMark[0] : -1, ce = ctxMark ? ctxMark[1] : -1;
+  const fo = F.open, fc = F.cur, fr = F.ranges, frLen = fr.length;
+  if (mirrorCache
+    && mirrorCache.v === v
+    && mirrorCache.ts === ts && mirrorCache.te === te
+    && mirrorCache.cs === cs && mirrorCache.ce === ce
+    && mirrorCache.fo === fo && mirrorCache.fc === fc
+    && mirrorCache.fr === fr && mirrorCache.frLen === frLen
+    && (!mirrorCache.mk || mirrorCache.mk.isConnected)) {
+    return mirrorCache.mk;
+  }
+  const marks = [];
+  if (fo) fr.forEach((r, i) => marks.push({ s: r[0], e: r[1], c: i === fc ? 'fc' : 'fm' }));
+  if (ctxMark) marks.push({ s: cs, e: ce, c: 'tg' });
+  if (t) marks.push({ s: ts, e: te, c: 'cm' });
   marks.sort((a, b) => a.s - b.s);
   const frag = document.createDocumentFragment(); let pos = 0, mk = null;
   for (const m of marks) {
@@ -117,6 +137,7 @@ function paintMirror(t) {
     frag.append(v.slice(pos, m.s)); const el = h('mark', { class: m.c }, v.slice(m.s, m.e)); frag.append(el); pos = m.e; if (m.c === 'cm') mk = el;
   }
   frag.append(v.slice(pos) + '\u200b'); mirror.replaceChildren(frag);
+  mirrorCache = { v, ts, te, cs, ce, fo, fc, fr, frLen, mk };
   return mk;
 }
 function syncEngineUi() {
@@ -137,7 +158,7 @@ function syncEngineUi() {
   }
 }
 
-function paint(t) {
+function paintNow(t) {
   if (core.status === 'error') {
     paintMirror(null);
     syncEngineUi();
@@ -156,6 +177,21 @@ function paint(t) {
   place(mk);
   box.classList.add('show');
   box.querySelector('.sel')?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+}
+function paint(t) {
+  paintTok = t;
+  if (paintRaf) return;
+  paintRaf = requestAnimationFrame(() => {
+    paintRaf = 0;
+    paintNow(paintTok);
+  });
+}
+function updateSel() {
+  if (paintRaf) return;
+  const btns = box.querySelectorAll('.cand');
+  if (btns.length !== cands.length) { paint(getTok()); return; }
+  btns.forEach((b, i) => b.classList.toggle('sel', i === sel));
+  btns[sel]?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
 }
 function place(mk) {
   const wide = matchMedia('(min-width: 840px) and (pointer: fine)').matches;
@@ -217,8 +253,8 @@ ta.addEventListener('keydown', async (e) => {
       if (!commit(sel, dotSfx)) replace(ta.selectionStart, ta.selectionEnd, k === '.' ? '.' : (sfx || ''));
       refresh(); return;
     }
-    if (k === 'ArrowRight' || k === 'ArrowDown') { if (cands.length) { e.preventDefault(); sel = (sel + 1) % cands.length; paint(t); } return; }
-    if (k === 'ArrowLeft' || k === 'ArrowUp') { if (cands.length) { e.preventDefault(); sel = (sel - 1 + cands.length) % cands.length; paint(t); } return; }
+    if (k === 'ArrowRight' || k === 'ArrowDown') { if (cands.length) { e.preventDefault(); sel = (sel + 1) % cands.length; updateSel(); } return; }
+    if (k === 'ArrowLeft' || k === 'ArrowUp') { if (cands.length) { e.preventDefault(); sel = (sel - 1 + cands.length) % cands.length; updateSel(); } return; }
     if (k === 'Escape') { e.preventDefault(); cands = []; paint(null); return; }
     if (/^[0-9]$/.test(k)) {
       const idx = k === '0' ? cands.length - 1 : +k - 1;
@@ -248,7 +284,7 @@ const typing = seg($('typing-seg'), [{ value: 'ne', label: 'अ' }, { value: 'en
 $('typing-seg').querySelector('[data-v="ne"]').setAttribute('data-tip', `Nepali  ${MOD}+Space`);
 $('typing-seg').querySelector('[data-v="en"]').setAttribute('data-tip', 'English');
 const applyFs = () => { document.documentElement.style.setProperty('--fs', S.fs + 'px'); fit(); };
-const bump = (d) => { set({ fs: Math.max(14, Math.min(40, S.fs + d)) }); applyFs(); };
+const bump = (d) => { set({ fs: Math.max(14, Math.min(40, S.fs + d)) }); };
 $('fs-dn').onclick = () => bump(-2); $('fs-up').onclick = () => bump(2);
 
 /* ---------- document actions ---------- */
@@ -265,7 +301,7 @@ export function clearDoc() {
 }
 export function appendToDoc(text) { const v = ta.value; ta.value = v && !/\s$/.test(v) ? v + '\n' + text : v + text; sync(); }
 function loadDoc(d) {
-  library.setText(ta.value); ta.value = d.text; last = null; cands = []; F.ranges = []; sync(); ta.focus({ preventScroll: true });
+  library.setText(ta.value); ta.value = d.text; last = null; cands = []; F.ranges = []; invalidateMirror(); sync(); ta.focus({ preventScroll: true });
 }
 function newDoc() { library.setText(ta.value); loadDoc(library.create()); }
 
@@ -318,12 +354,12 @@ function findRun(jump = true) {
   if (q) scan(q);
   if (q && !F.ranges.length && /^[a-z']+$/.test(q) && core.T) {
     const my = ++findSeq;
-    core.T.candidates(q, { lang: S.lang, n: 2 }).then((c) => { if (my !== findSeq || !F.open || fq.value.toLowerCase() !== q || F.ranges.length) return; for (const alt of c) { scan(alt); if (F.ranges.length) break; } if (F.ranges.length) { F.cur = 0; $('f-n').textContent = `1/${F.ranges.length}`; fbar.classList.remove('none'); paintMirror(getTok()); showCur(); } }).catch(() => {});
+    core.T.candidates(q, { lang: S.lang, n: 2 }).then((c) => { if (my !== findSeq || !F.open || fq.value.toLowerCase() !== q || F.ranges.length) return; for (const alt of c) { scan(alt); if (F.ranges.length) break; } if (F.ranges.length) { F.cur = 0; $('f-n').textContent = `1/${F.ranges.length}`; fbar.classList.remove('none'); invalidateMirror(); paintMirror(getTok()); showCur(); } }).catch(() => {});
   }
   if (F.cur >= F.ranges.length) F.cur = 0;
   $('f-n').textContent = !q ? '' : F.ranges.length ? `${F.cur + 1}/${F.ranges.length}` : '0';
   fbar.classList.toggle('none', !!q && !F.ranges.length);
-  paintMirror(getTok()); if (jump) showCur();
+  invalidateMirror(); paintMirror(getTok()); if (jump) showCur();
 }
 function showCur() { mirror.querySelector('.fc')?.scrollIntoView({ block: 'center', behavior: 'smooth' }); }
 function stepFind(d) { if (!F.ranges.length) return; F.cur = (F.cur + d + F.ranges.length) % F.ranges.length; findRun(); }
@@ -336,7 +372,7 @@ export function openFind() {
 function closeFind() {
   if (!F.open) return; F.open = false; F.ranges = []; $('ime-find').setAttribute('aria-pressed', 'false');
   fbar.classList.add('out'); setTimeout(() => { if (!F.open) { fbar.hidden = true; fbar.classList.remove('out'); } }, 200);
-  paintMirror(getTok()); ta.focus({ preventScroll: true });
+  invalidateMirror(); paintMirror(getTok()); ta.focus({ preventScroll: true });
 }
 function replaceOne() {
   const r = F.ranges[F.cur]; if (!r) return;
@@ -446,6 +482,12 @@ const txItems = {
 const toolsItems = () => [
   { icon: 'find', label: 'Find and replace', kbd: [MOD, 'F'], run: openFind },
   { icon: 'file', label: 'Documents', run: openDocs },
+  { icon: 'book', label: 'Dictionary', run: () => document.dispatchEvent(new CustomEvent('tlm:dict')) },
+  sub(`Text size (${S.fs}px)`, 'case', [
+    { icon: 'plus', label: 'Larger text', run: () => bump(2), disabled: S.fs >= 40 },
+    { icon: 'minus', label: 'Smaller text', run: () => bump(-2), disabled: S.fs <= 14 },
+    { icon: 'tune', label: 'Default (18px)', run: () => set({ fs: 18 }), disabled: S.fs === 18 },
+  ]),
   { icon: 'chart', label: 'Statistics', run: openStats },
   { sep: true },
   sub('Write', 'spark', txItems.write()), sub('Convert', 'swap', txItems.convert()), sub('Clean up', 'eraser', txItems.clean()), sub('Digits', 'hash', txItems.digits()),
@@ -462,8 +504,8 @@ async function openWriteMenu(e) {
   let a = ta.selectionStart, b = ta.selectionEnd;
   const found = hitTest(kb ? { idx: a } : { x: e.clientX, y: e.clientY });
   const pos = kb && found ? { x: found.rect.left, y: found.rect.bottom } : { x: e.clientX || 80, y: e.clientY || 160 };
-  const onClose = () => { ctxMark = null; paintMirror(getTok()); };
-  const mark = (s, t) => { ctxMark = [s, t]; paintMirror(null); };
+  const onClose = () => { ctxMark = null; invalidateMirror(); paintMirror(getTok()); };
+  const mark = (s, t) => { ctxMark = [s, t]; invalidateMirror(); paintMirror(null); };
   cands = []; paint(null);
   if (a !== b && (!found || (found.r[0] >= a && found.r[1] <= b) || kb)) {
     const t = v.slice(a, b), nl = (t.match(X.WORD_RE) || []).length, hasLatin = /[A-Za-z]/.test(t), hasDeva = X.DEVA.test(t);
@@ -585,6 +627,6 @@ onStatus(() => {
   if (core.ready) refresh();
 });
 whenReady(refresh);
-onChange((p) => { if ('lang' in p || 'ctx' in p) refresh(); });
+onChange((p) => { if ('lang' in p || 'ctx' in p) refresh(); if ('fs' in p) applyFs(); });
 export const focusEditor = () => ta.focus({ preventScroll: true });
 export const refit = fit;

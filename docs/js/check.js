@@ -1,5 +1,5 @@
 // Check view: benchmark sentences run live in this browser with exact / word accuracy and latency.
-import { core, whenReady, onStatus, registerCommand, $ } from './core.js';
+import { core, whenReady, onStatus, $ } from './core.js';
 import { cases as store } from './store.js';
 import { h, icon, seg, toast, openDialog, closeDialog, mountRecoveryBanner } from './ui.js';
 
@@ -117,7 +117,6 @@ function addCase() {
 
 seg($('filter-seg'), [{ value: 'all', label: 'All' }, { value: 'fail', label: 'Failing' }], 'all', (v) => { filter = v; render(); });
 $('runall').onclick = runAll; $('add-case').onclick = addCase;
-registerCommand({ id: 'run-checks', label: 'Run checks', icon: 'play', run: () => { document.dispatchEvent(new CustomEvent('tlm:view', { detail: 'check' })); runAll(); } });
 render();
 mountRecoveryBanner($('check-recovery'), { contextHint: 'Accuracy checks require a loaded model.' });
 syncRunBtn();

@@ -6,7 +6,7 @@ import { romanize, WORD_RE } from './tools.js';
 import { preetiToUnicode, unicodeToPreeti } from './preeti.js';
 
 const sin = $('sin'), sout = $('sout');
-let segs = [], timer = 0, rseq = 0, active = false, saveT = 0;
+let segs = [], timer = 0, rseq = 0, active = false, saveT = 0, flashRaf = 0;
 const outText = () => segs.map((s) => s.out).join('');
 const dlName = () => {
   if (S.dir === 'preeti2uni') return 'nepali-unicode.txt';
@@ -64,18 +64,29 @@ function applyPrefs() {
 }
 
 function paint() {
-  const kids = sout.children;
+  if (flashRaf) { cancelAnimationFrame(flashRaf); flashRaf = 0; }
+  const kids = sout.children, toFlash = [];
   segs.forEach((s, i) => {
     let n = kids[i], fresh = false;
     if (!n) { n = h('span'); sout.append(n); fresh = true; }
     const cls = s.word ? 'w' + (s.low ? ' low' : '') : '';
-    if (n.textContent !== s.out) { n.textContent = s.out; if (!fresh && s.word) { n.classList.remove('flash'); void n.offsetWidth; n.classList.add('flash'); } }
-    n.className = cls + (n.classList.contains('flash') ? ' flash' : '');
+    let changed = false;
+    if (n.textContent !== s.out) {
+      n.textContent = s.out;
+      if (!fresh && s.word) { changed = true; n.classList.remove('flash'); toFlash.push(n); }
+    }
+    n.className = cls + (!changed && n.classList.contains('flash') ? ' flash' : '');
     n.onclick = s.word ? () => pick(i, n) : null;
     n.oncontextmenu = s.word ? (e) => { e.preventDefault(); e.stopPropagation(); wordMenu(i, n, e); } : null;
     if (s.word) n.setAttribute('role', 'button'); else n.removeAttribute('role');
   });
   while (kids.length > segs.length) kids[kids.length - 1].remove();
+  if (toFlash.length) {
+    flashRaf = requestAnimationFrame(() => {
+      flashRaf = 0;
+      for (const n of toFlash) { if (n.isConnected) n.classList.add('flash'); }
+    });
+  }
 }
 
 function setWord(i, node, v) {
@@ -127,6 +138,7 @@ function pick(i, node) {
 }
 
 function paintNotice(msg) {
+  if (flashRaf) { cancelAnimationFrame(flashRaf); flashRaf = 0; }
   segs = [];
   sout.classList.add('is-notice');
   sout.replaceChildren(h('div', { class: 'out-notice', role: 'status' }, icon('alert', 'ic'), h('span', {}, msg)));
@@ -144,6 +156,7 @@ export async function run() {
     } else if (text.trim()) {
       paintNotice('Loading model…');
     } else {
+      if (flashRaf) { cancelAnimationFrame(flashRaf); flashRaf = 0; }
       segs = [];
       sout.classList.remove('is-notice');
       sout.replaceChildren();
@@ -155,7 +168,7 @@ export async function run() {
     sout.classList.remove('is-notice');
     sout.replaceChildren();
   }
-  if (!text.trim()) { segs = []; sout.replaceChildren(); $('s-stat').textContent = ''; return; }
+  if (!text.trim()) { if (flashRaf) { cancelAnimationFrame(flashRaf); flashRaf = 0; } segs = []; sout.replaceChildren(); $('s-stat').textContent = ''; return; }
   const busyT = setTimeout(() => { if (my === rseq) $('s-stat').textContent = 'Converting…'; }, 120);
   let r;
   if (d === 'rev') r = [{ src: text, out: romanize(text), word: false }];
