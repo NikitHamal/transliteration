@@ -292,7 +292,7 @@ fn join_segs(segs: &[Seg], h: &Hybrid) -> String {
             && is_ws(&res[n - 1])
             && !res[n - 1].contains('\n')
             && res[n - 1].chars().count() == 1
-            && res[n - 2].chars().last().map_or(false, is_devl)
+            && res[n - 2].chars().last().is_some_and(is_devl)
             && !h.is_join(&res[n - 2])
         {
             let prev = res[n - 2].as_str();
