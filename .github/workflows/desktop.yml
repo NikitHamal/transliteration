@@ -32,7 +32,7 @@ jobs:
           targets: ${{ matrix.target }}
       - name: Linux libraries
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libx11-dev libxtst-dev libxi-dev libxdo-dev pkg-config
+        run: sudo apt-get update && sudo apt-get install -y libx11-dev libxtst-dev libxi-dev libxdo-dev pkg-config libgtk-3-dev libayatana-appindicator3-dev
       - name: Model data
         run: test -f data/s2s.tlmw || ./scripts/fetch-data.sh
       - run: cargo test -p tlm-core --release
