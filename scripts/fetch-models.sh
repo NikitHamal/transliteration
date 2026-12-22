@@ -1,28 +1,25 @@
 #!/usr/bin/env bash
-# Downloads the model files from the models release into docs/model.
-# Release assets are flat, so "v6_pro-encoder.int8.onnx" goes to docs/model/v6_pro/encoder.int8.onnx.
+# Downloads the Transliteration LM model files from Hugging Face into docs/model.
 set -euo pipefail
 
-TAG="${MODELS_TAG:-models-v1}"
-REPO="${GITHUB_REPOSITORY:-NikitHamal/transliteration}"
+HF_REPO="${HF_REPO:-NikitHamal/transliteration-lm}"
+HF_REV="${HF_REV:-main}"
+BASE_URL="https://huggingface.co/${HF_REPO}/resolve/${HF_REV}"
 OUT="$(cd "$(dirname "$0")/.." && pwd)/docs/model"
-TMP="$(mktemp -d)"
 
-if command -v gh >/dev/null 2>&1; then
-  gh release download "$TAG" --repo "$REPO" --dir "$TMP" --clobber
-else
-  for name in $(curl -fsSL "https://api.github.com/repos/$REPO/releases/tags/$TAG" | grep -o '"name": *"[^"]*"' | cut -d'"' -f4 | grep -E '\.(onnx|json|tsv|txt)$'); do
-    curl -fsSL -o "$TMP/$name" "https://github.com/$REPO/releases/download/$TAG/$name"
-  done
-fi
+FILES=(
+  config.json ctx.int8.onnx ctx_vocab.txt decoder.int8.onnx direct_ne.tsv
+  encoder.int8.onnx lex_hi.tsv lex_ne.tsv subword_lm.tsv vocab.json
+  a4kd/config.json a4kd/decoder.int8.onnx a4kd/encoder.int8.onnx a4kd/vocab.json
+  m2/config.json m2/decoder.int8.onnx m2/encoder.int8.onnx m2/vocab.json
+  v5_pro/config.json v5_pro/decoder.int8.onnx v5_pro/encoder.int8.onnx v5_pro/vocab.json
+  v5_tiny/config.json v5_tiny/decoder.int8.onnx v5_tiny/encoder.int8.onnx v5_tiny/vocab.json
+  v6_pro/config.json v6_pro/decoder.int8.onnx v6_pro/encoder.int8.onnx v6_pro/vocab.json
+)
 
-mkdir -p "$OUT"
-for f in "$TMP"/*; do
-  name="$(basename "$f")"
-  case "$name" in
-    *-*) dir="${name%%-*}"; file="${name#*-}"; mkdir -p "$OUT/$dir"; mv "$f" "$OUT/$dir/$file" ;;
-    *) mv "$f" "$OUT/$name" ;;
-  esac
+for rel in "${FILES[@]}"; do
+  mkdir -p "$OUT/$(dirname "$rel")"
+  curl -fsSL -o "$OUT/$rel" "${BASE_URL}/${rel}"
 done
-rm -rf "$TMP"
-echo "models ready in $OUT"
+
+echo "models ready in $OUT (from https://huggingface.co/${HF_REPO})"

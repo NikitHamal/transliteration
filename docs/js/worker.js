@@ -49,7 +49,7 @@ function openCache() {
 
 let fromNetwork = 0;
 async function fetchOne(baseUrl, name) {
-  const url = new URL(`model/${name}`, baseUrl).href;
+  const url = new URL(name, 'https://huggingface.co/NikitHamal/transliteration-lm/resolve/main/').href;
   const bin = name.endsWith('.onnx');
   const read = async (r) => (bin ? new Uint8Array(await r.arrayBuffer()) : await r.text());
   const cache = await openCache();
