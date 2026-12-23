@@ -10,7 +10,7 @@ let segs = [], timer = 0, rseq = 0, active = false, saveT = 0, flashRaf = 0;
 const outText = () => segs.map((s) => s.out).join('');
 const dlName = () => {
   if (S.dir === 'preeti2uni') return 'nepali-unicode.txt';
-  if (S.dir === 'uni2preeti') return 'nepali-preeti.txt';
+  if (S.dir === 'uni2preeti' || S.dir === 'rom2preeti') return 'nepali-preeti.txt';
   if (S.dir === 'rev') return 'nepali-roman.txt';
   return 'nepali-converted.txt';
 };
@@ -20,6 +20,7 @@ const dir = seg($('dir-seg'), [
   { value: 'rev', label: 'अ → A' },
   { value: 'preeti2uni', label: 'Preeti → अ' },
   { value: 'uni2preeti', label: 'अ → Preeti' },
+  { value: 'rom2preeti', label: 'Roman → Preeti' },
 ], S.dir || 'fwd', (v) => {
   set({ dir: v }); sin.value = ''; doc.set('convert', ''); skin(); run(); sin.focus();
 });
@@ -27,9 +28,9 @@ function skin() {
   const d = S.dir || 'fwd';
   const devaIn = d === 'rev' || d === 'uni2preeti';
   const preetiIn = d === 'preeti2uni';
-  const romOut = d === 'rev' || d === 'uni2preeti';
-  const preetiOut = d === 'uni2preeti';
-  $('mode-seg').hidden = d !== 'fwd';
+  const romOut = d === 'rev' || d === 'uni2preeti' || d === 'rom2preeti';
+  const preetiOut = d === 'uni2preeti' || d === 'rom2preeti';
+  $('mode-seg').hidden = d !== 'fwd' && d !== 'rom2preeti';
   sin.classList.toggle('rom-in', devaIn);
   sin.classList.toggle('dev-in', !devaIn);
   sin.classList.toggle('preeti-in', preetiIn);
@@ -47,6 +48,10 @@ function skin() {
     sin.placeholder = 'नेपालमा शिक्षाको विकास';
     sout.dataset.ph = 'g]kfndf lzIffsf] ljsf;';
     sin.setAttribute('aria-label', 'Devanagari text');
+  } else if (d === 'rom2preeti') {
+    sin.placeholder = 'yo prashna ko uttar k xa? nepalma shiksha ko bikash';
+    sout.dataset.ph = 'g]kfndf lzIffsf] ljsf;';
+    sin.setAttribute('aria-label', 'Roman text');
   } else {
     sin.placeholder = 'yo prashna ko uttar k xa? nepalma shiksha ko bikash';
     sout.dataset.ph = 'नमस्ते';
@@ -170,16 +175,28 @@ export async function run() {
   }
   if (!text.trim()) { if (flashRaf) { cancelAnimationFrame(flashRaf); flashRaf = 0; } segs = []; sout.replaceChildren(); $('s-stat').textContent = ''; return; }
   const busyT = setTimeout(() => { if (my === rseq) $('s-stat').textContent = 'Converting…'; }, 120);
-  let r;
+  let r, analyzedWords = 0;
   if (d === 'rev') r = [{ src: text, out: romanize(text), word: false }];
   else if (d === 'preeti2uni') r = [{ src: text, out: preetiToUnicode(text), word: false }];
   else if (d === 'uni2preeti') r = [{ src: text, out: unicodeToPreeti(text), word: false }];
   else { try { r = await core.T.analyze(text, { lang: S.lang, mode: S.mode, _ch: 'convert' }); } catch (e) { clearTimeout(busyT); console.error(e); return; } }
   clearTimeout(busyT);
   if (my !== rseq || !r || !r.length) return;
-  segs = r; if (!local) applyPrefs(); paint();
+  segs = r;
+  if (!local) applyPrefs();
+  if (d === 'rom2preeti') {
+    analyzedWords = segs.filter((s) => s.word).length;
+    segs = [{ src: text, out: unicodeToPreeti(outText()), word: false }];
+  }
+  paint();
   const dt = performance.now() - t0;
-  const nw = d === 'preeti2uni' ? (r[0].out.match(WORD_RE) || []).length : local ? (text.match(WORD_RE) || []).length : segs.filter((s) => s.word).length;
+  const nw = d === 'preeti2uni'
+    ? (r[0].out.match(WORD_RE) || []).length
+    : d === 'rom2preeti'
+      ? analyzedWords
+      : local
+        ? (text.match(WORD_RE) || []).length
+        : segs.filter((s) => s.word).length;
   $('s-stat').textContent = `${nw} words  ${dt.toFixed(1)} ms`;
 }
 export function activate(on) { active = on; if (on) run(); }
