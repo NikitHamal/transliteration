@@ -126,8 +126,28 @@ const RCL: &[(&str, &str)] = &[
     ("ee", "i"), ("ii", "i"), ("oo", "u"), ("uu", "u"), ("ks", "C"),
 ];
 
+fn collapse_lower_runs_3(s: &str) -> String {
+    let bs = s.as_bytes();
+    let mut out = String::with_capacity(bs.len());
+    let mut i = 0;
+    while i < bs.len() {
+        let b = bs[i];
+        let mut j = i + 1;
+        while j < bs.len() && bs[j] == b {
+            j += 1;
+        }
+        let keep = if j - i >= 3 && b.is_ascii_lowercase() { 1 } else { j - i };
+        for _ in 0..keep {
+            out.push(b as char);
+        }
+        i = j;
+    }
+    out
+}
+
 pub fn rkey(r: &str) -> String {
-    let mut s: String = r.chars().filter(|c| c.is_ascii_alphabetic()).map(|c| c.to_ascii_lowercase()).collect();
+    let filtered: String = r.chars().filter(|c| c.is_ascii_alphabetic()).map(|c| c.to_ascii_lowercase()).collect();
+    let mut s = collapse_lower_runs_3(&filtered);
     for (a, b) in RCL {
         if s.contains(a) {
             s = s.replace(a, b);
@@ -196,7 +216,7 @@ pub(crate) fn hash_hdkey(w: &str) -> u32 {
     h.finish()
 }
 
-/// Collapses elongated typing (`paraaaa` becomes `paraa`).
+/// Collapses 3+ repeated ASCII letter runs to one character (`paraaaaa` -> `para`, `hellooo` -> `hello`).
 pub fn norm_roman(w: &str) -> String {
     let cs: Vec<char> = w.chars().collect();
     let mut out = String::with_capacity(w.len());
@@ -207,8 +227,7 @@ pub fn norm_roman(w: &str) -> String {
             j += 1;
         }
         let run = j - i;
-        let vowel = matches!(cs[i], 'a' | 'e' | 'i' | 'o' | 'u');
-        let keep = if run >= 4 { if vowel { 2 } else { 1 } } else { run };
+        let keep = if run >= 3 && cs[i].is_ascii_alphabetic() { 1 } else { run };
         for _ in 0..keep {
             out.push(cs[i]);
         }
@@ -290,8 +309,31 @@ mod tests {
 
     #[test]
     fn elongation_and_chat_forms() {
-        assert_eq!(norm_roman("paraaaaa"), "paraa");
-        assert_eq!(norm_roman("hellooo"), "hellooo");
+        assert_eq!(norm_roman("paraaaaa"), "para");
+        assert_eq!(norm_roman("hellooo"), "hello");
+        assert_eq!(norm_roman("merooo"), "mero");
+        assert_eq!(norm_roman("thyooo"), "thyo");
+        assert_eq!(norm_roman("parneeeee"), "parne");
+        assert_eq!(norm_roman("ayoooo"), "ayo");
+        assert_eq!(norm_roman("lathiii"), "lathi");
+        assert_eq!(norm_roman("haruuu"), "haru");
+        assert_eq!(norm_roman("dhanyabaadddd"), "dhanyabaad");
+        assert_eq!(norm_roman("phool"), "phool");
+        assert_eq!(norm_roman("geet"), "geet");
+        assert_eq!(norm_roman("shree"), "shree");
+        assert_eq!(norm_roman("paraa"), "paraa");
+        assert_eq!(norm_roman("1000"), "1000");
+        assert_eq!(norm_roman("..."), "...");
+        assert_eq!(rkey("merooo"), dkey("मेरो"));
+        assert_eq!(rkey("thyooo"), dkey("थ्यो"));
+        assert_eq!(rkey("parneeeee"), dkey("पर्ने"));
+        assert_eq!(rkey("ayoooo"), dkey("आयो"));
+        assert_eq!(rkey("lathiii"), dkey("लाठी"));
+        assert_eq!(rkey("haruuu"), dkey("हरू"));
+        assert_eq!(rkey("dhanyabaadddd"), dkey("धन्यवाद"));
+        assert_eq!(rkey("phool"), dkey("फूल"));
+        assert_eq!(rkey("geet"), dkey("गीत"));
+        assert_eq!(rkey("shree"), dkey("श्री"));
         assert_eq!(alt_roman("yesto"), "yasto");
         assert_eq!(alt_roman("vayo"), "bhayo");
     }
