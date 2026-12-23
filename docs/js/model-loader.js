@@ -254,8 +254,8 @@ export async function loadModelProfile({
 
   emitProgress('Loading', true);
 
-  const singleSub = profile === 'v6_pro' ? 'v6_pro' : profile === 'v5_pro' ? 'v5_pro' : profile === 'v5_tiny' ? 'v5_tiny' : profile === 'tiny' ? 'a4kd' : null;
-  const wantCtx = profile === 'v6_pro' || profile === 'v5_pro' || profile === 'v5_tiny' || profile === 'full';
+  const singleSub = profile === 'v8_compact' ? 'v8_compact' : profile === 'v7_ultra_tiny' ? 'v7_ultra_tiny' : profile === 'v6_pro' ? 'v6_pro' : profile === 'v5_pro' ? 'v5_pro' : profile === 'v5_tiny' ? 'v5_tiny' : profile === 'tiny' ? 'a4kd' : null;
+  const wantCtx = profile === 'v8_compact' || profile === 'v7_ultra_tiny' || profile === 'v6_pro' || profile === 'v5_pro' || profile === 'v5_tiny' || profile === 'full';
   let subCfgObj = null;
 
   // Try GGUF v3 WASM SIMD128 first (skips 11.28 MB ORT Web download); fall back cleanly to ONNX if unavailable.
