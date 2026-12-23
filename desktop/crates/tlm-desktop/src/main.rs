@@ -28,7 +28,7 @@ use rdev::{listen, EventType, Key};
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tao::event::{Event, StartCause};
@@ -53,11 +53,94 @@ const IDLE_PRESETS: &[(&str, u64)] = &[
     ("15 minutes", 900),
 ];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ErrorKind {
+    MissingData,
+    ModelLoad,
+    Injector,
+    Listener,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct ActiveErrors {
+    missing_data: bool,
+    model_load: bool,
+    injector: bool,
+    listener: bool,
+}
+
+impl ActiveErrors {
+    fn set(&mut self, kind: ErrorKind) {
+        match kind {
+            ErrorKind::MissingData => {
+                self.missing_data = true;
+                self.model_load = false;
+            }
+            ErrorKind::ModelLoad => {
+                self.model_load = true;
+                self.missing_data = false;
+            }
+            ErrorKind::Injector => self.injector = true,
+            ErrorKind::Listener => self.listener = true,
+        }
+    }
+
+    fn clear(&mut self, kind: ErrorKind) {
+        match kind {
+            ErrorKind::MissingData => self.missing_data = false,
+            ErrorKind::ModelLoad => self.model_load = false,
+            ErrorKind::Injector => self.injector = false,
+            ErrorKind::Listener => self.listener = false,
+        }
+    }
+
+    fn clear_data(&mut self) {
+        self.missing_data = false;
+        self.model_load = false;
+    }
+
+    fn has_any(&self) -> bool {
+        self.missing_data || self.model_load || self.injector || self.listener
+    }
+
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    fn has_permission_error(&self) -> bool {
+        self.injector || self.listener
+    }
+
+    fn summary(&self) -> Option<&'static str> {
+        self.summary_for(cfg!(target_os = "macos"))
+    }
+
+    fn summary_for(&self, is_macos: bool) -> Option<&'static str> {
+        if self.missing_data {
+            Some("Language data missing")
+        } else if self.model_load {
+            Some("Could not load language data")
+        } else if self.injector {
+            Some(if is_macos {
+                "Accessibility permission needed"
+            } else {
+                "Cannot type Nepali text"
+            })
+        } else if self.listener {
+            Some(if is_macos {
+                "Keyboard permission needed"
+            } else {
+                "Cannot listen for shortcuts"
+            })
+        } else {
+            None
+        }
+    }
+}
+
 enum AppEvent {
     Menu(MenuEvent),
     ToggleChanged(bool),
-    ErrorState(String),
-    ClearError,
+    ErrorState(ErrorKind),
+    ClearError(ErrorKind),
+    ClearDataError,
 }
 
 fn should_queue_warm(loaded: &AtomicBool, warm_pending: &AtomicBool) -> bool {
@@ -108,13 +191,14 @@ impl WorkerState {
         if self.lex.is_none() {
             let Some(dir) = self.dir.as_ref() else {
                 self.errors.notify_missing_model();
+                self.send_event(AppEvent::ErrorState(ErrorKind::MissingData));
                 return None;
             };
             match std::fs::read_to_string(dir.join("lex_ne.tsv")) {
                 Ok(raw) => self.lex = Some(Arc::new(Lex::parse(&raw))),
                 Err(err) => {
                     self.errors.notify_model_load(&err.to_string());
-                    self.send_event(AppEvent::ErrorState("Cannot load lexicon".into()));
+                    self.send_event(AppEvent::ErrorState(ErrorKind::ModelLoad));
                     return None;
                 }
             }
@@ -127,6 +211,7 @@ impl WorkerState {
         if self.engine.is_none() {
             let Some(dir) = self.dir.clone() else {
                 self.errors.notify_missing_model();
+                self.send_event(AppEvent::ErrorState(ErrorKind::MissingData));
                 return None;
             };
             let loaded = match &self.lex {
@@ -143,12 +228,13 @@ impl WorkerState {
                     }
                     self.engine = Some(e);
                     ENGINE_LOADED.store(true, Ordering::Release);
+                    self.errors.clear_missing_model();
                     self.errors.clear_model_load();
-                    self.send_event(AppEvent::ClearError);
+                    self.send_event(AppEvent::ClearDataError);
                 }
                 Err(err) => {
                     self.errors.notify_model_load(&err.to_string());
-                    self.send_event(AppEvent::ErrorState("Cannot load model".into()));
+                    self.send_event(AppEvent::ErrorState(ErrorKind::ModelLoad));
                     return None;
                 }
             }
@@ -164,7 +250,7 @@ impl WorkerState {
                 Ok(t) => self.tools = Some(t),
                 Err(err) => {
                     self.errors.notify_model_load(&err.to_string());
-                    self.send_event(AppEvent::ErrorState("Cannot load lexicon".into()));
+                    self.send_event(AppEvent::ErrorState(ErrorKind::ModelLoad));
                     return None;
                 }
             }
@@ -195,6 +281,7 @@ enum Job {
     Revert,
     Warm,
     Tool(&'static str),
+    RetrySetup,
     IdleUpdated,
     Quit,
 }
@@ -234,33 +321,46 @@ fn delimiter(k: Key, shift: bool) -> Option<char> {
     })
 }
 
-fn replace(enigo: &mut Enigo, erase: usize, text: &str) {
-    let t0 = Instant::now();
-    INJECTING.store(true, Ordering::SeqCst);
-    std::thread::sleep(Duration::from_millis(2));
-    for _ in 0..erase {
-        let _ = enigo.key(EKey::Backspace, Direction::Click);
-    }
-    // ASCII goes out as plain key presses (libxdo drops a trailing space), everything else as text
-    let mut run = String::new();
-    for c in text.chars() {
-        if c.is_ascii() {
-            if !run.is_empty() {
-                let _ = enigo.text(&std::mem::take(&mut run));
-                std::thread::sleep(Duration::from_millis(12));
+trait TextInjector {
+    fn replace(&mut self, erase: usize, text: &str);
+    fn chord(&mut self, c: char);
+}
+
+impl TextInjector for Enigo {
+    fn replace(&mut self, erase: usize, text: &str) {
+        let t0 = Instant::now();
+        INJECTING.store(true, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(2));
+        for _ in 0..erase {
+            let _ = self.key(EKey::Backspace, Direction::Click);
+        }
+        // ASCII goes out as plain key presses (libxdo drops a trailing space), everything else as text
+        let mut run = String::new();
+        for c in text.chars() {
+            if c.is_ascii() {
+                if !run.is_empty() {
+                    let _ = self.text(&std::mem::take(&mut run));
+                    std::thread::sleep(Duration::from_millis(12));
+                }
+                let _ = self.key(if c == ' ' { EKey::Space } else { EKey::Unicode(c) }, Direction::Click);
+            } else {
+                run.push(c);
             }
-            let _ = enigo.key(if c == ' ' { EKey::Space } else { EKey::Unicode(c) }, Direction::Click);
-        } else {
-            run.push(c);
+        }
+        if !run.is_empty() {
+            let _ = self.text(&run);
+        }
+        std::thread::sleep(Duration::from_millis(15));
+        INJECTING.store(false, Ordering::SeqCst);
+        if std::env::var_os("TLM_DEBUG").is_some() {
+            eprintln!("replace took {:?}", t0.elapsed());
         }
     }
-    if !run.is_empty() {
-        let _ = enigo.text(&run);
-    }
-    std::thread::sleep(Duration::from_millis(15));
-    INJECTING.store(false, Ordering::SeqCst);
-    if std::env::var_os("TLM_DEBUG").is_some() {
-        eprintln!("replace took {:?}", t0.elapsed());
+
+    fn chord(&mut self, c: char) {
+        let _ = self.key(COPY_MOD, Direction::Press);
+        let _ = self.key(EKey::Unicode(c), Direction::Click);
+        let _ = self.key(COPY_MOD, Direction::Release);
     }
 }
 
@@ -269,14 +369,8 @@ const COPY_MOD: EKey = EKey::Meta;
 #[cfg(not(target_os = "macos"))]
 const COPY_MOD: EKey = EKey::Control;
 
-fn chord(enigo: &mut Enigo, c: char) {
-    let _ = enigo.key(COPY_MOD, Direction::Press);
-    let _ = enigo.key(EKey::Unicode(c), Direction::Click);
-    let _ = enigo.key(COPY_MOD, Direction::Release);
-}
-
 /// Copies the selection, runs a writing tool on it and pastes the result over it. The clipboard is restored afterwards.
-fn run_tool(enigo: &mut Enigo, state: &mut WorkerState, tool: &str) {
+fn run_tool<I: TextInjector>(enigo: &mut I, state: &mut WorkerState, tool: &str) {
     let t0 = Instant::now();
     while MODS_DOWN.load(Ordering::SeqCst) && t0.elapsed() < Duration::from_millis(1500) {
         std::thread::sleep(Duration::from_millis(15));
@@ -288,7 +382,7 @@ fn run_tool(enigo: &mut Enigo, state: &mut WorkerState, tool: &str) {
     let saved = cb.get_text().ok();
     let _ = cb.set_text(String::new());
     INJECTING.store(true, Ordering::SeqCst);
-    chord(enigo, 'c');
+    enigo.chord('c');
     std::thread::sleep(Duration::from_millis(30));
     INJECTING.store(false, Ordering::SeqCst);
     let mut src = String::new();
@@ -304,7 +398,7 @@ fn run_tool(enigo: &mut Enigo, state: &mut WorkerState, tool: &str) {
             Some(Some(out)) if out != src => {
                 let _ = cb.set_text(out);
                 INJECTING.store(true, Ordering::SeqCst);
-                chord(enigo, 'v');
+                enigo.chord('v');
                 std::thread::sleep(Duration::from_millis(250));   // let the app read the clipboard before it is restored
                 INJECTING.store(false, Ordering::SeqCst);
             }
@@ -365,17 +459,68 @@ fn recv_job_with_idle<F: Fn() -> Duration>(
     }
 }
 
+fn record_learned_word(user: &mut Vec<(String, String)>, roman: &str, word: &str) -> String {
+    let key = roman.to_ascii_lowercase();
+    user.retain(|(r, _)| r.to_ascii_lowercase() != key);
+    user.push((key.clone(), word.to_string()));
+    key
+}
+
+fn ensure_injector<'a, I, FInit>(
+    enigo: &'a mut Option<I>,
+    init_injector: &mut FInit,
+    state: &WorkerState,
+) -> Option<&'a mut I>
+where
+    FInit: FnMut() -> Result<I, String>,
+{
+    if enigo.is_none() {
+        match init_injector() {
+            Ok(inj) => {
+                *enigo = Some(inj);
+                state.errors.clear_injector();
+                state.send_event(AppEvent::ClearError(ErrorKind::Injector));
+            }
+            Err(err) => {
+                state.errors.notify_injector(&err);
+                state.send_event(AppEvent::ErrorState(ErrorKind::Injector));
+                return None;
+            }
+        }
+    }
+    enigo.as_mut()
+}
+
 fn worker(
+    rx: Receiver<Job>,
+    state: WorkerState,
+    danda: Arc<AtomicBool>,
+    idle_secs: Arc<AtomicU64>,
+) {
+    worker_with_deps(
+        rx,
+        state,
+        danda,
+        idle_secs,
+        || Enigo::new(&Settings { linux_delay: 1, ..Settings::default() }).map_err(|e| format!("{e:?}")),
+        data::find,
+    );
+}
+
+fn worker_with_deps<I, FInit, FFind>(
     rx: Receiver<Job>,
     mut state: WorkerState,
     danda: Arc<AtomicBool>,
     idle_secs: Arc<AtomicU64>,
-) {
-    let Ok(mut enigo) = Enigo::new(&Settings { linux_delay: 1, ..Settings::default() }) else {
-        state.errors.notify_injector();
-        state.send_event(AppEvent::ErrorState("Input injector unavailable".into()));
-        return;
-    };
+    mut init_injector: FInit,
+    mut find_data: FFind,
+) where
+    I: TextInjector,
+    FInit: FnMut() -> Result<I, String>,
+    FFind: FnMut() -> Option<PathBuf>,
+{
+    let mut enigo: Option<I> = None;
+    let _ = ensure_injector(&mut enigo, &mut init_injector, &state);
     let mut last: Option<Last> = None;
     while let Some(job) = recv_job_with_idle(&rx, &mut state, || {
         Duration::from_secs(idle_secs.load(Ordering::SeqCst))
@@ -391,12 +536,30 @@ fn worker(
                 let _ = state.engine();
                 WARM_PENDING.store(false, Ordering::Release);
             }
+            Job::RetrySetup => {
+                if state.engine.is_none() {
+                    if let Some(dir) = find_data() {
+                        state.dir = Some(dir);
+                        state.errors.clear_missing_model();
+                        let _ = state.engine();
+                    } else {
+                        state.dir = None;
+                        state.errors.notify_missing_model();
+                        state.send_event(AppEvent::ErrorState(ErrorKind::MissingData));
+                    }
+                }
+                if enigo.is_none() {
+                    let _ = ensure_injector(&mut enigo, &mut init_injector, &state);
+                }
+            }
             Job::Tool(tool) => {
                 last = None;
-                run_tool(&mut enigo, &mut state, tool);
+                let Some(inj) = ensure_injector(&mut enigo, &mut init_injector, &state) else { continue };
+                run_tool(inj, &mut state, tool);
             }
             Job::Convert { roman, delimiter, typed } => {
                 last = None;
+                let Some(inj) = ensure_injector(&mut enigo, &mut init_injector, &state) else { continue };
                 let Some(engine) = state.engine() else { continue };
                 if !engine.is_word(&roman) {
                     continue;
@@ -415,23 +578,23 @@ fn worker(
                 let text = with_delim(&word, delimiter, use_danda);
                 let shown = text.chars().count();
                 if std::env::var_os("TLM_DEBUG").is_some() { eprintln!("convert {roman:?} -> {text:?} extra={extra:?}"); }
-                replace(&mut enigo, roman.chars().count() + 1 + extra.chars().count(), &format!("{text}{extra}"));
+                inj.replace(roman.chars().count() + 1 + extra.chars().count(), &format!("{text}{extra}"));
                 last = Some(Last { roman, cands, idx: 0, delimiter, shown });
             }
             Job::Cycle | Job::Revert => {
                 let Some(l) = last.as_mut() else { continue };
+                let Some(inj) = ensure_injector(&mut enigo, &mut init_injector, &state) else { continue };
                 let cycle = matches!(job, Job::Cycle);
                 l.idx = if cycle { (l.idx + 1) % (l.cands.len() + 1) } else { l.cands.len() };
                 let word = l.cands.get(l.idx).cloned().unwrap_or_else(|| l.roman.clone());
                 let text = with_delim(&word, l.delimiter, use_danda);
-                replace(&mut enigo, l.shown, &text);
+                inj.replace(l.shown, &text);
                 l.shown = text.chars().count();
                 if cycle && l.idx < l.cands.len() {
                     state.used = Instant::now();
-                    state.user.retain(|(r, _)| *r != l.roman);
-                    state.user.push((l.roman.to_ascii_lowercase(), word.clone()));
+                    let key = record_learned_word(&mut state.user, &l.roman, &word);
                     if let Some(e) = state.engine.as_mut() {
-                        e.learn(&l.roman, &word);
+                        e.learn(&key, &word);
                     }
                     config::save_user(&state.user);
                 }
@@ -440,8 +603,59 @@ fn worker(
     }
 }
 
+fn format_shortcut_for(key: &str, is_macos: bool) -> String {
+    if is_macos {
+        format!("⌃⌥{key}")
+    } else {
+        format!("Ctrl+Alt+{key}")
+    }
+}
+
+fn format_shortcut(key: &str) -> String {
+    format_shortcut_for(key, cfg!(target_os = "macos"))
+}
+
+fn shortcut_menu_labels(is_macos: bool) -> [String; 6] {
+    [
+        format!("{}  —  Toggle Nepali typing", format_shortcut_for("Space", is_macos)),
+        format!("{}      —  Next candidate", format_shortcut_for("J", is_macos)),
+        format!("{}      —  Undo last word", format_shortcut_for("Z", is_macos)),
+        format!("{}      —  Fix spelling & spacing", format_shortcut_for("F", is_macos)),
+        format!("{}      —  Make formal (तपाईं / उहाँ)", format_shortcut_for("H", is_macos)),
+        format!("{}      —  Summarize selection", format_shortcut_for("S", is_macos)),
+    ]
+}
+
+fn tray_status_label(enabled: bool, error_reason: Option<&str>) -> String {
+    if let Some(reason) = error_reason {
+        format!("Status: {reason}")
+    } else if enabled {
+        "Status: Nepali typing is ON".into()
+    } else {
+        "Status: Nepali typing is OFF".into()
+    }
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const ACCESSIBILITY_SETTINGS_URL: &str =
+    "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
+
+#[cfg(target_os = "macos")]
+fn open_accessibility_settings() {
+    if let Err(err) = std::process::Command::new("open")
+        .arg(ACCESSIBILITY_SETTINGS_URL)
+        .spawn()
+    {
+        eprintln!("tlm-desktop: failed to open Accessibility Settings: {err}");
+    }
+}
+
 struct TrayMenuHandles {
     menu: Menu,
+    status_item: MenuItem,
+    retry_item: MenuItem,
+    #[cfg(target_os = "macos")]
+    accessibility_item: MenuItem,
     toggle_item: CheckMenuItem,
     danda_item: CheckMenuItem,
     autostart_item: CheckMenuItem,
@@ -449,10 +663,31 @@ struct TrayMenuHandles {
     quit_id: MenuId,
 }
 
-fn build_tray_menu(cfg: &config::Config) -> TrayMenuHandles {
+impl TrayMenuHandles {
+    fn is_accessibility_id(&self, id: &MenuId) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            *id == *self.accessibility_item.id()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = id;
+            false
+        }
+    }
+}
+
+fn build_tray_menu(cfg: &config::Config, errors: &ActiveErrors) -> TrayMenuHandles {
     let menu = Menu::new();
 
-    let toggle_item = CheckMenuItem::new("Nepali Typing (Ctrl+Alt+Space)", true, cfg.enabled, None);
+    let status_item = MenuItem::new(tray_status_label(cfg.enabled, errors.summary()), false, None);
+    let retry_item = MenuItem::new("Retry Setup", errors.has_any(), None);
+    #[cfg(target_os = "macos")]
+    let accessibility_item =
+        MenuItem::new("Open Accessibility Settings", errors.has_permission_error(), None);
+
+    let toggle_label = format!("Nepali Typing ({})", format_shortcut("Space"));
+    let toggle_item = CheckMenuItem::new(toggle_label, true, cfg.enabled, None);
     let danda_item = CheckMenuItem::new("Convert '.' to Danda (।)", true, cfg.danda, None);
     let autostart_item = CheckMenuItem::new("Start at Login", true, autostart::is_installed(), None);
 
@@ -464,21 +699,27 @@ fn build_tray_menu(cfg: &config::Config) -> TrayMenuHandles {
         idle_items.push((secs, item));
     }
 
+    let labels = shortcut_menu_labels(cfg!(target_os = "macos"));
     let shortcuts_submenu = Submenu::new("Shortcuts", true);
     let _ = shortcuts_submenu.append_items(&[
-        &MenuItem::new("Ctrl+Alt+Space  —  Toggle Nepali typing", false, None),
-        &MenuItem::new("Ctrl+Alt+J      —  Next candidate", false, None),
-        &MenuItem::new("Ctrl+Alt+Z      —  Undo last word", false, None),
+        &MenuItem::new(&labels[0], false, None),
+        &MenuItem::new(&labels[1], false, None),
+        &MenuItem::new(&labels[2], false, None),
         &PredefinedMenuItem::separator(),
-        &MenuItem::new("Ctrl+Alt+F      —  Fix spelling & spacing", false, None),
-        &MenuItem::new("Ctrl+Alt+H      —  Make formal (तपाईं / उहाँ)", false, None),
-        &MenuItem::new("Ctrl+Alt+S      —  Summarize selection", false, None),
+        &MenuItem::new(&labels[3], false, None),
+        &MenuItem::new(&labels[4], false, None),
+        &MenuItem::new(&labels[5], false, None),
     ]);
 
     let quit_item = MenuItem::new("Quit", true, None);
     let quit_id = quit_item.id().clone();
 
+    let _ = menu.append(&status_item);
+    #[cfg(target_os = "macos")]
+    let _ = menu.append(&accessibility_item);
     let _ = menu.append_items(&[
+        &retry_item,
+        &PredefinedMenuItem::separator(),
         &toggle_item,
         &PredefinedMenuItem::separator(),
         &danda_item,
@@ -490,26 +731,180 @@ fn build_tray_menu(cfg: &config::Config) -> TrayMenuHandles {
         &quit_item,
     ]);
 
-    TrayMenuHandles { menu, toggle_item, danda_item, autostart_item, idle_items, quit_id }
-}
-
-fn tray_state_and_tooltip(enabled: bool, error_reason: Option<&str>) -> (TrayState, String) {
-    if let Some(reason) = error_reason {
-        (TrayState::Error, format!("TransliterationLM — Error: {reason}"))
-    } else if enabled {
-        (TrayState::On, "TransliterationLM — Nepali ON (Ctrl+Alt+Space)".into())
-    } else {
-        (TrayState::Off, "TransliterationLM — Nepali OFF (Ctrl+Alt+Space)".into())
+    TrayMenuHandles {
+        menu,
+        status_item,
+        retry_item,
+        #[cfg(target_os = "macos")]
+        accessibility_item,
+        toggle_item,
+        danda_item,
+        autostart_item,
+        idle_items,
+        quit_id,
     }
 }
 
-fn update_tray(tray: Option<&TrayIcon>, enabled: bool, error_reason: Option<&str>) {
+fn tray_state_and_tooltip_for(enabled: bool, error_reason: Option<&str>, is_macos: bool) -> (TrayState, String) {
+    let toggle = format_shortcut_for("Space", is_macos);
+    if let Some(reason) = error_reason {
+        (TrayState::Error, format!("Nepali Typing — Error: {reason}"))
+    } else if enabled {
+        (TrayState::On, format!("Nepali Typing — ON ({toggle})"))
+    } else {
+        (TrayState::Off, format!("Nepali Typing — OFF ({toggle})"))
+    }
+}
+
+fn tray_state_and_tooltip(enabled: bool, error_reason: Option<&str>) -> (TrayState, String) {
+    tray_state_and_tooltip_for(enabled, error_reason, cfg!(target_os = "macos"))
+}
+
+fn update_tray_ui(
+    tray: Option<&TrayIcon>,
+    handles: Option<&TrayMenuHandles>,
+    enabled: bool,
+    errors: &ActiveErrors,
+) {
+    let error_reason = errors.summary();
+    if let Some(h) = handles {
+        h.status_item.set_text(tray_status_label(enabled, error_reason));
+        h.retry_item.set_enabled(errors.has_any());
+        #[cfg(target_os = "macos")]
+        h.accessibility_item.set_enabled(errors.has_permission_error());
+    }
     let Some(tray) = tray else { return };
     let (state, tooltip) = tray_state_and_tooltip(enabled, error_reason);
     if let Ok(icon) = icons::build(state) {
         let _ = tray.set_icon(Some(icon));
     }
     let _ = tray.set_tooltip(Some(tooltip));
+}
+
+fn spawn_listener(
+    tx: Sender<Job>,
+    enabled: Arc<AtomicBool>,
+    reset_buf: Arc<AtomicBool>,
+    errors: Arc<ErrorGate>,
+    proxy: EventLoopProxy<AppEvent>,
+    running: Arc<AtomicBool>,
+) {
+    if running.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let _ = std::thread::Builder::new().name("tlm-listener".into()).spawn(move || {
+        let (mut shift, mut ctrl, mut alt, mut meta) = (false, false, false, false);
+        let mut buf = String::new();
+        let mut fresh = false;
+        let mut pending: Option<Arc<Mutex<Typed>>> = None;
+
+        let cb_proxy = proxy.clone();
+        let result = listen(move |event| {
+            if QUITTING.load(Ordering::SeqCst) || INJECTING.load(Ordering::SeqCst) {
+                return;
+            }
+            if reset_buf.swap(false, Ordering::SeqCst) {
+                buf.clear();
+                fresh = false;
+            }
+            match event.event_type {
+                EventType::KeyRelease(k) => match k {
+                    Key::ShiftLeft | Key::ShiftRight => shift = false,
+                    Key::ControlLeft | Key::ControlRight => { ctrl = false; MODS_DOWN.store(alt, Ordering::SeqCst); }
+                    Key::Alt | Key::AltGr => { alt = false; MODS_DOWN.store(ctrl, Ordering::SeqCst); }
+                    Key::MetaLeft | Key::MetaRight => meta = false,
+                    _ => {}
+                },
+                EventType::KeyPress(k) => {
+                    match k {
+                        Key::ShiftLeft | Key::ShiftRight => return shift = true,
+                        Key::ControlLeft | Key::ControlRight => { MODS_DOWN.store(true, Ordering::SeqCst); return ctrl = true; }
+                        Key::Alt | Key::AltGr => { MODS_DOWN.store(true, Ordering::SeqCst); return alt = true; }
+                        Key::MetaLeft | Key::MetaRight => return meta = true,
+                        _ => {}
+                    }
+                    if let Some(t) = &pending {
+                        let mut t = t.lock().unwrap();
+                        if !t.started {
+                            if ctrl || alt || meta {
+                                t.abort = true;
+                            } else if let Some(c) = letter(k, shift) {
+                                t.extra.push(c);
+                            } else if let Some(d) = delimiter(k, shift) {
+                                t.extra.push(d);
+                            } else if k == Key::Backspace {
+                                if t.extra.pop().is_none() {
+                                    t.abort = true;
+                                }
+                            } else {
+                                t.abort = true;
+                            }
+                        }
+                    }
+                    if ctrl && alt {
+                        match k {
+                            Key::Space => {
+                                let next = !enabled.load(Ordering::SeqCst);
+                                enabled.store(next, Ordering::SeqCst);
+                                buf.clear();
+                                fresh = false;
+                                let _ = cb_proxy.send_event(AppEvent::ToggleChanged(next));
+                            }
+                            Key::KeyJ if enabled.load(Ordering::SeqCst) && fresh => {
+                                let _ = tx.send(Job::Cycle);
+                            }
+                            Key::KeyZ if enabled.load(Ordering::SeqCst) && fresh => {
+                                let _ = tx.send(Job::Revert);
+                                fresh = false;
+                            }
+                            Key::KeyF | Key::KeyH | Key::KeyS => {
+                                buf.clear();
+                                fresh = false;
+                                let _ = tx.send(Job::Tool(match k { Key::KeyF => "fix", Key::KeyH => "formal", _ => "summary" }));
+                            }
+                            _ => {}
+                        }
+                        return;
+                    }
+                    if !enabled.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    fresh = false;
+                    if ctrl || alt || meta {
+                        buf.clear();
+                        return;
+                    }
+                    if let Some(c) = letter(k, shift) {
+                        if buf.is_empty() && should_queue_warm(&ENGINE_LOADED, &WARM_PENDING) {
+                            let _ = tx.send(Job::Warm);
+                        }
+                        if buf.len() < 40 {
+                            buf.push(c);
+                        }
+                    } else if k == Key::Backspace {
+                        buf.pop();
+                    } else if let Some(d) = delimiter(k, shift) {
+                        if !buf.is_empty() {
+                            let typed = Arc::new(Mutex::new(Typed::default()));
+                            pending = Some(typed.clone());
+                            let _ = tx.send(Job::Convert { roman: std::mem::take(&mut buf), delimiter: d, typed });
+                            fresh = true;
+                        }
+                    } else {
+                        buf.clear();
+                    }
+                }
+                _ => {}
+            }
+        });
+        running.store(false, Ordering::SeqCst);
+        if let Err(e) = result {
+            if !QUITTING.load(Ordering::SeqCst) {
+                errors.notify_listener(&format!("{e:?}"));
+                let _ = proxy.send_event(AppEvent::ErrorState(ErrorKind::Listener));
+            }
+        }
+    });
 }
 
 /// libxdo converts text with the C library, which needs a UTF-8 locale.
@@ -567,10 +962,10 @@ fn main() {
     let mut cfg = config::load();
     let dir = data::find();
     let errors = Arc::new(ErrorGate::new());
-    let mut initial_error: Option<String> = None;
+    let mut initial_errors = ActiveErrors::default();
     if dir.is_none() {
         errors.notify_missing_model();
-        initial_error = Some("Model files not found".into());
+        initial_errors.set(ErrorKind::MissingData);
     }
     #[allow(unused_mut)]
     let mut event_loop = EventLoopBuilder::<AppEvent>::with_user_event().build();
@@ -590,6 +985,7 @@ fn main() {
     let danda_flag = Arc::new(AtomicBool::new(cfg.danda));
     let idle_secs_flag = Arc::new(AtomicU64::new(cfg.idle_secs));
     let reset_buf = Arc::new(AtomicBool::new(false));
+    let listener_running = Arc::new(AtomicBool::new(false));
 
     let state = WorkerState::new(config::load_user(), dir, errors.clone(), Some(proxy.clone()));
     let (tx, rx) = channel::<Job>();
@@ -604,127 +1000,18 @@ fn main() {
     );
 
     // Move rdev::listen to a dedicated listener thread so the main thread runs the native UI event loop.
-    let listener_tx = tx.clone();
-    let listener_enabled = enabled_flag.clone();
-    let listener_reset = reset_buf.clone();
-    let listener_errors = errors.clone();
-    let listener_proxy = proxy.clone();
-    let _ = std::thread::Builder::new().name("tlm-listener".into()).spawn(move || {
-        let (mut shift, mut ctrl, mut alt, mut meta) = (false, false, false, false);
-        let mut buf = String::new();
-        let mut fresh = false;
-        let mut pending: Option<Arc<Mutex<Typed>>> = None;
-
-        let cb_proxy = listener_proxy.clone();
-        let result = listen(move |event| {
-            if QUITTING.load(Ordering::SeqCst) || INJECTING.load(Ordering::SeqCst) {
-                return;
-            }
-            if listener_reset.swap(false, Ordering::SeqCst) {
-                buf.clear();
-                fresh = false;
-            }
-            match event.event_type {
-                EventType::KeyRelease(k) => match k {
-                    Key::ShiftLeft | Key::ShiftRight => shift = false,
-                    Key::ControlLeft | Key::ControlRight => { ctrl = false; MODS_DOWN.store(alt, Ordering::SeqCst); }
-                    Key::Alt | Key::AltGr => { alt = false; MODS_DOWN.store(ctrl, Ordering::SeqCst); }
-                    Key::MetaLeft | Key::MetaRight => meta = false,
-                    _ => {}
-                },
-                EventType::KeyPress(k) => {
-                    match k {
-                        Key::ShiftLeft | Key::ShiftRight => return shift = true,
-                        Key::ControlLeft | Key::ControlRight => { MODS_DOWN.store(true, Ordering::SeqCst); return ctrl = true; }
-                        Key::Alt | Key::AltGr => { MODS_DOWN.store(true, Ordering::SeqCst); return alt = true; }
-                        Key::MetaLeft | Key::MetaRight => return meta = true,
-                        _ => {}
-                    }
-                    if let Some(t) = &pending {
-                        let mut t = t.lock().unwrap();
-                        if !t.started {
-                            if ctrl || alt || meta {
-                                t.abort = true;
-                            } else if let Some(c) = letter(k, shift) {
-                                t.extra.push(c);
-                            } else if let Some(d) = delimiter(k, shift) {
-                                t.extra.push(d);
-                            } else if k == Key::Backspace {
-                                if t.extra.pop().is_none() {
-                                    t.abort = true;
-                                }
-                            } else {
-                                t.abort = true;
-                            }
-                        }
-                    }
-                    if ctrl && alt {
-                        match k {
-                            Key::Space => {
-                                let next = !listener_enabled.load(Ordering::SeqCst);
-                                listener_enabled.store(next, Ordering::SeqCst);
-                                buf.clear();
-                                fresh = false;
-                                let _ = cb_proxy.send_event(AppEvent::ToggleChanged(next));
-                            }
-                            Key::KeyJ if listener_enabled.load(Ordering::SeqCst) && fresh => {
-                                let _ = listener_tx.send(Job::Cycle);
-                            }
-                            Key::KeyZ if listener_enabled.load(Ordering::SeqCst) && fresh => {
-                                let _ = listener_tx.send(Job::Revert);
-                                fresh = false;
-                            }
-                            Key::KeyF | Key::KeyH | Key::KeyS => {
-                                buf.clear();
-                                fresh = false;
-                                let _ = listener_tx.send(Job::Tool(match k { Key::KeyF => "fix", Key::KeyH => "formal", _ => "summary" }));
-                            }
-                            _ => {}
-                        }
-                        return;
-                    }
-                    if !listener_enabled.load(Ordering::SeqCst) {
-                        return;
-                    }
-                    fresh = false;
-                    if ctrl || alt || meta {
-                        buf.clear();
-                        return;
-                    }
-                    if let Some(c) = letter(k, shift) {
-                        if buf.is_empty() && should_queue_warm(&ENGINE_LOADED, &WARM_PENDING) {
-                            let _ = listener_tx.send(Job::Warm);
-                        }
-                        if buf.len() < 40 {
-                            buf.push(c);
-                        }
-                    } else if k == Key::Backspace {
-                        buf.pop();
-                    } else if let Some(d) = delimiter(k, shift) {
-                        if !buf.is_empty() {
-                            let typed = Arc::new(Mutex::new(Typed::default()));
-                            pending = Some(typed.clone());
-                            let _ = listener_tx.send(Job::Convert { roman: std::mem::take(&mut buf), delimiter: d, typed });
-                            fresh = true;
-                        }
-                    } else {
-                        buf.clear();
-                    }
-                }
-                _ => {}
-            }
-        });
-        if let Err(e) = result {
-            if !QUITTING.load(Ordering::SeqCst) {
-                listener_errors.notify_listener(&format!("{e:?}"));
-                let _ = listener_proxy.send_event(AppEvent::ErrorState("Keyboard listener unavailable".into()));
-            }
-        }
-    });
+    spawn_listener(
+        tx.clone(),
+        enabled_flag.clone(),
+        reset_buf.clone(),
+        errors.clone(),
+        proxy.clone(),
+        listener_running.clone(),
+    );
 
     let mut tray_icon: Option<TrayIcon> = None;
     let mut handles: Option<TrayMenuHandles> = None;
-    let mut error_reason = initial_error;
+    let mut active_errors = initial_errors;
     let mut job_tx = Some(tx);
     let mut tcp_lock = Some(tcp_lock);
 
@@ -733,8 +1020,8 @@ fn main() {
 
         match event {
             Event::NewEvents(StartCause::Init) => {
-                let built = build_tray_menu(&cfg);
-                let (state, tooltip) = tray_state_and_tooltip(cfg.enabled, error_reason.as_deref());
+                let built = build_tray_menu(&cfg, &active_errors);
+                let (state, tooltip) = tray_state_and_tooltip(cfg.enabled, active_errors.summary());
                 let mut builder = TrayIconBuilder::new()
                     .with_menu(Box::new(built.menu.clone()))
                     .with_tooltip(tooltip);
@@ -750,28 +1037,86 @@ fn main() {
             Event::UserEvent(app_event) => match app_event {
                 AppEvent::ToggleChanged(is_on) => {
                     cfg.enabled = is_on;
+                    let _ = config::save(&cfg);
                     if let Some(ref h) = handles {
                         h.toggle_item.set_checked(is_on);
                     }
-                    update_tray(tray_icon.as_ref(), is_on, error_reason.as_deref());
+                    update_tray_ui(tray_icon.as_ref(), handles.as_ref(), is_on, &active_errors);
                 }
-                AppEvent::ErrorState(reason) => {
-                    error_reason = Some(reason);
-                    update_tray(tray_icon.as_ref(), enabled_flag.load(Ordering::SeqCst), error_reason.as_deref());
+                AppEvent::ErrorState(kind) => {
+                    active_errors.set(kind);
+                    update_tray_ui(
+                        tray_icon.as_ref(),
+                        handles.as_ref(),
+                        enabled_flag.load(Ordering::SeqCst),
+                        &active_errors,
+                    );
                 }
-                AppEvent::ClearError => {
-                    error_reason = None;
-                    update_tray(tray_icon.as_ref(), enabled_flag.load(Ordering::SeqCst), None);
+                AppEvent::ClearError(kind) => {
+                    active_errors.clear(kind);
+                    update_tray_ui(
+                        tray_icon.as_ref(),
+                        handles.as_ref(),
+                        enabled_flag.load(Ordering::SeqCst),
+                        &active_errors,
+                    );
+                }
+                AppEvent::ClearDataError => {
+                    active_errors.clear_data();
+                    update_tray_ui(
+                        tray_icon.as_ref(),
+                        handles.as_ref(),
+                        enabled_flag.load(Ordering::SeqCst),
+                        &active_errors,
+                    );
                 }
                 AppEvent::Menu(ev) => {
                     let Some(ref h) = handles else { return };
-                    if ev.id == *h.toggle_item.id() {
+                    if ev.id == *h.retry_item.id() {
+                        if active_errors.missing_data {
+                            errors.clear_missing_model();
+                        }
+                        if active_errors.model_load {
+                            errors.clear_model_load();
+                        }
+                        if active_errors.injector {
+                            errors.clear_injector();
+                        }
+                        if active_errors.listener {
+                            errors.clear_listener();
+                        }
+                        if !listener_running.load(Ordering::SeqCst) {
+                            active_errors.clear(ErrorKind::Listener);
+                            update_tray_ui(
+                                tray_icon.as_ref(),
+                                handles.as_ref(),
+                                enabled_flag.load(Ordering::SeqCst),
+                                &active_errors,
+                            );
+                            if let Some(ref tx) = job_tx {
+                                spawn_listener(
+                                    tx.clone(),
+                                    enabled_flag.clone(),
+                                    reset_buf.clone(),
+                                    errors.clone(),
+                                    proxy.clone(),
+                                    listener_running.clone(),
+                                );
+                            }
+                        }
+                        if let Some(ref tx) = job_tx {
+                            let _ = tx.send(Job::RetrySetup);
+                        }
+                    } else if h.is_accessibility_id(&ev.id) {
+                        #[cfg(target_os = "macos")]
+                        open_accessibility_settings();
+                    } else if ev.id == *h.toggle_item.id() {
                         let next = h.toggle_item.is_checked();
                         enabled_flag.store(next, Ordering::SeqCst);
                         reset_buf.store(true, Ordering::SeqCst);
                         cfg.enabled = next;
                         let _ = config::save(&cfg);
-                        update_tray(tray_icon.as_ref(), next, error_reason.as_deref());
+                        update_tray_ui(tray_icon.as_ref(), handles.as_ref(), next, &active_errors);
                     } else if ev.id == *h.danda_item.id() {
                         let next = h.danda_item.is_checked();
                         danda_flag.store(next, Ordering::SeqCst);
@@ -782,7 +1127,7 @@ fn main() {
                         let res = if want { autostart::install() } else { autostart::uninstall() };
                         if let Err(err) = res {
                             h.autostart_item.set_checked(!want);
-                            notify::notify_error("TransliterationLM: Start at Login failed", &err);
+                            notify::notify_autostart_error(&err);
                         }
                     } else if ev.id == h.quit_id {
                         QUITTING.store(true, Ordering::SeqCst);
@@ -917,5 +1262,186 @@ mod tests {
         assert!(!ENGINE_LOADED.load(Ordering::Acquire));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn platform_shortcut_formatting_and_status_labels() {
+        assert_eq!(format_shortcut_for("Space", true), "⌃⌥Space");
+        assert_eq!(format_shortcut_for("J", true), "⌃⌥J");
+        assert_eq!(format_shortcut_for("Z", true), "⌃⌥Z");
+        assert_eq!(format_shortcut_for("F", true), "⌃⌥F");
+        assert_eq!(format_shortcut_for("H", true), "⌃⌥H");
+        assert_eq!(format_shortcut_for("S", true), "⌃⌥S");
+
+        assert_eq!(format_shortcut_for("Space", false), "Ctrl+Alt+Space");
+        assert_eq!(format_shortcut_for("J", false), "Ctrl+Alt+J");
+        assert_eq!(format_shortcut_for("Z", false), "Ctrl+Alt+Z");
+        assert_eq!(format_shortcut_for("F", false), "Ctrl+Alt+F");
+        assert_eq!(format_shortcut_for("H", false), "Ctrl+Alt+H");
+        assert_eq!(format_shortcut_for("S", false), "Ctrl+Alt+S");
+
+        let mac_labels = shortcut_menu_labels(true);
+        assert!(mac_labels[0].starts_with("⌃⌥Space"));
+        assert!(mac_labels[1].starts_with("⌃⌥J"));
+        assert!(mac_labels[2].starts_with("⌃⌥Z"));
+        assert!(mac_labels[3].starts_with("⌃⌥F"));
+        assert!(mac_labels[4].starts_with("⌃⌥H"));
+        assert!(mac_labels[5].starts_with("⌃⌥S"));
+
+        let other_labels = shortcut_menu_labels(false);
+        assert!(other_labels[0].starts_with("Ctrl+Alt+Space"));
+        assert!(other_labels[5].starts_with("Ctrl+Alt+S"));
+
+        let (st_mac, tip_mac) = tray_state_and_tooltip_for(true, None, true);
+        assert_eq!(st_mac, TrayState::On);
+        assert!(tip_mac.contains("⌃⌥Space"));
+        assert!(!tip_mac.contains("TransliterationLM"));
+
+        let (st_lin, tip_lin) = tray_state_and_tooltip_for(false, None, false);
+        assert_eq!(st_lin, TrayState::Off);
+        assert!(tip_lin.contains("Ctrl+Alt+Space"));
+        assert!(!tip_lin.contains("TransliterationLM"));
+
+        assert_eq!(tray_status_label(true, None), "Status: Nepali typing is ON");
+        assert_eq!(tray_status_label(false, None), "Status: Nepali typing is OFF");
+        assert_eq!(
+            tray_status_label(true, Some("Language data missing")),
+            "Status: Language data missing"
+        );
+        assert!(ACCESSIBILITY_SETTINGS_URL.contains("Privacy_Accessibility"));
+    }
+
+    #[test]
+    fn active_errors_tracks_independent_subsystems() {
+        let mut errs = ActiveErrors::default();
+        assert!(!errs.has_any());
+        assert!(!errs.has_permission_error());
+        assert_eq!(errs.summary_for(true), None);
+
+        errs.set(ErrorKind::Injector);
+        assert!(errs.has_any());
+        assert!(errs.has_permission_error());
+        assert_eq!(errs.summary_for(true), Some("Accessibility permission needed"));
+        assert_eq!(errs.summary_for(false), Some("Cannot type Nepali text"));
+
+        errs.set(ErrorKind::MissingData);
+        assert_eq!(errs.summary_for(true), Some("Language data missing"));
+
+        // Clearing data error must not clear the still-active injector error
+        errs.clear_data();
+        assert!(errs.has_any());
+        assert!(errs.has_permission_error());
+        assert_eq!(errs.summary_for(true), Some("Accessibility permission needed"));
+
+        errs.clear(ErrorKind::Injector);
+        assert!(!errs.has_any());
+        assert_eq!(errs.summary_for(true), None);
+    }
+
+    #[test]
+    fn learned_words_deduplicate_case_insensitively() {
+        let mut user: Vec<(String, String)> = Vec::new();
+        assert_eq!(record_learned_word(&mut user, "Nepal", "नेपाल"), "nepal");
+        assert_eq!(user, vec![("nepal".into(), "नेपाल".into())]);
+
+        assert_eq!(record_learned_word(&mut user, "nepal", "नेपाल्"), "nepal");
+        assert_eq!(user, vec![("nepal".into(), "नेपाल्".into())]);
+
+        assert_eq!(record_learned_word(&mut user, "NEPAL", "नेपाल"), "nepal");
+        assert_eq!(user.len(), 1);
+        assert_eq!(user[0], ("nepal".into(), "नेपाल".into()));
+
+        // Also cleans up legacy mixed-case entries loaded from disk
+        let mut legacy = vec![("Nepal".to_string(), "नेपाल".to_string())];
+        record_learned_word(&mut legacy, "nepal", "नेपाल्");
+        assert_eq!(legacy, vec![("nepal".into(), "नेपाल्".into())]);
+    }
+
+    struct MockInjector {
+        replaced: Arc<Mutex<Vec<(usize, String)>>>,
+    }
+
+    impl TextInjector for MockInjector {
+        fn replace(&mut self, erase: usize, text: &str) {
+            self.replaced.lock().unwrap().push((erase, text.to_string()));
+        }
+
+        fn chord(&mut self, _c: char) {}
+    }
+
+    #[test]
+    fn worker_stays_alive_when_injector_fails_and_recovers_on_retry() {
+        std::env::set_var("TLM_NO_NOTIFY", "1");
+        QUITTING.store(false, Ordering::SeqCst);
+
+        let injector_ready = Arc::new(AtomicBool::new(false));
+        let init_attempts = Arc::new(AtomicU64::new(0));
+        let replaced = Arc::new(Mutex::new(Vec::new()));
+
+        let data_ready = Arc::new(AtomicBool::new(false));
+        let real_data = data_dir();
+        let has_real_data = real_data.join("s2s.tlmw").is_file();
+
+        let (tx, rx) = channel::<Job>();
+        let errors = Arc::new(ErrorGate::new());
+        let state = WorkerState::new(Vec::new(), None, errors.clone(), None);
+        let danda = Arc::new(AtomicBool::new(true));
+        let idle_secs = Arc::new(AtomicU64::new(60));
+
+        let inj_ready_w = injector_ready.clone();
+        let attempts_w = init_attempts.clone();
+        let replaced_w = replaced.clone();
+        let data_ready_w = data_ready.clone();
+        let real_data_w = real_data.clone();
+
+        let handle = std::thread::spawn(move || {
+            worker_with_deps(
+                rx,
+                state,
+                danda,
+                idle_secs,
+                move || {
+                    attempts_w.fetch_add(1, Ordering::SeqCst);
+                    if inj_ready_w.load(Ordering::SeqCst) {
+                        Ok(MockInjector { replaced: replaced_w.clone() })
+                    } else {
+                        Err("Accessibility permission denied".into())
+                    }
+                },
+                move || {
+                    if data_ready_w.load(Ordering::SeqCst) && real_data_w.join("s2s.tlmw").is_file() {
+                        Some(real_data_w.clone())
+                    } else {
+                        None
+                    }
+                },
+            );
+        });
+
+        // Wait briefly for initial startup attempt to fail without killing the worker thread
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(init_attempts.load(Ordering::SeqCst), 1);
+
+        // Grant permission and restore data, then send RetrySetup
+        injector_ready.store(true, Ordering::SeqCst);
+        data_ready.store(true, Ordering::SeqCst);
+        tx.send(Job::RetrySetup).expect("worker must still be alive after startup injector failure");
+
+        if has_real_data {
+            let typed = Arc::new(Mutex::new(Typed::default()));
+            tx.send(Job::Convert { roman: "nepal".into(), delimiter: ' ', typed })
+                .expect("worker accepts conversion after recovery");
+        }
+
+        tx.send(Job::Quit).expect("worker accepts Quit");
+        handle.join().expect("worker joins cleanly");
+
+        // Startup attempt (failed) + RetrySetup attempt (succeeded) = 2
+        assert_eq!(init_attempts.load(Ordering::SeqCst), 2);
+        if has_real_data {
+            let calls = replaced.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].1, "नेपाल ");
+        }
     }
 }
