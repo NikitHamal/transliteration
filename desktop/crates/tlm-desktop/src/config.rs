@@ -59,6 +59,33 @@ pub const DEFAULT_EXCLUDED_APPS: &[&str] = &[
     "passwords",
 ];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputFormat {
+    Unicode,
+    Preeti,
+}
+
+impl OutputFormat {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unicode => "unicode",
+            Self::Preeti => "preeti",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        if s.eq_ignore_ascii_case("preeti") {
+            Self::Preeti
+        } else {
+            Self::Unicode
+        }
+    }
+
+    pub fn is_preeti(self) -> bool {
+        matches!(self, Self::Preeti)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     pub enabled: bool,
@@ -67,6 +94,7 @@ pub struct Config {
     pub idle_secs: u64,
     /// Lowercase application identifiers where transliteration is bypassed.
     pub excluded_apps: Vec<String>,
+    pub output_format: OutputFormat,
 }
 
 impl Default for Config {
@@ -76,6 +104,7 @@ impl Default for Config {
             danda: true,
             idle_secs: 30,
             excluded_apps: DEFAULT_EXCLUDED_APPS.iter().map(|s| (*s).to_string()).collect(),
+            output_format: OutputFormat::Unicode,
         }
     }
 }
@@ -151,6 +180,7 @@ pub fn load_from(p: &Path) -> Config {
                     "danda" => c.danda = on,
                     "idle_secs" => c.idle_secs = val.parse().unwrap_or(30).clamp(5, 3600),
                     "excluded_apps" => c.excluded_apps = parse_excluded_apps(val),
+                    "output_format" => c.output_format = OutputFormat::from_str(val),
                     _ => {}
                 }
             }
@@ -170,11 +200,12 @@ pub fn save_to(p: &Path, cfg: &Config) -> io::Result<()> {
     }
     let excluded = cfg.excluded_apps.join(",");
     let text = format!(
-        "enabled={}\ndanda={}\nidle_secs={}\nexcluded_apps={}\n",
+        "enabled={}\ndanda={}\nidle_secs={}\nexcluded_apps={}\noutput_format={}\n",
         if cfg.enabled { 1 } else { 0 },
         if cfg.danda { 1 } else { 0 },
         cfg.idle_secs.clamp(5, 3600),
         excluded,
+        cfg.output_format.as_str(),
     );
     fs::write(p, text)
 }
@@ -215,6 +246,7 @@ mod tests {
             danda: false,
             idle_secs: 300,
             excluded_apps: vec!["alacritty".into(), "1password".into(), "code".into()],
+            output_format: OutputFormat::Preeti,
         };
         save_to(&file, &custom).expect("save_to should succeed");
         assert_eq!(load_from(&file), custom);
@@ -224,11 +256,13 @@ mod tests {
             danda: true,
             idle_secs: 99999,
             excluded_apps: Vec::new(),
+            output_format: OutputFormat::Unicode,
         };
         save_to(&file, &clamped).expect("save_to should clamp");
         let reloaded = load_from(&file);
         assert_eq!(reloaded.idle_secs, 3600);
         assert!(reloaded.excluded_apps.is_empty(), "explicit empty excluded_apps should persist");
+        assert_eq!(reloaded.output_format, OutputFormat::Unicode);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -238,12 +272,13 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("tlm-cfg-comment-{}", std::process::id()));
         let file = dir.join("config");
         fs::create_dir_all(&dir).unwrap();
-        fs::write(&file, "enabled=0 # start disabled\ndanda=true # danda on\nidle_secs=60 # 1 min\n").unwrap();
+        fs::write(&file, "enabled=0 # start disabled\ndanda=true # danda on\nidle_secs=60 # 1 min\noutput_format=preeti # legacy font\n").unwrap();
 
         let loaded = load_from(&file);
         assert!(!loaded.enabled);
         assert!(loaded.danda);
         assert_eq!(loaded.idle_secs, 60);
+        assert_eq!(loaded.output_format, OutputFormat::Preeti);
         // Legacy config without excluded_apps keeps safe defaults
         assert!(loaded.is_app_excluded("alacritty"));
         assert!(loaded.is_app_excluded("1Password"));

@@ -1,7 +1,27 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { performance } from 'node:perf_hooks';
 import { preetiToUnicode, unicodeToPreeti } from '../docs/js/preeti.js';
+
+const GOLDEN_PATH = new URL('../desktop/crates/tlm-core/tests/preeti_vectors.json', import.meta.url);
+const GOLDEN_VECTORS = JSON.parse(readFileSync(GOLDEN_PATH, 'utf8'));
+
+test('shared golden vectors (desktop/crates/tlm-core/tests/preeti_vectors.json)', () => {
+  assert.ok(GOLDEN_VECTORS.length >= 100, `expected >= 100 golden vectors, got ${GOLDEN_VECTORS.length}`);
+  for (const { op, in: input, out: expected } of GOLDEN_VECTORS) {
+    if (op === 'p2u') {
+      assert.equal(preetiToUnicode(input), expected, `p2u(${JSON.stringify(input)})`);
+    } else if (op === 'u2p') {
+      assert.equal(unicodeToPreeti(input), expected, `u2p(${JSON.stringify(input)})`);
+    } else if (op === 'roundtrip') {
+      const preeti = unicodeToPreeti(input);
+      assert.equal(preetiToUnicode(preeti), expected, `roundtrip(${JSON.stringify(input)}) -> ${JSON.stringify(preeti)}`);
+    } else {
+      assert.fail(`unknown golden op: ${op}`);
+    }
+  }
+});
 
 test('empty and whitespace inputs', () => {
   assert.equal(preetiToUnicode(''), '');
