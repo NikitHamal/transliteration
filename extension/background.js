@@ -114,7 +114,7 @@ chrome.commands.onCommand.addListener(async (c) => {
 async function injectAll() {
   const tabs = await chrome.tabs.query({ url: ['http://*/*', 'https://*/*', 'file:///*'] }).catch(() => []);
   for (const t of tabs) {
-    chrome.scripting.executeScript({ target: { tabId: t.id, allFrames: true }, files: ['content.js'] }).catch(() => { /* restricted page (Web Store, chrome://) */ });
+    chrome.scripting.executeScript({ target: { tabId: t.id, allFrames: true }, files: ['engine/guard.js', 'content.js'] }).catch(() => { /* restricted page (Web Store, chrome://) */ });
   }
 }
 
