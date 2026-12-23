@@ -90,7 +90,12 @@ const RCL: &[(&str, &str)] = &[
 ];
 
 pub fn rkey(r: &str) -> String {
-    let mut s: String = r.chars().filter(|c| c.is_ascii_alphabetic()).map(|c| c.to_ascii_lowercase()).collect();
+    let has_letter = r.bytes().any(|b| b.is_ascii_alphabetic());
+    let mut s: String = r
+        .chars()
+        .filter(|c| c.is_ascii_alphabetic() || (has_letter && *c == '6'))
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
     for (a, b) in RCL {
         if s.contains(a) {
             s = s.replace(a, b);
@@ -99,7 +104,7 @@ pub fn rkey(r: &str) -> String {
     let s: String = s
         .chars()
         .map(|c| match c {
-            'x' | 'c' => 'C',
+            'x' | 'c' | '6' => 'C',
             'f' => 'P',
             'w' | 'v' => 'b',
             'z' => 'j',
@@ -108,6 +113,27 @@ pub fn rkey(r: &str) -> String {
         })
         .collect();
     finish(&s)
+}
+
+/// True when `t` uses Nepali chat numeric `6` for `chh` (matches `^[A-Za-z]*6[aeiouAEIOU][A-Za-z']*$` excluding `6am`).
+pub(crate) fn is_nepali_6(t: &str) -> bool {
+    if t.eq_ignore_ascii_case("6am") {
+        return false;
+    }
+    let bytes = t.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+        i += 1;
+    }
+    if bytes.get(i) != Some(&b'6') {
+        return false;
+    }
+    i += 1;
+    if !bytes.get(i).is_some_and(|b| matches!(b.to_ascii_lowercase(), b'a' | b'e' | b'i' | b'o' | b'u')) {
+        return false;
+    }
+    i += 1;
+    bytes[i..].iter().all(|b| b.is_ascii_alphabetic() || *b == b'\'')
 }
 
 /// Key with nasals removed, used for the looser second lookup.
@@ -164,22 +190,56 @@ pub fn norm_roman(w: &str) -> String {
     out
 }
 
-/// Chat-style rewrites (`ye` to `ya`, `te` to `tya`, `v` to `bh`) so the model can score how people really text.
+/// Chat-style rewrites (`6` to `chh`, `ye` to `ya`, `te` to `tya`, `v` to `bh`, `eo` to `yo`, `-ey` to `-e`) so the model can score how people really text.
 pub fn alt_roman(w: &str) -> String {
-    if w.chars().count() < 4 {
-        return w.to_string();
-    }
-    let b = w.as_bytes();
-    let lower = |i: usize| b.get(i).is_some_and(|c| c.is_ascii_lowercase());
     let mut a = w.to_string();
-    if w.starts_with("ye") && lower(2) && lower(3) {
-        a = format!("ya{}", &w[2..]);
-    } else if w.starts_with("te") && matches!(b.get(2), Some(b's' | b'h' | b't')) {
-        a = format!("tya{}", &w[2..]);
+    if a.contains('6') && a.bytes().any(|b| b.is_ascii_lowercase()) {
+        let bytes = a.as_bytes();
+        let mut out = String::with_capacity(a.len() + 2);
+        for (i, ch) in a.char_indices() {
+            if ch == '6' && bytes.get(i + 1).is_some_and(|b| matches!(b, b'a' | b'e' | b'i' | b'o' | b'u')) {
+                out.push_str("chh");
+            } else {
+                out.push(ch);
+            }
+        }
+        a = out;
     }
-    a = a.replace('v', "bh");
-    if let Some(p) = a.find("irakhe") {
-        a.replace_range(p..p + 6, "irahe");
+    if a.chars().count() >= 4 {
+        let b = a.as_bytes();
+        let lower = |i: usize| b.get(i).is_some_and(|c| c.is_ascii_lowercase());
+        if a.starts_with("ye") && lower(2) && lower(3) {
+            a = format!("ya{}", &a[2..]);
+        } else if a.starts_with("te") && matches!(b.get(2), Some(b's' | b'h' | b't')) {
+            a = format!("tya{}", &a[2..]);
+        }
+        a = a.replace('v', "bh");
+        if let Some(p) = a.find("irakhe") {
+            a.replace_range(p..p + 6, "irahe");
+        }
+        a = a.replace("eo", "yo");
+    }
+    if a.chars().count() >= 3 {
+        let bytes = a.as_bytes();
+        let is_cons = |b: u8| b.is_ascii_lowercase() && !matches!(b, b'a' | b'e' | b'i' | b'o' | b'u' | b'y');
+        let mut out = String::with_capacity(a.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if is_cons(bytes[i])
+                && bytes.get(i + 1) == Some(&b'e')
+                && bytes.get(i + 2) == Some(&b'y')
+                && bytes.get(i + 3).is_none_or(|&b| is_cons(b))
+            {
+                out.push(bytes[i] as char);
+                out.push('e');
+                i += 3;
+            } else {
+                let ch = a[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+        a = out;
     }
     a
 }
