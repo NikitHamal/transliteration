@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="ne" data-theme="light">
+<html lang="en" data-theme="light">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
@@ -75,6 +75,7 @@
   <symbol id="i-replace" viewBox="0 0 24 24"><path d="M4 7h11l-3-3M20 17H9l3 3"/></symbol>
   <symbol id="i-up" viewBox="0 0 24 24"><path d="M6 15l6-6 6 6"/></symbol>
   <symbol id="i-sentence" viewBox="0 0 24 24"><path d="M4 12h12M4 6h16M4 18h8"/><path d="M19 17v2"/></symbol>
+  <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7z"/><circle cx="12" cy="12" r="3"/></symbol>
 </svg>
 
 <div class="app">
@@ -147,9 +148,9 @@
           <div class="field" id="field">
             <div class="mirror" id="mirror" aria-hidden="true"></div>
             <div class="mirror hit" id="hit" aria-hidden="true"></div>
-            <textarea id="ime" spellcheck="false" autocomplete="off" autocapitalize="off" autocorrect="off" enterkeyhint="enter" placeholder="ma bholi school aauxu" aria-label="Editor"></textarea>
+            <textarea id="ime" lang="ne" spellcheck="false" autocomplete="off" autocapitalize="off" autocorrect="off" enterkeyhint="enter" placeholder="ma bholi school aauxu" aria-label="Editor"></textarea>
           </div>
-          <div class="cands" id="cands" aria-live="polite"></div>
+          <div class="cands" id="cands" lang="ne" aria-live="polite"></div>
           <div class="foot">
             <button class="count" id="ime-count" type="button" aria-label="Text statistics">0 words</button>
             <span id="ime-stat"></span>
@@ -164,24 +165,40 @@
       <section id="v-convert" class="view" data-view="convert" aria-label="Convert">
         <div class="bar">
           <div id="dir-seg" class="seg" role="radiogroup" aria-label="Direction"></div>
+          <button class="icon-btn" id="s-swap" type="button" data-tip="Swap direction" aria-label="Swap direction"><svg class="ic"><use href="#i-swap"/></svg></button>
           <div id="mode-seg" class="seg" role="radiogroup" aria-label="Mode"></div>
           <div class="grow"></div>
           <span class="stat" id="s-stat"></span>
         </div>
         <div class="recovery-host" id="convert-recovery" hidden></div>
         <div class="split">
-          <div class="card pane in">
+          <div class="card pane in" id="s-drop-zone">
+            <input type="file" id="s-file" accept=".docx,.txt,.html,.htm" hidden>
+            <div class="file-bar" id="s-file-bar" hidden>
+              <svg class="ic"><use href="#i-file"/></svg>
+              <span class="file-name" id="s-file-name"></span>
+              <span class="file-meta" id="s-file-meta"></span>
+              <button class="icon-btn" id="s-file-clear" type="button" aria-label="Remove file"><svg class="ic"><use href="#i-x"/></svg></button>
+            </div>
             <textarea id="sin" spellcheck="false" autocapitalize="off" autocorrect="off" placeholder="yo prashna ko uttar k xa? nepalma shiksha ko bikash" aria-label="Roman text"></textarea>
+            <div class="preeti-preview" id="sin-preview" aria-live="polite" hidden></div>
+            <div class="drop-overlay" aria-hidden="true">
+              <svg class="ic"><use href="#i-file"/></svg>
+              <span>Drop .docx, .txt, or .html file</span>
+            </div>
             <div class="pane-tools">
+              <button class="icon-btn" id="s-upload" type="button" data-tip="Upload .docx, .txt, or .html" aria-label="Upload file"><svg class="ic"><use href="#i-file"/></svg></button>
               <button class="icon-btn" id="s-paste" type="button" data-tip="Paste" aria-label="Paste"><svg class="ic"><use href="#i-paste"/></svg></button>
+              <button class="icon-btn tg" id="s-strip-html" type="button" data-tip="Strip HTML tags" aria-label="Strip HTML tags" aria-pressed="false"><svg class="ic"><use href="#i-code"/></svg></button>
               <button class="icon-btn" id="s-clear" type="button" data-tip="Clear" aria-label="Clear"><svg class="ic"><use href="#i-x"/></svg></button>
             </div>
           </div>
           <div class="card pane out-pane">
-            <div class="out" id="sout" data-ph="नमस्ते" aria-live="polite"></div>
+            <div class="out" id="sout" lang="ne" data-ph="नमस्ते" aria-live="polite"></div>
             <div class="pane-tools">
+              <button class="chip-btn tg" id="s-preview" type="button" aria-pressed="false" data-tip="Toggle rendered Devanagari preview" hidden><svg class="ic"><use href="#i-eye"/></svg><span>Preview</span></button>
               <div class="grow"></div>
-              <button class="icon-btn" id="s-dl" type="button" data-tip="Download" aria-label="Download"><svg class="ic"><use href="#i-download"/></svg></button>
+              <button class="icon-btn" id="s-dl" type="button" data-tip="Download" aria-label="Download" aria-haspopup="listbox" aria-expanded="false"><svg class="ic"><use href="#i-download"/></svg></button>
               <button class="btn tonal" id="s-send" type="button"><svg class="ic"><use href="#i-send"/></svg>Write</button>
               <button class="btn filled" id="s-copy" type="button"><svg class="ic"><use href="#i-copy"/></svg>Copy</button>
             </div>
@@ -223,13 +240,7 @@
                   <th>Long Sent Exact / CER</th>
                 </tr>
               </thead>
-              <tbody>
-                <tr class="hi"><td>TransliterationLM v6 Pro (6×2)</td><td>6.13 MB</td><td><b>69.35%</b> / 87.68%</td><td><b>84.50%</b></td><td><b>53.80%</b></td><td>—</td><td><b>20.00%</b> / <b>1.71%</b></td></tr>
-                <tr class="hi2"><td>TransliterationLM v5 Pro (6×2)</td><td>6.13 MB</td><td>68.79% / <b>87.78%</b></td><td>84.15%</td><td>53.00%</td><td><b>68.44%</b> / <b>84.17%</b></td><td>14.17% / 2.14%</td></tr>
-                <tr><td>TransliterationLM v5 Tiny (5×2)</td><td>3.17 MB</td><td>68.45% / 86.97%</td><td>83.85%</td><td>52.60%</td><td>68.15% / 83.95%</td><td>14.17% / 2.03%</td></tr>
-                <tr><td>TransliterationLM v4 Full (3-model)</td><td>22.0 MB</td><td>67.18% / 86.09%</td><td>83.40%</td><td>50.50%</td><td>66.82% / 82.21%</td><td>17.50% / 1.80%</td></tr>
-                <tr><td>TransliterationLM v4 Tiny (a4kd)</td><td>2.93 MB</td><td>63.64% / 83.16%</td><td>81.25%</td><td>45.45%</td><td>64.30% / 81.05%</td><td>6.67% / 2.62%</td></tr>
-              </tbody>
+              <tbody id="bench-body"></tbody>
             </table>
           </div>
         </div>
