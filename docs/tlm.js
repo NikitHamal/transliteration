@@ -5,9 +5,9 @@
 // Usage: const T = await Transliterator.create({ort, base:'./model'});  await T.transliterate('ma ghar jaanchhu')
 const MA_NEXT = new Set(['लाई', 'ले', 'को', 'का', 'बाट', 'भन्दा', 'सँग', 'सित', 'देखि', 'सम्म', 'प्रति']);   // s12: मा never takes another postposition -> म
 export const JOIN_DEFAULT = ['ले', 'लाई', 'मा', 'बाट', 'देखि', 'सम्म', 'सँग', 'सँगै', 'भन्दा', 'हरू', 'हरु', 'का', 'की', 'को', 'हरूलाई', 'हरूमा', 'हरूको', 'हरूले', 'हरूका', 'हरूबाट', 'हरूसँग', 'प्रति', 'तिर', 'मै'];
-// s14: informal-typing views. normRoman collapses elongation (paraaaa -> paraa); altRoman rewrites chat conventions
+// s14: informal-typing views. normRoman collapses 3+ repeated ASCII letter runs to one char (paraaaa -> para, merooo -> mero); altRoman rewrites chat conventions
 // (ye->ya, te->tya, v->bh) so the model can score words typed the way people really text.
-export const normRoman = (w) => w.replace(/([aeiou])\1{3,}/g, '$1$1').replace(/([^aeiou])\1{3,}/g, '$1');
+export const normRoman = (w) => w.replace(/([a-zA-Z])\1{2,}/g, '$1');
 export function altRoman(w) {
   if (w.length < 4) return w;
   let a = w.replace(/^ye(?=[a-z]{2})/, 'ya').replace(/^te(?=[sht])/, 'tya').replaceAll('v', 'bh').replace(/irakhe/, 'irahe');
@@ -63,7 +63,7 @@ export function dkey(w) {
 const RCL = [['kshy', 'C'], ['ksh', 'C'], ['chh', 'C'], ['ch', 'C'], ['gny', 'J'], ['gy', 'J'], ['jny', 'J'], ['jn', 'J'], ['sh', 's'], ['kh', 'K'], ['gh', 'G'], ['th', 'T'], ['dh', 'D'], ['ph', 'P'], ['bh', 'B'], ['jh', 'Z'], ['ee', 'i'], ['ii', 'i'], ['oo', 'u'], ['uu', 'u'], ['ks', 'C']];
 const RSG = { x: 'C', f: 'P', w: 'b', v: 'b', z: 'j', q: 'k', c: 'C' };
 export function rkey(r) {
-  let s = r.toLowerCase().replace(/[^a-z]/g, '');
+  let s = r.toLowerCase().replace(/[^a-z]/g, '').replace(/([a-z])\1{2,}/g, '$1');
   for (const [a, b] of RCL) s = s.replaceAll(a, b);
   s = Array.from(s, (c) => RSG[c] || c).join('');
   return finish(s);
