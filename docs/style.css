@@ -590,6 +590,13 @@ kbd { font-size: 10.5px; padding: 3px 5px; border-radius: 6px; }
   .rail { background: color-mix(in srgb, var(--bg) 92%, transparent); backdrop-filter: blur(14px); padding-top: 6px; }
 }
 @media (max-width: 480px) {
+  .top { gap: 3px; padding: 0 8px; }
+  .top .grow { display: none; }
+  #lang-host { margin-left: auto; }
+  .top .icon-btn, #cmd-btn { width: 28px; }
+  .top #lang-host .chip-btn { padding: 0 6px; gap: 4px; font-size: 11.5px; }
+  .status { padding: 0 7px; gap: 4px; font-size: 10px; min-width: 0; font-variant-numeric: tabular-nums; }
+  #status-t { overflow: hidden; text-overflow: ellipsis; }
   .sheet-b .seg { max-width: 100%; }
   .sheet-b .seg button { padding: 0 7px; font-size: 11px; gap: 4px; }
 }
