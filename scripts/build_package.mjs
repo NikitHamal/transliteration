@@ -23,6 +23,11 @@ const ext = path.join(root, 'extension');
 cp(path.join(root, 'docs/tlm.js'), path.join(ext, 'engine/tlm.js'));
 cp(path.join(pkg, 'src/index.js'), path.join(ext, 'engine/index.js'));
 cp(path.join(root, 'docs/texttools.js'), path.join(ext, 'engine/texttools.js'));
+const guardSrc = fs.readFileSync(path.join(root, 'docs/js/guard.js'), 'utf8').replace(/^export\s+/gm, '');
+const guardClassic = `// Generated from docs/js/guard.js by scripts/build_package.mjs — do not edit directly.\n(() => {\n${guardSrc.trimEnd()}\nglobalThis.__tlmGuard = { SCHEME_RE, spanBefore, isGuardedSpan, isSchemePrefix, isWwwPrefix };\n})();\n`;
+fs.mkdirSync(path.join(ext, 'engine'), { recursive: true });
+fs.writeFileSync(path.join(ext, 'engine/guard.js'), guardClassic);
+cp(path.join(root, 'docs/js/cheatsheet-data.js'), path.join(ext, 'engine/cheatsheet-data.js'));
 cp(path.join(root, 'docs/texttools.json'), path.join(ext, 'model/texttools.json'));
 const keepLite = process.argv.includes('--lite-ext');
 // the pro profile reads the v6 Pro seq2seq from v6_pro/, the lexicons and the sentence-context scorer from the model root
