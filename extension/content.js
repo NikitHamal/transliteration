@@ -22,7 +22,10 @@
   const THEME_CSS = ':host{--p:#185bbb;--onp:#fff;--pc:#d8e2ff;--sc:#dbe2f9;--onsc:#141b2c;--s:#f5f3f7;--s2:#e9e7ec;--on:#1b1b1f;--onv:#44474f;--ol:#75777f;--olv:#c4c6d0;--inv:#303034;--oninv:#f2f0f4}@media (prefers-color-scheme:dark){:host{--p:#aec6ff;--onp:#002e6a;--pc:#004395;--sc:#3f4759;--onsc:#dbe2f9;--s:#1f1f23;--s2:#292a2d;--on:#e3e2e6;--onv:#c4c6d0;--ol:#8e9099;--olv:#44474f;--inv:#e3e2e6;--oninv:#303034}}';
   let toastHost = null, toastTimer = 0;
   function toast(msg, bad) {
-    if (window !== window.top) return;
+    if (window !== window.top) {
+      try { chrome.runtime.sendMessage({ t: 'bg:toast', msg: String(msg || ''), bad: !!bad }, () => { void chrome.runtime.lastError; }); } catch { /* orphaned */ }
+      return;
+    }
     if (!toastHost) {
       toastHost = document.createElement('div'); toastHost.style.cssText = 'all:initial;position:fixed;z-index:2147483647;left:50%;bottom:24px;transform:translateX(-50%);pointer-events:none';
       const r = toastHost.attachShadow({ mode: 'closed' });
@@ -136,11 +139,12 @@
       catch (e) { res({ error: String(e) }); }
     });
   }
+  const ENGINE_ERR_MSG = 'Keyboard engine unavailable — open the extension popup and click Restart engine';
   async function candidatesFor(word) {
     const key = S.lang + '|' + word;
     if (cache.has(key)) return cache.get(key);
     const r = await ask({ t: 'tlm:cands', word, lang: S.lang, n: 5 });
-    if (r && r.error && !errShown && /engine|timeout|Extension context/i.test(r.error)) { errShown = true; toast('Keyboard engine unavailable — open the extension popup and click Restart engine', true); }
+    if (r && r.error && !errShown && /engine|timeout|Extension context/i.test(r.error)) { errShown = true; toast(ENGINE_ERR_MSG, true); }
     if (r && r.cands && r.cands.length) { errShown = false; cache.set(key, r.cands); if (cache.size > 800) cache.delete(cache.keys().next().value); return r.cands; }
     return null;
   }
@@ -473,24 +477,68 @@
   on('resize', () => { invalidateMirrorStyle(); if (st.word && barOpen()) schedulePosition(); }, true);
   on('scroll', () => { if (st.word && barOpen()) schedulePosition(); }, true);
 
+  // ---------------------------------------------------------------- relayed toasts + context menu actions
+  const TOOL_LABELS = { fix: 'Fix spelling & spacing', formal: 'Make formal', summary: 'Summarize' };
+  const toolLabel = (tool) => TOOL_LABELS[tool] || 'Writing tool';
+  function selectedTextIn(el) {
+    if (isVal(el)) return el.value.slice(el.selectionStart, el.selectionEnd);
+    const sel = getSelection();
+    if (!sel || !sel.rangeCount || sel.isCollapsed) return '';
+    const range = sel.getRangeAt(0);
+    if (!el.contains(range.commonAncestorContainer)) return '';
+    return sel.toString();
+  }
+  async function selectAllContentEditable(el) {
+    const sel = getSelection();
+    if (!sel) return '';
+    const range = document.createRange();
+    range.selectNodeContents(el);
+    sel.removeAllRanges();
+    sel.addRange(range);
+    await settle();
+    return sel.toString();
+  }
+
+  chrome.runtime.onMessage.addListener((m, _s, send) => {
+    if (!m || m.t !== 'content:toast') return;
+    if (window === window.top && m.msg) toast(m.msg, !!m.bad);
+    if (send) send({ ok: true });
+  });
+
   // ---------------------------------------------------------------- "convert selection" (context menu)
-  chrome.runtime.onMessage.addListener((m) => {
+  chrome.runtime.onMessage.addListener((m, _s, send) => {
     if (!m || m.t !== 'content:convertSelection') return;
-    const el = editableOf(document.activeElement); if (!el) return;
-    const text = isVal(el) ? el.value.slice(el.selectionStart, el.selectionEnd) : String(getSelection());
-    if (!text.trim()) return;
+    if (send) send({ ok: true });
+    const el = editableOf(document.activeElement);
+    if (!el) { toast('This field does not support Devanagari conversion', true); return; }
+    const text = selectedTextIn(el);
+    if (!text.trim()) { toast('Select text to convert to Devanagari'); return; }
     st.last = null;
-    ask({ t: 'tlm:convert', text, lang: S.lang }).then((r) => { if (r && r.out) replaceAsync(el, 0, r.out); });
+    ask({ t: 'tlm:convert', text, lang: S.lang }).then((r) => {
+      if (!r || r.error || typeof r.out !== 'string') { toast(ENGINE_ERR_MSG, true); return; }
+      if (r.out === text) { toast('No changes were needed'); return; }
+      if (el.isConnected) replaceAsync(el, 0, r.out);
+    });
   });
 
   // ---------------------------------------------------------------- writing tools (context menu): selection, or the whole field
-  chrome.runtime.onMessage.addListener((m) => {
+  chrome.runtime.onMessage.addListener((m, _s, send) => {
     if (!m || m.t !== 'content:textTool') return;
-    const el = editableOf(document.activeElement); if (!el) return;
-    let text = isVal(el) ? el.value.slice(el.selectionStart, el.selectionEnd) : String(getSelection());
-    if (!text.trim() && isVal(el)) { el.select(); text = el.value; }
-    if (!text.trim()) return;
-    st.last = null;
-    ask({ t: 'tlm:texttool', tool: m.tool, text }).then((r) => { if (r && typeof r.out === 'string' && r.out !== text) replaceAsync(el, 0, r.out); });
+    if (send) send({ ok: true });
+    (async () => {
+      const el = editableOf(document.activeElement);
+      if (!el) { toast('This field does not support Nepali writing tools', true); return; }
+      let text = selectedTextIn(el);
+      if (!text.trim()) {
+        if (isVal(el)) { el.select(); text = el.value; }
+        else { text = await selectAllContentEditable(el); }
+      }
+      if (!text.trim()) { toast(`${toolLabel(m.tool)}: field is empty`); return; }
+      st.last = null;
+      const r = await ask({ t: 'tlm:texttool', tool: m.tool, text });
+      if (!r || r.error || typeof r.out !== 'string') { toast(ENGINE_ERR_MSG, true); return; }
+      if (r.out === text) { toast(`${toolLabel(m.tool)}: no changes were needed`); return; }
+      if (el.isConnected) await replaceAsync(el, 0, r.out);
+    })();
   });
 })();
