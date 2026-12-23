@@ -11,6 +11,10 @@
 //! Ctrl+Alt+F      fix spelling and spacing
 //! Ctrl+Alt+H      make it formal (तपाईं / उहाँ)
 //! Ctrl+Alt+S      summarize
+//!
+//! Preeti <-> Unicode conversion on selected text (instant, no model load):
+//! Ctrl+Alt+U      convert Preeti to Unicode
+//! Ctrl+Alt+P      convert Unicode to Preeti
 
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
@@ -369,7 +373,15 @@ const COPY_MOD: EKey = EKey::Meta;
 #[cfg(not(target_os = "macos"))]
 const COPY_MOD: EKey = EKey::Control;
 
-/// Copies the selection, runs a writing tool on it and pastes the result over it. The clipboard is restored afterwards.
+fn run_tool_transform(state: &mut WorkerState, tool: &str, src: &str) -> Option<String> {
+    match tool {
+        "preeti2uni" => Some(tlm_core::preeti_to_unicode(src)),
+        "uni2preeti" => Some(tlm_core::unicode_to_preeti(src)),
+        _ => state.tools()?.run(tool, src),
+    }
+}
+
+/// Copies the selection, runs a writing or Preeti tool on it and pastes the result over it. The clipboard is restored afterwards.
 fn run_tool<I: TextInjector>(enigo: &mut I, state: &mut WorkerState, tool: &str) {
     let t0 = Instant::now();
     while MODS_DOWN.load(Ordering::SeqCst) && t0.elapsed() < Duration::from_millis(1500) {
@@ -394,8 +406,8 @@ fn run_tool<I: TextInjector>(enigo: &mut I, state: &mut WorkerState, tool: &str)
     if src.trim().is_empty() {
         notify::notify_tool_empty(tool);
     } else {
-        match state.tools().map(|t| t.run(tool, &src)) {
-            Some(Some(out)) if out != src => {
+        match run_tool_transform(state, tool, &src) {
+            Some(out) if out != src => {
                 let _ = cb.set_text(out);
                 INJECTING.store(true, Ordering::SeqCst);
                 enigo.chord('v');
@@ -419,6 +431,15 @@ fn with_delim(word: &str, d: char, danda: bool) -> String {
     let mut s = word.to_string();
     s.push(if d == '.' && danda && word.chars().last().is_some_and(|c| ('\u{0900}'..='\u{097F}').contains(&c)) { '।' } else { d });
     s
+}
+
+fn format_committed_word(word: &str, delimiter: char, danda: bool, preeti: bool) -> String {
+    let text = with_delim(word, delimiter, danda);
+    if preeti {
+        tlm_core::unicode_to_preeti(&text)
+    } else {
+        text
+    }
 }
 
 fn recv_job_with_idle<F: Fn() -> Duration>(
@@ -495,12 +516,14 @@ fn worker(
     rx: Receiver<Job>,
     state: WorkerState,
     danda: Arc<AtomicBool>,
+    preeti: Arc<AtomicBool>,
     idle_secs: Arc<AtomicU64>,
 ) {
     worker_with_deps(
         rx,
         state,
         danda,
+        preeti,
         idle_secs,
         || Enigo::new(&Settings { linux_delay: 1, ..Settings::default() }).map_err(|e| format!("{e:?}")),
         data::find,
@@ -511,6 +534,7 @@ fn worker_with_deps<I, FInit, FFind>(
     rx: Receiver<Job>,
     mut state: WorkerState,
     danda: Arc<AtomicBool>,
+    preeti: Arc<AtomicBool>,
     idle_secs: Arc<AtomicU64>,
     mut init_injector: FInit,
     mut find_data: FFind,
@@ -529,6 +553,7 @@ fn worker_with_deps<I, FInit, FFind>(
             break;
         }
         let use_danda = danda.load(Ordering::SeqCst);
+        let use_preeti = preeti.load(Ordering::SeqCst);
         match job {
             Job::IdleUpdated => {}
             Job::Quit => break,
@@ -575,7 +600,7 @@ fn worker_with_deps<I, FInit, FFind>(
                 if abort {
                     continue;
                 }
-                let text = with_delim(&word, delimiter, use_danda);
+                let text = format_committed_word(&word, delimiter, use_danda, use_preeti);
                 let shown = text.chars().count();
                 if std::env::var_os("TLM_DEBUG").is_some() { eprintln!("convert {roman:?} -> {text:?} extra={extra:?}"); }
                 inj.replace(roman.chars().count() + 1 + extra.chars().count(), &format!("{text}{extra}"));
@@ -586,11 +611,12 @@ fn worker_with_deps<I, FInit, FFind>(
                 let Some(inj) = ensure_injector(&mut enigo, &mut init_injector, &state) else { continue };
                 let cycle = matches!(job, Job::Cycle);
                 l.idx = if cycle { (l.idx + 1) % (l.cands.len() + 1) } else { l.cands.len() };
+                let is_cand = l.idx < l.cands.len();
                 let word = l.cands.get(l.idx).cloned().unwrap_or_else(|| l.roman.clone());
-                let text = with_delim(&word, l.delimiter, use_danda);
+                let text = format_committed_word(&word, l.delimiter, use_danda, use_preeti && is_cand);
                 inj.replace(l.shown, &text);
                 l.shown = text.chars().count();
-                if cycle && l.idx < l.cands.len() {
+                if cycle && is_cand {
                     state.used = Instant::now();
                     let key = record_learned_word(&mut state.user, &l.roman, &word);
                     if let Some(e) = state.engine.as_mut() {
@@ -615,7 +641,7 @@ fn format_shortcut(key: &str) -> String {
     format_shortcut_for(key, cfg!(target_os = "macos"))
 }
 
-fn shortcut_menu_labels(is_macos: bool) -> [String; 6] {
+fn shortcut_menu_labels(is_macos: bool) -> [String; 8] {
     [
         format!("{}  —  Toggle Nepali typing", format_shortcut_for("Space", is_macos)),
         format!("{}      —  Next candidate", format_shortcut_for("J", is_macos)),
@@ -623,6 +649,8 @@ fn shortcut_menu_labels(is_macos: bool) -> [String; 6] {
         format!("{}      —  Fix spelling & spacing", format_shortcut_for("F", is_macos)),
         format!("{}      —  Make formal (तपाईं / उहाँ)", format_shortcut_for("H", is_macos)),
         format!("{}      —  Summarize selection", format_shortcut_for("S", is_macos)),
+        format!("{}      —  Preeti → Unicode (selection)", format_shortcut_for("U", is_macos)),
+        format!("{}      —  Unicode → Preeti (selection)", format_shortcut_for("P", is_macos)),
     ]
 }
 
@@ -657,6 +685,7 @@ struct TrayMenuHandles {
     #[cfg(target_os = "macos")]
     accessibility_item: MenuItem,
     toggle_item: CheckMenuItem,
+    preeti_item: CheckMenuItem,
     danda_item: CheckMenuItem,
     autostart_item: CheckMenuItem,
     idle_items: Vec<(u64, CheckMenuItem)>,
@@ -688,6 +717,7 @@ fn build_tray_menu(cfg: &config::Config, errors: &ActiveErrors) -> TrayMenuHandl
 
     let toggle_label = format!("Nepali Typing ({})", format_shortcut("Space"));
     let toggle_item = CheckMenuItem::new(toggle_label, true, cfg.enabled, None);
+    let preeti_item = CheckMenuItem::new("Preeti Output", true, cfg.output_format.is_preeti(), None);
     let danda_item = CheckMenuItem::new("Convert '.' to Danda (।)", true, cfg.danda, None);
     let autostart_item = CheckMenuItem::new("Start at Login", true, autostart::is_installed(), None);
 
@@ -709,6 +739,9 @@ fn build_tray_menu(cfg: &config::Config, errors: &ActiveErrors) -> TrayMenuHandl
         &MenuItem::new(&labels[3], false, None),
         &MenuItem::new(&labels[4], false, None),
         &MenuItem::new(&labels[5], false, None),
+        &PredefinedMenuItem::separator(),
+        &MenuItem::new(&labels[6], false, None),
+        &MenuItem::new(&labels[7], false, None),
     ]);
 
     let quit_item = MenuItem::new("Quit", true, None);
@@ -722,6 +755,7 @@ fn build_tray_menu(cfg: &config::Config, errors: &ActiveErrors) -> TrayMenuHandl
         &PredefinedMenuItem::separator(),
         &toggle_item,
         &PredefinedMenuItem::separator(),
+        &preeti_item,
         &danda_item,
         &autostart_item,
         &idle_submenu,
@@ -738,6 +772,7 @@ fn build_tray_menu(cfg: &config::Config, errors: &ActiveErrors) -> TrayMenuHandl
         #[cfg(target_os = "macos")]
         accessibility_item,
         toggle_item,
+        preeti_item,
         danda_item,
         autostart_item,
         idle_items,
@@ -857,10 +892,16 @@ fn spawn_listener(
                                 let _ = tx.send(Job::Revert);
                                 fresh = false;
                             }
-                            Key::KeyF | Key::KeyH | Key::KeyS => {
+                            Key::KeyF | Key::KeyH | Key::KeyS | Key::KeyU | Key::KeyP => {
                                 buf.clear();
                                 fresh = false;
-                                let _ = tx.send(Job::Tool(match k { Key::KeyF => "fix", Key::KeyH => "formal", _ => "summary" }));
+                                let _ = tx.send(Job::Tool(match k {
+                                    Key::KeyF => "fix",
+                                    Key::KeyH => "formal",
+                                    Key::KeyS => "summary",
+                                    Key::KeyU => "preeti2uni",
+                                    _ => "uni2preeti",
+                                }));
                             }
                             _ => {}
                         }
@@ -931,7 +972,7 @@ fn main() {
     utf8_locale();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        println!("tlm-desktop {}\nType roman Nepali anywhere.\n\n  Ctrl+Alt+Space  turn on or off\n  Ctrl+Alt+J      next candidate for the last word\n  Ctrl+Alt+Z      undo the last conversion\n\n  On selected Nepali text:\n  Ctrl+Alt+F      fix spelling and spacing\n  Ctrl+Alt+H      make formal (तपाईं)\n  Ctrl+Alt+S      summarize\n\n  --install       start at login\n  --uninstall     do not start at login\n\nConfig: {}", env!("CARGO_PKG_VERSION"), config::path().display());
+        println!("tlm-desktop {}\nType roman Nepali anywhere.\n\n  Ctrl+Alt+Space  turn on or off\n  Ctrl+Alt+J      next candidate for the last word\n  Ctrl+Alt+Z      undo the last conversion\n\n  On selected Nepali text:\n  Ctrl+Alt+F      fix spelling and spacing\n  Ctrl+Alt+H      make formal (तपाईं)\n  Ctrl+Alt+S      summarize\n  Ctrl+Alt+U      convert Preeti to Unicode\n  Ctrl+Alt+P      convert Unicode to Preeti\n\n  --install       start at login\n  --uninstall     do not start at login\n\nConfig: {}", env!("CARGO_PKG_VERSION"), config::path().display());
         return;
     }
     if args.iter().any(|a| a == "--version") {
@@ -982,6 +1023,7 @@ fn main() {
     })));
 
     let enabled_flag = Arc::new(AtomicBool::new(cfg.enabled));
+    let preeti_flag = Arc::new(AtomicBool::new(cfg.output_format.is_preeti()));
     let danda_flag = Arc::new(AtomicBool::new(cfg.danda));
     let idle_secs_flag = Arc::new(AtomicU64::new(cfg.idle_secs));
     let reset_buf = Arc::new(AtomicBool::new(false));
@@ -991,11 +1033,12 @@ fn main() {
     let (tx, rx) = channel::<Job>();
 
     let w_danda = danda_flag.clone();
+    let w_preeti = preeti_flag.clone();
     let w_idle_secs = idle_secs_flag.clone();
     let mut worker_handle = Some(
         std::thread::Builder::new()
             .name("tlm-worker".into())
-            .spawn(move || worker(rx, state, w_danda, w_idle_secs))
+            .spawn(move || worker(rx, state, w_danda, w_preeti, w_idle_secs))
             .expect("spawn worker thread"),
     );
 
@@ -1117,6 +1160,11 @@ fn main() {
                         cfg.enabled = next;
                         let _ = config::save(&cfg);
                         update_tray_ui(tray_icon.as_ref(), handles.as_ref(), next, &active_errors);
+                    } else if ev.id == *h.preeti_item.id() {
+                        let next = h.preeti_item.is_checked();
+                        preeti_flag.store(next, Ordering::SeqCst);
+                        cfg.output_format = if next { config::OutputFormat::Preeti } else { config::OutputFormat::Unicode };
+                        let _ = config::save(&cfg);
                     } else if ev.id == *h.danda_item.id() {
                         let next = h.danda_item.is_checked();
                         danda_flag.store(next, Ordering::SeqCst);
@@ -1272,6 +1320,8 @@ mod tests {
         assert_eq!(format_shortcut_for("F", true), "⌃⌥F");
         assert_eq!(format_shortcut_for("H", true), "⌃⌥H");
         assert_eq!(format_shortcut_for("S", true), "⌃⌥S");
+        assert_eq!(format_shortcut_for("U", true), "⌃⌥U");
+        assert_eq!(format_shortcut_for("P", true), "⌃⌥P");
 
         assert_eq!(format_shortcut_for("Space", false), "Ctrl+Alt+Space");
         assert_eq!(format_shortcut_for("J", false), "Ctrl+Alt+J");
@@ -1279,6 +1329,8 @@ mod tests {
         assert_eq!(format_shortcut_for("F", false), "Ctrl+Alt+F");
         assert_eq!(format_shortcut_for("H", false), "Ctrl+Alt+H");
         assert_eq!(format_shortcut_for("S", false), "Ctrl+Alt+S");
+        assert_eq!(format_shortcut_for("U", false), "Ctrl+Alt+U");
+        assert_eq!(format_shortcut_for("P", false), "Ctrl+Alt+P");
 
         let mac_labels = shortcut_menu_labels(true);
         assert!(mac_labels[0].starts_with("⌃⌥Space"));
@@ -1287,10 +1339,14 @@ mod tests {
         assert!(mac_labels[3].starts_with("⌃⌥F"));
         assert!(mac_labels[4].starts_with("⌃⌥H"));
         assert!(mac_labels[5].starts_with("⌃⌥S"));
+        assert!(mac_labels[6].starts_with("⌃⌥U"));
+        assert!(mac_labels[7].starts_with("⌃⌥P"));
 
         let other_labels = shortcut_menu_labels(false);
         assert!(other_labels[0].starts_with("Ctrl+Alt+Space"));
         assert!(other_labels[5].starts_with("Ctrl+Alt+S"));
+        assert!(other_labels[6].starts_with("Ctrl+Alt+U"));
+        assert!(other_labels[7].starts_with("Ctrl+Alt+P"));
 
         let (st_mac, tip_mac) = tray_state_and_tooltip_for(true, None, true);
         assert_eq!(st_mac, TrayState::On);
@@ -1386,6 +1442,7 @@ mod tests {
         let errors = Arc::new(ErrorGate::new());
         let state = WorkerState::new(Vec::new(), None, errors.clone(), None);
         let danda = Arc::new(AtomicBool::new(true));
+        let preeti = Arc::new(AtomicBool::new(false));
         let idle_secs = Arc::new(AtomicU64::new(60));
 
         let inj_ready_w = injector_ready.clone();
@@ -1399,6 +1456,7 @@ mod tests {
                 rx,
                 state,
                 danda,
+                preeti,
                 idle_secs,
                 move || {
                     attempts_w.fetch_add(1, Ordering::SeqCst);
@@ -1443,5 +1501,32 @@ mod tests {
             assert_eq!(calls.len(), 1);
             assert_eq!(calls[0].1, "नेपाल ");
         }
+    }
+
+    #[test]
+    fn format_committed_word_handles_unicode_preeti_and_revert() {
+        assert_eq!(format_committed_word("राष्ट्रिय", ' ', true, false), "राष्ट्रिय ");
+        assert_eq!(format_committed_word("राष्ट्रिय", ' ', true, true), "/fli^«o ");
+        assert_eq!(format_committed_word("ट्रक", '.', true, true), "^«s.");
+        assert_eq!(format_committed_word("ट्रक", '.', false, true), "^«s=");
+        // Revert to Roman keeps ASCII untouched (preeti=false for non-candidate)
+        assert_eq!(format_committed_word("rastriya", '.', true, false), "rastriya.");
+    }
+
+    #[test]
+    fn preeti_clipboard_tools_never_load_engine_or_lex() {
+        std::env::set_var("TLM_NO_NOTIFY", "1");
+        let mut state = WorkerState::new(Vec::new(), None, Arc::new(ErrorGate::new()), None);
+        assert!(!state.is_loaded());
+
+        assert_eq!(
+            run_tool_transform(&mut state, "preeti2uni", "/fli^«o *«fOe/"),
+            Some("राष्ट्रिय ड्राइभर".to_string())
+        );
+        assert_eq!(
+            run_tool_transform(&mut state, "uni2preeti", "राष्ट्रिय ट्रक"),
+            Some("/fli^«o ^«s".to_string())
+        );
+        assert!(!state.is_loaded(), "Preeti clipboard tools must not load engine, tools, or lex");
     }
 }

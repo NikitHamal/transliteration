@@ -145,10 +145,12 @@ fn duplicate_instance_message() -> (&'static str, &'static str) {
 }
 
 fn tool_empty_message(tool: &str) -> (String, &'static str) {
-    (
-        format!("Nepali Typing: {}", tool_label(tool)),
-        "No text selected. Highlight Nepali text first, then press the shortcut.",
-    )
+    let body = match tool {
+        "preeti2uni" => "No text selected. Highlight Preeti text first, then press the shortcut.",
+        "uni2preeti" => "No text selected. Highlight Unicode text first, then press the shortcut.",
+        _ => "No text selected. Highlight Nepali text first, then press the shortcut.",
+    };
+    (format!("Nepali Typing: {}", tool_label(tool)), body)
 }
 
 fn tool_no_change_message(tool: &str) -> (String, &'static str) {
@@ -202,6 +204,8 @@ fn tool_label(tool: &str) -> &'static str {
         "fix" => "Fix Spelling & Spacing",
         "formal" => "Make Formal",
         "summary" => "Summarize",
+        "preeti2uni" => "Preeti to Unicode",
+        "uni2preeti" => "Unicode to Preeti",
         _ => "Writing Tool",
     }
 }
@@ -295,7 +299,7 @@ mod tests {
             (tool_clipboard_error_message().0.into(), tool_clipboard_error_message().1.into()),
             (autostart_error_message().0.into(), autostart_error_message().1.into()),
         ];
-        for tool in ["fix", "formal", "summary", "other"] {
+        for tool in ["fix", "formal", "summary", "preeti2uni", "uni2preeti", "other"] {
             let (t, b) = tool_empty_message(tool);
             all_messages.push((t, b.into()));
             let (t, b) = tool_no_change_message(tool);

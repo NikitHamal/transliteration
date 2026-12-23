@@ -5,6 +5,7 @@ import { S, set, prefs, library, onChange } from './store.js';
 import { h, icon, seg, toast, copyText, download, openContext, openDialog, closeDialog, mountRecoveryBanner } from './ui.js';
 import * as X from './tools.js';
 import { preetiToUnicode, unicodeToPreeti } from './preeti.js';
+import { spanBefore, isGuardedSpan, isSchemePrefix, isWwwPrefix } from './guard.js';
 
 const JOIN = new Set(JOIN_DEFAULT);
 const DEVA = /[\u0900-\u097F]/;
@@ -19,27 +20,6 @@ let mirrorCache = null, paintRaf = 0, paintTok = null;
 function invalidateMirror() { mirrorCache = null; }
 
 /* ---------- helpers ---------- */
-const SCHEME_RE = /^(?:https?|ftp|mailto|file)$/i;
-function spanBefore(before) {
-  const m = /\S+$/.exec(before || '');
-  return m ? m[0] : '';
-}
-function isGuardedSpan(span) {
-  if (!span) return false;
-  const s = span.replace(/^[\(\[\{<"']+/, '');
-  if (!s) return false;
-  if (/^(?:https?:\/\/|www\.|[#@])/i.test(s)) return true;
-  if (/^(?:https?|ftp|mailto|file):/i.test(s)) return true;
-  if (/:\/\/|[@/]/.test(s)) return true;
-  if (/[A-Za-z0-9]\.[A-Za-z]/.test(s)) return true;
-  return false;
-}
-function isSchemePrefix(span) {
-  return SCHEME_RE.test((span || '').replace(/^[\(\[\{<"']+/, ''));
-}
-function isWwwPrefix(span) {
-  return /^www$/i.test((span || '').replace(/^[\(\[\{<"']+/, ''));
-}
 function getTok() {
   if (S.typing !== 'ne' || ta.selectionStart !== ta.selectionEnd) return null;
   const c = ta.selectionStart, before = ta.value.slice(0, c);
@@ -280,7 +260,10 @@ if (window.visualViewport) {
 }
 
 /* ---------- toolbar ---------- */
-const typing = seg($('typing-seg'), [{ value: 'ne', label: 'अ' }, { value: 'en', label: 'A' }], S.typing, (v) => { set({ typing: v }); cands = []; paint(null); ta.focus(); });
+const typing = seg($('typing-seg'), [
+  { value: 'ne', label: 'अ', ariaLabel: 'Nepali typing' },
+  { value: 'en', label: 'A', ariaLabel: 'English typing' },
+], S.typing, (v) => { set({ typing: v }); cands = []; paint(null); ta.focus(); });
 $('typing-seg').querySelector('[data-v="ne"]').setAttribute('data-tip', `Nepali  ${MOD}+Space`);
 $('typing-seg').querySelector('[data-v="en"]').setAttribute('data-tip', 'English');
 const applyFs = () => { document.documentElement.style.setProperty('--fs', S.fs + 'px'); fit(); };
