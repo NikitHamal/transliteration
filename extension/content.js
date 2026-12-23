@@ -76,6 +76,39 @@
   const cache = new Map();           // `${lang}|${word}` -> cands
 
   // ---------------------------------------------------------------- editable helpers
+  function composedTarget(e) {
+    if (!e) return null;
+    const path = typeof e.composedPath === 'function' ? e.composedPath() : null;
+    if (path && path.length) {
+      for (const n of path) {
+        if (n instanceof Element) return n;
+        if (n && n.nodeType === 3 && n.parentElement instanceof Element) return n.parentElement;
+      }
+    }
+    const t = e.target;
+    if (t instanceof Element) return t;
+    if (t && t.nodeType === 3 && t.parentElement instanceof Element) return t.parentElement;
+    return t || null;
+  }
+  function selectionFor(el) {
+    if (el && typeof el.getRootNode === 'function') {
+      const r = el.getRootNode();
+      if (r && typeof r.getSelection === 'function') {
+        const sel = r.getSelection();
+        if (sel) return sel;
+      }
+    }
+    return typeof getSelection === 'function' ? getSelection() : null;
+  }
+  function deepActiveElement(rootDoc = document) {
+    let cur = rootDoc && rootDoc.activeElement;
+    const seen = new Set();
+    while (cur && cur.shadowRoot && cur.shadowRoot.activeElement && !seen.has(cur)) {
+      seen.add(cur);
+      cur = cur.shadowRoot.activeElement;
+    }
+    return cur || null;
+  }
   function editableOf(t) {
     if (!(t instanceof Element)) return null;
     if (t instanceof HTMLTextAreaElement) return t.readOnly || t.disabled ? null : t;
@@ -86,7 +119,7 @@
   }
   // Caret position as (text node, offset). Rich editors often park the caret on an element boundary, so resolve it to text.
   function caretPos(el) {
-    const sel = getSelection(); if (!sel || !sel.rangeCount || !sel.isCollapsed) return null;
+    const sel = selectionFor(el); if (!sel || !sel.rangeCount || !sel.isCollapsed) return null;
     let n = sel.anchorNode, o = sel.anchorOffset;
     if (!n || !el.contains(n)) return null;
     if (n.nodeType !== 3) {
@@ -109,7 +142,9 @@
   function execInsert(text) { try { return document.execCommand('insertText', false, text); } catch { return false; } }
   function selectBack(el, n) {
     if (isVal(el)) { const p = el.selectionStart; el.setSelectionRange(p - n, p); return; }
-    const p = caretPos(el), sel = getSelection(), nr = document.createRange();
+    const p = caretPos(el), sel = selectionFor(el);
+    if (!p || !sel) return;
+    const nr = document.createRange();
     nr.setStart(p.node, p.offset - n); nr.setEnd(p.node, p.offset); sel.removeAllRanges(); sel.addRange(nr);
   }
   function settle() {
@@ -241,7 +276,7 @@
     (document.documentElement || document).appendChild(host);
   }
   function caretRect(el) {
-    if (!('value' in el)) { const sel = getSelection(); if (sel && sel.rangeCount) { const r = sel.getRangeAt(0).cloneRange(); r.collapse(false); const b = r.getClientRects()[0] || r.getBoundingClientRect(); if (b && (b.width || b.height || b.top)) return b; } return el.getBoundingClientRect(); }
+    if (!('value' in el)) { const sel = selectionFor(el); if (sel && sel.rangeCount) { const r = sel.getRangeAt(0).cloneRange(); r.collapse(false); const b = r.getClientRects()[0] || r.getBoundingClientRect(); if (b && (b.width || b.height || b.top)) return b; } return el.getBoundingClientRect(); }
     // cached mirror technique for input/textarea
     const m = ensureMirror();
     const cw = el.clientWidth;
@@ -406,7 +441,7 @@
   on('keydown', (e) => {
     if (e.__tlmReplay) return;
     if (!active() || e.isComposing || e.ctrlKey || e.metaKey || e.altKey) return;
-    const el = editableOf(e.composedPath ? e.composedPath()[0] : e.target); if (!el) return;
+    const el = editableOf(composedTarget(e)); if (!el) return;
     const k = e.key;
     if (busy) { if (k === 'Escape' && st.word) { e.preventDefault(); e.stopImmediatePropagation(); escHeld = true; return; } if (k.length === 1 || k === 'Enter') { e.preventDefault(); e.stopImmediatePropagation(); kq.push(k); } return; }
     if (!st.word || st.el !== el) {
@@ -454,7 +489,7 @@
   const NAV_KEYS = new Set(['ArrowLeft', 'ArrowRight', 'Home', 'End', 'Backspace', 'Delete']);
   let lastInputEl = null, lastInputPrefix = null;
   on('input', (e) => {
-    const el = editableOf(e.target);
+    const el = editableOf(composedTarget(e));
     if (el && !e.isComposing && !busy) {
       const before = textBeforeCaret(el);
       if (st.last && (st.last.el !== el || !matchOut(el, before, st.last.out))) st.last = null;
@@ -466,14 +501,14 @@
   let escHeld = false;
   let softT = 0;
   const soft = (el) => { clearTimeout(softT); softT = setTimeout(() => { if (!busy && el.isConnected) refresh(el); }, 16); };
-  on('beforeinput', (e) => { if (e.isComposing || busy) return; const el = editableOf(e.composedPath ? e.composedPath()[0] : e.target); if (el && !isVal(el)) soft(el); }, true);
-  on('compositionend', (e) => { const el = editableOf(e.target); if (el && !busy) soft(el); }, true);
+  on('beforeinput', (e) => { if (e.isComposing || busy) return; const el = editableOf(composedTarget(e)); if (el && !isVal(el)) soft(el); }, true);
+  on('compositionend', (e) => { const el = editableOf(composedTarget(e)); if (el && !busy) soft(el); }, true);
   on('keyup', (e) => { if (e.key === 'Escape' && escHeld) { escHeld = false; e.preventDefault(); e.stopImmediatePropagation(); } }, true);
   on('keyup', (e) => {
     if ((e.key === 'ArrowLeft' || e.key === 'ArrowRight') && st.word && st.cands.length && barOpen()) return;
     const isNav = NAV_KEYS.has(e.key);
     if ((isNav || (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey)) && !busy) {
-      const el = editableOf(e.target);
+      const el = editableOf(composedTarget(e));
       if (!el) return;
       if (!isNav && lastInputEl === el && textBeforeCaret(el) === lastInputPrefix) {
         lastInputEl = null; lastInputPrefix = null;
@@ -486,9 +521,9 @@
   on('click', (e) => {
     if (barClick) { barClick = false; clearTimeout(barClickT); }
     else st.last = null;
-    if (st.word) { const el = editableOf(e.target); if (el) refresh(el); else clear(); }
+    if (st.word) { const el = editableOf(composedTarget(e)); if (el) refresh(el); else clear(); }
   }, true);
-  on('focusin', (e) => { if (st.last && editableOf(e.target) !== st.last.el) st.last = null; }, true);
+  on('focusin', (e) => { if (st.last && editableOf(composedTarget(e)) !== st.last.el) st.last = null; }, true);
   on('blur', () => { invalidateMirrorStyle(); mirrorEl = null; mirrorWidth = -1; lastInputEl = null; lastInputPrefix = null; if (!busy) { st.last = null; clear(); } }, true);
   on('resize', () => { invalidateMirrorStyle(); if (st.word && barOpen()) schedulePosition(); }, true);
   on('scroll', () => { if (st.word && barOpen()) schedulePosition(); }, true);
@@ -496,8 +531,8 @@
   // ---------------------------------------------------------------- "convert selection" (context menu)
   chrome.runtime.onMessage.addListener((m) => {
     if (!m || m.t !== 'content:convertSelection') return;
-    const el = editableOf(document.activeElement); if (!el) return;
-    const text = isVal(el) ? el.value.slice(el.selectionStart, el.selectionEnd) : String(getSelection());
+    const el = editableOf(deepActiveElement()); if (!el) return;
+    const text = isVal(el) ? el.value.slice(el.selectionStart, el.selectionEnd) : String(selectionFor(el) || '');
     if (!text.trim()) return;
     st.last = null;
     ask({ t: 'tlm:convert', text, lang: S.lang }).then((r) => { if (r && r.out) replaceAsync(el, 0, r.out); });
@@ -506,8 +541,8 @@
   // ---------------------------------------------------------------- writing tools (context menu): selection, or the whole field
   chrome.runtime.onMessage.addListener((m) => {
     if (!m || m.t !== 'content:textTool') return;
-    const el = editableOf(document.activeElement); if (!el) return;
-    let text = isVal(el) ? el.value.slice(el.selectionStart, el.selectionEnd) : String(getSelection());
+    const el = editableOf(deepActiveElement()); if (!el) return;
+    let text = isVal(el) ? el.value.slice(el.selectionStart, el.selectionEnd) : String(selectionFor(el) || '');
     if (!text.trim() && isVal(el)) { el.select(); text = el.value; }
     if (!text.trim()) return;
     st.last = null;

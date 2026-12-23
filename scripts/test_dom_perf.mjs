@@ -84,6 +84,12 @@ class MockNode {
     return false;
   }
   get lastChild() { return this.childNodes[this.childNodes.length - 1] || null; }
+  get parentElement() { return this.parentNode && this.parentNode.nodeType === 1 ? this.parentNode : null; }
+  getRootNode() {
+    let cur = this;
+    while (cur.parentNode) cur = cur.parentNode;
+    return cur;
+  }
 }
 
 class MockText extends MockNode {
@@ -97,6 +103,36 @@ class MockText extends MockNode {
 
 class MockFragment extends MockNode {
   constructor() { super(11); }
+}
+
+class MockShadowRoot extends MockFragment {
+  constructor(host, mode = 'open', hooks = {}) {
+    super();
+    this.host = host;
+    this.mode = mode;
+    this._hooks = hooks;
+    this.activeElement = null;
+    this._selection = null;
+    this._innerHTML = '';
+    this.isConnected = host ? host.isConnected : false;
+  }
+  get innerHTML() { return this._innerHTML; }
+  set innerHTML(v) { this._innerHTML = String(v); }
+  getSelection() { return this._selection; }
+  querySelectorAll(sel) {
+    const out = [];
+    const walk = (n) => {
+      for (const c of n.childNodes) {
+        if (c.nodeType === 1) {
+          if (c.matches(sel)) out.push(c);
+          walk(c);
+        }
+      }
+    };
+    walk(this);
+    return out;
+  }
+  querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
 }
 
 class MockElement extends MockNode {
@@ -128,7 +164,12 @@ class MockElement extends MockNode {
     this._offsetHeight = 22;
     this._innerHTML = '';
     this._shadow = null;
+    this.shadowRoot = null;
     this._rect = { left: 20, top: 40, right: 320, bottom: 80, width: 300, height: 40 };
+  }
+  _setConnected(val) {
+    super._setConnected(val);
+    if (this._shadow) this._shadow._setConnected(val);
   }
   get children() { return this.childNodes.filter((c) => c.nodeType === 1); }
   get className() { return this._className; }
@@ -192,6 +233,8 @@ class MockElement extends MockNode {
   }
   matches(sel) {
     if (sel.startsWith('.')) return this.classList.contains(sel.slice(1));
+    if (sel === '[contenteditable]:not([contenteditable="false"])') return this.isContentEditable;
+    if (sel === '[data-language]') return this._attrs.has('data-language');
     if (sel.startsWith('[data-v=')) {
       const m = /\[data-v="([^"]+)"\]/.exec(sel);
       return m ? this.getAttribute('data-v') === m[1] : false;
@@ -220,16 +263,20 @@ class MockElement extends MockNode {
     return out;
   }
   querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
-  attachShadow() {
-    const sr = new MockElement('shadow-root', this._hooks);
-    sr.isConnected = true;
-    const bar = new MockElement('div', this._hooks);
-    bar.className = 'bar';
-    const toast = new MockElement('div', this._hooks);
-    toast.className = 't';
-    sr.appendChild(bar);
-    sr.appendChild(toast);
+  attachShadow(init = { mode: 'open' }) {
+    const mode = init && init.mode === 'closed' ? 'closed' : 'open';
+    const sr = new MockShadowRoot(this, mode, this._hooks);
+    sr.isConnected = this.isConnected || mode === 'closed';
+    if (mode === 'closed') {
+      const bar = new MockElement('div', this._hooks);
+      bar.className = 'bar';
+      const toast = new MockElement('div', this._hooks);
+      toast.className = 't';
+      sr.appendChild(bar);
+      sr.appendChild(toast);
+    }
     this._shadow = sr;
+    this.shadowRoot = mode === 'open' ? sr : null;
     return sr;
   }
 }
@@ -582,6 +629,8 @@ test('write.js: caches paintMirror, coalesces paint/place in rAF, and updates on
 function setupExtensionEnv() {
   const raf = createRafController();
   const winListeners = new Map();
+  const docListeners = new Map();
+  const messageListeners = [];
   const metrics = {
     createdDivs: 0,
     computedStyleCalls: 0,
@@ -602,7 +651,64 @@ function setupExtensionEnv() {
   const body = new MockElement('body', hooks);
   docRoot.appendChild(body);
 
-  const origRemove = MockElement.prototype.remove;
+  class MockRange {
+    constructor(rect = { left: 20, top: 40, right: 20, bottom: 60, width: 0, height: 20 }) {
+      this.startContainer = null;
+      this.startOffset = 0;
+      this.endContainer = null;
+      this.endOffset = 0;
+      this._rect = rect;
+    }
+    setStart(node, offset) { this.startContainer = node; this.startOffset = offset; }
+    setEnd(node, offset) { this.endContainer = node; this.endOffset = offset; }
+    collapse(toStart) {
+      if (toStart) { this.endContainer = this.startContainer; this.endOffset = this.startOffset; }
+      else { this.startContainer = this.endContainer; this.startOffset = this.endOffset; }
+    }
+    cloneRange() {
+      const r = new MockRange({ ...this._rect });
+      r.startContainer = this.startContainer; r.startOffset = this.startOffset;
+      r.endContainer = this.endContainer; r.endOffset = this.endOffset;
+      return r;
+    }
+    getClientRects() { return [{ ...this._rect }]; }
+    getBoundingClientRect() { return { ...this._rect }; }
+  }
+
+  function createMockSelection(textNode, startOffset, endOffset = startOffset, rect) {
+    const range = new MockRange(rect);
+    range.setStart(textNode, startOffset);
+    range.setEnd(textNode, endOffset);
+    const sel = {
+      _ranges: [range],
+      get rangeCount() { return this._ranges.length; },
+      get isCollapsed() {
+        const r = this._ranges[0];
+        return !!r && r.startContainer === r.endContainer && r.startOffset === r.endOffset;
+      },
+      get anchorNode() { return this._ranges[0] ? this._ranges[0].startContainer : null; },
+      get anchorOffset() { return this._ranges[0] ? this._ranges[0].startOffset : 0; },
+      getRangeAt(i) { return this._ranges[i]; },
+      removeAllRanges() { this._ranges = []; },
+      addRange(r) {
+        if (rect && (!r._rect || (r._rect.left === 20 && r._rect.top === 40))) r._rect = { ...rect };
+        this._ranges = [r];
+      },
+      toString() {
+        const r = this._ranges[0];
+        if (!r || !r.startContainer || r.startContainer.nodeType !== 3) return '';
+        return r.startContainer.data.slice(r.startOffset, r.endOffset);
+      },
+    };
+    return sel;
+  }
+
+  class MockInputEvent {
+    constructor(type, init = {}) {
+      this.type = type;
+      Object.assign(this, init);
+    }
+  }
 
   const sandbox = {
     console,
@@ -624,6 +730,8 @@ function setupExtensionEnv() {
     Element: MockElement,
     HTMLInputElement: MockInput,
     HTMLTextAreaElement: MockTextArea,
+    ShadowRoot: MockShadowRoot,
+    InputEvent: MockInputEvent,
     requestAnimationFrame: raf.requestAnimationFrame,
     cancelAnimationFrame: raf.cancelAnimationFrame,
     addEventListener(type, fn) {
@@ -664,6 +772,15 @@ function setupExtensionEnv() {
       body,
       activeElement: null,
       hasFocus: () => true,
+      addEventListener(type, fn) {
+        if (!docListeners.has(type)) docListeners.set(type, []);
+        docListeners.get(type).push(fn);
+      },
+      removeEventListener(type, fn) {
+        const a = docListeners.get(type);
+        if (a) { const i = a.indexOf(fn); if (i >= 0) a.splice(i, 1); }
+      },
+      createRange: () => new MockRange(),
       createElement(tag) {
         if (tag === 'div') metrics.createdDivs++;
         const el = tag === 'textarea' ? new MockTextArea(hooks) : tag === 'input' ? new MockInput('input', hooks) : new MockElement(tag, hooks);
@@ -677,7 +794,27 @@ function setupExtensionEnv() {
         return el;
       },
       createTextNode: (t) => new MockText(t),
-      execCommand: () => false,
+      execCommand(cmd, _ui, val) {
+        if (cmd !== 'insertText') return false;
+        let active = sandbox.document.activeElement;
+        while (active && active.shadowRoot && active.shadowRoot.activeElement) active = active.shadowRoot.activeElement;
+        if (!active) return false;
+        if ('value' in active) {
+          active.setRangeText(String(val), active.selectionStart, active.selectionEnd);
+          return true;
+        }
+        const root = active.getRootNode();
+        const sel = (root && typeof root.getSelection === 'function' ? root.getSelection() : null) || sandbox.getSelection();
+        if (!sel || !sel.rangeCount) return false;
+        const r = sel.getRangeAt(0);
+        if (!r.startContainer || r.startContainer.nodeType !== 3) return false;
+        const s = String(val);
+        r.startContainer.data = r.startContainer.data.slice(0, r.startOffset) + s + r.startContainer.data.slice(r.endOffset);
+        const pos = r.startOffset + s.length;
+        r.setStart(r.startContainer, pos);
+        r.setEnd(r.startContainer, pos);
+        return true;
+      },
     },
     chrome: {
       runtime: {
@@ -686,9 +823,11 @@ function setupExtensionEnv() {
         sendMessage(msg, cb) {
           metrics.sendMessageCalls++;
           if (msg.t === 'tlm:cands') cb({ cands: ['नमस्ते', 'नमस्कार'] });
+          else if (msg.t === 'tlm:convert') cb({ out: `DEV(${msg.text})` });
+          else if (msg.t === 'tlm:texttool') cb({ out: `TOOL[${msg.tool}](${msg.text})` });
           else cb({});
         },
-        onMessage: { addListener() {} },
+        onMessage: { addListener(fn) { messageListeners.push(fn); } },
       },
       storage: {
         local: {
@@ -708,6 +847,9 @@ function setupExtensionEnv() {
   const dispatchWin = (type, ev) => {
     for (const fn of (winListeners.get(type) || []).slice()) fn(ev);
   };
+  const dispatchMessage = (msg) => {
+    for (const fn of messageListeners.slice()) fn(msg);
+  };
 
   const captureBarEl = () => {
     for (const child of docRoot.childNodes) {
@@ -719,7 +861,7 @@ function setupExtensionEnv() {
     return null;
   };
 
-  return { sandbox, raf, metrics, body, docRoot, dispatchWin, captureBarEl, MockInput, MockTextArea, MockElement, MockText };
+  return { sandbox, raf, metrics, body, docRoot, dispatchWin, dispatchMessage, captureBarEl, createMockSelection, MockInput, MockTextArea, MockElement, MockText, MockShadowRoot };
 }
 
 test('extension/content.js: caches caret mirror, recopies styles lazily, and disposes cleanly', async () => {
@@ -838,6 +980,228 @@ test('extension/content.js: deduplicates keyup after input, allows nav keys and 
   env.raf.flush();
   assert.equal(env.metrics.barInnerHTMLWrites, writesBeforeScroll, 'flushed scroll rAF only repositions bar');
   assert.equal(barEl.style.top, '156px'); // er.top(120) + offsetTop(8) + offsetHeight(22) + 6 = 156px
+
+  env.sandbox.window.__tlmKeyboard.dispose();
+});
+
+test('extension/content.js: single open Shadow DOM input, textarea, and contenteditable typing, commit, and Backspace revert', async () => {
+  const env = setupExtensionEnv();
+  await new Promise((r) => setTimeout(r, 10));
+
+  // 1. Open Shadow DOM <input>: retargeted e.target is host, composedPath starts with inner input
+  const host = new env.MockElement('x-search');
+  env.body.appendChild(host);
+  const shadow = host.attachShadow({ mode: 'open' });
+  const input = new env.MockInput('input');
+  shadow.appendChild(input);
+
+  env.sandbox.document.activeElement = host;
+  shadow.activeElement = input;
+
+  input.value = 'namaste';
+  input.selectionStart = input.selectionEnd = 7;
+  env.dispatchWin('input', makeEvent('input', {
+    target: host,
+    composedPath: () => [input, shadow, host, env.body, env.docRoot],
+  }));
+  await new Promise((r) => setTimeout(r, 10));
+
+  const barEl = env.captureBarEl();
+  assert.ok(barEl, 'candidate bar created for shadow input');
+  assert.equal(barEl.style.display, 'flex', 'candidate bar visible for shadow input');
+  assert.ok(barEl.innerHTML.includes('नमस्ते'), 'candidates rendered for shadow input');
+
+  // Press Space -> commits synchronously inside shadow input
+  env.dispatchWin('keydown', makeEvent('keydown', {
+    key: ' ',
+    target: host,
+    composedPath: () => [input, shadow, host, env.body, env.docRoot],
+  }));
+  assert.equal(input.value, 'नमस्ते', 'Space commits Devanagari in shadow input');
+  // Browser inserts trailing space after synchronous commit
+  input.value = 'नमस्ते ';
+  input.selectionStart = input.selectionEnd = input.value.length;
+
+  // Press Backspace right after commit -> reverts to Roman text
+  const bsEv = makeEvent('keydown', {
+    key: 'Backspace',
+    target: host,
+    composedPath: () => [input, shadow, host, env.body, env.docRoot],
+  });
+  env.dispatchWin('keydown', bsEv);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(bsEv.defaultPrevented, true, 'Backspace revert intercepted in shadow input');
+  assert.equal(input.value, 'namaste', 'Backspace reverts committed word to Roman in shadow input');
+
+  // 2. Open Shadow DOM <textarea> with period -> danda commit
+  const ta = new env.MockTextArea();
+  shadow.appendChild(ta);
+  shadow.activeElement = ta;
+  ta.value = 'namaste';
+  ta.selectionStart = ta.selectionEnd = 7;
+  env.dispatchWin('input', makeEvent('input', {
+    target: host,
+    composedPath: () => [ta, shadow, host, env.body, env.docRoot],
+  }));
+  await new Promise((r) => setTimeout(r, 10));
+  const dotEv = makeEvent('keydown', {
+    key: '.',
+    target: host,
+    composedPath: () => [ta, shadow, host, env.body, env.docRoot],
+  });
+  env.dispatchWin('keydown', dotEv);
+  assert.equal(dotEv.defaultPrevented, true, 'period danda commit intercepts default key');
+  assert.equal(ta.value, 'नमस्ते।', 'period commits Devanagari with danda in shadow textarea');
+
+  // 3. Open Shadow DOM contenteditable: window.getSelection() is null, shadow.getSelection() provides caret & rect
+  const ce = new env.MockElement('div');
+  ce.isContentEditable = true;
+  const txt = new env.MockText('namaste');
+  ce.appendChild(txt);
+  shadow.appendChild(ce);
+  shadow.activeElement = ce;
+  shadow._selection = env.createMockSelection(txt, 7, 7, { left: 100, top: 200, right: 100, bottom: 222, width: 0, height: 22 });
+
+  // Event composedPath starts with Text node -> composedTarget resolves to parentElement (ce)
+  env.dispatchWin('input', makeEvent('input', {
+    target: host,
+    composedPath: () => [txt, ce, shadow, host, env.body, env.docRoot],
+  }));
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(barEl.style.display, 'flex', 'candidate bar visible for shadow contenteditable');
+  assert.equal(barEl.style.top, '228px', 'caretRect uses shadowRoot.getSelection() range rect (222 + 6)');
+
+  // Commit with Space in contenteditable (async path uses shadowRoot.getSelection() in selectBack & caretPos)
+  const spaceEv = makeEvent('keydown', {
+    key: ' ',
+    target: host,
+    composedPath: () => [txt, ce, shadow, host, env.body, env.docRoot],
+  });
+  env.dispatchWin('keydown', spaceEv);
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(spaceEv.defaultPrevented, true);
+  assert.equal(txt.data, 'नमस्ते ', 'contenteditable in shadow DOM commits via shadowRoot.getSelection()');
+
+  // Backspace right after commit in shadow contenteditable -> reverts
+  const ceBsEv = makeEvent('keydown', {
+    key: 'Backspace',
+    target: host,
+    composedPath: () => [txt, ce, shadow, host, env.body, env.docRoot],
+  });
+  env.dispatchWin('keydown', ceBsEv);
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(ceBsEv.defaultPrevented, true);
+  assert.equal(txt.data, 'namaste', 'Backspace reverts committed word in shadow contenteditable');
+
+  env.sandbox.window.__tlmKeyboard.dispose();
+});
+
+test('extension/content.js: nested open Shadow DOM (2 levels) resolves inner editable across all event listeners and context menu actions', async () => {
+  const env = setupExtensionEnv();
+  await new Promise((r) => setTimeout(r, 10));
+
+  const outerHost = new env.MockElement('outer-app');
+  env.body.appendChild(outerHost);
+  const outerShadow = outerHost.attachShadow({ mode: 'open' });
+
+  const innerHost = new env.MockElement('inner-editor');
+  outerShadow.appendChild(innerHost);
+  const innerShadow = innerHost.attachShadow({ mode: 'open' });
+
+  const input = new env.MockInput('input');
+  innerShadow.appendChild(input);
+  const ce = new env.MockElement('div');
+  ce.isContentEditable = true;
+  const ceText = new env.MockText('hello');
+  ce.appendChild(ceText);
+  innerShadow.appendChild(ce);
+
+  const nestedPath = (el) => [el, innerShadow, innerHost, outerShadow, outerHost, env.body, env.docRoot];
+
+  // Focus into nested input
+  env.sandbox.document.activeElement = outerHost;
+  outerShadow.activeElement = innerHost;
+  innerShadow.activeElement = input;
+
+  // 1. keyup without prior input (custom editor path) resolves nested input
+  input.value = 'nepal';
+  input.selectionStart = input.selectionEnd = 5;
+  env.dispatchWin('keyup', makeEvent('keyup', { key: 'l', target: outerHost, composedPath: () => nestedPath(input) }));
+  await new Promise((r) => setTimeout(r, 10));
+  const barEl = env.captureBarEl();
+  assert.equal(barEl.style.display, 'flex', 'keyup resolves nested shadow input');
+
+  // 2. click inside nested shadow input keeps bar open / refreshes
+  env.dispatchWin('click', makeEvent('click', { target: outerHost, composedPath: () => nestedPath(input) }));
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(barEl.style.display, 'flex', 'click inside nested shadow input preserves candidate bar');
+
+  // 3. compositionend resolves nested shadow input
+  input.value = 'kathmandu';
+  input.selectionStart = input.selectionEnd = 9;
+  env.dispatchWin('compositionend', makeEvent('compositionend', { target: outerHost, composedPath: () => nestedPath(input) }));
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(barEl.style.display, 'flex', 'compositionend resolves nested shadow input');
+
+  // 4. Commit then focusin on a different nested element clears st.last so Backspace does not revert
+  env.dispatchWin('keydown', makeEvent('keydown', { key: ' ', target: outerHost, composedPath: () => nestedPath(input) }));
+  input.value = 'नमस्ते ';
+  input.selectionStart = input.selectionEnd = input.value.length;
+  env.dispatchWin('focusin', makeEvent('focusin', { target: outerHost, composedPath: () => nestedPath(ce) }));
+  const bsAfterFocusSwitch = makeEvent('keydown', { key: 'Backspace', target: outerHost, composedPath: () => nestedPath(input) });
+  env.dispatchWin('keydown', bsAfterFocusSwitch);
+  assert.equal(bsAfterFocusSwitch.defaultPrevented, false, 'focusin on different nested element clears revert state');
+
+  // 5. beforeinput on nested contenteditable schedules refresh
+  innerShadow.activeElement = ce;
+  innerShadow._selection = env.createMockSelection(ceText, 5, 5, { left: 40, top: 80, right: 40, bottom: 100, width: 0, height: 20 });
+  env.dispatchWin('beforeinput', makeEvent('beforeinput', { target: outerHost, composedPath: () => [ceText, ...nestedPath(ce)] }));
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(barEl.style.display, 'flex', 'beforeinput resolves nested shadow contenteditable');
+
+  // 6. Context menu: content:convertSelection in nested shadow contenteditable (uses deepActiveElement + selectionFor)
+  innerShadow._selection = env.createMockSelection(ceText, 0, 5);
+  env.dispatchMessage({ t: 'content:convertSelection' });
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(ceText.data, 'DEV(hello)', 'content:convertSelection converts selection in nested shadow contenteditable');
+
+  // 7. Context menu: content:textTool in nested shadow input (uses deepActiveElement)
+  innerShadow.activeElement = input;
+  input.value = 'namaste nepal';
+  input.selectionStart = 0;
+  input.selectionEnd = 7;
+  env.dispatchMessage({ t: 'content:textTool', tool: 'fix' });
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(input.value, 'TOOL[fix](namaste) nepal', 'content:textTool replaces selection in nested shadow input');
+
+  // 8. Guardrails: password input and code editor inside open shadow DOM remain skipped; closed shadow root is ignored
+  const pw = new env.MockInput('input');
+  pw.type = 'password';
+  pw.value = 'secret';
+  pw.selectionStart = pw.selectionEnd = 6;
+  innerShadow.appendChild(pw);
+  const sendsBeforeGuard = env.metrics.sendMessageCalls;
+  env.dispatchWin('input', makeEvent('input', { target: outerHost, composedPath: () => nestedPath(pw) }));
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(env.metrics.sendMessageCalls, sendsBeforeGuard, 'password input inside shadow DOM is skipped');
+
+  const codeWrap = new env.MockElement('div');
+  codeWrap.className = 'cm-editor';
+  const codeCe = new env.MockElement('div');
+  codeCe.isContentEditable = true;
+  codeWrap.appendChild(codeCe);
+  innerShadow.appendChild(codeWrap);
+  env.dispatchWin('input', makeEvent('input', { target: outerHost, composedPath: () => nestedPath(codeCe) }));
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(env.metrics.sendMessageCalls, sendsBeforeGuard, 'code editor inside shadow DOM is skipped');
+
+  const closedHost = new env.MockElement('closed-widget');
+  env.body.appendChild(closedHost);
+  closedHost.attachShadow({ mode: 'closed' });
+  env.sandbox.document.activeElement = closedHost;
+  env.dispatchMessage({ t: 'content:convertSelection' });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(env.metrics.sendMessageCalls, sendsBeforeGuard, 'closed shadow root is ignored safely');
 
   env.sandbox.window.__tlmKeyboard.dispose();
 });
