@@ -96,12 +96,16 @@
   .g-panel.on{display:block}
   .g-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:4px}
   .g-cell{display:grid;place-items:center;padding:4px 2px;border-radius:8px;background:var(--surface);border:1px solid var(--outline-variant);text-align:center}
+  .g-glyph{display:inline-flex;align-items:baseline;justify-content:center;gap:2px}
   .g-dev{font:500 15px/1.3 'Noto Sans Devanagari',Roboto,sans-serif;color:var(--on-surface)}
+  .g-matra{font:400 11px/1.2 'Noto Sans Devanagari',Roboto,sans-serif;color:var(--on-surface-variant)}
   .g-rom{font:500 10px/1.2 Roboto,monospace;color:var(--primary)}
   .g-list{display:grid;gap:4px}
   .g-row{display:grid;grid-template-columns:28px minmax(0,1fr) auto;align-items:center;gap:6px;padding:4px 6px;border-radius:8px;background:var(--surface);border:1px solid var(--outline-variant);font-size:11px;line-height:14px}
   .g-row .g-dev{text-align:center;font-size:15px}
-  .g-row .g-note{color:var(--on-surface-variant);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .g-meta{min-width:0}
+  .g-label{font:500 11px/1.25 Roboto,sans-serif;color:var(--on-surface);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .g-ex{font:400 10.5px/1.3 Roboto,'Noto Sans Devanagari',sans-serif;color:var(--on-surface-variant);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   .g-row kbd{font-size:10px;line-height:15px;padding:0 4px}
   footer{font-size:11px;line-height:16px;letter-spacing:.5px;color:var(--on-surface-variant);text-align:center;padding:4px 0 8px}
 </style></head><body>
@@ -143,76 +147,13 @@
         <button type="button" role="tab" aria-selected="false" data-tab="consonants">Consonants</button>
         <button type="button" role="tab" aria-selected="false" data-tab="specials">Specials</button>
       </div>
-      <div class="g-panel on" id="g-vowels" role="tabpanel">
-        <div class="g-grid">
-          <div class="g-cell"><span class="g-dev">अ</span><span class="g-rom">a</span></div>
-          <div class="g-cell"><span class="g-dev">आ</span><span class="g-rom">aa</span></div>
-          <div class="g-cell"><span class="g-dev">इ</span><span class="g-rom">i</span></div>
-          <div class="g-cell"><span class="g-dev">ई</span><span class="g-rom">ee</span></div>
-          <div class="g-cell"><span class="g-dev">उ</span><span class="g-rom">u</span></div>
-          <div class="g-cell"><span class="g-dev">ऊ</span><span class="g-rom">oo</span></div>
-          <div class="g-cell"><span class="g-dev">ऋ</span><span class="g-rom">ri</span></div>
-          <div class="g-cell"><span class="g-dev">ए</span><span class="g-rom">e</span></div>
-          <div class="g-cell"><span class="g-dev">ऐ</span><span class="g-rom">ai</span></div>
-          <div class="g-cell"><span class="g-dev">ओ</span><span class="g-rom">o</span></div>
-          <div class="g-cell"><span class="g-dev">औ</span><span class="g-rom">au</span></div>
-          <div class="g-cell"><span class="g-dev">अं</span><span class="g-rom">aM</span></div>
-        </div>
-      </div>
-      <div class="g-panel" id="g-consonants" role="tabpanel">
-        <div class="g-grid">
-          <div class="g-cell"><span class="g-dev">क</span><span class="g-rom">ka</span></div>
-          <div class="g-cell"><span class="g-dev">ख</span><span class="g-rom">kha</span></div>
-          <div class="g-cell"><span class="g-dev">ग</span><span class="g-rom">ga</span></div>
-          <div class="g-cell"><span class="g-dev">घ</span><span class="g-rom">gha</span></div>
-          <div class="g-cell"><span class="g-dev">ङ</span><span class="g-rom">nga</span></div>
-          <div class="g-cell"><span class="g-dev">च</span><span class="g-rom">cha</span></div>
-          <div class="g-cell"><span class="g-dev">छ</span><span class="g-rom">chha</span></div>
-          <div class="g-cell"><span class="g-dev">ज</span><span class="g-rom">ja</span></div>
-          <div class="g-cell"><span class="g-dev">झ</span><span class="g-rom">jha</span></div>
-          <div class="g-cell"><span class="g-dev">ञ</span><span class="g-rom">yna</span></div>
-          <div class="g-cell"><span class="g-dev">ट</span><span class="g-rom">Ta</span></div>
-          <div class="g-cell"><span class="g-dev">ठ</span><span class="g-rom">Tha</span></div>
-          <div class="g-cell"><span class="g-dev">ड</span><span class="g-rom">Da</span></div>
-          <div class="g-cell"><span class="g-dev">ढ</span><span class="g-rom">Dha</span></div>
-          <div class="g-cell"><span class="g-dev">ण</span><span class="g-rom">Na</span></div>
-          <div class="g-cell"><span class="g-dev">त</span><span class="g-rom">ta</span></div>
-          <div class="g-cell"><span class="g-dev">थ</span><span class="g-rom">tha</span></div>
-          <div class="g-cell"><span class="g-dev">द</span><span class="g-rom">da</span></div>
-          <div class="g-cell"><span class="g-dev">ध</span><span class="g-rom">dha</span></div>
-          <div class="g-cell"><span class="g-dev">न</span><span class="g-rom">na</span></div>
-          <div class="g-cell"><span class="g-dev">प</span><span class="g-rom">pa</span></div>
-          <div class="g-cell"><span class="g-dev">फ</span><span class="g-rom">pha</span></div>
-          <div class="g-cell"><span class="g-dev">ब</span><span class="g-rom">ba</span></div>
-          <div class="g-cell"><span class="g-dev">भ</span><span class="g-rom">bha</span></div>
-          <div class="g-cell"><span class="g-dev">म</span><span class="g-rom">ma</span></div>
-          <div class="g-cell"><span class="g-dev">य</span><span class="g-rom">ya</span></div>
-          <div class="g-cell"><span class="g-dev">र</span><span class="g-rom">ra</span></div>
-          <div class="g-cell"><span class="g-dev">ल</span><span class="g-rom">la</span></div>
-          <div class="g-cell"><span class="g-dev">व</span><span class="g-rom">wa/va</span></div>
-          <div class="g-cell"><span class="g-dev">श</span><span class="g-rom">sha</span></div>
-          <div class="g-cell"><span class="g-dev">ष</span><span class="g-rom">shha</span></div>
-          <div class="g-cell"><span class="g-dev">स</span><span class="g-rom">sa</span></div>
-          <div class="g-cell"><span class="g-dev">ह</span><span class="g-rom">ha</span></div>
-        </div>
-      </div>
-      <div class="g-panel" id="g-specials" role="tabpanel">
-        <div class="g-list">
-          <div class="g-row"><span class="g-dev">क्ष</span><span class="g-note">kshya → क्ष्य</span><kbd>ksha</kbd></div>
-          <div class="g-row"><span class="g-dev">त्र</span><span class="g-note">patra → पत्र</span><kbd>tra</kbd></div>
-          <div class="g-row"><span class="g-dev">ज्ञ</span><span class="g-note">gyaan → ज्ञान</span><kbd>gya</kbd></div>
-          <div class="g-row"><span class="g-dev">श्र</span><span class="g-note">shram → श्रम</span><kbd>shra</kbd></div>
-          <div class="g-row"><span class="g-dev">ऋ</span><span class="g-note">rishi → ऋषि</span><kbd>ri</kbd></div>
-          <div class="g-row"><span class="g-dev">्</span><span class="g-note">Halanta · namaste → नमस्ते</span><kbd>c+c</kbd></div>
-          <div class="g-row"><span class="g-dev">ँ</span><span class="g-note">Chandrabindu · gaun → गाउँ</span><kbd>nasal</kbd></div>
-          <div class="g-row"><span class="g-dev">ं</span><span class="g-note">Anusvara · sanga → संग</span><kbd>n / M</kbd></div>
-          <div class="g-row"><span class="g-dev">।</span><span class="g-note">Purna biram · after word</span><kbd>.</kbd></div>
-        </div>
-      </div>
+      <div class="g-panel on" id="g-vowels" role="tabpanel"></div>
+      <div class="g-panel" id="g-consonants" role="tabpanel"></div>
+      <div class="g-panel" id="g-specials" role="tabpanel"></div>
     </div>
   </details>
 </div>
 <footer id="ver"></footer>
 <script src="engine/guard.js"></script>
 <script src="content.js"></script>
-<script src="popup.js"></script></body></html>
+<script type="module" src="popup.js"></script></body></html>
