@@ -818,12 +818,46 @@ impl Hybrid {
             Some(c) if c.is_ascii_alphabetic() => {}
             _ => return false,
         }
-        if !t.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '\'') || t.chars().any(|c| c.is_ascii_digit()) {
+        if !t.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '\'' || c == '\u{2019}') || t.chars().any(|c| c.is_ascii_digit()) {
             return false;
         }
-        if self.keep.contains(t.to_lowercase().trim_end_matches('\'')) {
+        let lower = t.replace('\u{2019}', "'").to_lowercase();
+        let key = lower.trim_end_matches('\'');
+        if self.keep.contains(key) || is_english_contraction(key) {
             return false;
         }
         !(t.chars().count() >= 2 && t == t.to_uppercase())
     }
+}
+
+fn is_english_contraction(norm: &str) -> bool {
+    let Some((head, tail)) = norm.split_once('\'') else {
+        return false;
+    };
+    if head.is_empty() || tail.is_empty() {
+        return false;
+    }
+    if !head.bytes().all(|b| b.is_ascii_alphabetic()) || !tail.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return false;
+    }
+    if head.len() >= 2 && head.ends_with('n') && tail.bytes().all(|b| b == b't') {
+        return true;
+    }
+    if tail.bytes().all(|b| b == b's')
+        || tail.bytes().all(|b| b == b'm')
+        || tail.bytes().all(|b| b == b'd')
+        || (tail.len() >= 2 && tail.bytes().all(|b| b == b'l'))
+        || (tail.len() >= 2 && tail.starts_with('r') && tail[1..].bytes().all(|b| b == b'e'))
+        || (tail.len() >= 2 && tail.starts_with('v') && tail[1..].bytes().all(|b| b == b'e'))
+    {
+        return true;
+    }
+    if head == "y" {
+        let a_len = tail.bytes().take_while(|&b| b == b'a').count();
+        let l_len = tail.len() - a_len;
+        if a_len >= 1 && l_len >= 2 && tail[a_len..].bytes().all(|b| b == b'l') {
+            return true;
+        }
+    }
+    false
 }
