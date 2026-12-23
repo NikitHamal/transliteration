@@ -99,10 +99,10 @@ test('fetchModelAsset streams chunks, clones before reading for cache.put, and s
   const seenLengths = [];
   const seenChunks = [];
 
-  const data = await fetchModelAsset('v6_pro/encoder.int8.onnx', {
+  const data = await fetchModelAsset('v8_compact/encoder.int8.onnx', {
     cacheStorage: storage,
     fetchImpl: async (url) => {
-      assert.equal(url, `${MODEL_BASE_URL}v6_pro/encoder.int8.onnx`);
+      assert.equal(url, `${MODEL_BASE_URL}v8_compact/encoder.int8.onnx`);
       return createChunkedResponse([chunkA, chunkB], {
         headers: { 'content-length': String(totalBytes) },
       });
@@ -126,7 +126,7 @@ test('fetchModelAsset falls back to arrayBuffer/text when body.getReader is unav
   const payload = new Uint8Array([10, 20, 30, 40]);
   const seenChunks = [];
 
-  const binData = await fetchModelAsset('v6_pro/decoder.int8.onnx', {
+  const binData = await fetchModelAsset('v8_compact/decoder.int8.onnx', {
     cacheStorage: storage,
     fetchImpl: async () => ({
       ok: true,
@@ -142,7 +142,7 @@ test('fetchModelAsset falls back to arrayBuffer/text when body.getReader is unav
   assert.deepEqual([...binData], [10, 20, 30, 40]);
   assert.deepEqual(seenChunks, [4]);
 
-  const textData = await fetchModelAsset('v6_pro/vocab.json', {
+  const textData = await fetchModelAsset('v8_compact/vocab.json', {
     cacheStorage: storage,
     fetchImpl: async () => ({
       ok: true,
@@ -166,10 +166,10 @@ test('loadModelProfile streams throttled byte progress and resets per-load state
     ['lex_ne.tsv', { chunks: [new TextEncoder().encode('namaste\tनमस्ते\n')], binary: false }],
     ['lex_hi.tsv', { chunks: [new TextEncoder().encode('namaste\tनमस्ते\n')], binary: false }],
     ['direct_ne.tsv', { chunks: [new TextEncoder().encode('nepal\tनेपाल\n')], binary: false }],
-    ['v6_pro/config.json', { chunks: [new TextEncoder().encode(JSON.stringify({ arch: 'seq2seq' }))], binary: false }],
-    ['v6_pro/vocab.json', { chunks: [new TextEncoder().encode('{"a":1}')], binary: false }],
-    ['v6_pro/encoder.int8.onnx', { chunks: [encoderChunk, encoderChunk, encoderChunk], binary: true }],
-    ['v6_pro/decoder.int8.onnx', { chunks: [decoderChunk, decoderChunk], binary: true }],
+    ['v8_compact/config.json', { chunks: [new TextEncoder().encode(JSON.stringify({ arch: 'seq2seq' }))], binary: false }],
+    ['v8_compact/vocab.json', { chunks: [new TextEncoder().encode('{"a":1}')], binary: false }],
+    ['v8_compact/encoder.int8.onnx', { chunks: [encoderChunk, encoderChunk, encoderChunk], binary: true }],
+    ['v8_compact/decoder.int8.onnx', { chunks: [decoderChunk, decoderChunk], binary: true }],
   ]);
 
   let networkFetches = 0;
@@ -199,7 +199,7 @@ test('loadModelProfile streams throttled byte progress and resets per-load state
   // 1. Cold-start load from network
   const coldEvents = [];
   const t1 = await loadModelProfile({
-    profile: 'v6_pro',
+    profile: 'v8_compact',
     Transliterator: fakeTransliterator,
     UniTLM: fakeTransliterator,
     getOrtFn: async () => ({ env: { wasm: {} } }),
@@ -224,7 +224,7 @@ test('loadModelProfile streams throttled byte progress and resets per-load state
   const fetchesBeforeCached = networkFetches;
   const cachedEvents = [];
   const t2 = await loadModelProfile({
-    profile: 'v6_pro',
+    profile: 'v8_compact',
     Transliterator: fakeTransliterator,
     UniTLM: fakeTransliterator,
     getOrtFn: async () => ({ env: { wasm: {} } }),
@@ -251,15 +251,15 @@ test('loadModelProfile reports bytesTotal: 0 when Content-Length is omitted on a
     ['lex_ne.tsv', new TextEncoder().encode('a\tअ\n')],
     ['lex_hi.tsv', new TextEncoder().encode('a\tअ\n')],
     ['direct_ne.tsv', new TextEncoder().encode('a\tअ\n')],
-    ['a4kd/config.json', new TextEncoder().encode(JSON.stringify({ arch: 'seq2seq' }))],
-    ['a4kd/vocab.json', new TextEncoder().encode('{}')],
-    ['a4kd/encoder.int8.onnx', payload],
-    ['a4kd/decoder.int8.onnx', payload],
+    ['v7_ultra_tiny/config.json', new TextEncoder().encode(JSON.stringify({ arch: 'seq2seq' }))],
+    ['v7_ultra_tiny/vocab.json', new TextEncoder().encode('{}')],
+    ['v7_ultra_tiny/encoder.int8.onnx', payload],
+    ['v7_ultra_tiny/decoder.int8.onnx', payload],
   ]);
 
   const events = [];
   await loadModelProfile({
-    profile: 'tiny',
+    profile: 'v7_ultra_tiny',
     Transliterator: { create: async () => ({ ok: true }) },
     UniTLM: { create: async () => ({ ok: true }) },
     getOrtFn: async () => ({ env: { wasm: {} } }),
@@ -287,15 +287,15 @@ test('loadModelProfile preserves byte progress when ONNX files have Content-Leng
     ['lex_ne.tsv', [new TextEncoder().encode('a\tअ\n')]],
     ['lex_hi.tsv', [new TextEncoder().encode('a\tअ\n')]],
     ['direct_ne.tsv', [new TextEncoder().encode('a\tअ\n')]],
-    ['a4kd/config.json', [new TextEncoder().encode(JSON.stringify({ arch: 'seq2seq' }))]],
-    ['a4kd/vocab.json', [new TextEncoder().encode('{}')]],
-    ['a4kd/encoder.int8.onnx', [onnxChunk, onnxChunk]],
-    ['a4kd/decoder.int8.onnx', [onnxChunk]],
+    ['v7_ultra_tiny/config.json', [new TextEncoder().encode(JSON.stringify({ arch: 'seq2seq' }))]],
+    ['v7_ultra_tiny/vocab.json', [new TextEncoder().encode('{}')]],
+    ['v7_ultra_tiny/encoder.int8.onnx', [onnxChunk, onnxChunk]],
+    ['v7_ultra_tiny/decoder.int8.onnx', [onnxChunk]],
   ]);
 
   const events = [];
   await loadModelProfile({
-    profile: 'tiny',
+    profile: 'v7_ultra_tiny',
     Transliterator: { create: async () => ({ ok: true }) },
     UniTLM: { create: async () => ({ ok: true }) },
     getOrtFn: async () => ({ env: { wasm: {} } }),

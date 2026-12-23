@@ -3,7 +3,7 @@ export const core = {
   T: null,
   ready: false,
   status: 'loading',
-  engine: 'v6_pro',
+  engine: 'v8_compact',
   error: null,
   loadMs: 0,
   commands: [],

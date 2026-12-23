@@ -75,7 +75,7 @@ Linux needs `libx11-dev libxtst-dev libxi-dev libxdo-dev pkg-config libgtk-3-dev
 `tools/pack_model.py` converts an ONNX model into the packed `s2s.tlmw` and `model.meta`:
 
 ```sh
-python3 tools/pack_model.py ../docs/model/v6_pro data
+python3 tools/pack_model.py ../docs/model/v8_compact data
 ```
 
 Check a change against a word list:

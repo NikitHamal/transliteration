@@ -31,8 +31,8 @@ const LITE_FILES = ['encoder.int8.onnx', 'decoder.int8.onnx', 'vocab.json', 'con
 const PRO_FILES = ['encoder.int8.onnx', 'decoder.int8.onnx', 'vocab.json', 'config.json'];
 
 export const PROFILES = {
-  pro: { useCtx: true, strip: false, sub: 'v6_pro' },
-  lite: { useCtx: false, strip: true, sub: 'v6_pro' },
+  pro: { useCtx: true, strip: false, sub: 'v8_compact' },
+  lite: { useCtx: false, strip: true, sub: 'v7_ultra_tiny' },
   full: { useCtx: true, strip: false },
   balanced: { useCtx: true, strip: 'ensemble' },   // base model + context scorer + subword LM, no ensemble members
   legacy: { useCtx: false, strip: true },
