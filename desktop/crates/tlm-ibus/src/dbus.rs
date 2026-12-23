@@ -1,0 +1,355 @@
+//! Linux IBus D-Bus protocol server (`org.freedesktop.IBus.Factory` and `org.freedesktop.IBus.Engine`).
+//!
+//! Works natively on both pure Wayland (GNOME, KDE, Sway, etc.) and X11 sessions
+//! without XWayland or global key hooks.
+
+use crate::config;
+use crate::data;
+use crate::engine::{Action, IbusEngineState, MAX_CANDIDATES};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use zbus::connection::Builder;
+use zbus::interface;
+use zbus::object_server::SignalEmitter;
+use zbus::{OwnedObjectPath, OwnedVariant, Structure, Variant};
+
+const BUS_NAME: &str = "org.freedesktop.IBus.TransliterationLM";
+const FACTORY_PATH: &str = "/org/freedesktop/IBus/Factory";
+
+/// Discover the IBus D-Bus socket address from `IBUS_ADDRESS` or `~/.config/ibus/bus/`.
+pub fn discover_ibus_address() -> Result<String, String> {
+    if let Ok(addr) = std::env::var("IBUS_ADDRESS") {
+        if !addr.trim().is_empty() {
+            return Ok(addr.trim().to_string());
+        }
+    }
+    let bus_dir = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+        .ok_or_else(|| "cannot locate ~/.config/ibus/bus".to_string())?
+        .join("ibus")
+        .join("bus");
+
+    let entries = std::fs::read_dir(&bus_dir)
+        .map_err(|e| format!("cannot read {}: {e} (is ibus-daemon running?)", bus_dir.display()))?;
+
+    let mut files: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_file() {
+            let mtime = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            files.push((mtime, p));
+        }
+    }
+    // Prefer the most recently modified bus file (matches active Wayland/X11 display)
+    files.sort_by(|a, b| b.0.cmp(&a.0));
+    for (_, path) in files {
+        if let Ok(content) = std::fs::read_to_string(&path) {
+            for line in content.lines() {
+                if let Some(addr) = line.strip_prefix("IBUS_ADDRESS=") {
+                    let trimmed = addr.trim();
+                    if !trimmed.is_empty() {
+                        return Ok(trimmed.to_string());
+                    }
+                }
+            }
+        }
+    }
+    Err(format!("no IBUS_ADDRESS found in {}", bus_dir.display()))
+}
+
+fn empty_attachments() -> HashMap<String, Variant<'static>> {
+    HashMap::new()
+}
+
+fn make_ibus_attribute(attr_type: u32, value: u32, start: u32, end: u32) -> Variant<'static> {
+    let s = Structure::builder()
+        .add_field("IBusAttribute")
+        .add_field(empty_attachments())
+        .add_field(attr_type)
+        .add_field(value)
+        .add_field(start)
+        .add_field(end)
+        .build()
+        .unwrap();
+    Variant::from(s)
+}
+
+fn make_ibus_text(text: &str, underline: bool) -> OwnedVariant {
+    let mut attrs: Vec<Variant<'static>> = Vec::new();
+    if underline && !text.is_empty() {
+        // IBUS_ATTR_TYPE_UNDERLINE = 1, IBUS_ATTR_UNDERLINE_SINGLE = 1
+        attrs.push(make_ibus_attribute(1, 1, 0, text.chars().count() as u32));
+    }
+    let attr_list = Variant::from(
+        Structure::builder()
+            .add_field("IBusAttrList")
+            .add_field(empty_attachments())
+            .add_field(attrs)
+            .build()
+            .unwrap(),
+    );
+    let ibus_text = Variant::from(
+        Structure::builder()
+            .add_field("IBusText")
+            .add_field(empty_attachments())
+            .add_field(text.to_string())
+            .add_field(attr_list)
+            .build()
+            .unwrap(),
+    );
+    OwnedVariant::try_from(ibus_text).expect("valid IBusText variant")
+}
+
+fn make_ibus_lookup_table(candidates: &[String], cursor: u32) -> OwnedVariant {
+    let cand_vals: Vec<Variant<'static>> = candidates
+        .iter()
+        .map(|c| Variant::from(make_ibus_text(c, false)))
+        .collect();
+    let label_vals: Vec<Variant<'static>> = (1..=candidates.len())
+        .map(|i| Variant::from(make_ibus_text(&i.to_string(), false)))
+        .collect();
+
+    // IBusLookupTable: (sa{sv}uubbiavav)
+    // page_size, cursor_pos, cursor_visible, round, orientation (2 = IBUS_ORIENTATION_SYSTEM), candidates, labels
+    let tbl = Variant::from(
+        Structure::builder()
+            .add_field("IBusLookupTable")
+            .add_field(empty_attachments())
+            .add_field(MAX_CANDIDATES as u32)
+            .add_field(cursor)
+            .add_field(true)
+            .add_field(true)
+            .add_field(2i32)
+            .add_field(cand_vals)
+            .add_field(label_vals)
+            .build()
+            .unwrap(),
+    );
+    OwnedVariant::try_from(tbl).expect("valid IBusLookupTable variant")
+}
+
+struct IbusEngineObject {
+    state: Arc<Mutex<IbusEngineState>>,
+}
+
+impl IbusEngineObject {
+    async fn emit_actions(&self, emitter: &SignalEmitter<'_>, actions: Vec<Action>) {
+        for action in actions {
+            match action {
+                Action::CommitText(text) => {
+                    let _ = Self::commit_text(emitter, make_ibus_text(&text, false)).await;
+                }
+                Action::UpdatePreedit { text, cursor } => {
+                    let _ = Self::update_preedit_text(emitter, make_ibus_text(&text, true), cursor, true).await;
+                }
+                Action::HidePreedit => {
+                    let _ = Self::hide_preedit_text(emitter).await;
+                }
+                Action::UpdateLookupTable { candidates, cursor } => {
+                    let _ = Self::update_lookup_table(
+                        emitter,
+                        make_ibus_lookup_table(&candidates, cursor),
+                        true,
+                    )
+                    .await;
+                }
+                Action::HideLookupTable => {
+                    let _ = Self::hide_lookup_table(emitter).await;
+                }
+            }
+        }
+    }
+}
+
+#[interface(name = "org.freedesktop.IBus.Engine")]
+impl IbusEngineObject {
+    async fn process_key_event(
+        &self,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
+        keyval: u32,
+        _keycode: u32,
+        state: u32,
+    ) -> bool {
+        let (handled, actions) = {
+            let mut st = self.state.lock().unwrap();
+            st.process_key_event(keyval, state)
+        };
+        self.emit_actions(&emitter, actions).await;
+        handled
+    }
+
+    async fn candidate_clicked(
+        &self,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
+        index: u32,
+        _button: u32,
+        _state: u32,
+    ) {
+        let actions = {
+            let mut st = self.state.lock().unwrap();
+            st.candidate_clicked(index)
+        };
+        self.emit_actions(&emitter, actions).await;
+    }
+
+    async fn cursor_up(&self, #[zbus(signal_emitter)] emitter: SignalEmitter<'_>) {
+        let actions = {
+            let mut st = self.state.lock().unwrap();
+            st.cursor_up()
+        };
+        self.emit_actions(&emitter, actions).await;
+    }
+
+    async fn cursor_down(&self, #[zbus(signal_emitter)] emitter: SignalEmitter<'_>) {
+        let actions = {
+            let mut st = self.state.lock().unwrap();
+            st.cursor_down()
+        };
+        self.emit_actions(&emitter, actions).await;
+    }
+
+    async fn page_up(&self, #[zbus(signal_emitter)] emitter: SignalEmitter<'_>) {
+        self.cursor_up(emitter).await;
+    }
+
+    async fn page_down(&self, #[zbus(signal_emitter)] emitter: SignalEmitter<'_>) {
+        self.cursor_down(emitter).await;
+    }
+
+    async fn focus_in(&self) {}
+
+    async fn focus_out(&self, #[zbus(signal_emitter)] emitter: SignalEmitter<'_>) {
+        let actions = {
+            let mut st = self.state.lock().unwrap();
+            st.reset()
+        };
+        self.emit_actions(&emitter, actions).await;
+    }
+
+    async fn reset(&self, #[zbus(signal_emitter)] emitter: SignalEmitter<'_>) {
+        let actions = {
+            let mut st = self.state.lock().unwrap();
+            st.reset()
+        };
+        self.emit_actions(&emitter, actions).await;
+    }
+
+    async fn enable(&self) {}
+
+    async fn disable(&self, #[zbus(signal_emitter)] emitter: SignalEmitter<'_>) {
+        let actions = {
+            let mut st = self.state.lock().unwrap();
+            st.reset()
+        };
+        self.emit_actions(&emitter, actions).await;
+    }
+
+    async fn set_cursor_location(&self, _x: i32, _y: i32, _w: i32, _h: i32) {}
+
+    async fn set_capabilities(&self, _cap: u32) {}
+
+    async fn destroy(&self, #[zbus(signal_emitter)] emitter: SignalEmitter<'_>) {
+        let actions = {
+            let mut st = self.state.lock().unwrap();
+            st.reset()
+        };
+        self.emit_actions(&emitter, actions).await;
+    }
+
+    #[zbus(signal)]
+    async fn commit_text(emitter: &SignalEmitter<'_>, text: OwnedVariant) -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    async fn update_preedit_text(
+        emitter: &SignalEmitter<'_>,
+        text: OwnedVariant,
+        cursor_pos: u32,
+        visible: bool,
+    ) -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    async fn hide_preedit_text(emitter: &SignalEmitter<'_>) -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    async fn update_lookup_table(
+        emitter: &SignalEmitter<'_>,
+        table: OwnedVariant,
+        visible: bool,
+    ) -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    async fn hide_lookup_table(emitter: &SignalEmitter<'_>) -> zbus::Result<()>;
+}
+
+struct IbusFactory {
+    next_id: AtomicU64,
+    shared_state: Arc<Mutex<IbusEngineState>>,
+}
+
+#[interface(name = "org.freedesktop.IBus.Factory")]
+impl IbusFactory {
+    async fn create_engine(
+        &self,
+        #[zbus(object_server)] server: &zbus::ObjectServer,
+        _engine_name: &str,
+    ) -> zbus::fdo::Result<OwnedObjectPath> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let path_str = format!("/org/freedesktop/IBus/Engine/{id}");
+        let path = OwnedObjectPath::try_from(path_str)
+            .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
+        let obj = IbusEngineObject {
+            state: Arc::clone(&self.shared_state),
+        };
+        server
+            .at(&path, obj)
+            .await
+            .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
+        Ok(path)
+    }
+
+    async fn destroy(&self) {}
+}
+
+pub fn run_ibus_daemon() -> Result<(), String> {
+    let addr = discover_ibus_address()?;
+    let cfg = config::load();
+    let dir = data::find();
+    if dir.is_none() {
+        eprintln!("tlm-ibus: warning: model data directory not found (set TLM_DATA or install to /usr/share/tlm)");
+    }
+
+    let state = Arc::new(Mutex::new(IbusEngineState::new(
+        dir,
+        config::learned_path(),
+        cfg.danda,
+        cfg.idle_secs,
+    )));
+
+    let factory = IbusFactory {
+        next_id: AtomicU64::new(1),
+        shared_state: Arc::clone(&state),
+    };
+
+    let _conn = zbus::block_on(async {
+        Builder::address(addr.as_str())
+            .name(BUS_NAME)
+            .serve_at(FACTORY_PATH, factory)
+            .build()
+            .await
+            .map_err(|e| format!("cannot connect to IBus daemon at '{addr}': {e}"))
+    })?;
+
+    // Periodic idle memory reclamation loop while zbus handles D-Bus calls on its internal executor
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(5));
+        if let Ok(mut st) = state.lock() {
+            st.reclaim_if_idle();
+        }
+    }
+}

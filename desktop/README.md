@@ -4,32 +4,32 @@ Native Rust apps for Linux, macOS and Windows. Type Roman Nepali in any app and 
 
 | crate | what it is |
 |---|---|
-| `tlm-core` | the engine: lexicon, phonetic keys, int8 transformer and spelling rules. No runtime dependencies. |
-| `tlm-cli` | `tlm convert`, `tlm suggest`, `tlm eval` for quick checks and benchmarks; `tlm fix`, `tlm formal`, `tlm summary` for the writing tools |
-| `tlm-desktop` | system-wide typing in the background |
+| `tlm-core` | the engine: lexicon, phonetic keys, int8 v8 transformer, compact bigram LM, and spelling rules. No runtime dependencies. |
+| `tlm-cli` | `tlm convert`, `tlm suggest`, `tlm eval` for quick checks and benchmarks; `tlm fix` for the spelling & spacing tool |
+| `tlm-desktop` | system-wide typing with a non-focus-stealing floating candidate popup (Windows, macOS, and X11 Linux) |
+| `tlm-ibus` | native Linux IBus engine for pure Wayland and X11 sessions |
 
 ## The engine
 
-It is the same pipeline as the web app and the browser extension (v6 Pro): a 147k word lexicon and morphology propose candidates, the model scores them, a beam search handles unseen words, and orthography rules choose between spellings.
-
-On the human Nepali test words (4,075 words) it gets 68.8% top-1 and 87.2% top-5. Against the ONNX Runtime reference the top-1 pick is identical for 99.3% of words. A word takes about 6 ms on one core.
+It uses the v8 pipeline (`v8_compact` / `v8_pro`): a 147k word lexicon and morphology propose candidates, the int8 transformer scores them, a beam search handles unseen words, orthography rules choose between spellings, and an optional compact stem-bigram LM (`subword_lm.tsv`) provides previous-word context scoring.
 
 The model is stored as int8 and used as int8, with hand written AVX2 and NEON dot products and a portable fallback, so there is no ONNX Runtime and no other dependency.
 
-The sentence layer (word joining and the context model) lives in the web app and the extension. Here every word is ranked on its own, which is what typing needs.
-
 ## Using the app
 
+- Type a Romanized Nepali word to see up to 5 ranked Devanagari candidates in a floating popup near the caret.
+- **Space** commits the highlighted candidate (`#1` by default).
+- **1**–**5** commits that candidate immediately and remembers the choice in `learned.tsv`.
+- **Up / Down arrows** move the selection in the popup.
+- **Escape** dismisses the popup and keeps the raw Roman text.
 - **Ctrl+Alt+Space** turns conversion on or off.
 - **Ctrl+Alt+J** swaps the word you just typed for the next candidate. The choice is remembered.
 - **Ctrl+Alt+Z** puts the word back as you typed it.
 - Acronyms and common English words (`gmail`, `API`) are left alone.
 
-Writing tools work on selected Nepali text in any app. The text is rewritten on your computer and pasted back over the selection; your clipboard is restored afterwards.
+Writing tool on selected Nepali text in any app (rewritten offline and pasted back; clipboard is restored afterwards):
 
 - **Ctrl+Alt+F** fixes spelling and spacing (हरु → हरू, राजनितिक → राजनीतिक, नेपाल को → नेपालको, `|` → `।`).
-- **Ctrl+Alt+H** makes it formal: तिमी/तँ and ऊ/उनी become तपाईं/उहाँ, with the verbs to match.
-- **Ctrl+Alt+S** replaces it with a short summary.
 
 Settings are plain `key=value` lines in `~/.config/tlm/config` (`%APPDATA%\tlm\config` on Windows):
 
@@ -58,9 +58,9 @@ On Windows unzip the archive and run `install.ps1` in PowerShell. The installer 
 
 Platform notes:
 
-- **macOS** asks for Accessibility and Input Monitoring permission on first run.
-- **Linux** needs an X11 or XWayland session. Pure Wayland apps do not deliver key events to other programs.
-- Key injection works by replacing the typed word, so very fast typing during the few milliseconds of a replacement can go wrong. Keys typed while the model is working are put back.
+- **macOS** asks for Accessibility and Input Monitoring permission on first run (used for global typing and caret-anchored popup positioning).
+- **Linux** ships `tlm-ibus`, a native IBus engine that works on both pure Wayland (GNOME, KDE, etc.) and X11 sessions without XWayland. Enable **TransliterationLM (Nepali)** in your system Input Sources after installing. (`tlm-desktop` remains available for X11 sessions.)
+- **Windows** queries the active caret via `GetGUIThreadInfo` with window/pointer fallback to anchor the non-focus-stealing candidate popup.
 
 ## Build
 

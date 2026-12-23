@@ -1,17 +1,17 @@
 //! System-wide Nepali typing.
 //!
-//! Type a roman word in any app. When you press Space or punctuation the word is replaced by its Devanagari
-//! spelling. The model is only in memory while you type and is released after a short idle period.
+//! Type a roman word in any app. A non-focus-stealing candidate popup shows up to five ranked
+//! Devanagari suggestions near the caret. Press Space to commit the selected candidate, `1`-`5`
+//! to pick a specific candidate (and remember the choice), arrows to move selection, or Escape
+//! to keep the raw Roman text. The model is only in memory while you type and is released after
+//! a short idle period.
 //!
 //! Ctrl+Alt+Space  turn conversion on or off
 //! Ctrl+Alt+J      swap the last word for the next candidate (and remember the choice)
 //! Ctrl+Alt+Z      put the last word back as typed
 //!
-//! Writing tools on the selected Devanagari text (copied, rewritten on this machine, pasted back):
+//! Writing tool on selected Devanagari text (copied, rewritten on this machine, pasted back):
 //! Ctrl+Alt+F      fix spelling and spacing
-//! Ctrl+Alt+H      make it formal (तपाईं / उहाँ)
-//! Ctrl+Alt+S      summarize
-//!
 //! Preeti <-> Unicode conversion on selected text (instant, no model load):
 //! Ctrl+Alt+U      convert Preeti to Unicode
 //! Ctrl+Alt+P      convert Unicode to Preeti
@@ -19,17 +19,20 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod autostart;
+mod caret;
 mod config;
 mod data;
 mod icons;
 mod notify;
 mod os_context;
+mod popup;
 mod span;
 
 use enigo::{Direction, Enigo, Key as EKey, Keyboard, Settings};
 use icons::TrayState;
 use muda::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu};
 use notify::ErrorGate;
+use popup::{CandidatePopup, PopupModel};
 use rdev::{listen, EventType, Key};
 use std::net::TcpListener;
 use std::path::PathBuf;
@@ -151,6 +154,39 @@ enum AppEvent {
     ErrorState(ErrorKind),
     ClearError(ErrorKind),
     ClearDataError,
+    ShowPopup(PopupModel),
+    HidePopup,
+}
+
+/// Shared state for the active live candidate popup.
+#[derive(Default)]
+struct LiveState {
+    roman: String,
+    candidates: Vec<String>,
+    selected: usize,
+    seq: u64,
+}
+
+impl LiveState {
+    fn clear(&mut self) {
+        self.roman.clear();
+        self.candidates.clear();
+        self.selected = 0;
+        self.seq = self.seq.wrapping_add(1);
+    }
+
+    fn move_selection(&mut self, delta: isize) -> Option<PopupModel> {
+        if self.candidates.is_empty() {
+            return None;
+        }
+        let len = self.candidates.len() as isize;
+        self.selected = (self.selected as isize + delta).rem_euclid(len) as usize;
+        Some(PopupModel::new(
+            self.roman.clone(),
+            self.candidates.clone(),
+            self.selected,
+        ))
+    }
 }
 
 fn should_queue_warm(loaded: &AtomicBool, warm_pending: &AtomicBool) -> bool {
@@ -286,7 +322,9 @@ struct Typed {
 }
 
 enum Job {
-    Convert { roman: String, delimiter: char, typed: Arc<Mutex<Typed>> },
+    Preview { roman: String, seq: u64 },
+    Convert { roman: String, delimiter: char, selected: usize, typed: Arc<Mutex<Typed>> },
+    CommitPick { roman: String, idx: usize, extra_erase: usize },
     Cycle,
     Revert,
     Warm,
@@ -300,8 +338,22 @@ struct Last {
     roman: String,
     cands: Vec<String>,
     idx: usize,
-    delimiter: char,
+    delimiter: Option<char>,
     shown: usize,
+}
+
+fn candidate_digit(k: Key, shift: bool) -> Option<usize> {
+    if shift {
+        return None;
+    }
+    match k {
+        Key::Num1 | Key::Kp1 => Some(0),
+        Key::Num2 | Key::Kp2 => Some(1),
+        Key::Num3 | Key::Kp3 => Some(2),
+        Key::Num4 | Key::Kp4 => Some(3),
+        Key::Num5 | Key::Kp5 => Some(4),
+        _ => None,
+    }
 }
 
 fn letter(k: Key, shift: bool) -> Option<char> {
@@ -433,24 +485,35 @@ fn run_tool<I: TextInjector>(enigo: &mut I, state: &mut WorkerState, tool: &str)
     if std::env::var_os("TLM_DEBUG").is_some() { eprintln!("{tool} took {:?}", t0.elapsed()); }
 }
 
-fn with_delim(word: &str, d: char, danda: bool, guarded: bool) -> String {
+fn with_delim(word: &str, d: Option<char>, danda: bool, guarded: bool) -> String {
     let mut s = word.to_string();
-    let use_danda = d == '.'
-        && danda
-        && !guarded
-        && !span::is_guarded_span(word)
-        && word.chars().last().is_some_and(|c| ('\u{0900}'..='\u{097F}').contains(&c));
-    s.push(if use_danda { '।' } else { d });
+    if let Some(d) = d {
+        let use_danda = d == '.'
+            && danda
+            && !guarded
+            && !span::is_guarded_span(word)
+            && word.chars().last().is_some_and(|c| ('\u{0900}'..='\u{097F}').contains(&c));
+        s.push(if use_danda { '।' } else { d });
+    }
     s
 }
 
-fn format_committed_word(word: &str, delimiter: char, danda: bool, preeti: bool) -> String {
+fn format_committed_word(word: &str, delimiter: Option<char>, danda: bool, preeti: bool) -> String {
     let text = with_delim(word, delimiter, danda, false);
     if preeti {
         tlm_core::unicode_to_preeti(&text)
     } else {
         text
     }
+}
+
+fn record_learned(state: &mut WorkerState, roman: &str, word: &str) {
+    state.used = Instant::now();
+    let key = record_learned_word(&mut state.user, roman, word);
+    if let Some(e) = state.engine.as_mut() {
+        e.learn(&key, word);
+    }
+    config::save_user(&state.user);
 }
 
 enum KeyAction {
@@ -656,6 +719,7 @@ where
 fn worker(
     rx: Receiver<Job>,
     state: WorkerState,
+    live: Arc<Mutex<LiveState>>,
     danda: Arc<AtomicBool>,
     preeti: Arc<AtomicBool>,
     idle_secs: Arc<AtomicU64>,
@@ -663,6 +727,7 @@ fn worker(
     worker_with_deps(
         rx,
         state,
+        live,
         danda,
         preeti,
         idle_secs,
@@ -674,6 +739,7 @@ fn worker(
 fn worker_with_deps<I, FInit, FFind>(
     rx: Receiver<Job>,
     mut state: WorkerState,
+    live: Arc<Mutex<LiveState>>,
     danda: Arc<AtomicBool>,
     preeti: Arc<AtomicBool>,
     idle_secs: Arc<AtomicU64>,
@@ -687,6 +753,7 @@ fn worker_with_deps<I, FInit, FFind>(
     let mut enigo: Option<I> = None;
     let _ = ensure_injector(&mut enigo, &mut init_injector, &state);
     let mut last: Option<Last> = None;
+    let mut prev_word: Option<String> = None;
     while let Some(job) = recv_job_with_idle(&rx, &mut state, || {
         Duration::from_secs(idle_secs.load(Ordering::SeqCst))
     }) {
@@ -720,18 +787,64 @@ fn worker_with_deps<I, FInit, FFind>(
             }
             Job::Tool(tool) => {
                 last = None;
+                prev_word = None;
                 let Some(inj) = ensure_injector(&mut enigo, &mut init_injector, &state) else { continue };
                 run_tool(inj, &mut state, tool);
             }
-            Job::Convert { roman, delimiter, typed } => {
+            Job::Preview { roman, seq } => {
+                // Drop stale preview jobs if newer keystrokes arrived
+                if live.lock().unwrap().seq != seq {
+                    continue;
+                }
+                let Some(engine) = state.engine() else { continue };
+                if !engine.is_word(&roman) {
+                    state.send_event(AppEvent::HidePopup);
+                    continue;
+                }
+                let cands = engine.suggest_with_context(&roman, prev_word.as_deref(), 5);
+                let model = {
+                    let mut st = live.lock().unwrap();
+                    if st.seq != seq {
+                        continue;
+                    }
+                    st.roman = roman.clone();
+                    st.candidates = cands.clone();
+                    st.selected = 0;
+                    PopupModel::new(roman, cands, 0)
+                };
+                state.send_event(AppEvent::ShowPopup(model));
+            }
+            Job::CommitPick { roman, idx, extra_erase } => {
                 last = None;
                 let Some(inj) = ensure_injector(&mut enigo, &mut init_injector, &state) else { continue };
                 let Some(engine) = state.engine() else { continue };
                 if !engine.is_word(&roman) {
                     continue;
                 }
-                let cands = engine.suggest(&roman, 5);
-                let Some(word) = cands.first().cloned() else { continue };
+                let cands = engine.suggest_with_context(&roman, prev_word.as_deref(), 5);
+                let picked_idx = idx.min(cands.len().saturating_sub(1));
+                let Some(word) = cands.get(picked_idx).cloned() else { continue };
+                let text = format_committed_word(&word, None, use_danda, use_preeti);
+                let shown = text.chars().count();
+                if std::env::var_os("TLM_DEBUG").is_some() {
+                    eprintln!("pick len={} idx={picked_idx} -> len={shown}", roman.chars().count());
+                }
+                inj.replace(roman.chars().count() + extra_erase, &text);
+                record_learned(&mut state, &roman, &word);
+                prev_word = Some(word);
+                last = Some(Last { roman, cands, idx: picked_idx, delimiter: None, shown });
+            }
+            Job::Convert { roman, delimiter, selected, typed } => {
+                last = None;
+                let Some(inj) = ensure_injector(&mut enigo, &mut init_injector, &state) else { continue };
+                let Some(engine) = state.engine() else { continue };
+                if !engine.is_word(&roman) {
+                    prev_word = None;
+                    continue;
+                }
+                let cands = engine.suggest_with_context(&roman, prev_word.as_deref(), 5);
+                let picked_idx = selected.min(cands.len().saturating_sub(1));
+                let Some(word) = cands.get(picked_idx).cloned() else { continue };
                 // keys typed while the model was working are still on screen after the word: put them back
                 let (extra, abort) = {
                     let mut t = typed.lock().unwrap();
@@ -741,7 +854,7 @@ fn worker_with_deps<I, FInit, FFind>(
                 if abort {
                     continue;
                 }
-                let text = format_committed_word(&word, delimiter, use_danda, use_preeti);
+                let text = format_committed_word(&word, Some(delimiter), use_danda, use_preeti);
                 let shown = text.chars().count();
                 if std::env::var_os("TLM_DEBUG").is_some() {
                     eprintln!(
@@ -752,7 +865,15 @@ fn worker_with_deps<I, FInit, FFind>(
                     );
                 }
                 inj.replace(roman.chars().count() + 1 + extra.chars().count(), &format!("{text}{extra}"));
-                last = Some(Last { roman, cands, idx: 0, delimiter, shown });
+                if picked_idx > 0 {
+                    record_learned(&mut state, &roman, &word);
+                }
+                prev_word = if matches!(delimiter, '.' | '?' | '!' | ';' | ':') {
+                    None
+                } else {
+                    Some(word)
+                };
+                last = Some(Last { roman, cands, idx: picked_idx, delimiter: Some(delimiter), shown });
             }
             Job::Cycle | Job::Revert => {
                 let Some(l) = last.as_mut() else { continue };
@@ -765,12 +886,10 @@ fn worker_with_deps<I, FInit, FFind>(
                 inj.replace(l.shown, &text);
                 l.shown = text.chars().count();
                 if cycle && is_cand {
-                    state.used = Instant::now();
-                    let key = record_learned_word(&mut state.user, &l.roman, &word);
-                    if let Some(e) = state.engine.as_mut() {
-                        e.learn(&key, &word);
-                    }
-                    config::save_user(&state.user);
+                    record_learned(&mut state, &l.roman, &word);
+                    prev_word = Some(word);
+                } else {
+                    prev_word = None;
                 }
             }
         }
@@ -792,14 +911,22 @@ fn format_shortcut(key: &str) -> String {
 fn shortcut_menu_labels(is_macos: bool) -> [String; 8] {
     [
         format!("{}  —  Toggle Nepali typing", format_shortcut_for("Space", is_macos)),
+        "1-5 / Arrows    —  Pick candidate from popup".to_string(),
+        "Space / Esc     —  Commit candidate / Keep Roman".to_string(),
         format!("{}      —  Next candidate", format_shortcut_for("J", is_macos)),
         format!("{}      —  Undo last word", format_shortcut_for("Z", is_macos)),
         format!("{}      —  Fix spelling & spacing", format_shortcut_for("F", is_macos)),
-        format!("{}      —  Make formal (तपाईं / उहाँ)", format_shortcut_for("H", is_macos)),
-        format!("{}      —  Summarize selection", format_shortcut_for("S", is_macos)),
         format!("{}      —  Preeti → Unicode (selection)", format_shortcut_for("U", is_macos)),
         format!("{}      —  Unicode → Preeti (selection)", format_shortcut_for("P", is_macos)),
     ]
+}
+
+fn help_text() -> String {
+    format!(
+        "tlm-desktop {}\nType roman Nepali anywhere with inline candidate suggestions.\n\n  1-5 / Arrows    pick a candidate from the popup\n  Space / Esc     commit selected candidate / keep raw Roman text\n  Ctrl+Alt+Space  turn on or off\n  Ctrl+Alt+J      next candidate for the last word\n  Ctrl+Alt+Z      undo the last conversion\n\n  On selected Nepali text:\n  Ctrl+Alt+F      fix spelling and spacing\n  Ctrl+Alt+U      convert Preeti to Unicode\n  Ctrl+Alt+P      convert Unicode to Preeti\n\n  --install       start at login\n  --uninstall     do not start at login\n\nConfig: {}",
+        env!("CARGO_PKG_VERSION"),
+        config::path().display()
+    )
 }
 
 fn tray_status_label(enabled: bool, paused_reason: Option<&str>, error_reason: Option<&str>) -> String {
@@ -887,9 +1014,9 @@ fn build_tray_menu(cfg: &config::Config, errors: &ActiveErrors) -> TrayMenuHandl
         &MenuItem::new(&labels[0], false, None),
         &MenuItem::new(&labels[1], false, None),
         &MenuItem::new(&labels[2], false, None),
-        &PredefinedMenuItem::separator(),
         &MenuItem::new(&labels[3], false, None),
         &MenuItem::new(&labels[4], false, None),
+        &PredefinedMenuItem::separator(),
         &MenuItem::new(&labels[5], false, None),
         &PredefinedMenuItem::separator(),
         &MenuItem::new(&labels[6], false, None),
@@ -987,6 +1114,7 @@ fn spawn_listener(
     enabled: Arc<AtomicBool>,
     reset_buf: Arc<AtomicBool>,
     excluded_apps: Arc<RwLock<Vec<String>>>,
+    live: Arc<Mutex<LiveState>>,
     errors: Arc<ErrorGate>,
     proxy: EventLoopProxy<AppEvent>,
     running: Arc<AtomicBool>,
@@ -1007,11 +1135,15 @@ fn spawn_listener(
             if reset_buf.swap(false, Ordering::SeqCst) {
                 guard.reset_buffers();
                 focus_cache.invalidate();
+                live.lock().unwrap().clear();
+                let _ = cb_proxy.send_event(AppEvent::HidePopup);
             }
             match event.event_type {
                 EventType::ButtonPress(_) => {
                     focus_cache.invalidate();
                     guard.reset_buffers();
+                    live.lock().unwrap().clear();
+                    let _ = cb_proxy.send_event(AppEvent::HidePopup);
                 }
                 EventType::KeyRelease(k) => match k {
                     Key::ShiftLeft | Key::ShiftRight => shift = false,
@@ -1037,6 +1169,8 @@ fn spawn_listener(
                         guard.update_focus(&focus, &list)
                     };
                     if focus_changed {
+                        live.lock().unwrap().clear();
+                        let _ = cb_proxy.send_event(AppEvent::HidePopup);
                         let _ = cb_proxy.send_event(AppEvent::FocusChanged {
                             app_id: focus.app_id.clone(),
                             paused_reason: paused_reason.clone(),
@@ -1066,6 +1200,8 @@ fn spawn_listener(
                                 let next = !enabled.load(Ordering::SeqCst);
                                 enabled.store(next, Ordering::SeqCst);
                                 guard.reset_buffers();
+                                live.lock().unwrap().clear();
+                                let _ = cb_proxy.send_event(AppEvent::HidePopup);
                                 let _ = cb_proxy.send_event(AppEvent::ToggleChanged(next));
                             }
                             Key::KeyJ if enabled.load(Ordering::SeqCst) && paused_reason.is_none() && guard.fresh => {
@@ -1075,12 +1211,12 @@ fn spawn_listener(
                                 let _ = tx.send(Job::Revert);
                                 guard.fresh = false;
                             }
-                            Key::KeyF | Key::KeyH | Key::KeyS | Key::KeyU | Key::KeyP if paused_reason.is_none() => {
+                            Key::KeyF | Key::KeyU | Key::KeyP if paused_reason.is_none() => {
                                 guard.reset_buffers();
+                                live.lock().unwrap().clear();
+                                let _ = cb_proxy.send_event(AppEvent::HidePopup);
                                 let _ = tx.send(Job::Tool(match k {
                                     Key::KeyF => "fix",
-                                    Key::KeyH => "formal",
-                                    Key::KeyS => "summary",
                                     Key::KeyU => "preeti2uni",
                                     _ => "uni2preeti",
                                 }));
@@ -1092,15 +1228,87 @@ fn spawn_listener(
                     if !enabled.load(Ordering::SeqCst) || paused_reason.is_some() {
                         return;
                     }
+                    if !ctrl && !alt && !meta && !guard.buf.is_empty() && !guard.span.is_guarded() {
+                        if k == Key::Escape {
+                            guard.reset_buffers();
+                            live.lock().unwrap().clear();
+                            let _ = cb_proxy.send_event(AppEvent::HidePopup);
+                            return;
+                        }
+                        if k == Key::DownArrow {
+                            if let Some(model) = live.lock().unwrap().move_selection(1) {
+                                let _ = cb_proxy.send_event(AppEvent::ShowPopup(model));
+                            }
+                            return;
+                        }
+                        if k == Key::UpArrow {
+                            if let Some(model) = live.lock().unwrap().move_selection(-1) {
+                                let _ = cb_proxy.send_event(AppEvent::ShowPopup(model));
+                            }
+                            return;
+                        }
+                        if let Some(idx) = candidate_digit(k, shift) {
+                            let can_pick = {
+                                let st = live.lock().unwrap();
+                                idx < st.candidates.len()
+                            };
+                            if can_pick {
+                                let roman = std::mem::take(&mut guard.buf);
+                                guard.span.clear();
+                                guard.fresh = true;
+                                live.lock().unwrap().clear();
+                                let _ = cb_proxy.send_event(AppEvent::HidePopup);
+                                let _ = tx.send(Job::CommitPick { roman, idx, extra_erase: 1 });
+                                return;
+                            }
+                        }
+                    }
                     match guard.handle_key_press(k, shift, ctrl, alt, meta) {
-                        KeyAction::None => {}
                         KeyAction::Warm => {
                             if should_queue_warm(&ENGINE_LOADED, &WARM_PENDING) {
                                 let _ = tx.send(Job::Warm);
                             }
+                            if !guard.buf.is_empty() && !guard.span.is_guarded() {
+                                let seq = {
+                                    let mut st = live.lock().unwrap();
+                                    st.seq = st.seq.wrapping_add(1);
+                                    st.seq
+                                };
+                                let _ = tx.send(Job::Preview { roman: guard.buf.clone(), seq });
+                            }
                         }
                         KeyAction::Convert { roman, delimiter, typed } => {
-                            let _ = tx.send(Job::Convert { roman, delimiter, typed });
+                            let selected = {
+                                let mut st = live.lock().unwrap();
+                                let s = st.selected;
+                                st.clear();
+                                s
+                            };
+                            let _ = cb_proxy.send_event(AppEvent::HidePopup);
+                            let _ = tx.send(Job::Convert { roman, delimiter, selected, typed });
+                        }
+                        KeyAction::None => {
+                            if !guard.buf.is_empty()
+                                && !guard.span.is_guarded()
+                                && (letter(k, shift).is_some() || k == Key::Backspace)
+                            {
+                                let seq = {
+                                    let mut st = live.lock().unwrap();
+                                    st.seq = st.seq.wrapping_add(1);
+                                    st.seq
+                                };
+                                let _ = tx.send(Job::Preview { roman: guard.buf.clone(), seq });
+                            } else {
+                                let had_live = {
+                                    let mut st = live.lock().unwrap();
+                                    let had = !st.roman.is_empty() || !st.candidates.is_empty();
+                                    st.clear();
+                                    had
+                                };
+                                if had_live {
+                                    let _ = cb_proxy.send_event(AppEvent::HidePopup);
+                                }
+                            }
                         }
                     }
                 }
@@ -1141,7 +1349,7 @@ fn main() {
     utf8_locale();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        println!("tlm-desktop {}\nType roman Nepali anywhere.\n\n  Ctrl+Alt+Space  turn on or off\n  Ctrl+Alt+J      next candidate for the last word\n  Ctrl+Alt+Z      undo the last conversion\n\n  On selected Nepali text:\n  Ctrl+Alt+F      fix spelling and spacing\n  Ctrl+Alt+H      make formal (तपाईं)\n  Ctrl+Alt+S      summarize\n  Ctrl+Alt+U      convert Preeti to Unicode\n  Ctrl+Alt+P      convert Unicode to Preeti\n\n  --install       start at login\n  --uninstall     do not start at login\n\nConfig: {}", env!("CARGO_PKG_VERSION"), config::path().display());
+        println!("{}", help_text());
         return;
     }
     if args.iter().any(|a| a == "--version") {
@@ -1198,6 +1406,7 @@ fn main() {
     let reset_buf = Arc::new(AtomicBool::new(false));
     let excluded_apps = Arc::new(RwLock::new(cfg.excluded_apps.clone()));
     let listener_running = Arc::new(AtomicBool::new(false));
+    let live_state = Arc::new(Mutex::new(LiveState::default()));
 
     let state = WorkerState::new(config::load_user(), dir, errors.clone(), Some(proxy.clone()));
     let (tx, rx) = channel::<Job>();
@@ -1205,10 +1414,11 @@ fn main() {
     let w_danda = danda_flag.clone();
     let w_preeti = preeti_flag.clone();
     let w_idle_secs = idle_secs_flag.clone();
+    let w_live = live_state.clone();
     let mut worker_handle = Some(
         std::thread::Builder::new()
             .name("tlm-worker".into())
-            .spawn(move || worker(rx, state, w_danda, w_preeti, w_idle_secs))
+            .spawn(move || worker(rx, state, w_live, w_danda, w_preeti, w_idle_secs))
             .expect("spawn worker thread"),
     );
 
@@ -1218,6 +1428,7 @@ fn main() {
         enabled_flag.clone(),
         reset_buf.clone(),
         excluded_apps.clone(),
+        live_state.clone(),
         errors.clone(),
         proxy.clone(),
         listener_running.clone(),
@@ -1225,13 +1436,14 @@ fn main() {
 
     let mut tray_icon: Option<TrayIcon> = None;
     let mut handles: Option<TrayMenuHandles> = None;
+    let mut candidate_popup: Option<CandidatePopup> = None;
     let mut active_errors = initial_errors;
     let mut current_app_id: Option<String> = None;
     let mut paused_reason: Option<String> = None;
     let mut job_tx = Some(tx);
     let mut tcp_lock = Some(tcp_lock);
 
-    event_loop.run(move |event, _, control_flow| {
+    event_loop.run(move |event, target, control_flow| {
         *control_flow = ControlFlow::Wait;
 
         match event {
@@ -1252,12 +1464,31 @@ fn main() {
                     Ok(t) => tray_icon = Some(t),
                     Err(e) => eprintln!("tlm-desktop: cannot create tray icon: {e}"),
                 }
+                match CandidatePopup::new(target) {
+                    Ok(p) => candidate_popup = Some(p),
+                    Err(e) => eprintln!("tlm-desktop: cannot create candidate popup: {e}"),
+                }
                 handles = Some(built);
             }
             Event::UserEvent(app_event) => match app_event {
+                AppEvent::ShowPopup(model) => {
+                    if let Some(ref mut p) = candidate_popup {
+                        p.show(&model);
+                    }
+                }
+                AppEvent::HidePopup => {
+                    if let Some(ref mut p) = candidate_popup {
+                        p.hide();
+                    }
+                }
                 AppEvent::ToggleChanged(is_on) => {
                     cfg.enabled = is_on;
                     let _ = config::save(&cfg);
+                    if !is_on {
+                        if let Some(ref mut p) = candidate_popup {
+                            p.hide();
+                        }
+                    }
                     if let Some(ref h) = handles {
                         h.toggle_item.set_checked(is_on);
                     }
@@ -1348,6 +1579,7 @@ fn main() {
                                     enabled_flag.clone(),
                                     reset_buf.clone(),
                                     excluded_apps.clone(),
+                                    live_state.clone(),
                                     errors.clone(),
                                     proxy.clone(),
                                     listener_running.clone(),
@@ -1428,6 +1660,7 @@ fn main() {
                             let _ = wh.join();
                         }
                         tcp_lock.take();
+                        candidate_popup.take();
                         tray_icon.take();
                         *control_flow = ControlFlow::Exit;
                     } else if let Some(&(secs, _)) = h.idle_items.iter().find(|(_, item)| ev.id == *item.id()) {
@@ -1485,17 +1718,19 @@ mod tests {
     #[test]
     fn with_delim_suppresses_danda_for_guarded_and_ascii() {
         // Devanagari word in normal context converts '.' to danda.
-        assert_eq!(with_delim("नमस्ते", '.', true, false), "नमस्ते।");
+        assert_eq!(with_delim("नमस्ते", Some('.'), true, false), "नमस्ते।");
         // Danda disabled keeps '.'.
-        assert_eq!(with_delim("नमस्ते", '.', false, false), "नमस्ते.");
+        assert_eq!(with_delim("नमस्ते", Some('.'), false, false), "नमस्ते.");
         // Guarded context suppresses danda even for Devanagari text.
-        assert_eq!(with_delim("नमस्ते", '.', true, true), "नमस्ते.");
+        assert_eq!(with_delim("नमस्ते", Some('.'), true, true), "नमस्ते.");
         // ASCII text always keeps '.' instead of danda.
-        assert_eq!(with_delim("nepal", '.', true, false), "nepal.");
-        assert_eq!(with_delim("example.com", '.', true, false), "example.com.");
-        assert_eq!(with_delim("https://example", '.', true, false), "https://example.");
+        assert_eq!(with_delim("nepal", Some('.'), true, false), "nepal.");
+        assert_eq!(with_delim("example.com", Some('.'), true, false), "example.com.");
+        assert_eq!(with_delim("https://example", Some('.'), true, false), "https://example.");
         // Non-period delimiters stay unchanged.
-        assert_eq!(with_delim("नमस्ते", ' ', true, false), "नमस्ते ");
+        assert_eq!(with_delim("नमस्ते", Some(' '), true, false), "नमस्ते ");
+        // None delimiter appends nothing.
+        assert_eq!(with_delim("नमस्ते", None, true, false), "नमस्ते");
     }
 
     fn key_for_char(c: char) -> (Key, bool) {
@@ -1725,12 +1960,13 @@ mod tests {
 
     #[test]
     fn format_committed_word_handles_unicode_preeti_and_revert() {
-        assert_eq!(format_committed_word("राष्ट्रिय", ' ', true, false), "राष्ट्रिय ");
-        assert_eq!(format_committed_word("राष्ट्रिय", ' ', true, true), "/fli^«o ");
-        assert_eq!(format_committed_word("ट्रक", '.', true, true), "^«s.");
-        assert_eq!(format_committed_word("ट्रक", '.', false, true), "^«s=");
+        assert_eq!(format_committed_word("राष्ट्रिय", Some(' '), true, false), "राष्ट्रिय ");
+        assert_eq!(format_committed_word("राष्ट्रिय", Some(' '), true, true), "/fli^«o ");
+        assert_eq!(format_committed_word("ट्रक", Some('.'), true, true), "^«s.");
+        assert_eq!(format_committed_word("ट्रक", Some('.'), false, true), "^«s=");
+        assert_eq!(format_committed_word("ट्रक", None, true, true), "^«s");
         // Revert to Roman keeps ASCII untouched (preeti=false for non-candidate)
-        assert_eq!(format_committed_word("rastriya", '.', true, false), "rastriya.");
+        assert_eq!(format_committed_word("rastriya", Some('.'), true, false), "rastriya.");
     }
 
     #[test]
@@ -1756,29 +1992,29 @@ mod tests {
         assert_eq!(format_shortcut_for("J", true), "⌃⌥J");
         assert_eq!(format_shortcut_for("Z", true), "⌃⌥Z");
         assert_eq!(format_shortcut_for("F", true), "⌃⌥F");
-        assert_eq!(format_shortcut_for("H", true), "⌃⌥H");
-        assert_eq!(format_shortcut_for("S", true), "⌃⌥S");
+        assert_eq!(format_shortcut_for("U", true), "⌃⌥U");
+        assert_eq!(format_shortcut_for("P", true), "⌃⌥P");
 
         assert_eq!(format_shortcut_for("Space", false), "Ctrl+Alt+Space");
         assert_eq!(format_shortcut_for("J", false), "Ctrl+Alt+J");
         assert_eq!(format_shortcut_for("Z", false), "Ctrl+Alt+Z");
         assert_eq!(format_shortcut_for("F", false), "Ctrl+Alt+F");
-        assert_eq!(format_shortcut_for("H", false), "Ctrl+Alt+H");
-        assert_eq!(format_shortcut_for("S", false), "Ctrl+Alt+S");
+        assert_eq!(format_shortcut_for("U", false), "Ctrl+Alt+U");
+        assert_eq!(format_shortcut_for("P", false), "Ctrl+Alt+P");
 
         let mac_labels = shortcut_menu_labels(true);
         assert!(mac_labels[0].starts_with("⌃⌥Space"));
-        assert!(mac_labels[1].starts_with("⌃⌥J"));
-        assert!(mac_labels[2].starts_with("⌃⌥Z"));
-        assert!(mac_labels[3].starts_with("⌃⌥F"));
-        assert!(mac_labels[4].starts_with("⌃⌥H"));
-        assert!(mac_labels[5].starts_with("⌃⌥S"));
+        assert!(mac_labels[1].starts_with("1-5 / Arrows"));
+        assert!(mac_labels[2].starts_with("Space / Esc"));
+        assert!(mac_labels[3].starts_with("⌃⌥J"));
+        assert!(mac_labels[4].starts_with("⌃⌥Z"));
+        assert!(mac_labels[5].starts_with("⌃⌥F"));
         assert!(mac_labels[6].starts_with("⌃⌥U"));
         assert!(mac_labels[7].starts_with("⌃⌥P"));
 
         let other_labels = shortcut_menu_labels(false);
         assert!(other_labels[0].starts_with("Ctrl+Alt+Space"));
-        assert!(other_labels[5].starts_with("Ctrl+Alt+S"));
+        assert!(other_labels[5].starts_with("Ctrl+Alt+F"));
         assert!(other_labels[7].starts_with("Ctrl+Alt+P"));
 
         let (st_mac, tip_mac) = tray_state_and_tooltip_for(true, None, None, true);
@@ -1878,6 +2114,7 @@ mod tests {
         let (tx, rx) = channel::<Job>();
         let errors = Arc::new(ErrorGate::new());
         let state = WorkerState::new(Vec::new(), None, errors.clone(), None);
+        let live = Arc::new(Mutex::new(LiveState::default()));
         let danda = Arc::new(AtomicBool::new(true));
         let preeti = Arc::new(AtomicBool::new(false));
         let idle_secs = Arc::new(AtomicU64::new(60));
@@ -1892,6 +2129,7 @@ mod tests {
             worker_with_deps(
                 rx,
                 state,
+                live,
                 danda,
                 preeti,
                 idle_secs,
@@ -1924,7 +2162,7 @@ mod tests {
 
         if has_real_data {
             let typed = Arc::new(Mutex::new(Typed::default()));
-            tx.send(Job::Convert { roman: "nepal".into(), delimiter: ' ', typed })
+            tx.send(Job::Convert { roman: "nepal".into(), delimiter: ' ', selected: 0, typed })
                 .expect("worker accepts conversion after recovery");
         }
 
@@ -1938,5 +2176,44 @@ mod tests {
             assert_eq!(calls.len(), 1);
             assert_eq!(calls[0].1, "नेपाल ");
         }
+    }
+
+    #[test]
+    fn deprecated_formal_and_summarize_shortcuts_are_removed() {
+        let help = help_text();
+        assert!(help.contains("Ctrl+Alt+F"));
+        assert!(!help.contains("Ctrl+Alt+H"));
+        assert!(!help.contains("Ctrl+Alt+S "));
+        assert!(!help.to_lowercase().contains("summarize"));
+        assert!(!help.to_lowercase().contains("formal"));
+
+        let labels = shortcut_menu_labels(false).join("\n");
+        assert!(labels.contains("Ctrl+Alt+F"));
+        assert!(!labels.contains("Ctrl+Alt+H"));
+        assert!(!labels.contains("Ctrl+Alt+S "));
+        assert!(!labels.to_lowercase().contains("summarize"));
+        assert!(!labels.to_lowercase().contains("formal"));
+    }
+
+    #[test]
+    fn live_state_navigation_and_digit_mapping() {
+        let mut live = LiveState {
+            roman: "kam".into(),
+            candidates: vec!["काम".into(), "कम".into(), "कम्".into()],
+            selected: 0,
+            seq: 1,
+        };
+        let m = live.move_selection(1).unwrap();
+        assert_eq!(m.selected, 1);
+        let m = live.move_selection(-2).unwrap();
+        assert_eq!(m.selected, 2);
+        live.clear();
+        assert!(live.candidates.is_empty());
+        assert_eq!(live.selected, 0);
+
+        assert_eq!(candidate_digit(Key::Num1, false), Some(0));
+        assert_eq!(candidate_digit(Key::Num3, false), Some(2));
+        assert_eq!(candidate_digit(Key::Num5, false), Some(4));
+        assert_eq!(candidate_digit(Key::Num1, true), None);
     }
 }
