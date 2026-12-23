@@ -5,17 +5,24 @@
 // Usage: const T = await Transliterator.create({ort, base:'./model'});  await T.transliterate('ma ghar jaanchhu')
 const MA_NEXT = new Set(['लाई', 'ले', 'को', 'का', 'बाट', 'भन्दा', 'सँग', 'सित', 'देखि', 'सम्म', 'प्रति']);   // s12: मा never takes another postposition -> म
 export const JOIN_DEFAULT = ['ले', 'लाई', 'मा', 'बाट', 'देखि', 'सम्म', 'सँग', 'सँगै', 'भन्दा', 'हरू', 'हरु', 'का', 'की', 'को', 'हरूलाई', 'हरूमा', 'हरूको', 'हरूले', 'हरूका', 'हरूबाट', 'हरूसँग', 'प्रति', 'तिर', 'मै'];
-// s14: informal-typing views. normRoman collapses elongation (paraaaa -> paraa); altRoman rewrites chat conventions
+// s14: informal-typing views. normRoman collapses 3+ repeated ASCII letter runs to one char (paraaaa -> para, merooo -> mero); altRoman rewrites chat conventions
 // (ye->ya, te->tya, v->bh) so the model can score words typed the way people really text.
-export const normRoman = (w) => w.replace(/([aeiou])\1{3,}/g, '$1$1').replace(/([^aeiou])\1{3,}/g, '$1');
+export const normRoman = (w) => w.replace(/([a-zA-Z])\1{2,}/g, '$1');
+const ALT_EY_RE = /([bcdfghjklmnpqrstvwxz])ey(?=$|[bcdfghjklmnpqrstvwxz])/g;
+const NEPALI_6_RE = /^[A-Za-z]*6[aeiouAEIOU][A-Za-z']*$/;
 export function altRoman(w) {
-  if (w.length < 4) return w;
-  let a = w.replace(/^ye(?=[a-z]{2})/, 'ya').replace(/^te(?=[sht])/, 'tya').replaceAll('v', 'bh').replace(/irakhe/, 'irahe');
+  let a = w;
+  if (a.includes('6') && /[a-z]/.test(a)) a = a.replace(/6(?=[aeiou])/g, 'chh');
+  if (a.length >= 4) {
+    a = a.replace(/^ye(?=[a-z]{2})/, 'ya').replace(/^te(?=[sht])/, 'tya').replaceAll('v', 'bh').replace(/irakhe/, 'irahe').replaceAll('eo', 'yo');
+  }
+  if (a.length >= 3) a = a.replace(ALT_EY_RE, '$1e');
   return a;
 }
 const WHO_NEXT = new Set(['हो', 'हुन्', 'हुनुहुन्छ', 'होइन', 'छ', 'छन्', 'हुन्छ']);
 const PRONOUN = new Set(['तपाईं', 'तिमी', 'ऊ', 'यो', 'त्यो', 'उनी', 'को']);
-const TOKEN_RE = /https?:\/\/\S+|www\.\S+|[\p{L}\p{N}_.+-]+@[\p{L}\p{N}_-]+\.[\p{L}\p{N}_.-]+|[#@][\p{L}\p{N}_]+|[A-Za-z][A-Za-z0-9_']*|\d+(?:[.,]\d+)*|\s+|[\s\S]/gu;
+export const TOKEN_RE = /https?:\/\/\S+|www\.\S+|[\p{L}\p{N}_.+-]+@[\p{L}\p{N}_-]+\.[\p{L}\p{N}_.-]+|[#@][\p{L}\p{N}_]+|(?:6(?=[A-Za-z])|[A-Za-z])[A-Za-z0-9_]*(?:['\u2019]+[A-Za-z0-9_]+)*|\d+(?:[.,]\d+)*|\s+|[\s\S]/gu;
+const EN_CONTRACTION_RE = /^(?:[a-z]+n't+|[a-z]+'(?:s+|m+|re+|ve+|ll+|d+)|y'a+ll+)$/;
 const DEVA = /[\u0900-\u097F]/;
 const DEVL = /[\u0900-\u0963\u0971-\u097F]/;
 const SUBJ1P = new Set(['हामी', 'हामीले']), SUBJ1S = new Set(['म', 'मैले']), SUBJ2 = new Set(['तिमी', 'तिमीले']);
@@ -61,9 +68,11 @@ export function dkey(w) {
   return finish(out);
 }
 const RCL = [['kshy', 'C'], ['ksh', 'C'], ['chh', 'C'], ['ch', 'C'], ['gny', 'J'], ['gy', 'J'], ['jny', 'J'], ['jn', 'J'], ['sh', 's'], ['kh', 'K'], ['gh', 'G'], ['th', 'T'], ['dh', 'D'], ['ph', 'P'], ['bh', 'B'], ['jh', 'Z'], ['ee', 'i'], ['ii', 'i'], ['oo', 'u'], ['uu', 'u'], ['ks', 'C']];
-const RSG = { x: 'C', f: 'P', w: 'b', v: 'b', z: 'j', q: 'k', c: 'C' };
+const RSG = { x: 'C', f: 'P', w: 'b', v: 'b', z: 'j', q: 'k', c: 'C', '6': 'C' };
 export function rkey(r) {
-  let s = r.toLowerCase().replace(/[^a-z]/g, '');
+  const rl = r.toLowerCase();
+  const hasLetter = /[a-z]/.test(rl);
+  let s = rl.replace(hasLetter ? /[^a-z6]/g : /[^a-z]/g, '').replace(/([a-z])\1{2,}/g, '$1');
   for (const [a, b] of RCL) s = s.replaceAll(a, b);
   s = Array.from(s, (c) => RSG[c] || c).join('');
   return finish(s);
@@ -138,7 +147,7 @@ export class CtxScorer {
   }
 }
 
-class Lexicon {
+export class Lexicon {
   constructor(text) {
     this.freq = new Map(); this.full = new Map(); this.nn = new Map(); this.snap = new Map();
     const rows = [];
@@ -236,12 +245,18 @@ class Seq2Seq {
 }
 
 export class Transliterator {
-  constructor(ort, members, cfg, lex, direct) {
+  constructor(ort, members, cfg, lex, direct, { chatKeep = true } = {}) {
     this.ort = ort; this.members = members;
     this.baseIdx = []; this.specIdx = [];
     members.forEach((m, i) => (m.lower ? this.specIdx : this.baseIdx).push(i));
     this.dual = this.baseIdx.length > 0 && this.specIdx.length > 0;
-    this.keep = new Set(cfg.keep); this.lex = lex; this.direct = direct;
+    this.baseKeep = new Set(cfg.keep || []);
+    this.keepTiers = Object.fromEntries(
+      Object.entries(cfg.keep_tiers || {}).map(([tier, words]) => [tier, new Set(Array.isArray(words) ? words : [])]),
+    );
+    this._chatKeep = Boolean(chatKeep);
+    this.keep = this._chatKeep && this.keepTiers.chat ? new Set([...this.baseKeep, ...this.keepTiers.chat]) : new Set(this.baseKeep);
+    this.lex = lex; this.direct = direct;
     this.P = Object.assign({ lam: 0.5, mu: 2.0, direct: 8.0, direct_step: 3.0, snap_ratio: 0.1, comp2_pen: 2.5, comp_pen: 3.0, nn_pen: 1.0, n_full: 16, n_nn: 6, n_stem: 4, K: 5, snap_min: 30, beam_thr: -1.5, ctx_beta: 1.0, ctx_margin: 8.0, ctx_unk: 2.0, lm_mu: 0.3, lm_skel: 0.0, lm_margin: 4.0, lm_lam: 0.85, oov: 0.0, oov_conf: 0.0, conf_lp: -0.3, fmin: 0, gate_k: 0, gate_d: 1.0, gate_hm: 1.0, gen_max: 0, gen_pen: 0 }, cfg.hybrid || {});
     if (this.P.alt_pen === undefined) this.P.alt_pen = 1.5;
     if (this.P.dfloor === undefined) this.P.dfloor = -4.0;
@@ -250,7 +265,7 @@ export class Transliterator {
     this.definitive = new Set(); this.cache = new Map(); this.stats = { beam: 0, words: 0 };
   }
   /** loader(name) -> Uint8Array | string ; defaults to fetch(base + '/' + name) */
-  static async create({ ort, base = './model', loader, sessionOptions = { executionProviders: ['wasm'], graphOptimizationLevel: 'all' }, quant = 'int8', useCtx = true }) {
+  static async create({ ort, base = './model', loader, sessionOptions = { executionProviders: ['wasm'], graphOptimizationLevel: 'all' }, quant = 'int8', useCtx = true, chatKeep = true }) {
     const L = loader || (async (n) => { const r = await fetch(`${base}/${n}`); if (!r.ok) throw new Error(n); return n.endsWith('.onnx') ? new Uint8Array(await r.arrayBuffer()) : await r.text(); });
     const [encB, decB, vocab, cfg, lne, lhi, dne] = await Promise.all([L(`encoder.${quant}.onnx`), L(`decoder.${quant}.onnx`), L('vocab.json'), L('config.json'), L('lex_ne.tsv'), L('lex_hi.tsv'), L('direct_ne.tsv')]);
     const enc = await ort.InferenceSession.create(encB, sessionOptions), dec = await ort.InferenceSession.create(decB, sessionOptions);
@@ -261,7 +276,7 @@ export class Transliterator {
       const [eB, dB, vB, cB] = await Promise.all([L(`${sub}/encoder.${quant}.onnx`), L(`${sub}/decoder.${quant}.onnx`), L(`${sub}/vocab.json`), L(`${sub}/config.json`)]);
       members.push(new Seq2Seq(ort, await ort.InferenceSession.create(eB, sessionOptions), await ort.InferenceSession.create(dB, sessionOptions), J(vB), J(cB)));
     }
-    const T = new Transliterator(ort, members, cfgo, { ne: new Lexicon(S(lne)), hi: new Lexicon(S(lhi)) }, direct);
+    const T = new Transliterator(ort, members, cfgo, { ne: new Lexicon(S(lne)), hi: new Lexicon(S(lhi)) }, direct, { chatKeep });
     T.definitive = definitive;
     if (cfgo.rerank) { T.rr = J(await L('rerank.json')); T.P.beam_thr = T.rr.beam_thr; }
     if (cfgo.ctx && useCtx) {
@@ -521,9 +536,25 @@ export class Transliterator {
   async candidates(word, { lang = 'ne', n = 5 } = {}) { return (await this.rankWord(word, { lang, topn: n })).map((x) => x[0]); }
   async suggest(prefix, lang = 'ne', k = 3) { return this.candidates(prefix, { lang, n: k }); }
 
+  get chatKeep() { return this._chatKeep; }
+  set chatKeep(enabled) { this.setChatKeep(enabled); }
+  setChatKeep(enabled) {
+    const next = Boolean(enabled);
+    if (next !== this._chatKeep) {
+      this._chatKeep = next;
+      this.keep = this._chatKeep && this.keepTiers.chat ? new Set([...this.baseKeep, ...this.keepTiers.chat]) : new Set(this.baseKeep);
+    }
+    return this;
+  }
+  keepsLatin(t) {
+    const k = t.replaceAll('\u2019', "'").toLowerCase().replace(/'+$/, '');
+    return this.keep.has(k) || (k.includes("'") && EN_CONTRACTION_RE.test(k)) || (t.length >= 2 && t === t.toUpperCase());
+  }
+
   isWord(t) {
-    if (!/^[A-Za-z][A-Za-z0-9_']*$/.test(t)) return false;
-    if (/\d/.test(t) || this.keep.has(t.toLowerCase().replace(/'+$/, '')) || (t.length >= 2 && t === t.toUpperCase())) return false;
+    if (!/^(?:6(?=[A-Za-z])|[A-Za-z])[A-Za-z0-9_'\u2019]*$/.test(t)) return false;
+    if (/\d/.test(t) && (!NEPALI_6_RE.test(t) || t.toLowerCase() === '6am')) return false;
+    if (this.keepsLatin(t)) return false;
     return true;
   }
 
@@ -833,8 +864,9 @@ export class UniTLM {
     return res;
   }
   isWord(t) {
-    if (!/^[A-Za-z][A-Za-z0-9_']*$/.test(t)) return false;
-    if (/\d/.test(t) || this.keep.has(t.toLowerCase().replace(/'+$/, '')) || (t.length >= 2 && t === t.toUpperCase())) return false;
+    if (!/^[A-Za-z][A-Za-z0-9_'\u2019]*$/.test(t)) return false;
+    const k = t.replaceAll('\u2019', "'").toLowerCase().replace(/'+$/, '');
+    if (/\d/.test(t) || this.keep.has(k) || (k.includes("'") && EN_CONTRACTION_RE.test(k)) || (t.length >= 2 && t === t.toUpperCase())) return false;
     return true;
   }
   async candidates(tok, { lang = 'ne', n = 5 } = {}) {
@@ -847,7 +879,11 @@ export class UniTLM {
   }
   async analyze(text, { lang = 'ne', mode = 'byakaran' } = {}) {
     const toks = text.match(TOKEN_RE) || [];
-    const isW = toks.map((t) => /^[A-Za-z][A-Za-z0-9_']*$/.test(t) && !/\d/.test(t));
+    const isW = toks.map((t) => {
+      if (!/^[A-Za-z][A-Za-z0-9_'\u2019]*$/.test(t) || /\d/.test(t)) return false;
+      const k = t.replaceAll('\u2019', "'").toLowerCase().replace(/'+$/, '');
+      return !(k.includes("'") && EN_CONTRACTION_RE.test(k));
+    });
     const idx = []; isW.forEach((v, i) => { if (v) idx.push(i); });
     const words = idx.map((i) => toks[i]);
     const windows = idx.map((i, j) => this.formatWindow(toks[i], words.slice(Math.max(0, j - 2), j), words.slice(j + 1, j + 3)));
