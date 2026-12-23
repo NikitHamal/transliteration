@@ -9,12 +9,14 @@ mod lex;
 mod lm;
 mod net;
 mod post;
+pub mod preeti;
 mod texttools;
 
 pub use hybrid::{Hybrid, Kind, Ranked};
-pub use keys::{dkey, rkey};
+pub use keys::{alt_roman, dkey, norm_roman, rkey};
 pub use lex::Lex;
 pub use lm::CompactLM;
+pub use preeti::{preeti_to_unicode, unicode_to_preeti};
 pub use texttools::TextTools;
 
 use std::collections::HashMap;
@@ -106,6 +108,21 @@ impl Engine {
         self.h.is_word(token)
     }
 
+    /// True when the token should stay in Latin script (base keep, active chat keep tier, or acronym).
+    pub fn keeps_latin(&self, token: &str) -> bool {
+        self.h.keeps_latin(token)
+    }
+
+    /// Whether the chat slang keep tier (`keep_tiers.chat`) is currently enabled (enabled by default).
+    pub fn chat_keep(&self) -> bool {
+        self.h.chat_keep()
+    }
+
+    /// Toggle the chat slang keep tier at runtime without reloading the model.
+    pub fn set_chat_keep(&self, enabled: bool) {
+        self.h.set_chat_keep(enabled);
+    }
+
     pub fn is_definitive(&self, roman: &str) -> bool {
         self.h.is_definitive(&roman.to_ascii_lowercase())
     }
@@ -147,17 +164,24 @@ impl Engine {
         self.suggest(roman, 1).into_iter().next().unwrap_or_else(|| roman.to_string())
     }
 
-    /// Converts running text with Nepali grammar (Byakaran) agreement and Padayog/Padabiyog joining.
-    /// Roman words are converted, digits become Devanagari digits, and a full stop after Devanagari becomes a danda.
-    pub fn convert_text(&self, text: &str) -> String {
+    /// Tokenizes running text into `(token, is_roman_candidate)` pairs.
+    pub fn tokenize_text(text: &str) -> Vec<(String, bool)> {
         let cs: Vec<char> = text.chars().collect();
         let mut raw_toks: Vec<(String, bool)> = Vec::new();
         let mut i = 0;
         while i < cs.len() {
-            if cs[i].is_ascii_alphabetic() {
+            if cs[i].is_ascii_alphabetic() || (cs[i] == '6' && cs.get(i + 1).is_some_and(|c| c.is_ascii_alphabetic())) {
                 let mut j = i;
-                while j < cs.len() && (cs[j].is_ascii_alphanumeric() || cs[j] == '_' || cs[j] == '\'') {
-                    j += 1;
+                while j < cs.len() {
+                    if cs[j].is_ascii_alphanumeric() || cs[j] == '_' {
+                        j += 1;
+                    } else if (cs[j] == '\'' || cs[j] == '\u{2019}')
+                        && cs.get(j + 1).is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    {
+                        j += 1;
+                    } else {
+                        break;
+                    }
                 }
                 raw_toks.push((cs[i..j].iter().collect(), true));
                 i = j;
@@ -180,6 +204,13 @@ impl Engine {
                 i += 1;
             }
         }
+        raw_toks
+    }
+
+    /// Converts running text with Nepali grammar (Byakaran) agreement and Padayog/Padabiyog joining.
+    /// Roman words are converted, digits become Devanagari digits, and a full stop after Devanagari becomes a danda.
+    pub fn convert_text(&self, text: &str) -> String {
+        let raw_toks = Self::tokenize_text(text);
         let sentence = raw_toks.iter().filter(|(t, is_alpha)| *is_alpha && self.is_word(t)).count() >= 2;
         let mut segs: Vec<post::Seg> = Vec::with_capacity(raw_toks.len());
         for (idx, (tok, is_alpha)) in raw_toks.iter().enumerate() {

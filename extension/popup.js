@@ -1,4 +1,43 @@
+import { VOWELS, CONSONANTS, SPECIALS } from './engine/cheatsheet-data.js';
+
 const $ = (id) => document.getElementById(id);
+const el = (tag, cls, text) => {
+  const n = document.createElement(tag);
+  if (cls) n.className = cls;
+  if (text != null) n.textContent = text;
+  return n;
+};
+function renderGuide() {
+  const vGrid = el('div', 'g-grid');
+  for (const v of VOWELS) {
+    const cell = el('div', 'g-cell');
+    const glyph = el('div', 'g-glyph');
+    glyph.append(el('span', 'g-dev', v.dev));
+    if (v.matra) glyph.append(el('span', 'g-matra', v.matra));
+    cell.append(glyph, el('span', 'g-rom', v.rom));
+    vGrid.append(cell);
+  }
+  $('g-vowels').replaceChildren(vGrid);
+
+  const cGrid = el('div', 'g-grid');
+  for (const c of CONSONANTS) {
+    const cell = el('div', 'g-cell');
+    cell.append(el('span', 'g-dev', c.dev), el('span', 'g-rom', c.rom));
+    cGrid.append(cell);
+  }
+  $('g-consonants').replaceChildren(cGrid);
+
+  const sList = el('div', 'g-list');
+  for (const s of SPECIALS) {
+    const row = el('div', 'g-row');
+    const meta = el('div', 'g-meta');
+    meta.append(el('div', 'g-label', s.label), el('div', 'g-ex', s.example));
+    row.append(el('span', 'g-dev', s.dev), meta, el('kbd', '', s.rom));
+    sList.append(row);
+  }
+  $('g-specials').replaceChildren(sList);
+}
+renderGuide();
 document.querySelectorAll('#guide-tabs button').forEach((btn) => btn.addEventListener('click', () => {
   const tab = btn.dataset.tab;
   document.querySelectorAll('#guide-tabs button').forEach((b) => {

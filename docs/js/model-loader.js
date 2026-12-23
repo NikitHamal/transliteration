@@ -1,0 +1,335 @@
+export const ORT_URL = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/';
+export const MODEL_BASE_URL = 'https://huggingface.co/NikitHamal/transliteration-lm/resolve/main/';
+// Model files are immutable per release. Bump MODEL_VERSION when they change.
+export const MODEL_VERSION = 'models-v1.1';
+export const MODEL_CACHE = `tlm-${MODEL_VERSION}`;
+
+const DEFAULT_THROTTLE_MS = 100;
+const DEFAULT_THROTTLE_BYTES = 64 * 1024;
+
+let ortPromise = null;
+let cachePromise = null;
+
+export function taggedError(code, message, detail) {
+  const err = new Error(message);
+  err.code = code;
+  if (detail) err.detail = detail;
+  return err;
+}
+
+export const isOffline = () => typeof navigator !== 'undefined' && navigator.onLine === false;
+
+export async function getOrt() {
+  if (!ortPromise) {
+    ortPromise = import(ORT_URL + 'ort.wasm.min.mjs').then((m) => {
+      const ort = m.default && m.default.InferenceSession ? m.default : m;
+      ort.env.wasm.wasmPaths = ORT_URL;
+      ort.env.wasm.numThreads = 1;
+      return ort;
+    }).catch((e) => {
+      ortPromise = null;
+      const raw = String((e && e.message) || e);
+      throw taggedError(isOffline() ? 'offline' : 'cdn', raw, `CDN import failed (${ORT_URL}ort.wasm.min.mjs): ${raw}`);
+    });
+  }
+  return ortPromise;
+}
+
+function pruneOldModelCaches(storage) {
+  return storage.keys()
+    .then((ks) => Promise.all(
+      ks
+        .filter((k) => k.startsWith('tlm-models-') && k !== MODEL_CACHE)
+        .map((k) => storage.delete(k)),
+    ))
+    .catch(() => {});
+}
+
+export function openCache(cacheStorage) {
+  if (cacheStorage !== undefined) {
+    if (!cacheStorage) return Promise.resolve(null);
+    const opened = cacheStorage.open(MODEL_CACHE).catch(() => null);
+    pruneOldModelCaches(cacheStorage);
+    return opened;
+  }
+  if (!cachePromise) {
+    const storage = typeof caches !== 'undefined' ? caches : null;
+    if (!storage) {
+      cachePromise = Promise.resolve(null);
+    } else {
+      cachePromise = storage.open(MODEL_CACHE).catch(() => null);
+      pruneOldModelCaches(storage);
+    }
+  }
+  return cachePromise;
+}
+
+export async function fetchModelAsset(name, {
+  baseUrl = MODEL_BASE_URL,
+  cachePromise: customCachePromise,
+  cacheStorage,
+  fetchImpl = fetch,
+  onNetworkStart,
+  onChunk,
+} = {}) {
+  const url = new URL(name, baseUrl).href;
+  const bin = name.endsWith('.onnx');
+  const read = async (r) => (bin ? new Uint8Array(await r.arrayBuffer()) : await r.text());
+
+  const cache = customCachePromise !== undefined
+    ? await customCachePromise
+    : await openCache(cacheStorage);
+
+  if (cache) {
+    try {
+      const hit = await cache.match(url);
+      if (hit) return read(hit);
+    } catch { /* fall through to network */ }
+  }
+
+  let r;
+  try {
+    r = await fetchImpl(url);
+  } catch (e) {
+    const raw = String((e && e.message) || e);
+    throw taggedError(isOffline() ? 'offline' : 'http', `Network error ${name}: ${raw}`, `GET ${url} failed: ${raw}`);
+  }
+  if (!r.ok) {
+    throw taggedError('http', `HTTP ${r.status} ${name}`, `GET ${url} returned HTTP ${r.status}`);
+  }
+
+  let cachePutPromise = null;
+  if (cache && typeof r.clone === 'function') {
+    try {
+      const cloned = r.clone();
+      cachePutPromise = Promise.resolve()
+        .then(() => cache.put(url, cloned))
+        .catch(() => { /* quota or blocked */ });
+    } catch { /* clone unsupported or blocked */ }
+  }
+
+  const contentLengthHeader = r.headers && typeof r.headers.get === 'function'
+    ? r.headers.get('content-length')
+    : null;
+  const contentEncoding = r.headers && typeof r.headers.get === 'function'
+    ? r.headers.get('content-encoding')
+    : null;
+  const isEncoded = Boolean(contentEncoding && contentEncoding.toLowerCase() !== 'identity');
+  const parsedLength = contentLengthHeader ? Number(contentLengthHeader) : 0;
+  const contentLength = (!isEncoded && Number.isFinite(parsedLength) && parsedLength > 0) ? parsedLength : 0;
+
+  if (onNetworkStart) onNetworkStart(contentLength);
+
+  let data;
+  if (r.body && typeof r.body.getReader === 'function') {
+    const reader = r.body.getReader();
+    const chunks = [];
+    let received = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && value.byteLength) {
+          const chunk = value instanceof Uint8Array
+            ? value
+            : new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+          chunks.push(chunk);
+          received += chunk.byteLength;
+          if (onChunk) onChunk(chunk.byteLength);
+        }
+      }
+    } finally {
+      if (typeof reader.releaseLock === 'function') {
+        try { reader.releaseLock(); } catch { /* ignore */ }
+      }
+    }
+    const merged = new Uint8Array(received);
+    let offset = 0;
+    for (const chunk of chunks) {
+      merged.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    data = bin ? merged : new TextDecoder().decode(merged);
+  } else {
+    data = await read(r);
+    const byteLength = bin ? data.byteLength : new TextEncoder().encode(data).byteLength;
+    if (onChunk && byteLength > 0) onChunk(byteLength);
+  }
+
+  if (cachePutPromise) await cachePutPromise;
+  return data;
+}
+
+export async function loadModelProfile({
+  profile,
+  Transliterator,
+  UniTLM,
+  isCanceled = () => false,
+  onProgress,
+  getOrtFn = getOrt,
+  fetchImpl = fetch,
+  cacheStorage,
+  baseUrl = MODEL_BASE_URL,
+  throttleMs = DEFAULT_THROTTLE_MS,
+  throttleBytes = DEFAULT_THROTTLE_BYTES,
+  nowFn = () => (typeof performance !== 'undefined' ? performance.now() : Date.now()),
+} = {}) {
+  const sharedCachePromise = openCache(cacheStorage);
+  const progress = {
+    fromNetwork: 0,
+    done: 0,
+    total: 1,
+    bytesLoaded: 0,
+    knownBytesTotal: 0,
+    unknownBytesLoaded: 0,
+    lastEmitAt: -Infinity,
+    lastEmitBytes: 0,
+  };
+
+  const emitProgress = (stage, force = false) => {
+    if (!onProgress || isCanceled()) return;
+    const now = nowFn();
+    if (
+      !force
+      && (now - progress.lastEmitAt < throttleMs)
+      && (progress.bytesLoaded - progress.lastEmitBytes < throttleBytes)
+    ) {
+      return;
+    }
+    progress.lastEmitAt = now;
+    progress.lastEmitBytes = progress.bytesLoaded;
+    const bytesTotal = progress.knownBytesTotal > 0
+      ? progress.knownBytesTotal + progress.unknownBytesLoaded
+      : 0;
+    onProgress({
+      stage,
+      done: progress.done,
+      total: progress.total,
+      bytesLoaded: progress.bytesLoaded,
+      bytesTotal,
+    });
+  };
+
+  const fetchTracked = (name) => {
+    let hasKnownLength = false;
+    return fetchModelAsset(name, {
+      baseUrl,
+      cachePromise: sharedCachePromise,
+      fetchImpl,
+      onNetworkStart: (contentLength) => {
+        progress.fromNetwork++;
+        if (contentLength > 0) {
+          hasKnownLength = true;
+          progress.knownBytesTotal += contentLength;
+        }
+        emitProgress('Downloading', false);
+      },
+      onChunk: (byteLength) => {
+        progress.bytesLoaded += byteLength;
+        if (!hasKnownLength) {
+          progress.unknownBytesLoaded += byteLength;
+        }
+        emitProgress('Downloading', false);
+      },
+    });
+  };
+
+  emitProgress('Loading', true);
+
+  const [ort, cfgRaw] = await Promise.all([getOrtFn(), fetchTracked('config.json')]);
+  if (isCanceled()) return null;
+  const baseCfg = JSON.parse(cfgRaw);
+
+  // Download every required asset in parallel before parsing 146k lexicon / compiling ONNX
+  const files = new Set(['lex_ne.tsv', 'lex_hi.tsv', 'direct_ne.tsv']);
+  const singleSub = profile === 'v6_pro' ? 'v6_pro' : profile === 'v5_pro' ? 'v5_pro' : profile === 'v5_tiny' ? 'v5_tiny' : profile === 'tiny' ? 'a4kd' : null;
+  const wantCtx = profile === 'v6_pro' || profile === 'v5_pro' || profile === 'v5_tiny' || profile === 'full';
+  let subCfgObj = null;
+
+  if (singleSub) {
+    files.add(`${singleSub}/encoder.int8.onnx`);
+    files.add(`${singleSub}/decoder.int8.onnx`);
+    files.add(`${singleSub}/vocab.json`);
+    files.add(`${singleSub}/config.json`);
+    if (wantCtx && baseCfg.ctx) {
+      files.add('ctx.int8.onnx');
+      files.add('ctx_vocab.txt');
+    }
+    if (wantCtx && baseCfg.lm_file) files.add(baseCfg.lm_file);
+  } else if (baseCfg.arch === 'unitlm_v2') {
+    files.clear();
+    files.add('encoder.int8.onnx');
+    files.add('decoder.int8.onnx');
+    files.add('vocab.json');
+  } else {
+    files.add('encoder.int8.onnx');
+    files.add('decoder.int8.onnx');
+    files.add('vocab.json');
+    for (const sub of baseCfg.ensemble || []) {
+      files.add(`${sub}/encoder.int8.onnx`);
+      files.add(`${sub}/decoder.int8.onnx`);
+      files.add(`${sub}/vocab.json`);
+      files.add(`${sub}/config.json`);
+    }
+    if (baseCfg.ctx) {
+      files.add('ctx.int8.onnx');
+      files.add('ctx_vocab.txt');
+    }
+    if (baseCfg.lm_file) files.add(baseCfg.lm_file);
+    if (baseCfg.rerank) files.add('rerank.json');
+  }
+
+  const fileList = [...files];
+  const mem = new Map([['config.json', cfgRaw]]);
+  progress.done = 0;
+  progress.total = fileList.length;
+  emitProgress(progress.fromNetwork ? 'Downloading' : 'Loading', true);
+
+  await Promise.all(fileList.map(async (name) => {
+    const data = await fetchTracked(name);
+    mem.set(name, data);
+    progress.done++;
+    emitProgress(progress.fromNetwork ? 'Downloading' : 'Loading', true);
+  }));
+  if (isCanceled()) return null;
+
+  emitProgress('Starting', true);
+  const memLoader = async (name) => {
+    if (singleSub) {
+      if (name === 'encoder.int8.onnx' || name === 'decoder.int8.onnx' || name === 'vocab.json') {
+        return mem.get(`${singleSub}/${name}`);
+      }
+      if (name === 'config.json') {
+        subCfgObj = subCfgObj || JSON.parse(mem.get(`${singleSub}/config.json`));
+        const merged = { ...baseCfg, ...subCfgObj };
+        delete merged.ensemble;
+        delete merged.rerank;
+        if (!wantCtx) {
+          delete merged.lm_file;
+          merged.ctx = false;
+        } else {
+          merged.ctx = !!baseCfg.ctx;
+          if (baseCfg.lm_file) merged.lm_file = baseCfg.lm_file;
+        }
+        return JSON.stringify(merged);
+      }
+    }
+    if (mem.has(name)) return mem.get(name);
+    return fetchModelAsset(name, { baseUrl, cachePromise: sharedCachePromise, fetchImpl });
+  };
+
+  let T;
+  try {
+    if (!singleSub && baseCfg.arch === 'unitlm_v2') {
+      T = await UniTLM.create({ ort, base: './model', loader: memLoader });
+    } else {
+      T = await Transliterator.create({ ort, base: './model', loader: memLoader, useCtx: wantCtx });
+    }
+  } catch (e) {
+    if (e && e.code) throw e;
+    const raw = String((e && e.message) || e);
+    throw taggedError('wasm', raw, `ONNX/WASM initialization failed (${profile}): ${raw}`);
+  }
+  if (isCanceled()) return null;
+  return T;
+}
