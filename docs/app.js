@@ -17,7 +17,7 @@ const status = $('status'), statusT = $('status-t');
 let loader = null, worker = null, rpcSeq = 0, loadSeq = 0;
 const rpcPending = new Map();
 
-function classifyLoadError(e, engine = S.engine || 'v6_pro') {
+function classifyLoadError(e, engine = S.engine || DEFAULT_ENGINE) {
   const raw = String((e && e.message) || e || 'Unknown error');
   const detail = String((e && e.detail) || raw);
   const code = e && e.code;
@@ -292,7 +292,7 @@ function openSettings() {
     subtitle: 'Remember preferred spellings',
   });
 
-  const advSub = h('span', { class: 'set-disclosure-sub' }, 'Legacy models & benchmarks');
+  const advSub = h('span', { class: 'set-disclosure-sub' }, 'Model diagnostics & benchmarks');
 
   let qualSeg = null, legacySel = null;
   const syncEngineUi = (eng) => {
@@ -304,7 +304,7 @@ function openSettings() {
     const canCtx = supportsContext(resolved);
     ctxSw.setDisabled(!canCtx, model?.contextDisabledNote || 'Not supported by this model');
     ctxSw.setChecked(canCtx ? S.ctx : false);
-    advSub.textContent = isLegacy && model ? `Using ${model.shortLabel} · Benchmarks` : 'Legacy models & benchmarks';
+    advSub.textContent = isLegacy && model ? `Using ${model.shortLabel} · Benchmarks` : 'Model diagnostics & benchmarks';
   };
 
   const pickEng = (v) => {
@@ -341,7 +341,7 @@ function openSettings() {
   const actRow = (ic, label, run) => h('button', { class: 'set-act', type: 'button', onclick: run }, icon(ic), h('span', {}, label), icon('chev', 'ic go'));
 
   const advPanel = h('div', { class: 'set-disclosure-body', id: 'adv-panel', hidden: true },
-    h('div', { class: 'set-row' }, h('span', {}, 'Legacy model'), legacyHost),
+    ...(LEGACY_MODELS.length ? [h('div', { class: 'set-row' }, h('span', {}, 'Legacy model'), legacyHost)] : []),
     h('div', { class: 'sheet-act' },
       h('span', {}, 'Model diagnostics'),
       h('button', { class: 'btn tonal sm', id: 'open-diagnostics', type: 'button', onclick: () => { closeDialog(); go('check'); } }, 'Open benchmarks')));

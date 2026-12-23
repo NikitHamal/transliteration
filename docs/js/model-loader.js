@@ -242,8 +242,8 @@ export async function loadModelProfile({
 
   // Download every required asset in parallel before parsing 146k lexicon / compiling ONNX
   const files = new Set(['lex_ne.tsv', 'lex_hi.tsv', 'direct_ne.tsv']);
-  const singleSub = profile === 'v6_pro' ? 'v6_pro' : profile === 'v5_pro' ? 'v5_pro' : profile === 'v5_tiny' ? 'v5_tiny' : profile === 'tiny' ? 'a4kd' : null;
-  const wantCtx = profile === 'v6_pro' || profile === 'v5_pro' || profile === 'v5_tiny' || profile === 'full';
+  const singleSub = profile === 'v7_ultra_tiny' ? 'v7_ultra_tiny' : 'v8_compact';
+  const wantCtx = true;
   let subCfgObj = null;
 
   if (singleSub) {

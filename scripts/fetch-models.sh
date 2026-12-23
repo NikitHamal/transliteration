@@ -13,10 +13,8 @@ FILES=(
   v8_compact/config.json v8_compact/decoder.int8.onnx v8_compact/encoder.int8.onnx v8_compact/vocab.json
   v8_pro/config.json
   v7_ultra_tiny/config.json v7_ultra_tiny/decoder.int8.onnx v7_ultra_tiny/encoder.int8.onnx v7_ultra_tiny/vocab.json
-  v6_pro/config.json v6_pro/decoder.int8.onnx v6_pro/encoder.int8.onnx v6_pro/vocab.json
-  v5_pro/config.json v5_pro/decoder.int8.onnx v5_pro/encoder.int8.onnx v5_pro/vocab.json
-  v5_tiny/config.json v5_tiny/decoder.int8.onnx v5_tiny/encoder.int8.onnx v5_tiny/vocab.json
-  a4kd/config.json a4kd/decoder.int8.onnx a4kd/encoder.int8.onnx a4kd/vocab.json
+  v8_compact/config.json v8_compact/decoder.int8.onnx v8_compact/encoder.int8.onnx v8_compact/vocab.json
+  v7_ultra_tiny/config.json v7_ultra_tiny/decoder.int8.onnx v7_ultra_tiny/encoder.int8.onnx v7_ultra_tiny/vocab.json
   m2/config.json m2/decoder.int8.onnx m2/encoder.int8.onnx m2/vocab.json
 )
 
