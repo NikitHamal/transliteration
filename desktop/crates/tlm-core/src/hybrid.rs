@@ -2,7 +2,7 @@
 //! orthography rules settles spelling variants. This follows the reference implementation used by the web
 //! playground and the browser extension, so the three give the same answers.
 
-use crate::keys::{alt_roman, dkey, hdkey, is_nepali_6, nokey, norm_roman, rkey};
+use crate::keys::{alt_roman, dkey, hdkey, is_nepali_6, is_nepali_num_suf, nokey, norm_roman, rkey};
 use crate::lex::Lex;
 use crate::lm::CompactLM;
 use crate::net::{Seq2Seq, Weights};
@@ -906,18 +906,24 @@ impl Hybrid {
         t.chars().count() >= 2 && t == t.to_uppercase()
     }
 
-    /// Words that should be converted: letters (or Nepali numeric `6` words), not an acronym and not a known English/chat-keep word.
+    /// Words that should be converted: letters (or Nepali numeric `6`/digit-suffix words), not an acronym and not a known English/chat-keep word.
     pub fn is_word(&self, t: &str) -> bool {
-        let mut cs = t.chars();
-        match cs.next() {
-            Some(c) if c.is_ascii_alphabetic() => {}
-            Some('6') if cs.next().is_some_and(|c| c.is_ascii_alphabetic()) => {}
-            _ => return false,
-        }
-        if !t.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '\'' || c == '\u{2019}') {
+        let bs = t.as_bytes();
+        let starts_ok = match bs.first() {
+            Some(&c) if c.is_ascii_alphabetic() => true,
+            Some(&c) if c.is_ascii_digit() => {
+                let mut k = 1;
+                while k < bs.len() && bs[k].is_ascii_digit() {
+                    k += 1;
+                }
+                bs.get(k).is_some_and(|b| b.is_ascii_alphabetic())
+            }
+            _ => false,
+        };
+        if !starts_ok || !t.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '\'' || c == '\u{2019}') {
             return false;
         }
-        if t.chars().any(|c| c.is_ascii_digit()) && !is_nepali_6(t) {
+        if t.chars().any(|c| c.is_ascii_digit()) && !(is_nepali_6(t) || is_nepali_num_suf(t)) {
             return false;
         }
         !self.keeps_latin(t)
@@ -953,16 +959,22 @@ mod tests {
     }
 
     fn is_word_with_meta(m: &Meta, chat_keep_enabled: bool, t: &str) -> bool {
-        let mut cs = t.chars();
-        match cs.next() {
-            Some(c) if c.is_ascii_alphabetic() => {}
-            Some('6') if cs.next().is_some_and(|c| c.is_ascii_alphabetic()) => {}
-            _ => return false,
-        }
-        if !t.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '\'') {
+        let bs = t.as_bytes();
+        let starts_ok = match bs.first() {
+            Some(&c) if c.is_ascii_alphabetic() => true,
+            Some(&c) if c.is_ascii_digit() => {
+                let mut k = 1;
+                while k < bs.len() && bs[k].is_ascii_digit() {
+                    k += 1;
+                }
+                bs.get(k).is_some_and(|b| b.is_ascii_alphabetic())
+            }
+            _ => false,
+        };
+        if !starts_ok || !t.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '\'') {
             return false;
         }
-        if t.chars().any(|c| c.is_ascii_digit()) && !is_nepali_6(t) {
+        if t.chars().any(|c| c.is_ascii_digit()) && !(is_nepali_6(t) || is_nepali_num_suf(t)) {
             return false;
         }
         let lower = t.to_lowercase();
