@@ -78,7 +78,28 @@ function paint() {
     n.className = cls + (!changed && n.classList.contains('flash') ? ' flash' : '');
     n.onclick = s.word ? () => pick(i, n) : null;
     n.oncontextmenu = s.word ? (e) => { e.preventDefault(); e.stopPropagation(); wordMenu(i, n, e); } : null;
-    if (s.word) n.setAttribute('role', 'button'); else n.removeAttribute('role');
+    n.onkeydown = s.word ? (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        pick(i, n);
+      } else if ((e.shiftKey && e.key === 'F10') || e.key === 'ContextMenu') {
+        e.preventDefault();
+        e.stopPropagation();
+        const r = n.getBoundingClientRect();
+        wordMenu(i, n, { clientX: r.left, clientY: r.bottom });
+      }
+    } : null;
+    if (s.word) {
+      n.setAttribute('role', 'button');
+      n.setAttribute('tabindex', '0');
+      n.setAttribute('aria-haspopup', 'listbox');
+      n.setAttribute('aria-expanded', 'false');
+    } else {
+      n.removeAttribute('role');
+      n.removeAttribute('tabindex');
+      n.removeAttribute('aria-haspopup');
+      n.removeAttribute('aria-expanded');
+    }
   });
   while (kids.length > segs.length) kids[kids.length - 1].remove();
   if (toFlash.length) {
@@ -96,7 +117,10 @@ function setWord(i, node, v) {
 function wordMenu(i, node, e) {
   const s = segs[i], list = [...new Set([s.out, ...(s.alts || [])])].slice(0, 8);
   const pinned = prefs.get(S.lang, s.src) === s.out;
-  openContext({ x: e.clientX, y: e.clientY,
+  const r = node.getBoundingClientRect();
+  const x = e && (e.clientX || e.clientY) ? e.clientX : r.left;
+  const y = e && (e.clientX || e.clientY) ? e.clientY : r.bottom;
+  openContext({ x, y, anchor: node,
     header: h('div', { class: 'ctx-head' }, h('span', { class: 'ch-r' }, s.src)),
     chips: list.map((a) => ({ label: a, on: a === s.out, run: () => setWord(i, node, a) })).concat(s.src !== s.out ? [{ label: s.src, rom: true, run: () => setWord(i, node, s.src) }] : []),
     items: [

@@ -2,7 +2,7 @@
 import { Transliterator, UniTLM } from './tlm.js';
 import { core, setLoading, setModel, setError, setEngineActions, registerCommand, $, MOD } from './js/core.js';
 import { S, set, prefs, onChange } from './js/store.js';
-import { h, icon, select, seg, switchRow, openDialog, closeDialog, closeMenu, toast } from './js/ui.js';
+import { h, icon, select, seg, tabs, switchRow, openDialog, closeDialog, closeMenu, toast } from './js/ui.js';
 import { morphLoader } from './js/shapes.js';
 import { renderCheatsheet } from './js/cheatsheet.js';
 import * as write from './js/write.js';
@@ -220,6 +220,7 @@ function go(view, { focus = true } = {}) {
       else if (!on) sec.classList.remove('on');
     }
   }
+  document.dispatchEvent(new CustomEvent('tlm:viewchange', { detail: view }));
   convert.activate(view === 'convert');
   if (view === 'check') {
     loadCheck().then((m) => { if (currentView === 'check') m.activate(true); }).catch((e) => { console.error(e); toast('Failed to load diagnostics'); });
@@ -257,13 +258,21 @@ $('theme').onclick = (e) => setTheme(!isDark(), e);
 registerCommand({ id: 'theme', label: 'Toggle theme', icon: 'sun', run: () => setTheme(!isDark()) });
 
 /* ---------- language ---------- */
-const langSel = select($('lang-host'), { ic: 'lang', value: S.lang, items: [{ value: 'ne', label: 'नेपाली', dev: true }, { value: 'hi', label: 'हिन्दी', dev: true }], onChange: (v) => set({ lang: v }) });
+function syncContentLang(lang = S.lang) {
+  const code = lang === 'hi' ? 'hi' : 'ne';
+  for (const id of ['ime', 'sout', 'cands']) {
+    const el = $(id);
+    if (el) el.setAttribute('lang', code);
+  }
+}
+const langSel = select($('lang-host'), { ic: 'lang', label: 'Language', value: S.lang, items: [{ value: 'ne', label: 'नेपाली', dev: true }, { value: 'hi', label: 'हिन्दी', dev: true }], onChange: (v) => set({ lang: v }) });
+syncContentLang();
 registerCommand({ id: 'lang-ne', label: 'Language: Nepali', icon: 'lang', run: () => { set({ lang: 'ne' }); langSel.set('ne'); } });
 registerCommand({ id: 'lang-hi', label: 'Language: Hinglish', icon: 'lang', run: () => { set({ lang: 'hi' }); langSel.set('hi'); } });
 
 /* ---------- sheets ---------- */
 function openSettings() {
-  const themeSeg = h('div', { class: 'seg' }); seg(themeSeg, [{ value: 'light', label: 'Light', icon: 'sun' }, { value: 'dark', label: 'Dark', icon: 'moon' }], isDark() ? 'dark' : 'light', (v) => setTheme(v === 'dark'));
+  const themeSeg = h('div', { class: 'seg', 'aria-label': 'Theme' }); seg(themeSeg, [{ value: 'light', label: 'Light', icon: 'sun' }, { value: 'dark', label: 'Dark', icon: 'moon' }], isDark() ? 'dark' : 'light', (v) => setTheme(v === 'dark'));
   const curEng = ENGINE_LABELS[S.engine] ? S.engine : 'v6_pro';
   const engHost = h('div');
   const pickEng = (v) => {
@@ -275,6 +284,7 @@ function openSettings() {
   };
   select(engHost, {
     ic: 'spark',
+    label: 'Engine',
     value: curEng,
     items: [
       { value: 'v6_pro', label: ENGINE_LABELS.v6_pro, icon: 'spark' },
@@ -337,12 +347,12 @@ function openKeys(initialTab = 'shortcuts') {
       panel.replaceChildren(renderCheatsheet(tab));
     }
   };
-  seg(tabHost, [
+  tabs(tabHost, panel, [
     { value: 'shortcuts', label: 'Shortcuts' },
     { value: 'vowels', label: 'Vowels' },
     { value: 'consonants', label: 'Consonants' },
     { value: 'specials', label: 'Specials' },
-  ], start, drawTab);
+  ], start, drawTab, { idPrefix: 'guide-tab', label: 'Guide sections' });
   drawTab(start);
   const body = h('div', { class: 'sheet-b' }, h('div', { class: 'cs-tabs' }, tabHost), panel);
   openDialog({ title: 'Shortcuts & guide', body });
@@ -393,7 +403,7 @@ document.addEventListener('keydown', (e) => {
   const tag = document.activeElement?.tagName;
   if (e.key === '?' && tag !== 'TEXTAREA' && tag !== 'INPUT') { e.preventDefault(); openKeys(); }
 });
-onChange((p) => { if ('lang' in p) langSel.set(S.lang); });
+onChange((p) => { if ('lang' in p) { langSel.set(S.lang); syncContentLang(S.lang); } });
 
 /* ---------- start ---------- */
 go(location.hash.slice(1) || S.view, { focus: matchMedia('(pointer: fine)').matches });
