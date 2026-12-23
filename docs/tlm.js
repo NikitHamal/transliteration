@@ -164,18 +164,51 @@ class Seq2Seq {
     this.ort = ort; this.enc = enc; this.dec = dec;
     this.s2i = new Map(vocab.src.map((c, i) => [c, i])); this.tgt = vocab.tgt; this.t2i = new Map(vocab.tgt.map((c, i) => [c, i]));
     this.maxSrc = cfg.max_src; this.D = cfg.d; this.rev = !!cfg.rev; this.lower = vocab.src.length < 50;
+    const outNames = enc.outputNames || [];
+    this.isKv = outNames.includes('ca_k_0');
+    this.nDec = this.isKv ? outNames.filter((n) => n.startsWith('ca_k_')).length : 0;
+    this.heads = (cfg.cfg && cfg.cfg.h) || (this.D / 32);
+    this.dk = this.D / this.heads;
   }
   _ids(word, lang) { if (this.lower) word = word.toLowerCase(); const ids = [this.s2i.get(`<${lang}>`)]; for (const c of word) if (this.s2i.has(c)) ids.push(this.s2i.get(c)); ids.length = Math.min(ids.length, this.maxSrc); return ids; }
   async encode(word, lang) {
     const ids = this._ids(word, lang), T = this.ort.Tensor;
-    const mem = (await this.enc.run({ src: new T('int64', BigInt64Array.from(ids, BigInt), [1, ids.length]) })).mem.data;
-    return { ids, mem, S: ids.length, word, lang };
+    const outs = await this.enc.run({ src: new T('int64', BigInt64Array.from(ids, BigInt), [1, ids.length]) });
+    if (this.isKv) {
+      const caK = [], caV = [];
+      for (let l = 0; l < this.nDec; l++) { caK.push(outs[`ca_k_${l}`].data); caV.push(outs[`ca_v_${l}`].data); }
+      return { ids, mem: outs.mem ? outs.mem.data : null, caK, caV, S: ids.length, word, lang };
+    }
+    return { ids, mem: outs.mem.data, S: ids.length, word, lang };
   }
   _tile(e, K) {
     const T = this.ort.Tensor, { ids, mem, S } = e, D = this.D;
-    const memK = new Float32Array(K * S * D); for (let k = 0; k < K; k++) memK.set(mem, k * S * D);
     const one = BigInt64Array.from(ids, BigInt), srcK = new BigInt64Array(K * S); for (let k = 0; k < K; k++) srcK.set(one, k * S);
-    return { memT: new T('float32', memK, [K, S, D]), srcT: new T('int64', srcK, [K, S]) };
+    const srcT = new T('int64', srcK, [K, S]);
+    if (this.isKv) {
+      const caKT = [], caVT = [], stride = this.heads * S * this.dk;
+      for (let l = 0; l < this.nDec; l++) {
+        const bk = new Float32Array(K * stride), bv = new Float32Array(K * stride);
+        for (let k = 0; k < K; k++) { bk.set(e.caK[l], k * stride); bv.set(e.caV[l], k * stride); }
+        caKT.push(new T('float32', bk, [K, this.heads, S, this.dk]));
+        caVT.push(new T('float32', bv, [K, this.heads, S, this.dk]));
+      }
+      return { srcT, caKT, caVT };
+    }
+    const memK = new Float32Array(K * S * D); for (let k = 0; k < K; k++) memK.set(mem, k * S * D);
+    return { memT: new T('float32', memK, [K, S, D]), srcT };
+  }
+  _decFeed(tiled, tg, K, L, pastK = null, pastV = null, pastLen = 0) {
+    const T = this.ort.Tensor;
+    if (!this.isKv) return { mem: tiled.memT, src: tiled.srcT, tgt: new T('int64', tg, [K, L]) };
+    const feed = { src: tiled.srcT, tgt: new T('int64', tg, [K, L]) };
+    for (let l = 0; l < this.nDec; l++) {
+      feed[`ca_k_${l}`] = tiled.caKT[l];
+      feed[`ca_v_${l}`] = tiled.caVT[l];
+      feed[`past_k_${l}`] = pastK ? pastK[l] : new T('float32', new Float32Array(0), [K, this.heads, pastLen, this.dk]);
+      feed[`past_v_${l}`] = pastV ? pastV[l] : new T('float32', new Float32Array(0), [K, this.heads, pastLen, this.dk]);
+    }
+    return feed;
   }
   /** teacher-forced log P(native | roman) for a list of candidate words.
    *  s38 parity: int8 dynamic quantisation makes the score depend on the decoder batch composition, so (like model/onnx_backend.py
@@ -193,22 +226,28 @@ class Seq2Seq {
     const ok = []; for (let i = 0; i < N; i++) if ([...cands[i]].every((c) => this.t2i.has(c)) && cands[i].length <= 32) ok.push(i);
     if (!ok.length) return out;
     const Lm = Math.max(...ok.map((i) => [...cands[i]].length)) + 1, M = ok.length;
-    const { memT, srcT } = this._tile(e, M), tg = new BigInt64Array(M * Lm), lab = new Int32Array(M * Lm);
+    const tiled = this._tile(e, M), tg = new BigInt64Array(M * Lm), lab = new Int32Array(M * Lm);
     ok.forEach((ci, a) => {
       const t = [1, ...[...cands[ci]].map((c) => this.t2i.get(c)), 2];
       for (let j = 0; j < t.length - 1; j++) { tg[a * Lm + j] = BigInt(t[j]); lab[a * Lm + j] = t[j + 1]; }
     });
-    const lp = (await this.dec.run({ mem: memT, src: srcT, tgt: new T('int64', tg, [M, Lm]) })).logp.data;
+    const lp = (await this.dec.run(this._decFeed(tiled, tg, M, Lm))).logp.data;
     ok.forEach((ci, a) => { let s = 0; for (let j = 0; j < Lm; j++) { if (lab[a * Lm + j] === 0) break; s += lp[(a * Lm + j) * V + lab[a * Lm + j]]; } out[ci] = s; });
     return out;
   }
   async beam(e, K) {
-    const T = this.ort.Tensor, V = this.tgt.length, { memT, srcT } = this._tile(e, K);
+    const T = this.ort.Tensor, V = this.tgt.length, tiled = this._tile(e, K);
     let ys = Array.from({ length: K }, () => [1]); let sc = new Float32Array(K).fill(-1e9); sc[0] = 0; let fin = new Array(K).fill(false);
+    let pastK = null, pastV = null;
     for (let step = 0; step < 34; step++) {
-      const L = ys[0].length, tg = new BigInt64Array(K * L);
-      for (let k = 0; k < K; k++) for (let j = 0; j < L; j++) tg[k * L + j] = BigInt(ys[k][j]);
-      const lp = (await this.dec.run({ mem: memT, src: srcT, tgt: new T('int64', tg, [K, L]) })).logp.data;
+      const L = this.isKv ? 1 : ys[0].length, tg = new BigInt64Array(K * L);
+      if (this.isKv) {
+        for (let k = 0; k < K; k++) tg[k] = BigInt(ys[k][ys[k].length - 1]);
+      } else {
+        for (let k = 0; k < K; k++) for (let j = 0; j < L; j++) tg[k * L + j] = BigInt(ys[k][j]);
+      }
+      const outs = await this.dec.run(this._decFeed(tiled, tg, K, L, pastK, pastV, step));
+      const lp = outs.logp.data;
       const topS = new Float64Array(K).fill(-1e30), topK = new Int32Array(K), topV = new Int32Array(K);
       const insertTop = (s, k, v) => {
         const tie = k * V + v;
@@ -231,6 +270,22 @@ class Seq2Seq {
         for (let v = 2; v < V; v++) insertTop(sk + lp[base + v], k, v);
       }
       const top = Array.from({ length: K }, (_, j) => [topS[j], topK[j], topV[j]]);
+      if (this.isKv) {
+        const nextLen = step + 1, stride = this.heads * nextLen * this.dk;
+        const nPK = [], nPV = [];
+        for (let l = 0; l < this.nDec; l++) {
+          const pk = outs[`present_k_${l}`].data, pv = outs[`present_v_${l}`].data;
+          const bk = new Float32Array(K * stride), bv = new Float32Array(K * stride);
+          for (let j = 0; j < K; j++) {
+            const srcK = top[j][1];
+            bk.set(pk.subarray(srcK * stride, (srcK + 1) * stride), j * stride);
+            bv.set(pv.subarray(srcK * stride, (srcK + 1) * stride), j * stride);
+          }
+          nPK.push(new T('float32', bk, [K, this.heads, nextLen, this.dk]));
+          nPV.push(new T('float32', bv, [K, this.heads, nextLen, this.dk]));
+        }
+        pastK = nPK; pastV = nPV;
+      }
       ys = top.map(([, k, v]) => ys[k].concat([v])); fin = top.map(([, k, v]) => fin[k] || v === 2); sc = Float32Array.from(top, (x) => x[0]);
       if (fin.every(Boolean)) break;
     }
