@@ -2,17 +2,45 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputFormat {
+    Unicode,
+    Preeti,
+}
+
+impl OutputFormat {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unicode => "unicode",
+            Self::Preeti => "preeti",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        if s.eq_ignore_ascii_case("preeti") {
+            Self::Preeti
+        } else {
+            Self::Unicode
+        }
+    }
+
+    pub fn is_preeti(self) -> bool {
+        matches!(self, Self::Preeti)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     pub enabled: bool,
     pub danda: bool,
     /// Seconds without typing before the model is released from memory.
     pub idle_secs: u64,
+    pub output_format: OutputFormat,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self { enabled: true, danda: true, idle_secs: 30 }
+        Self { enabled: true, danda: true, idle_secs: 30, output_format: OutputFormat::Unicode }
     }
 }
 
@@ -41,6 +69,7 @@ pub fn load_from(p: &Path) -> Config {
                     "enabled" => c.enabled = on,
                     "danda" => c.danda = on,
                     "idle_secs" => c.idle_secs = val.parse().unwrap_or(30).clamp(5, 3600),
+                    "output_format" => c.output_format = OutputFormat::from_str(val),
                     _ => {}
                 }
             }
@@ -59,10 +88,11 @@ pub fn save_to(p: &Path, cfg: &Config) -> io::Result<()> {
         fs::create_dir_all(dir)?;
     }
     let text = format!(
-        "enabled={}\ndanda={}\nidle_secs={}\n",
+        "enabled={}\ndanda={}\nidle_secs={}\noutput_format={}\n",
         if cfg.enabled { 1 } else { 0 },
         if cfg.danda { 1 } else { 0 },
         cfg.idle_secs.clamp(5, 3600),
+        cfg.output_format.as_str(),
     );
     fs::write(p, text)
 }
@@ -98,13 +128,14 @@ mod tests {
 
         assert_eq!(load_from(&file), Config::default());
 
-        let custom = Config { enabled: false, danda: false, idle_secs: 300 };
+        let custom = Config { enabled: false, danda: false, idle_secs: 300, output_format: OutputFormat::Preeti };
         save_to(&file, &custom).expect("save_to should succeed");
         assert_eq!(load_from(&file), custom);
 
-        let clamped = Config { enabled: true, danda: true, idle_secs: 99999 };
+        let clamped = Config { enabled: true, danda: true, idle_secs: 99999, output_format: OutputFormat::Unicode };
         save_to(&file, &clamped).expect("save_to should clamp");
         assert_eq!(load_from(&file).idle_secs, 3600);
+        assert_eq!(load_from(&file).output_format, OutputFormat::Unicode);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -114,12 +145,13 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("tlm-cfg-comment-{}", std::process::id()));
         let file = dir.join("config");
         fs::create_dir_all(&dir).unwrap();
-        fs::write(&file, "enabled=0 # start disabled\ndanda=true # danda on\nidle_secs=60 # 1 min\n").unwrap();
+        fs::write(&file, "enabled=0 # start disabled\ndanda=true # danda on\nidle_secs=60 # 1 min\noutput_format=preeti # legacy font\n").unwrap();
 
         let loaded = load_from(&file);
         assert!(!loaded.enabled);
         assert!(loaded.danda);
         assert_eq!(loaded.idle_secs, 60);
+        assert_eq!(loaded.output_format, OutputFormat::Preeti);
 
         let _ = fs::remove_dir_all(&dir);
     }
