@@ -93,8 +93,6 @@ pub fn notify_error(title: &str, body: &str) {
 fn tool_label(tool: &str) -> &'static str {
     match tool {
         "fix" => "Fix Spelling & Spacing",
-        "formal" => "Make Formal",
-        "summary" => "Summarize",
         _ => "Writing Tool",
     }
 }
@@ -103,7 +101,7 @@ fn injector_help() -> &'static str {
     if cfg!(target_os = "macos") {
         "Cannot type Devanagari output. Allow TransliterationLM in System Settings > Privacy & Security > Accessibility, then restart."
     } else if cfg!(target_os = "linux") {
-        "Cannot create the X11 input injector. Make sure you are running an X11 or XWayland session with libxdo installed."
+        "Cannot create the X11 input injector. On Wayland, enable TransliterationLM in IBus (tlm-ibus); on X11, ensure libxdo is installed."
     } else {
         "Cannot initialize input injection. Try restarting TransliterationLM."
     }
@@ -113,7 +111,7 @@ fn listener_help(err: &str) -> String {
     if cfg!(target_os = "macos") {
         format!("Cannot listen for keys ({err}). Allow TransliterationLM in System Settings > Privacy & Security > Accessibility and Input Monitoring, then restart.")
     } else if cfg!(target_os = "linux") {
-        format!("Cannot listen for keys ({err}). TransliterationLM requires an X11 or XWayland session; pure Wayland blocks global key events.")
+        format!("Cannot listen for keys ({err}). On pure Wayland, use the native IBus engine (tlm-ibus) instead of X11 global key hooks.")
     } else {
         format!("Cannot listen for keys ({err}). Try restarting TransliterationLM.")
     }
