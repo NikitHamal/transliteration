@@ -22,7 +22,10 @@
   const THEME_CSS = ':host{--p:#185bbb;--onp:#fff;--pc:#d8e2ff;--sc:#dbe2f9;--onsc:#141b2c;--s:#f5f3f7;--s2:#e9e7ec;--on:#1b1b1f;--onv:#44474f;--ol:#75777f;--olv:#c4c6d0;--inv:#303034;--oninv:#f2f0f4}@media (prefers-color-scheme:dark){:host{--p:#aec6ff;--onp:#002e6a;--pc:#004395;--sc:#3f4759;--onsc:#dbe2f9;--s:#1f1f23;--s2:#292a2d;--on:#e3e2e6;--onv:#c4c6d0;--ol:#8e9099;--olv:#44474f;--inv:#e3e2e6;--oninv:#303034}}';
   let toastHost = null, toastTimer = 0;
   function toast(msg, bad) {
-    if (window !== window.top) return;
+    if (window !== window.top) {
+      try { chrome.runtime.sendMessage({ t: 'bg:toast', msg: String(msg || ''), bad: !!bad }, () => { void chrome.runtime.lastError; }); } catch { /* orphaned */ }
+      return;
+    }
     if (!toastHost) {
       toastHost = document.createElement('div'); toastHost.style.cssText = 'all:initial;position:fixed;z-index:2147483647;left:50%;bottom:24px;transform:translateX(-50%);pointer-events:none';
       const r = toastHost.attachShadow({ mode: 'closed' });
@@ -50,32 +53,45 @@
   const SKIP_TYPES = new Set(['password', 'email', 'url', 'number', 'tel', 'date', 'time', 'color', 'range', 'file', 'checkbox', 'radio', 'hidden']);
   const CODE_ED = '.monaco-editor,.cm-editor,.CodeMirror,.ace_editor,.jp-CodeCell,[data-language]';
   const DELIMS = new Set([' ', 'Enter', ',', '.', '!', '?', ';', ':', ')', '(', '"', '-']);
-  const SCHEME_RE = /^(?:https?|ftp|mailto|file)$/i;
-  function spanBefore(before) {
-    const m = /\S+$/.exec(before || '');
-    return m ? m[0] : '';
-  }
-  function isGuardedSpan(span) {
-    if (!span) return false;
-    const s = span.replace(/^[\(\[\{<"']+/, '');
-    if (!s) return false;
-    if (/^(?:https?:\/\/|www\.|[#@])/i.test(s)) return true;
-    if (/^(?:https?|ftp|mailto|file):/i.test(s)) return true;
-    if (/:\/\/|[@/]/.test(s)) return true;
-    if (/[A-Za-z0-9]\.[A-Za-z]/.test(s)) return true;
-    return false;
-  }
-  function isSchemePrefix(span) {
-    return SCHEME_RE.test((span || '').replace(/^[\(\[\{<"']+/, ''));
-  }
-  function isWwwPrefix(span) {
-    return /^www$/i.test((span || '').replace(/^[\(\[\{<"']+/, ''));
-  }
+  const { spanBefore, isGuardedSpan, isSchemePrefix, isWwwPrefix } = globalThis.__tlmGuard;
 
   const st = { el: null, word: '', cands: [], sel: 0, seq: 0, skip: '', converted: false, loading: false, pending: null, last: null };
   const cache = new Map();           // `${lang}|${word}` -> cands
 
   // ---------------------------------------------------------------- editable helpers
+  function composedTarget(e) {
+    if (!e) return null;
+    const path = typeof e.composedPath === 'function' ? e.composedPath() : null;
+    if (path && path.length) {
+      for (const n of path) {
+        if (n instanceof Element) return n;
+        if (n && n.nodeType === 3 && n.parentElement instanceof Element) return n.parentElement;
+      }
+    }
+    const t = e.target;
+    if (t instanceof Element) return t;
+    if (t && t.nodeType === 3 && t.parentElement instanceof Element) return t.parentElement;
+    return t || null;
+  }
+  function selectionFor(el) {
+    if (el && typeof el.getRootNode === 'function') {
+      const r = el.getRootNode();
+      if (r && typeof r.getSelection === 'function') {
+        const sel = r.getSelection();
+        if (sel) return sel;
+      }
+    }
+    return typeof getSelection === 'function' ? getSelection() : null;
+  }
+  function deepActiveElement(rootDoc = document) {
+    let cur = rootDoc && rootDoc.activeElement;
+    const seen = new Set();
+    while (cur && cur.shadowRoot && cur.shadowRoot.activeElement && !seen.has(cur)) {
+      seen.add(cur);
+      cur = cur.shadowRoot.activeElement;
+    }
+    return cur || null;
+  }
   function editableOf(t) {
     if (!(t instanceof Element)) return null;
     if (t instanceof HTMLTextAreaElement) return t.readOnly || t.disabled ? null : t;
@@ -86,7 +102,7 @@
   }
   // Caret position as (text node, offset). Rich editors often park the caret on an element boundary, so resolve it to text.
   function caretPos(el) {
-    const sel = getSelection(); if (!sel || !sel.rangeCount || !sel.isCollapsed) return null;
+    const sel = selectionFor(el); if (!sel || !sel.rangeCount || !sel.isCollapsed) return null;
     let n = sel.anchorNode, o = sel.anchorOffset;
     if (!n || !el.contains(n)) return null;
     if (n.nodeType !== 3) {
@@ -109,7 +125,9 @@
   function execInsert(text) { try { return document.execCommand('insertText', false, text); } catch { return false; } }
   function selectBack(el, n) {
     if (isVal(el)) { const p = el.selectionStart; el.setSelectionRange(p - n, p); return; }
-    const p = caretPos(el), sel = getSelection(), nr = document.createRange();
+    const p = caretPos(el), sel = selectionFor(el);
+    if (!p || !sel) return;
+    const nr = document.createRange();
     nr.setStart(p.node, p.offset - n); nr.setEnd(p.node, p.offset); sel.removeAllRanges(); sel.addRange(nr);
   }
   function settle() {
@@ -156,11 +174,12 @@
       catch (e) { res({ error: String(e) }); }
     });
   }
+  const ENGINE_ERR_MSG = 'Keyboard engine unavailable — open the extension popup and click Restart engine';
   async function candidatesFor(word) {
     const key = S.lang + '|' + word;
     if (cache.has(key)) return cache.get(key);
     const r = await ask({ t: 'tlm:cands', word, lang: S.lang, n: 5 });
-    if (r && r.error && !errShown && /engine|timeout|Extension context/i.test(r.error)) { errShown = true; toast('Keyboard engine unavailable — open the extension popup and click Restart engine', true); }
+    if (r && r.error && !errShown && /engine|timeout|Extension context/i.test(r.error)) { errShown = true; toast(ENGINE_ERR_MSG, true); }
     if (r && r.cands && r.cands.length) { errShown = false; cache.set(key, r.cands); if (cache.size > 800) cache.delete(cache.keys().next().value); return r.cands; }
     return null;
   }
@@ -241,7 +260,7 @@
     (document.documentElement || document).appendChild(host);
   }
   function caretRect(el) {
-    if (!('value' in el)) { const sel = getSelection(); if (sel && sel.rangeCount) { const r = sel.getRangeAt(0).cloneRange(); r.collapse(false); const b = r.getClientRects()[0] || r.getBoundingClientRect(); if (b && (b.width || b.height || b.top)) return b; } return el.getBoundingClientRect(); }
+    if (!('value' in el)) { const sel = selectionFor(el); if (sel && sel.rangeCount) { const r = sel.getRangeAt(0).cloneRange(); r.collapse(false); const b = r.getClientRects()[0] || r.getBoundingClientRect(); if (b && (b.width || b.height || b.top)) return b; } return el.getBoundingClientRect(); }
     // cached mirror technique for input/textarea
     const m = ensureMirror();
     const cw = el.clientWidth;
@@ -406,7 +425,7 @@
   on('keydown', (e) => {
     if (e.__tlmReplay) return;
     if (!active() || e.isComposing || e.ctrlKey || e.metaKey || e.altKey) return;
-    const el = editableOf(e.composedPath ? e.composedPath()[0] : e.target); if (!el) return;
+    const el = editableOf(composedTarget(e)); if (!el) return;
     const k = e.key;
     if (busy) { if (k === 'Escape' && st.word) { e.preventDefault(); e.stopImmediatePropagation(); escHeld = true; return; } if (k.length === 1 || k === 'Enter') { e.preventDefault(); e.stopImmediatePropagation(); kq.push(k); } return; }
     if (!st.word || st.el !== el) {
@@ -454,7 +473,7 @@
   const NAV_KEYS = new Set(['ArrowLeft', 'ArrowRight', 'Home', 'End', 'Backspace', 'Delete']);
   let lastInputEl = null, lastInputPrefix = null;
   on('input', (e) => {
-    const el = editableOf(e.target);
+    const el = editableOf(composedTarget(e));
     if (el && !e.isComposing && !busy) {
       const before = textBeforeCaret(el);
       if (st.last && (st.last.el !== el || !matchOut(el, before, st.last.out))) st.last = null;
@@ -466,14 +485,14 @@
   let escHeld = false;
   let softT = 0;
   const soft = (el) => { clearTimeout(softT); softT = setTimeout(() => { if (!busy && el.isConnected) refresh(el); }, 16); };
-  on('beforeinput', (e) => { if (e.isComposing || busy) return; const el = editableOf(e.composedPath ? e.composedPath()[0] : e.target); if (el && !isVal(el)) soft(el); }, true);
-  on('compositionend', (e) => { const el = editableOf(e.target); if (el && !busy) soft(el); }, true);
+  on('beforeinput', (e) => { if (e.isComposing || busy) return; const el = editableOf(composedTarget(e)); if (el && !isVal(el)) soft(el); }, true);
+  on('compositionend', (e) => { const el = editableOf(composedTarget(e)); if (el && !busy) soft(el); }, true);
   on('keyup', (e) => { if (e.key === 'Escape' && escHeld) { escHeld = false; e.preventDefault(); e.stopImmediatePropagation(); } }, true);
   on('keyup', (e) => {
     if ((e.key === 'ArrowLeft' || e.key === 'ArrowRight') && st.word && st.cands.length && barOpen()) return;
     const isNav = NAV_KEYS.has(e.key);
     if ((isNav || (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey)) && !busy) {
-      const el = editableOf(e.target);
+      const el = editableOf(composedTarget(e));
       if (!el) return;
       if (!isNav && lastInputEl === el && textBeforeCaret(el) === lastInputPrefix) {
         lastInputEl = null; lastInputPrefix = null;
@@ -486,31 +505,76 @@
   on('click', (e) => {
     if (barClick) { barClick = false; clearTimeout(barClickT); }
     else st.last = null;
-    if (st.word) { const el = editableOf(e.target); if (el) refresh(el); else clear(); }
+    if (st.word) { const el = editableOf(composedTarget(e)); if (el) refresh(el); else clear(); }
   }, true);
-  on('focusin', (e) => { if (st.last && editableOf(e.target) !== st.last.el) st.last = null; }, true);
+  on('focusin', (e) => { if (st.last && editableOf(composedTarget(e)) !== st.last.el) st.last = null; }, true);
   on('blur', () => { invalidateMirrorStyle(); mirrorEl = null; mirrorWidth = -1; lastInputEl = null; lastInputPrefix = null; if (!busy) { st.last = null; clear(); } }, true);
   on('resize', () => { invalidateMirrorStyle(); if (st.word && barOpen()) schedulePosition(); }, true);
   on('scroll', () => { if (st.word && barOpen()) schedulePosition(); }, true);
 
+  // ---------------------------------------------------------------- relayed toasts + context menu actions
+  const TOOL_LABELS = { fix: 'Fix spelling & spacing', formal: 'Make formal', summary: 'Summarize' };
+  const toolLabel = (tool) => TOOL_LABELS[tool] || 'Writing tool';
+  function selectedTextIn(el) {
+    if (isVal(el)) return el.value.slice(el.selectionStart, el.selectionEnd);
+    const sel = selectionFor(el);
+    if (!sel || !sel.rangeCount || sel.isCollapsed) return '';
+    const range = sel.getRangeAt(0);
+    const ancestor = range.commonAncestorContainer || range.startContainer;
+    if (!ancestor || !el.contains(ancestor)) return '';
+    return sel.toString();
+  }
+  async function selectAllContentEditable(el) {
+    const sel = selectionFor(el);
+    if (!sel) return '';
+    const range = document.createRange();
+    range.selectNodeContents(el);
+    sel.removeAllRanges();
+    sel.addRange(range);
+    await settle();
+    return sel.toString();
+  }
+
+  chrome.runtime.onMessage.addListener((m, _s, send) => {
+    if (!m || m.t !== 'content:toast') return;
+    if (window === window.top && m.msg) toast(m.msg, !!m.bad);
+    if (send) send({ ok: true });
+  });
+
   // ---------------------------------------------------------------- "convert selection" (context menu)
-  chrome.runtime.onMessage.addListener((m) => {
+  chrome.runtime.onMessage.addListener((m, _s, send) => {
     if (!m || m.t !== 'content:convertSelection') return;
-    const el = editableOf(document.activeElement); if (!el) return;
-    const text = isVal(el) ? el.value.slice(el.selectionStart, el.selectionEnd) : String(getSelection());
-    if (!text.trim()) return;
+    if (send) send({ ok: true });
+    const el = editableOf(deepActiveElement());
+    if (!el) { toast('This field does not support Devanagari conversion', true); return; }
+    const text = selectedTextIn(el);
+    if (!text.trim()) { toast('Select text to convert to Devanagari'); return; }
     st.last = null;
-    ask({ t: 'tlm:convert', text, lang: S.lang }).then((r) => { if (r && r.out) replaceAsync(el, 0, r.out); });
+    ask({ t: 'tlm:convert', text, lang: S.lang }).then((r) => {
+      if (!r || r.error || typeof r.out !== 'string') { toast(ENGINE_ERR_MSG, true); return; }
+      if (r.out === text) { toast('No changes were needed'); return; }
+      if (el.isConnected) replaceAsync(el, 0, r.out);
+    });
   });
 
   // ---------------------------------------------------------------- writing tools (context menu): selection, or the whole field
-  chrome.runtime.onMessage.addListener((m) => {
+  chrome.runtime.onMessage.addListener((m, _s, send) => {
     if (!m || m.t !== 'content:textTool') return;
-    const el = editableOf(document.activeElement); if (!el) return;
-    let text = isVal(el) ? el.value.slice(el.selectionStart, el.selectionEnd) : String(getSelection());
-    if (!text.trim() && isVal(el)) { el.select(); text = el.value; }
-    if (!text.trim()) return;
-    st.last = null;
-    ask({ t: 'tlm:texttool', tool: m.tool, text }).then((r) => { if (r && typeof r.out === 'string' && r.out !== text) replaceAsync(el, 0, r.out); });
+    if (send) send({ ok: true });
+    (async () => {
+      const el = editableOf(deepActiveElement());
+      if (!el) { toast('This field does not support Nepali writing tools', true); return; }
+      let text = selectedTextIn(el);
+      if (!text.trim()) {
+        if (isVal(el)) { el.select(); text = el.value; }
+        else { text = await selectAllContentEditable(el); }
+      }
+      if (!text.trim()) { toast(`${toolLabel(m.tool)}: field is empty`); return; }
+      st.last = null;
+      const r = await ask({ t: 'tlm:texttool', tool: m.tool, text });
+      if (!r || r.error || typeof r.out !== 'string') { toast(ENGINE_ERR_MSG, true); return; }
+      if (r.out === text) { toast(`${toolLabel(m.tool)}: no changes were needed`); return; }
+      if (el.isConnected) await replaceAsync(el, 0, r.out);
+    })();
   });
 })();
