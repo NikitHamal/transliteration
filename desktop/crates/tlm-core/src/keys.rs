@@ -54,33 +54,70 @@ fn finish(s: &str) -> String {
     out
 }
 
-pub fn dkey(w: &str) -> String {
-    let cs: Vec<char> = w.chars().collect();
-    let mut out = String::with_capacity(cs.len());
-    let mut i = 0;
-    while i < cs.len() {
-        let c = cs[i];
-        if c == 'क' && cs.get(i + 1) == Some(&'्') && cs.get(i + 2) == Some(&'ष') {
-            out.push('C');
-            i += 3;
+#[inline]
+fn for_each_dkey_byte(w: &str, mut emit: impl FnMut(u8)) {
+    let mut prev = 0u8;
+    let mut push = |b: u8| {
+        if prev != 0 && b == b'a' {
+            return;
+        }
+        if b == prev {
+            return;
+        }
+        prev = b;
+        emit(b);
+    };
+    let mut chars = w.chars();
+    let mut c0 = chars.next();
+    let mut c1 = chars.next();
+    let mut c2 = chars.next();
+    while let Some(c) = c0 {
+        if c == 'क' && c1 == Some('्') && c2 == Some('ष') {
+            push(b'C');
+            c0 = chars.next();
+            c1 = chars.next();
+            c2 = chars.next();
             continue;
         }
-        if c == 'ज' && cs.get(i + 1) == Some(&'्') && cs.get(i + 2) == Some(&'ञ') {
-            out.push('J');
-            i += 3;
+        if c == 'ज' && c1 == Some('्') && c2 == Some('ञ') {
+            push(b'J');
+            c0 = chars.next();
+            c1 = chars.next();
+            c2 = chars.next();
             continue;
         }
         if let Some(k) = dev_char(c) {
-            out.push_str(k);
+            for &b in k.as_bytes() {
+                push(b);
+            }
         } else if c == 'ं' || c == 'ँ' {
-            let labial = matches!(cs.get(i + 1), Some('प' | 'फ' | 'ब' | 'भ' | 'म'));
-            out.push(if labial { 'm' } else { 'n' });
+            let labial = matches!(c1, Some('प' | 'फ' | 'ब' | 'भ' | 'म'));
+            push(if labial { b'm' } else { b'n' });
         } else if c == 'ः' {
-            out.push('h');
+            push(b'h');
         }
-        i += 1;
+        c0 = c1;
+        c1 = c2;
+        c2 = chars.next();
     }
-    finish(&out)
+}
+
+pub fn dkey(w: &str) -> String {
+    let mut out = String::with_capacity(w.len().div_ceil(2));
+    for_each_dkey_byte(w, |b| out.push(b as char));
+    out
+}
+
+pub(crate) fn hash_dkey_and_nokey(w: &str) -> (u32, u32) {
+    let mut full = Fnv32::new();
+    let mut nn = Fnv32::new();
+    for_each_dkey_byte(w, |b| {
+        full.write_byte(b);
+        if b != b'n' {
+            nn.write_byte(b);
+        }
+    });
+    (full.finish(), nn.finish())
 }
 
 const RCL: &[(&str, &str)] = &[
@@ -115,32 +152,48 @@ pub fn nokey(k: &str) -> String {
     k.replace('n', "")
 }
 
-/// Spelling-variant key: long/short vowels, sibilants and nasals are folded together.
-pub fn hdkey(w: &str) -> String {
-    let mapped: Vec<char> = w
-        .chars()
-        .map(|c| match c {
-            'ी' => 'ि',
-            'ू' => 'ु',
-            'ई' => 'इ',
-            'ऊ' => 'उ',
-            'ँ' => 'ं',
-            'श' | 'ष' => 'स',
-            o => o,
-        })
-        .collect();
-    let mut out = String::with_capacity(w.len());
-    let mut i = 0;
-    while i < mapped.len() {
-        if matches!(mapped[i], 'ङ' | 'ञ' | 'ण' | 'न') && mapped.get(i + 1) == Some(&'्') {
-            out.push('ं');
-            i += 2;
+#[inline]
+fn map_hdkey_char(c: char) -> char {
+    match c {
+        'ी' => 'ि',
+        'ू' => 'ु',
+        'ई' => 'इ',
+        'ऊ' => 'उ',
+        'ँ' => 'ं',
+        'श' | 'ष' => 'स',
+        o => o,
+    }
+}
+
+#[inline]
+fn for_each_hdkey_char(w: &str, mut emit: impl FnMut(char)) {
+    let mut chars = w.chars();
+    let mut c0 = chars.next();
+    let mut c1 = chars.next();
+    while let Some(c) = c0 {
+        if matches!(c, 'ङ' | 'ञ' | 'ण' | 'न') && c1 == Some('्') {
+            emit('ं');
+            c0 = chars.next();
+            c1 = chars.next();
         } else {
-            out.push(mapped[i]);
-            i += 1;
+            emit(map_hdkey_char(c));
+            c0 = c1;
+            c1 = chars.next();
         }
     }
+}
+
+/// Spelling-variant key: long/short vowels, sibilants and nasals are folded together.
+pub fn hdkey(w: &str) -> String {
+    let mut out = String::with_capacity(w.len());
+    for_each_hdkey_char(w, |c| out.push(c));
     out
+}
+
+pub(crate) fn hash_hdkey(w: &str) -> u32 {
+    let mut h = Fnv32::new();
+    for_each_hdkey_char(w, |c| h.write_char(c));
+    h.finish()
 }
 
 /// Collapses elongated typing (`paraaaa` becomes `paraa`).
@@ -184,14 +237,44 @@ pub fn alt_roman(w: &str) -> String {
     a
 }
 
+struct Fnv32(u32);
+
+impl Fnv32 {
+    #[inline]
+    fn new() -> Self {
+        Self(0x811c9dc5)
+    }
+
+    #[inline]
+    fn write_byte(&mut self, b: u8) {
+        self.0 ^= b as u32;
+        self.0 = self.0.wrapping_mul(0x01000193);
+    }
+
+    #[inline]
+    fn write_bytes(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_byte(b);
+        }
+    }
+
+    #[inline]
+    fn write_char(&mut self, c: char) {
+        let mut buf = [0u8; 4];
+        self.write_bytes(c.encode_utf8(&mut buf).as_bytes());
+    }
+
+    #[inline]
+    fn finish(self) -> u32 {
+        self.0
+    }
+}
+
 /// FNV-1a (32 bit), used to index keys without storing the strings. Lookups verify the match.
 pub fn h32(s: &str) -> u32 {
-    let mut h: u32 = 0x811c9dc5;
-    for b in s.bytes() {
-        h ^= b as u32;
-        h = h.wrapping_mul(0x01000193);
-    }
-    h
+    let mut h = Fnv32::new();
+    h.write_bytes(s.as_bytes());
+    h.finish()
 }
 
 #[cfg(test)]
@@ -211,5 +294,86 @@ mod tests {
         assert_eq!(norm_roman("hellooo"), "hellooo");
         assert_eq!(alt_roman("yesto"), "yasto");
         assert_eq!(alt_roman("vayo"), "bhayo");
+    }
+
+    #[test]
+    fn streaming_hashes_match_string_keys() {
+        let samples = [
+            "",
+            "123",
+            "hello",
+            "😀",
+            "अ",
+            "आ",
+            "अआ",
+            "ऐ",
+            "औ",
+            "्अ",
+            "1आ",
+            "क",
+            "काक",
+            "कैक",
+            "कौक",
+            "रऋ",
+            "क्ष",
+            "क्षमा",
+            "कक्षा",
+            "ज्ञ",
+            "ज्ञान",
+            "विज्ञापन",
+            "क्स",
+            "ज्न",
+            "कंप",
+            "कँप",
+            "कंफ",
+            "कंब",
+            "कंभ",
+            "कंम",
+            "कंत",
+            "कं",
+            "कँ",
+            "दुःख",
+            "नमस्ते",
+            "धन्यवाद",
+            "काठमाडौँ",
+            "संसार",
+            "शहर",
+            "षड्यन्त्र",
+            "ईश्वर",
+            "ऊर्जा",
+            "न्",
+            "न्त",
+            "न्न्",
+            "ङ्क",
+            "ञ्च",
+            "ण्ड",
+            "न",
+            "कनक",
+            "नेपाल",
+            "मिस्रित123😀",
+        ];
+        for w in samples {
+            let dk = dkey(w);
+            let nk = nokey(&dk);
+            let hk = hdkey(w);
+            assert_eq!(hash_dkey_and_nokey(w), (h32(&dk), h32(&nk)), "dkey/nokey hash mismatch for {w:?}");
+            assert_eq!(hash_hdkey(w), h32(&hk), "hdkey hash mismatch for {w:?}");
+        }
+
+        // Verify key edge-case semantics directly.
+        assert_eq!(dkey("अआ"), "a");
+        assert_eq!(dkey("्अ"), "a");
+        assert_eq!(dkey("ऐ"), "ai");
+        assert_eq!(dkey("कैक"), "kik");
+        assert_eq!(dkey("काक"), "k");
+        assert_eq!(dkey("कनक"), "knk");
+        assert_eq!(nokey(&dkey("कनक")), "kk");
+        assert_eq!(dkey("क्ष"), "C");
+        assert_eq!(dkey("ज्ञ"), "J");
+        assert_eq!(dkey("कंप"), "kmp");
+        assert_eq!(dkey("कंत"), "knt");
+        assert_eq!(hdkey("शहर"), "सहर");
+        assert_eq!(hdkey("न्त"), "ंत");
+        assert_eq!(hdkey("न्न्"), "ंं");
     }
 }
