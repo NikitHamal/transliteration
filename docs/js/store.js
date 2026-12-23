@@ -3,7 +3,7 @@ const K = 'tlm.v2.';
 const load = (k, d) => { try { const v = localStorage.getItem(K + k); return v == null ? d : JSON.parse(v); } catch { return d; } };
 const save = (k, v) => { try { localStorage.setItem(K + k, JSON.stringify(v)); } catch { /* storage full or blocked */ } };
 
-const defaults = { lang: 'ne', theme: null, autojoin: true, ctx: true, digits: true, learn: true, mode: 'byakaran', engine: 'v6_pro', fs: 18, typing: 'ne', view: 'write', preetiPreview: false, stripHtml: false };
+const defaults = { lang: 'ne', theme: null, autojoin: true, ctx: true, digits: true, learn: true, mode: 'byakaran', engine: 'v8_compact', fs: 18, typing: 'ne', view: 'write', preetiPreview: false, stripHtml: false };
 export const S = { ...defaults, ...load('settings', {}) };
 // migrate the old 26px default (only if the user never changed the size themselves)
 if (!S.fsSet && (S.fs === 26 || S.fs === 22)) S.fs = defaults.fs;
