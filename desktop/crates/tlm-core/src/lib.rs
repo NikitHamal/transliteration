@@ -170,7 +170,14 @@ impl Engine {
         let mut raw_toks: Vec<(String, bool)> = Vec::new();
         let mut i = 0;
         while i < cs.len() {
-            if cs[i].is_ascii_alphabetic() || (cs[i] == '6' && cs.get(i + 1).is_some_and(|c| c.is_ascii_alphabetic())) {
+            let starts_digit_word = cs[i].is_ascii_digit() && {
+                let mut k = i + 1;
+                while k < cs.len() && cs[k].is_ascii_digit() {
+                    k += 1;
+                }
+                cs.get(k).is_some_and(|c| c.is_ascii_alphabetic())
+            };
+            if cs[i].is_ascii_alphabetic() || starts_digit_word {
                 let mut j = i;
                 while j < cs.len() {
                     if cs[j].is_ascii_alphanumeric() || cs[j] == '_' {
