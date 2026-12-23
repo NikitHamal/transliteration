@@ -10,11 +10,31 @@ const bgSource = fs.readFileSync(path.join(root, 'extension/background.js'), 'ut
 
 function createHarness(opts = {}) {
   const messageListeners = [];
+  const installedListeners = [];
+  const menuClickListeners = [];
   const calls = [];
+  const menus = new Map();
   let offscreenOpen = Boolean(opts.initialOffscreenOpen);
-  const storage = { enabled: true };
-  let badgeText = '';
-  let badgeColor = '';
+  const storage = { enabled: opts.initialEnabled !== undefined ? opts.initialEnabled : true };
+  let badgeText = storage.enabled ? '' : 'off';
+  let badgeColor = '#64748b';
+  let actionTitle = 'Nepali keyboard';
+
+  const scheduledTimers = [];
+  let nextTimerId = 1;
+  const fakeSetTimeout = opts.manualTimers
+    ? (fn, ms) => {
+        const id = nextTimerId++;
+        scheduledTimers.push({ id, fn, ms, cleared: false });
+        return id;
+      }
+    : setTimeout;
+  const fakeClearTimeout = opts.manualTimers
+    ? (id) => {
+        const t = scheduledTimers.find((x) => x.id === id);
+        if (t) t.cleared = true;
+      }
+    : clearTimeout;
 
   const defaultSendMessage = async (msg) => {
     if (!offscreenOpen) {
@@ -28,6 +48,8 @@ function createHarness(opts = {}) {
   };
 
   let sendMessageHandler = opts.sendMessage || defaultSendMessage;
+  let tabsSendMessageHandler = opts.tabsSendMessage || (async () => ({ ok: true }));
+  let executeScriptHandler = opts.executeScript || (async () => []);
 
   const chrome = {
     runtime: {
@@ -40,7 +62,7 @@ function createHarness(opts = {}) {
         return sendMessageHandler(msg, { offscreenOpen });
       },
       onMessage: { addListener: (fn) => messageListeners.push(fn) },
-      onInstalled: { addListener: () => {} },
+      onInstalled: { addListener: (fn) => installedListeners.push(fn) },
       onStartup: { addListener: () => {} },
     },
     offscreen: {
@@ -61,30 +83,57 @@ function createHarness(opts = {}) {
       },
     },
     action: {
-      setBadgeText: async ({ text }) => { badgeText = text; },
-      setBadgeBackgroundColor: async ({ color }) => { badgeColor = color; },
+      setBadgeText: async ({ text }) => {
+        calls.push({ api: 'action.setBadgeText', text });
+        badgeText = text;
+      },
+      setBadgeBackgroundColor: async ({ color }) => {
+        calls.push({ api: 'action.setBadgeBackgroundColor', color });
+        badgeColor = color;
+      },
+      setTitle: async ({ title }) => {
+        calls.push({ api: 'action.setTitle', title });
+        actionTitle = title;
+      },
     },
     commands: {
       onCommand: { addListener: () => {} },
     },
     contextMenus: {
-      create: () => {},
-      onClicked: { addListener: () => {} },
+      removeAll: async () => {
+        calls.push({ api: 'contextMenus.removeAll' });
+        menus.clear();
+      },
+      create: (spec) => {
+        calls.push({ api: 'contextMenus.create', spec: structuredClone(spec) });
+        if (menus.has(spec.id)) throw new Error(`Duplicate context menu id: ${spec.id}`);
+        menus.set(spec.id, structuredClone(spec));
+      },
+      onClicked: { addListener: (fn) => menuClickListeners.push(fn) },
     },
     tabs: {
-      query: async () => [],
-      sendMessage: async () => {},
+      query: async (q) => {
+        calls.push({ api: 'tabs.query', query: q });
+        return [];
+      },
+      sendMessage: async (tabId, msg, sendOpts) => {
+        calls.push({ api: 'tabs.sendMessage', tabId, msg: structuredClone(msg), opts: sendOpts ? { ...sendOpts } : undefined });
+        return tabsSendMessageHandler(tabId, msg, sendOpts);
+      },
     },
     scripting: {
-      executeScript: async () => {},
+      executeScript: async (spec) => {
+        calls.push({ api: 'scripting.executeScript', spec: structuredClone(spec) });
+        return executeScriptHandler(spec);
+      },
     },
   };
 
   const sandbox = {
     chrome,
     self: {},
-    setTimeout,
-    clearTimeout,
+    setTimeout: fakeSetTimeout,
+    clearTimeout: fakeClearTimeout,
     Date,
     Promise,
     Error,
@@ -92,25 +141,49 @@ function createHarness(opts = {}) {
   };
   vm.runInNewContext(bgSource, sandbox, { filename: 'extension/background.js' });
 
-  function dispatch(msg) {
+  function dispatch(msg, sender = {}) {
     return new Promise((resolve) => {
       const done = (val) => resolve(val && typeof val === 'object' ? structuredClone(val) : val);
       for (const fn of messageListeners) {
-        const keepOpen = fn(msg, {}, done);
+        const keepOpen = fn(msg, sender, done);
         if (keepOpen) return;
       }
       resolve(undefined);
     });
   }
 
+  async function flushMicrotasks() {
+    await new Promise((r) => setImmediate(r));
+  }
+
   return {
     calls,
+    menus,
     dispatch,
+    triggerInstalled: async () => {
+      for (const fn of installedListeners) fn({ reason: 'install' });
+      await flushMicrotasks();
+    },
+    triggerMenuClick: async (info, tab) => {
+      for (const fn of menuClickListeners) fn(info, tab);
+      await flushMicrotasks();
+    },
+    getScheduledTimers: () => scheduledTimers.filter((t) => !t.cleared),
+    runNextTimer: async () => {
+      const idx = scheduledTimers.findIndex((t) => !t.cleared);
+      if (idx === -1) return false;
+      const t = scheduledTimers.splice(idx, 1)[0];
+      t.fn();
+      await flushMicrotasks();
+      return true;
+    },
     resetCalls: () => { calls.length = 0; },
     setOffscreenOpen: (v) => { offscreenOpen = v; },
     isOffscreenOpen: () => offscreenOpen,
     setSendMessageHandler: (fn) => { sendMessageHandler = fn || defaultSendMessage; },
-    getBadge: () => ({ badgeText, badgeColor }),
+    setTabsSendMessageHandler: (fn) => { tabsSendMessageHandler = fn || (async () => ({ ok: true })); },
+    setExecuteScriptHandler: (fn) => { executeScriptHandler = fn || (async () => []); },
+    getBadge: () => ({ badgeText, badgeColor, actionTitle }),
   };
 }
 
@@ -317,4 +390,163 @@ test('warm forwarding preserves payloads for tlm:ping, tlm:convert, and tlm:text
       'runtime.sendMessage:off:texttool',
     ],
   );
+});
+
+test('onInstalled calls contextMenus.removeAll() before registering editable-only menus on supported URLs without duplicates on reload', async () => {
+  const h = createHarness();
+  await h.triggerInstalled();
+
+  const menuCalls = h.calls.filter((c) => c.api.startsWith('contextMenus.'));
+  assert.equal(menuCalls[0].api, 'contextMenus.removeAll', 'must clear menus before creating new ones');
+  const created = menuCalls.slice(1);
+  assert.equal(created.length, 5);
+  assert.deepEqual(
+    created.map((c) => c.spec.id),
+    ['tlm-convert', 'tlm-write', 'tlm-tool-fix', 'tlm-tool-formal', 'tlm-tool-summary'],
+  );
+  for (const c of created) {
+    assert.deepEqual(c.spec.contexts, ['editable'], `${c.spec.id} must be scoped to editable contexts only`);
+    assert.deepEqual(
+      c.spec.documentUrlPatterns,
+      ['http://*/*', 'https://*/*', 'file:///*'],
+      `${c.spec.id} must be scoped to supported documentUrlPatterns`,
+    );
+  }
+
+  // Reloading extension triggers onInstalled again; removeAll prevents duplicate menu IDs
+  h.resetCalls();
+  await h.triggerInstalled();
+  const reloadCalls = h.calls.filter((c) => c.api.startsWith('contextMenus.'));
+  assert.equal(reloadCalls[0].api, 'contextMenus.removeAll');
+  assert.equal(reloadCalls.length, 6);
+  assert.equal(h.menus.size, 5);
+});
+
+test('context menu click injects content.js into target frame and retries once on missing-receiver error', async () => {
+  let injected = false;
+  const h = createHarness({
+    manualTimers: true,
+    tabsSendMessage: async () => {
+      if (!injected) throw new Error('Could not establish connection. Receiving end does not exist.');
+      return { ok: true };
+    },
+    executeScript: async () => {
+      injected = true;
+      return [];
+    },
+  });
+
+  await h.triggerMenuClick({ menuItemId: 'tlm-tool-fix', frameId: 5 }, { id: 12 });
+
+  const sendCalls = h.calls.filter((c) => c.api === 'tabs.sendMessage');
+  const injectCalls = h.calls.filter((c) => c.api === 'scripting.executeScript');
+  assert.equal(sendCalls.length, 2, 'should attempt send once and retry once after injection');
+  assert.deepEqual(sendCalls[0], { api: 'tabs.sendMessage', tabId: 12, msg: { t: 'content:textTool', tool: 'fix' }, opts: { frameId: 5 } });
+  assert.deepEqual(sendCalls[1], { api: 'tabs.sendMessage', tabId: 12, msg: { t: 'content:textTool', tool: 'fix' }, opts: { frameId: 5 } });
+  assert.equal(injectCalls.length, 1);
+  assert.deepEqual(injectCalls[0].spec, { target: { tabId: 12, frameIds: [5] }, files: ['content.js'] });
+  assert.equal(h.getBadge().badgeText, '', 'successful retry must not flash error badge');
+  assert.equal(h.getScheduledTimers().length, 0);
+});
+
+test('uninjectable page flashes temporary error badge and tooltip, then restores prior enabled/off badge after 4 seconds', async () => {
+  // Case 1: enabled === false ('off' badge must be restored)
+  const h = createHarness({
+    manualTimers: true,
+    initialEnabled: false,
+    tabsSendMessage: async () => {
+      throw new Error('Could not establish connection. Receiving end does not exist.');
+    },
+    executeScript: async () => {
+      throw new Error('Cannot access contents of url "chrome://settings"');
+    },
+  });
+
+  await h.triggerMenuClick({ menuItemId: 'tlm-convert', frameId: 0 }, { id: 9 });
+
+  assert.equal(h.getBadge().badgeText, '!');
+  assert.equal(h.getBadge().badgeColor, '#b3261e');
+  assert.match(h.getBadge().actionTitle, /Cannot run on this page/i);
+
+  const timers = h.getScheduledTimers();
+  assert.equal(timers.length, 1);
+  assert.equal(timers[0].ms, 4000);
+
+  await h.runNextTimer();
+  assert.equal(h.getBadge().badgeText, 'off', 'must restore prior off badge');
+  assert.equal(h.getBadge().badgeColor, '#64748b');
+  assert.equal(h.getBadge().actionTitle, 'Nepali keyboard');
+
+  // Case 2: enabled === true (empty badge must be restored)
+  const h2 = createHarness({
+    manualTimers: true,
+    initialEnabled: true,
+    tabsSendMessage: async () => {
+      throw new Error('Unexpected tab error');
+    },
+  });
+
+  await h2.triggerMenuClick({ menuItemId: 'tlm-tool-formal', frameId: 0 }, { id: 10 });
+  assert.equal(h2.getBadge().badgeText, '!');
+  assert.equal(h2.calls.filter((c) => c.api === 'scripting.executeScript').length, 0, 'non-missing-receiver errors should not inject');
+
+  await h2.runNextTimer();
+  assert.equal(h2.getBadge().badgeText, '', 'must restore prior enabled empty badge');
+  assert.equal(h2.getBadge().badgeColor, '#64748b');
+  assert.equal(h2.getBadge().actionTitle, 'Nepali keyboard');
+});
+
+test('bg:toast relays iframe toast requests to top frame (frameId 0) with injection retry and error badge fallback', async () => {
+  // Normal relay from subframe (frameId 7) to top frame (frameId 0)
+  const h = createHarness({ manualTimers: true });
+  const res = await h.dispatch(
+    { t: 'bg:toast', msg: 'Fix spelling & spacing: no changes were needed', bad: false },
+    { tab: { id: 42 }, frameId: 7 },
+  );
+  assert.deepEqual(res, { ok: true });
+  const sendCalls = h.calls.filter((c) => c.api === 'tabs.sendMessage');
+  assert.equal(sendCalls.length, 1);
+  assert.deepEqual(sendCalls[0], {
+    api: 'tabs.sendMessage',
+    tabId: 42,
+    msg: { t: 'content:toast', msg: 'Fix spelling & spacing: no changes were needed', bad: false },
+    opts: { frameId: 0 },
+  });
+
+  // Top frame missing content.js -> injects into frameIds: [0] and retries once
+  let topInjected = false;
+  const h2 = createHarness({
+    manualTimers: true,
+    tabsSendMessage: async () => {
+      if (!topInjected) throw new Error('Receiving end does not exist.');
+      return { ok: true };
+    },
+    executeScript: async () => {
+      topInjected = true;
+      return [];
+    },
+  });
+  const res2 = await h2.dispatch(
+    { t: 'bg:toast', msg: 'This field does not support Nepali writing tools', bad: true },
+    { tab: { id: 55 }, frameId: 3 },
+  );
+  assert.deepEqual(res2, { ok: true });
+  assert.deepEqual(
+    h2.calls.filter((c) => c.api === 'scripting.executeScript')[0].spec,
+    { target: { tabId: 55, frameIds: [0] }, files: ['content.js'] },
+  );
+
+  // Top frame uninjectable -> flashes error badge with message
+  const h3 = createHarness({
+    manualTimers: true,
+    tabsSendMessage: async () => { throw new Error('Receiving end does not exist.'); },
+    executeScript: async () => { throw new Error('Cannot access frame'); },
+  });
+  const res3 = await h3.dispatch(
+    { t: 'bg:toast', msg: 'Keyboard engine unavailable', bad: true },
+    { tab: { id: 77 }, frameId: 2 },
+  );
+  assert.deepEqual(res3, { ok: false });
+  assert.equal(h3.getBadge().badgeText, '!');
+  assert.match(h3.getBadge().actionTitle, /Keyboard engine unavailable/);
 });
