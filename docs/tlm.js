@@ -364,6 +364,7 @@ export class Transliterator {
 
   // ------------------------------------------------------------ layer 2: neural primitives
   async _encode(word, lang) { const es = []; for (const m of this.members) es.push(await m.encode(word, lang)); es.word = word; return es; }
+  _disposeEnc(es) { if (es) for (const e of es) if (e && typeof e.dispose === 'function') e.dispose(); }
   /** ensemble teacher-forced log P: mean over members, or Dual-Core Specialist PoE when base + specialist members are present */
   async _score(es, cands) {
     const n = this.members.length;
@@ -397,7 +398,7 @@ export class Transliterator {
     return names.map((w, i) => [w, sc[i]]).sort((a, b) => b[1] - a[1]).slice(0, K).filter((x) => x[1] > -1e8);
   }
   /** neural-only beam (kept for diagnostics) */
-  async topkWord(word, lang = 'ne', K = 5) { return this._beam(await this._encode(word, lang), K); }
+  async topkWord(word, lang = 'ne', K = 5) { const es = await this._encode(word, lang); try { return await this._beam(es, K); } finally { this._disposeEnc(es); } }
 
   // ------------------------------------------------------------ layer 1: lexicon + morphology candidates
   lexCands(roman) {
@@ -533,6 +534,8 @@ export class Transliterator {
     let res = this.cache.get(ck);
     if (!res) {
       const P = this.P, e = await this._encode(w, lang), pool = new Map();
+      let alt = null, ea = null;
+      try {
       const isCom = lang === 'ne' && this._capCommon(w), capOn = ENS.cap !== null && sent && lang === 'ne' && !isCom; e.cap = capOn; e.capv = capOn ? this._capVal(w) : null; e.swc = !sent && isCom;   // s38/s41 multi-word cap gate + single-word common protection
       if (lang === 'ne') {
         for (const [n, [kind, f]] of this.lexCands(w)) pool.set(n, [kind, f, null]);
@@ -541,7 +544,6 @@ export class Transliterator {
         if (names.length) (await this._score(e, names)).forEach((s, i) => { pool.get(names[i])[2] = s; });
       }
       // s14: informal-typing view (v->bh, ye->ya, te->tya, -Co->-Cyo): candidates from both views, lp = max(lp(w), lp(alt) - alt_pen)
-      let alt = null, ea = null;
       if (lang === 'ne') { const a = altRoman(w); if (a !== w) { alt = a; ea = await this._encode(a, lang); ea.cap = capOn; ea.capv = e.capv; ea.swc = e.swc; } }
       if (alt) {
         for (const [n, [kind, f]] of this.lexCands(alt)) if (!pool.has(n)) pool.set(n, [kind, f, null]);
@@ -566,6 +568,7 @@ export class Transliterator {
           if (addW.length) (await this._score(ea, addW)).forEach((s, i) => { const v = pool.get(addW[i]); v[2] = Math.max(v[2], s - P.alt_pen); });
         }
       }
+      } finally { this._disposeEnc(e); this._disposeEnc(ea); }
       const best = new Map();
       if (this.rr && lang === 'ne' && pool.size) {
         for (const { n, m, x, hs } of this._features(w, pool, sent)) { const sc = hs + this._mlp(x); if (!best.has(m) || sc > best.get(m)[0]) best.set(m, [sc, pool.get(n)[0]]); }
@@ -642,7 +645,7 @@ export class Transliterator {
       const t = toks[i];
       if (this.isWord(t)) {
         let alts, out;
-        if (mode === 'fast') { const b = await this._beam(await this._encode(t.toLowerCase(), lang), 1); out = b.length ? b[0][0] : t; alts = [out]; }
+        if (mode === 'fast') { const es = await this._encode(t.toLowerCase(), lang); let b; try { b = await this._beam(es, 1); } finally { this._disposeEnc(es); } out = b.length ? b[0][0] : t; alts = [out]; }
         else { const r = await this.rankWord(t, { lang, topn: 5, sent }); ranked.set(segs.length, r); out = this._pick(r) || t; alts = r.map((x) => x[0]); if (!alts.includes(out)) alts.unshift(out); alts = [out, ...alts.filter((a) => a !== out)]; }
         this.stats.words++;
         segs.push({ src: t, out, word: true, alts, low: mode !== 'fast' && !this.lex[lang].freq.has(out) });

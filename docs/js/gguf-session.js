@@ -34,10 +34,26 @@ const _encRegistry = typeof FinalizationRegistry !== 'undefined'
   : null;
 
 const _modelRegistry = typeof FinalizationRegistry !== 'undefined'
-  ? new FinalizationRegistry(({ wasm, fn, ptr }) => {
+  ? new FinalizationRegistry(({ wasm, fn, ptr, scratch }) => {
+      try { if (scratch && scratch.ptr) wasm._free(scratch.ptr); } catch { /* ignore */ }
       try { wasm[fn](ptr); } catch { /* ignore */ }
     })
   : null;
+
+function ensureScratch(wasm, box, minBytes) {
+  if (box.cap >= minBytes && box.ptr) return box.ptr;
+  if (box.ptr) wasm._free(box.ptr);
+  const cap = Math.max(minBytes, box.cap * 2, 4096);
+  const ptr = wasm._malloc(cap);
+  if (!ptr) {
+    box.ptr = 0;
+    box.cap = 0;
+    throw new Error('WASM OOM allocating scratch buffer');
+  }
+  box.ptr = ptr;
+  box.cap = cap;
+  return ptr;
+}
 
 /**
  * GGUF v3 Seq2Seq member — drop-in replacement for Seq2Seq in docs/tlm.js.
@@ -47,6 +63,7 @@ export class GgufSeq2Seq {
   constructor(wasm, handle, vocab, cfg) {
     this.wasm = wasm;
     this._ptr = handle;
+    this._scratch = { ptr: 0, cap: 0 };
     this.s2i = new Map(vocab.src.map((c, i) => [c, i]));
     this.tgt = vocab.tgt;
     this.t2i = new Map(vocab.tgt.map((c, i) => [c, i]));
@@ -55,7 +72,9 @@ export class GgufSeq2Seq {
     this.rev = !!cfg.rev;
     this.lower = vocab.src.length < 50;
     this._sc = new Map();
-    if (_modelRegistry) _modelRegistry.register(this, { wasm, fn: '_tlm_s2s_free', ptr: handle }, this);
+    if (_modelRegistry) {
+      _modelRegistry.register(this, { wasm, fn: '_tlm_s2s_free', ptr: handle, scratch: this._scratch }, this);
+    }
   }
 
   static async create(ggufBytes, vocab, cfg, wasmOpts) {
@@ -80,6 +99,11 @@ export class GgufSeq2Seq {
   dispose() {
     if (this._ptr) {
       if (_modelRegistry) _modelRegistry.unregister(this);
+      if (this._scratch.ptr) {
+        this.wasm._free(this._scratch.ptr);
+        this._scratch.ptr = 0;
+        this._scratch.cap = 0;
+      }
       this.wasm._tlm_s2s_free(this._ptr);
       this._ptr = 0;
     }
@@ -97,16 +121,10 @@ export class GgufSeq2Seq {
     const wasm = this.wasm;
     const ids = this._ids(word, lang);
     const S = ids.length;
-    const srcPtr = wasm._malloc(S * 4);
-    if (!srcPtr) throw new Error('WASM OOM allocating src_ids');
-    let encPtr = 0;
-    try {
-      const base = srcPtr >> 2;
-      for (let i = 0; i < S; i++) wasm.HEAP32[base + i] = ids[i];
-      encPtr = wasm._tlm_s2s_encode(this._ptr, srcPtr, S);
-    } finally {
-      wasm._free(srcPtr);
-    }
+    const srcPtr = ensureScratch(wasm, this._scratch, S * 4);
+    const base = srcPtr >> 2;
+    for (let i = 0; i < S; i++) wasm.HEAP32[base + i] = ids[i];
+    const encPtr = wasm._tlm_s2s_encode(this._ptr, srcPtr, S);
     if (!encPtr) throw new Error('GGUF Seq2Seq encode failed');
     const encObj = {
       ids,
@@ -167,28 +185,25 @@ export class GgufSeq2Seq {
     if (!M) return out;
 
     const wasm = this.wasm;
-    const idsPtr = wasm._malloc(totalIds * 4);
-    const offPtr = wasm._malloc((M + 1) * 4);
-    const outPtr = wasm._malloc(M * 4);
-    try {
-      let cur = 0;
-      const idsBase = idsPtr >> 2;
-      const offBase = offPtr >> 2;
-      for (let i = 0; i < M; i++) {
-        wasm.HEAP32[offBase + i] = cur;
-        const seq = seqs[i];
-        for (let j = 0; j < seq.length; j++) wasm.HEAP32[idsBase + cur++] = seq[j];
-      }
-      wasm.HEAP32[offBase + M] = cur;
-      const rc = wasm._tlm_s2s_score(this._ptr, e._ptr, idsPtr, offPtr, M, outPtr);
-      if (rc !== M) throw new Error(`GGUF Seq2Seq score failed: ${rc}`);
-      const outBase = outPtr >> 2;
-      for (let i = 0; i < M; i++) out[ok[i]] = wasm.HEAPF32[outBase + i];
-    } finally {
-      wasm._free(idsPtr);
-      wasm._free(offPtr);
-      wasm._free(outPtr);
+    const needBytes = (totalIds + (M + 1) + M) * 4;
+    const basePtr = ensureScratch(wasm, this._scratch, needBytes);
+    const idsPtr = basePtr;
+    const offPtr = idsPtr + totalIds * 4;
+    const outPtr = offPtr + (M + 1) * 4;
+
+    let cur = 0;
+    const idsBase = idsPtr >> 2;
+    const offBase = offPtr >> 2;
+    for (let i = 0; i < M; i++) {
+      wasm.HEAP32[offBase + i] = cur;
+      const seq = seqs[i];
+      for (let j = 0; j < seq.length; j++) wasm.HEAP32[idsBase + cur++] = seq[j];
     }
+    wasm.HEAP32[offBase + M] = cur;
+    const rc = wasm._tlm_s2s_score(this._ptr, e._ptr, idsPtr, offPtr, M, outPtr);
+    if (rc !== M) throw new Error(`GGUF Seq2Seq score failed: ${rc}`);
+    const outBase = outPtr >> 2;
+    for (let i = 0; i < M; i++) out[ok[i]] = wasm.HEAPF32[outBase + i];
     return out;
   }
 
@@ -196,31 +211,27 @@ export class GgufSeq2Seq {
     const wasm = this.wasm;
     const maxSteps = 34;
     const maxLen = maxSteps + 2;
-    const scPtr = wasm._malloc(K * 4);
-    const lenPtr = wasm._malloc(K * 4);
-    const idsPtr = wasm._malloc(K * maxLen * 4);
-    try {
-      const n = wasm._tlm_s2s_beam(this._ptr, e._ptr, K, maxSteps, maxLen, scPtr, lenPtr, idsPtr);
-      const out = [];
-      const scBase = scPtr >> 2;
-      const lenBase = lenPtr >> 2;
-      const idsBase = idsPtr >> 2;
-      for (let i = 0; i < n; i++) {
-        const len = wasm.HEAP32[lenBase + i];
-        let w = '';
-        for (let j = 0; j < len; j++) {
-          const t = wasm.HEAP32[idsBase + i * maxLen + j];
-          w += this.tgt[t] || '';
-        }
-        if (this.rev) w = [...w].reverse().join('');
-        if (w) out.push([w, wasm.HEAPF32[scBase + i]]);
+    const needBytes = (K + K + K * maxLen) * 4;
+    const basePtr = ensureScratch(wasm, this._scratch, needBytes);
+    const scPtr = basePtr;
+    const lenPtr = scPtr + K * 4;
+    const idsPtr = lenPtr + K * 4;
+    const n = wasm._tlm_s2s_beam(this._ptr, e._ptr, K, maxSteps, maxLen, scPtr, lenPtr, idsPtr);
+    const out = [];
+    const scBase = scPtr >> 2;
+    const lenBase = lenPtr >> 2;
+    const idsBase = idsPtr >> 2;
+    for (let i = 0; i < n; i++) {
+      const len = wasm.HEAP32[lenBase + i];
+      let w = '';
+      for (let j = 0; j < len; j++) {
+        const t = wasm.HEAP32[idsBase + i * maxLen + j];
+        w += this.tgt[t] || '';
       }
-      return out;
-    } finally {
-      wasm._free(scPtr);
-      wasm._free(lenPtr);
-      wasm._free(idsPtr);
+      if (this.rev) w = [...w].reverse().join('');
+      if (w) out.push([w, wasm.HEAPF32[scBase + i]]);
     }
+    return out;
   }
 }
 
@@ -231,8 +242,11 @@ export class GgufCtxScorer {
   constructor(wasm, handle, vocabLines) {
     this.wasm = wasm;
     this._ptr = handle;
+    this._scratch = { ptr: 0, cap: 0 };
     this.vocab = new Map(vocabLines.map((w, i) => [w, i]));
-    if (_modelRegistry) _modelRegistry.register(this, { wasm, fn: '_tlm_ctx_free', ptr: handle }, this);
+    if (_modelRegistry) {
+      _modelRegistry.register(this, { wasm, fn: '_tlm_ctx_free', ptr: handle, scratch: this._scratch }, this);
+    }
   }
 
   static async create(ggufBytes, vocabLines, wasmOpts) {
@@ -257,6 +271,11 @@ export class GgufCtxScorer {
   dispose() {
     if (this._ptr) {
       if (_modelRegistry) _modelRegistry.unregister(this);
+      if (this._scratch.ptr) {
+        this.wasm._free(this._scratch.ptr);
+        this._scratch.ptr = 0;
+        this._scratch.cap = 0;
+      }
       this.wasm._tlm_ctx_free(this._ptr);
       this._ptr = 0;
     }
@@ -265,24 +284,20 @@ export class GgufCtxScorer {
   async score(win, cand) {
     const wasm = this.wasm;
     const k = cand.length;
-    const winPtr = wasm._malloc(11 * 4);
-    const candPtr = wasm._malloc(k * 4);
-    const outPtr = wasm._malloc(k * 4);
-    try {
-      const wb = winPtr >> 2;
-      for (let i = 0; i < 11; i++) wasm.HEAP32[wb + i] = win[i];
-      const cb = candPtr >> 2;
-      for (let i = 0; i < k; i++) wasm.HEAP32[cb + i] = cand[i];
-      const rc = wasm._tlm_ctx_score(this._ptr, winPtr, candPtr, k, outPtr);
-      if (rc !== k) throw new Error(`GGUF CtxScorer score failed: ${rc}`);
-      const ob = outPtr >> 2;
-      const out = new Float32Array(k);
-      for (let i = 0; i < k; i++) out[i] = wasm.HEAPF32[ob + i];
-      return out;
-    } finally {
-      wasm._free(winPtr);
-      wasm._free(candPtr);
-      wasm._free(outPtr);
-    }
+    if (!k) return new Float32Array(0);
+    const basePtr = ensureScratch(wasm, this._scratch, (11 + k + k) * 4);
+    const winPtr = basePtr;
+    const candPtr = winPtr + 11 * 4;
+    const outPtr = candPtr + k * 4;
+    const wb = winPtr >> 2;
+    for (let i = 0; i < 11; i++) wasm.HEAP32[wb + i] = win[i];
+    const cb = candPtr >> 2;
+    for (let i = 0; i < k; i++) wasm.HEAP32[cb + i] = cand[i];
+    const rc = wasm._tlm_ctx_score(this._ptr, winPtr, candPtr, k, outPtr);
+    if (rc !== k) throw new Error(`GGUF CtxScorer score failed: ${rc}`);
+    const ob = outPtr >> 2;
+    const out = new Float32Array(k);
+    for (let i = 0; i < k; i++) out[i] = wasm.HEAPF32[ob + i];
+    return out;
   }
 }
