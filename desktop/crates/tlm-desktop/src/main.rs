@@ -16,11 +16,15 @@
 
 mod autostart;
 mod config;
+mod context;
 mod data;
+mod guard;
 mod icons;
 mod notify;
 
+use context::{can_inject, CachedContext, ContextProvider, SystemContextProvider};
 use enigo::{Direction, Enigo, Key as EKey, Keyboard, Settings};
+use guard::{is_guarded_span, should_skip_delimiter, span_char};
 use icons::TrayState;
 use muda::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu};
 use notify::ErrorGate;
@@ -28,8 +32,8 @@ use rdev::{listen, EventType, Key};
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tao::event::{Event, StartCause};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
@@ -53,9 +57,13 @@ const IDLE_PRESETS: &[(&str, u64)] = &[
     ("15 minutes", 900),
 ];
 
+const RETURN_COMMIT_TIMEOUT: Duration = Duration::from_millis(150);
+const MAX_SPAN_LEN: usize = 128;
+
 enum AppEvent {
     Menu(MenuEvent),
     ToggleChanged(bool),
+    ActiveAppChanged(Option<String>),
     ErrorState(String),
     ClearError,
 }
@@ -189,8 +197,26 @@ struct Typed {
     extra: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReturnOutcome {
+    Swallowed,
+    PassThrough,
+}
+
 enum Job {
-    Convert { roman: String, delimiter: char, typed: Arc<Mutex<Typed>> },
+    Convert {
+        roman: String,
+        delimiter: char,
+        window_id: u64,
+        typed: Arc<Mutex<Typed>>,
+    },
+    ConvertReturn {
+        roman: String,
+        window_id: u64,
+        reply: Sender<ReturnOutcome>,
+        claimed: Arc<AtomicBool>,
+    },
+    Reset,
     Cycle,
     Revert,
     Warm,
@@ -205,6 +231,7 @@ struct Last {
     idx: usize,
     delimiter: char,
     shown: usize,
+    window_id: u64,
 }
 
 fn letter(k: Key, shift: bool) -> Option<char> {
@@ -234,7 +261,7 @@ fn delimiter(k: Key, shift: bool) -> Option<char> {
     })
 }
 
-fn replace(enigo: &mut Enigo, erase: usize, text: &str) {
+fn replace_inner(enigo: &mut Enigo, erase: usize, text: &str, trailing_return: bool) {
     let t0 = Instant::now();
     INJECTING.store(true, Ordering::SeqCst);
     std::thread::sleep(Duration::from_millis(2));
@@ -257,11 +284,23 @@ fn replace(enigo: &mut Enigo, erase: usize, text: &str) {
     if !run.is_empty() {
         let _ = enigo.text(&run);
     }
+    if trailing_return {
+        std::thread::sleep(Duration::from_millis(12));
+        let _ = enigo.key(EKey::Return, Direction::Click);
+    }
     std::thread::sleep(Duration::from_millis(15));
     INJECTING.store(false, Ordering::SeqCst);
     if std::env::var_os("TLM_DEBUG").is_some() {
         eprintln!("replace took {:?}", t0.elapsed());
     }
+}
+
+fn replace(enigo: &mut Enigo, erase: usize, text: &str) {
+    replace_inner(enigo, erase, text, false);
+}
+
+fn replace_and_return(enigo: &mut Enigo, erase: usize, text: &str) {
+    replace_inner(enigo, erase, text, true);
 }
 
 #[cfg(target_os = "macos")]
@@ -365,17 +404,29 @@ fn recv_job_with_idle<F: Fn() -> Duration>(
     }
 }
 
+fn check_safe_to_inject(
+    ctx_provider: &mut impl ContextProvider,
+    expected_window_id: u64,
+    excluded_apps: &RwLock<Vec<String>>,
+) -> bool {
+    let fresh = ctx_provider.query();
+    let excluded = excluded_apps.read().unwrap();
+    can_inject(&fresh, expected_window_id, &excluded)
+}
+
 fn worker(
     rx: Receiver<Job>,
     mut state: WorkerState,
     danda: Arc<AtomicBool>,
     idle_secs: Arc<AtomicU64>,
+    excluded_apps: Arc<RwLock<Vec<String>>>,
 ) {
     let Ok(mut enigo) = Enigo::new(&Settings { linux_delay: 1, ..Settings::default() }) else {
         state.errors.notify_injector();
         state.send_event(AppEvent::ErrorState("Input injector unavailable".into()));
         return;
     };
+    let mut ctx_provider = SystemContextProvider::new();
     let mut last: Option<Last> = None;
     while let Some(job) = recv_job_with_idle(&rx, &mut state, || {
         Duration::from_secs(idle_secs.load(Ordering::SeqCst))
@@ -387,6 +438,9 @@ fn worker(
         match job {
             Job::IdleUpdated => {}
             Job::Quit => break,
+            Job::Reset => {
+                last = None;
+            }
             Job::Warm => {
                 let _ = state.engine();
                 WARM_PENDING.store(false, Ordering::Release);
@@ -395,7 +449,7 @@ fn worker(
                 last = None;
                 run_tool(&mut enigo, &mut state, tool);
             }
-            Job::Convert { roman, delimiter, typed } => {
+            Job::Convert { roman, delimiter, window_id, typed } => {
                 last = None;
                 let Some(engine) = state.engine() else { continue };
                 if !engine.is_word(&roman) {
@@ -412,14 +466,56 @@ fn worker(
                 if abort {
                     continue;
                 }
+                if !check_safe_to_inject(&mut ctx_provider, window_id, &excluded_apps) {
+                    continue;
+                }
                 let text = with_delim(&word, delimiter, use_danda);
                 let shown = text.chars().count();
                 if std::env::var_os("TLM_DEBUG").is_some() { eprintln!("convert {roman:?} -> {text:?} extra={extra:?}"); }
                 replace(&mut enigo, roman.chars().count() + 1 + extra.chars().count(), &format!("{text}{extra}"));
-                last = Some(Last { roman, cands, idx: 0, delimiter, shown });
+                last = Some(Last { roman, cands, idx: 0, delimiter, shown, window_id });
+            }
+            Job::ConvertReturn { roman, window_id, reply, claimed } => {
+                last = None;
+                if claimed.load(Ordering::Acquire) {
+                    continue;
+                }
+                let Some(engine) = state.engine() else {
+                    let _ = reply.send(ReturnOutcome::PassThrough);
+                    continue;
+                };
+                if !engine.is_word(&roman) {
+                    let _ = reply.send(ReturnOutcome::PassThrough);
+                    continue;
+                }
+                let cands = engine.suggest(&roman, 5);
+                let Some(word) = cands.first().cloned() else {
+                    let _ = reply.send(ReturnOutcome::PassThrough);
+                    continue;
+                };
+                if !check_safe_to_inject(&mut ctx_provider, window_id, &excluded_apps) {
+                    let _ = reply.send(ReturnOutcome::PassThrough);
+                    continue;
+                }
+                if claimed
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_err()
+                {
+                    // Hook already timed out and forwarded Key::Return untouched.
+                    continue;
+                }
+                let _ = reply.send(ReturnOutcome::Swallowed);
+                if std::env::var_os("TLM_DEBUG").is_some() {
+                    eprintln!("convert-return {roman:?} -> {word:?}");
+                }
+                replace_and_return(&mut enigo, roman.chars().count(), &word);
             }
             Job::Cycle | Job::Revert => {
                 let Some(l) = last.as_mut() else { continue };
+                if !check_safe_to_inject(&mut ctx_provider, l.window_id, &excluded_apps) {
+                    last = None;
+                    continue;
+                }
                 let cycle = matches!(job, Job::Cycle);
                 l.idx = if cycle { (l.idx + 1) % (l.cands.len() + 1) } else { l.cands.len() };
                 let word = l.cands.get(l.idx).cloned().unwrap_or_else(|| l.roman.clone());
@@ -443,6 +539,7 @@ fn worker(
 struct TrayMenuHandles {
     menu: Menu,
     toggle_item: CheckMenuItem,
+    pause_app_item: CheckMenuItem,
     danda_item: CheckMenuItem,
     autostart_item: CheckMenuItem,
     idle_items: Vec<(u64, CheckMenuItem)>,
@@ -453,6 +550,7 @@ fn build_tray_menu(cfg: &config::Config) -> TrayMenuHandles {
     let menu = Menu::new();
 
     let toggle_item = CheckMenuItem::new("Nepali Typing (Ctrl+Alt+Space)", true, cfg.enabled, None);
+    let pause_app_item = CheckMenuItem::new("Pause in Current App", false, false, None);
     let danda_item = CheckMenuItem::new("Convert '.' to Danda (।)", true, cfg.danda, None);
     let autostart_item = CheckMenuItem::new("Start at Login", true, autostart::is_installed(), None);
 
@@ -480,6 +578,7 @@ fn build_tray_menu(cfg: &config::Config) -> TrayMenuHandles {
 
     let _ = menu.append_items(&[
         &toggle_item,
+        &pause_app_item,
         &PredefinedMenuItem::separator(),
         &danda_item,
         &autostart_item,
@@ -490,7 +589,7 @@ fn build_tray_menu(cfg: &config::Config) -> TrayMenuHandles {
         &quit_item,
     ]);
 
-    TrayMenuHandles { menu, toggle_item, danda_item, autostart_item, idle_items, quit_id }
+    TrayMenuHandles { menu, toggle_item, pause_app_item, danda_item, autostart_item, idle_items, quit_id }
 }
 
 fn tray_state_and_tooltip(enabled: bool, error_reason: Option<&str>) -> (TrayState, String) {
@@ -527,6 +626,377 @@ fn utf8_locale() {
     unsafe {
         if !env_utf8 || setlocale(LC_ALL, empty.as_ptr()).is_null() {
             setlocale(LC_ALL, c_utf8.as_ptr());
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HookDecision {
+    Forward,
+    Swallow,
+}
+
+struct HookState<P: ContextProvider> {
+    shift: bool,
+    ctrl: bool,
+    alt: bool,
+    meta: bool,
+    buf: String,
+    span: String,
+    fresh: bool,
+    pending: Option<Arc<Mutex<Typed>>>,
+    last_window_id: u64,
+    last_app_name: Option<String>,
+    grab_mode: bool,
+    return_timeout: Duration,
+    ctx: CachedContext<P>,
+    tx: Sender<Job>,
+    enabled: Arc<AtomicBool>,
+    reset_buf: Arc<AtomicBool>,
+    excluded_apps: Arc<RwLock<Vec<String>>>,
+    proxy: Option<EventLoopProxy<AppEvent>>,
+}
+
+impl<P: ContextProvider> HookState<P> {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        provider: P,
+        tx: Sender<Job>,
+        enabled: Arc<AtomicBool>,
+        reset_buf: Arc<AtomicBool>,
+        excluded_apps: Arc<RwLock<Vec<String>>>,
+        proxy: Option<EventLoopProxy<AppEvent>>,
+        grab_mode: bool,
+    ) -> Self {
+        Self {
+            shift: false,
+            ctrl: false,
+            alt: false,
+            meta: false,
+            buf: String::new(),
+            span: String::new(),
+            fresh: false,
+            pending: None,
+            last_window_id: 0,
+            last_app_name: None,
+            grab_mode,
+            return_timeout: RETURN_COMMIT_TIMEOUT,
+            ctx: CachedContext::new(provider),
+            tx,
+            enabled,
+            reset_buf,
+            excluded_apps,
+            proxy,
+        }
+    }
+
+    fn reset_session(&mut self) {
+        self.buf.clear();
+        self.span.clear();
+        self.fresh = false;
+        if let Some(t) = self.pending.take() {
+            t.lock().unwrap().abort = true;
+        }
+        let _ = self.tx.send(Job::Reset);
+    }
+
+    fn handle_event(&mut self, event_type: EventType) -> HookDecision {
+        if self.reset_buf.swap(false, Ordering::SeqCst) {
+            self.reset_session();
+        }
+        match event_type {
+            EventType::ButtonPress(_) => {
+                self.ctx.invalidate();
+                self.reset_session();
+                HookDecision::Forward
+            }
+            EventType::KeyRelease(k) => {
+                match k {
+                    Key::ShiftLeft | Key::ShiftRight => self.shift = false,
+                    Key::ControlLeft | Key::ControlRight => {
+                        self.ctrl = false;
+                        MODS_DOWN.store(self.alt, Ordering::SeqCst);
+                    }
+                    Key::Alt | Key::AltGr => {
+                        self.alt = false;
+                        MODS_DOWN.store(self.ctrl, Ordering::SeqCst);
+                    }
+                    Key::MetaLeft | Key::MetaRight => self.meta = false,
+                    _ => {}
+                }
+                HookDecision::Forward
+            }
+            EventType::KeyPress(k) => {
+                match k {
+                    Key::ShiftLeft | Key::ShiftRight => {
+                        self.shift = true;
+                        return HookDecision::Forward;
+                    }
+                    Key::ControlLeft | Key::ControlRight => {
+                        MODS_DOWN.store(true, Ordering::SeqCst);
+                        self.ctrl = true;
+                        return HookDecision::Forward;
+                    }
+                    Key::Alt | Key::AltGr => {
+                        MODS_DOWN.store(true, Ordering::SeqCst);
+                        self.alt = true;
+                        self.ctx.invalidate();
+                        return HookDecision::Forward;
+                    }
+                    Key::MetaLeft | Key::MetaRight => {
+                        self.meta = true;
+                        self.ctx.invalidate();
+                        return HookDecision::Forward;
+                    }
+                    _ => {}
+                }
+
+                if matches!(k, Key::Tab | Key::Escape) || self.alt || self.meta {
+                    self.ctx.invalidate();
+                }
+
+                let focus = self.ctx.get();
+                if focus.window_id != 0 {
+                    if self.last_window_id != 0 && focus.window_id != self.last_window_id {
+                        self.reset_session();
+                    }
+                    self.last_window_id = focus.window_id;
+                }
+                if let Some(ref app) = focus.app_name {
+                    if !app.eq_ignore_ascii_case("tlm-desktop")
+                        && self.last_app_name.as_deref() != Some(app.as_str())
+                    {
+                        self.last_app_name = Some(app.clone());
+                        if let Some(ref p) = self.proxy {
+                            let _ = p.send_event(AppEvent::ActiveAppChanged(Some(app.clone())));
+                        }
+                    }
+                }
+
+                // Global toggle shortcut always works, even in excluded apps or secure fields.
+                if self.ctrl && self.alt && k == Key::Space {
+                    let next = !self.enabled.load(Ordering::SeqCst);
+                    self.enabled.store(next, Ordering::SeqCst);
+                    self.reset_session();
+                    if let Some(ref p) = self.proxy {
+                        let _ = p.send_event(AppEvent::ToggleChanged(next));
+                    }
+                    return HookDecision::Forward;
+                }
+
+                // Never accumulate, convert, or log keystrokes in secure fields or excluded apps.
+                let is_excluded = {
+                    let excluded = self.excluded_apps.read().unwrap();
+                    focus.matches_excluded(&excluded)
+                };
+                if focus.is_secure || is_excluded {
+                    if !self.buf.is_empty()
+                        || !self.span.is_empty()
+                        || self.fresh
+                        || self.pending.is_some()
+                    {
+                        self.reset_session();
+                    }
+                    return HookDecision::Forward;
+                }
+
+                if let Some(t) = &self.pending {
+                    let mut t = t.lock().unwrap();
+                    if !t.started {
+                        if self.ctrl || self.alt || self.meta || k == Key::Return {
+                            t.abort = true;
+                        } else if let Some(c) = letter(k, self.shift) {
+                            t.extra.push(c);
+                        } else if let Some(d) = delimiter(k, self.shift) {
+                            t.extra.push(d);
+                        } else if k == Key::Backspace {
+                            if t.extra.pop().is_none() {
+                                t.abort = true;
+                            }
+                        } else {
+                            t.abort = true;
+                        }
+                    }
+                }
+
+                if self.ctrl && self.alt {
+                    match k {
+                        Key::KeyJ if self.enabled.load(Ordering::SeqCst) && self.fresh => {
+                            let _ = self.tx.send(Job::Cycle);
+                        }
+                        Key::KeyZ if self.enabled.load(Ordering::SeqCst) && self.fresh => {
+                            let _ = self.tx.send(Job::Revert);
+                            self.fresh = false;
+                        }
+                        Key::KeyF | Key::KeyH | Key::KeyS => {
+                            self.buf.clear();
+                            self.span.clear();
+                            self.fresh = false;
+                            let _ = self.tx.send(Job::Tool(match k {
+                                Key::KeyF => "fix",
+                                Key::KeyH => "formal",
+                                _ => "summary",
+                            }));
+                        }
+                        _ => {}
+                    }
+                    return HookDecision::Forward;
+                }
+
+                if !self.enabled.load(Ordering::SeqCst) {
+                    return HookDecision::Forward;
+                }
+
+                self.fresh = false;
+                if self.ctrl || self.alt || self.meta {
+                    self.buf.clear();
+                    self.span.clear();
+                    return HookDecision::Forward;
+                }
+
+                if k == Key::Return {
+                    let roman = std::mem::take(&mut self.buf);
+                    let guarded = is_guarded_span(&self.span);
+                    self.span.clear();
+                    if !self.grab_mode || roman.is_empty() || guarded {
+                        return HookDecision::Forward;
+                    }
+                    let (reply_tx, reply_rx) = channel();
+                    let claimed = Arc::new(AtomicBool::new(false));
+                    if self
+                        .tx
+                        .send(Job::ConvertReturn {
+                            roman,
+                            window_id: focus.window_id,
+                            reply: reply_tx,
+                            claimed: claimed.clone(),
+                        })
+                        .is_err()
+                    {
+                        return HookDecision::Forward;
+                    }
+                    return match reply_rx.recv_timeout(self.return_timeout) {
+                        Ok(ReturnOutcome::Swallowed) => HookDecision::Swallow,
+                        Ok(ReturnOutcome::PassThrough) => HookDecision::Forward,
+                        Err(_) => {
+                            // Timeout exceeded: cancel if worker has not claimed injection yet.
+                            if claimed
+                                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                                .is_ok()
+                            {
+                                HookDecision::Forward
+                            } else {
+                                HookDecision::Swallow
+                            }
+                        }
+                    };
+                }
+
+                if let Some(c) = letter(k, self.shift) {
+                    if self.buf.is_empty() && should_queue_warm(&ENGINE_LOADED, &WARM_PENDING) {
+                        let _ = self.tx.send(Job::Warm);
+                    }
+                    if self.buf.len() < 40 {
+                        self.buf.push(c);
+                    }
+                    if self.span.len() < MAX_SPAN_LEN {
+                        self.span.push(c);
+                    }
+                } else if k == Key::Backspace {
+                    self.buf.pop();
+                    self.span.pop();
+                } else if let Some(d) = delimiter(k, self.shift) {
+                    if should_skip_delimiter(&self.span, d) {
+                        self.buf.clear();
+                    } else if !self.buf.is_empty() {
+                        let typed = Arc::new(Mutex::new(Typed::default()));
+                        self.pending = Some(typed.clone());
+                        let _ = self.tx.send(Job::Convert {
+                            roman: std::mem::take(&mut self.buf),
+                            delimiter: d,
+                            window_id: focus.window_id,
+                            typed,
+                        });
+                        self.fresh = true;
+                    }
+                    if d == ' ' {
+                        self.span.clear();
+                    } else if self.span.len() < MAX_SPAN_LEN {
+                        self.span.push(d);
+                    }
+                } else if let Some(ch) = span_char(k, self.shift) {
+                    self.buf.clear();
+                    if self.span.len() < MAX_SPAN_LEN {
+                        self.span.push(ch);
+                    }
+                } else {
+                    self.buf.clear();
+                    self.span.clear();
+                }
+                HookDecision::Forward
+            }
+            _ => HookDecision::Forward,
+        }
+    }
+}
+
+fn run_hook_loop(
+    tx: Sender<Job>,
+    enabled: Arc<AtomicBool>,
+    reset_buf: Arc<AtomicBool>,
+    excluded_apps: Arc<RwLock<Vec<String>>>,
+    errors: Arc<ErrorGate>,
+    proxy: EventLoopProxy<AppEvent>,
+) {
+    #[cfg(not(target_os = "linux"))]
+    {
+        let grab_state = Arc::new(Mutex::new(HookState::new(
+            SystemContextProvider::new(),
+            tx.clone(),
+            enabled.clone(),
+            reset_buf.clone(),
+            excluded_apps.clone(),
+            Some(proxy.clone()),
+            true,
+        )));
+        let cb_state = grab_state.clone();
+        match rdev::grab(move |event| {
+            if QUITTING.load(Ordering::SeqCst) || INJECTING.load(Ordering::SeqCst) {
+                return Some(event);
+            }
+            let decision = cb_state.lock().unwrap().handle_event(event.event_type);
+            match decision {
+                HookDecision::Forward => Some(event),
+                HookDecision::Swallow => None,
+            }
+        }) {
+            Ok(()) => return,
+            Err(e) => {
+                eprintln!("tlm-desktop: rdev::grab unavailable ({e:?}), falling back to rdev::listen");
+            }
+        }
+    }
+
+    let listen_state = Arc::new(Mutex::new(HookState::new(
+        SystemContextProvider::new(),
+        tx,
+        enabled,
+        reset_buf,
+        excluded_apps,
+        Some(proxy.clone()),
+        false,
+    )));
+    let cb_state = listen_state.clone();
+    let result = listen(move |event| {
+        if QUITTING.load(Ordering::SeqCst) || INJECTING.load(Ordering::SeqCst) {
+            return;
+        }
+        let _ = cb_state.lock().unwrap().handle_event(event.event_type);
+    });
+    if let Err(e) = result {
+        if !QUITTING.load(Ordering::SeqCst) {
+            errors.notify_listener(&format!("{e:?}"));
+            let _ = proxy.send_event(AppEvent::ErrorState("Keyboard listener unavailable".into()));
         }
     }
 }
@@ -590,140 +1060,42 @@ fn main() {
     let danda_flag = Arc::new(AtomicBool::new(cfg.danda));
     let idle_secs_flag = Arc::new(AtomicU64::new(cfg.idle_secs));
     let reset_buf = Arc::new(AtomicBool::new(false));
+    let excluded_apps_shared = Arc::new(RwLock::new(cfg.excluded_apps.clone()));
 
     let state = WorkerState::new(config::load_user(), dir, errors.clone(), Some(proxy.clone()));
     let (tx, rx) = channel::<Job>();
 
     let w_danda = danda_flag.clone();
     let w_idle_secs = idle_secs_flag.clone();
+    let w_excluded = excluded_apps_shared.clone();
     let mut worker_handle = Some(
         std::thread::Builder::new()
             .name("tlm-worker".into())
-            .spawn(move || worker(rx, state, w_danda, w_idle_secs))
+            .spawn(move || worker(rx, state, w_danda, w_idle_secs, w_excluded))
             .expect("spawn worker thread"),
     );
 
-    // Move rdev::listen to a dedicated listener thread so the main thread runs the native UI event loop.
+    // Move keyboard hook to a dedicated listener thread so the main thread runs the native UI event loop.
     let listener_tx = tx.clone();
     let listener_enabled = enabled_flag.clone();
     let listener_reset = reset_buf.clone();
+    let listener_excluded = excluded_apps_shared.clone();
     let listener_errors = errors.clone();
     let listener_proxy = proxy.clone();
     let _ = std::thread::Builder::new().name("tlm-listener".into()).spawn(move || {
-        let (mut shift, mut ctrl, mut alt, mut meta) = (false, false, false, false);
-        let mut buf = String::new();
-        let mut fresh = false;
-        let mut pending: Option<Arc<Mutex<Typed>>> = None;
-
-        let cb_proxy = listener_proxy.clone();
-        let result = listen(move |event| {
-            if QUITTING.load(Ordering::SeqCst) || INJECTING.load(Ordering::SeqCst) {
-                return;
-            }
-            if listener_reset.swap(false, Ordering::SeqCst) {
-                buf.clear();
-                fresh = false;
-            }
-            match event.event_type {
-                EventType::KeyRelease(k) => match k {
-                    Key::ShiftLeft | Key::ShiftRight => shift = false,
-                    Key::ControlLeft | Key::ControlRight => { ctrl = false; MODS_DOWN.store(alt, Ordering::SeqCst); }
-                    Key::Alt | Key::AltGr => { alt = false; MODS_DOWN.store(ctrl, Ordering::SeqCst); }
-                    Key::MetaLeft | Key::MetaRight => meta = false,
-                    _ => {}
-                },
-                EventType::KeyPress(k) => {
-                    match k {
-                        Key::ShiftLeft | Key::ShiftRight => return shift = true,
-                        Key::ControlLeft | Key::ControlRight => { MODS_DOWN.store(true, Ordering::SeqCst); return ctrl = true; }
-                        Key::Alt | Key::AltGr => { MODS_DOWN.store(true, Ordering::SeqCst); return alt = true; }
-                        Key::MetaLeft | Key::MetaRight => return meta = true,
-                        _ => {}
-                    }
-                    if let Some(t) = &pending {
-                        let mut t = t.lock().unwrap();
-                        if !t.started {
-                            if ctrl || alt || meta {
-                                t.abort = true;
-                            } else if let Some(c) = letter(k, shift) {
-                                t.extra.push(c);
-                            } else if let Some(d) = delimiter(k, shift) {
-                                t.extra.push(d);
-                            } else if k == Key::Backspace {
-                                if t.extra.pop().is_none() {
-                                    t.abort = true;
-                                }
-                            } else {
-                                t.abort = true;
-                            }
-                        }
-                    }
-                    if ctrl && alt {
-                        match k {
-                            Key::Space => {
-                                let next = !listener_enabled.load(Ordering::SeqCst);
-                                listener_enabled.store(next, Ordering::SeqCst);
-                                buf.clear();
-                                fresh = false;
-                                let _ = cb_proxy.send_event(AppEvent::ToggleChanged(next));
-                            }
-                            Key::KeyJ if listener_enabled.load(Ordering::SeqCst) && fresh => {
-                                let _ = listener_tx.send(Job::Cycle);
-                            }
-                            Key::KeyZ if listener_enabled.load(Ordering::SeqCst) && fresh => {
-                                let _ = listener_tx.send(Job::Revert);
-                                fresh = false;
-                            }
-                            Key::KeyF | Key::KeyH | Key::KeyS => {
-                                buf.clear();
-                                fresh = false;
-                                let _ = listener_tx.send(Job::Tool(match k { Key::KeyF => "fix", Key::KeyH => "formal", _ => "summary" }));
-                            }
-                            _ => {}
-                        }
-                        return;
-                    }
-                    if !listener_enabled.load(Ordering::SeqCst) {
-                        return;
-                    }
-                    fresh = false;
-                    if ctrl || alt || meta {
-                        buf.clear();
-                        return;
-                    }
-                    if let Some(c) = letter(k, shift) {
-                        if buf.is_empty() && should_queue_warm(&ENGINE_LOADED, &WARM_PENDING) {
-                            let _ = listener_tx.send(Job::Warm);
-                        }
-                        if buf.len() < 40 {
-                            buf.push(c);
-                        }
-                    } else if k == Key::Backspace {
-                        buf.pop();
-                    } else if let Some(d) = delimiter(k, shift) {
-                        if !buf.is_empty() {
-                            let typed = Arc::new(Mutex::new(Typed::default()));
-                            pending = Some(typed.clone());
-                            let _ = listener_tx.send(Job::Convert { roman: std::mem::take(&mut buf), delimiter: d, typed });
-                            fresh = true;
-                        }
-                    } else {
-                        buf.clear();
-                    }
-                }
-                _ => {}
-            }
-        });
-        if let Err(e) = result {
-            if !QUITTING.load(Ordering::SeqCst) {
-                listener_errors.notify_listener(&format!("{e:?}"));
-                let _ = listener_proxy.send_event(AppEvent::ErrorState("Keyboard listener unavailable".into()));
-            }
-        }
+        run_hook_loop(
+            listener_tx,
+            listener_enabled,
+            listener_reset,
+            listener_excluded,
+            listener_errors,
+            listener_proxy,
+        );
     });
 
     let mut tray_icon: Option<TrayIcon> = None;
     let mut handles: Option<TrayMenuHandles> = None;
+    let mut active_app: Option<String> = None;
     let mut error_reason = initial_error;
     let mut job_tx = Some(tx);
     let mut tcp_lock = Some(tcp_lock);
@@ -755,6 +1127,20 @@ fn main() {
                     }
                     update_tray(tray_icon.as_ref(), is_on, error_reason.as_deref());
                 }
+                AppEvent::ActiveAppChanged(app) => {
+                    active_app = app;
+                    if let Some(ref h) = handles {
+                        if let Some(ref name) = active_app {
+                            h.pause_app_item.set_text(format!("Pause in {name}"));
+                            h.pause_app_item.set_checked(cfg.is_app_excluded(name));
+                            h.pause_app_item.set_enabled(true);
+                        } else {
+                            h.pause_app_item.set_text("Pause in Current App");
+                            h.pause_app_item.set_checked(false);
+                            h.pause_app_item.set_enabled(false);
+                        }
+                    }
+                }
                 AppEvent::ErrorState(reason) => {
                     error_reason = Some(reason);
                     update_tray(tray_icon.as_ref(), enabled_flag.load(Ordering::SeqCst), error_reason.as_deref());
@@ -769,9 +1155,23 @@ fn main() {
                         let next = h.toggle_item.is_checked();
                         enabled_flag.store(next, Ordering::SeqCst);
                         reset_buf.store(true, Ordering::SeqCst);
+                        if let Some(ref tx) = job_tx {
+                            let _ = tx.send(Job::Reset);
+                        }
                         cfg.enabled = next;
                         let _ = config::save(&cfg);
                         update_tray(tray_icon.as_ref(), next, error_reason.as_deref());
+                    } else if ev.id == *h.pause_app_item.id() {
+                        if let Some(ref name) = active_app {
+                            let paused = cfg.toggle_excluded_app(name);
+                            h.pause_app_item.set_checked(paused);
+                            *excluded_apps_shared.write().unwrap() = cfg.excluded_apps.clone();
+                            reset_buf.store(true, Ordering::SeqCst);
+                            if let Some(ref tx) = job_tx {
+                                let _ = tx.send(Job::Reset);
+                            }
+                            let _ = config::save(&cfg);
+                        }
                     } else if ev.id == *h.danda_item.id() {
                         let next = h.danda_item.is_checked();
                         danda_flag.store(next, Ordering::SeqCst);
@@ -917,5 +1317,276 @@ mod tests {
         assert!(!ENGINE_LOADED.load(Ordering::Acquire));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[derive(Clone)]
+    struct MockContext(Arc<Mutex<context::FocusContext>>);
+
+    impl MockContext {
+        fn new(window_id: u64, app: &str, is_secure: bool) -> Self {
+            Self(Arc::new(Mutex::new(context::FocusContext {
+                window_id,
+                app_name: Some(app.into()),
+                app_ids: vec![context::normalize_app_name(app)],
+                is_secure,
+            })))
+        }
+
+        fn set(&self, window_id: u64, app: &str, is_secure: bool) {
+            let mut g = self.0.lock().unwrap();
+            g.window_id = window_id;
+            g.app_name = Some(app.into());
+            g.app_ids = vec![context::normalize_app_name(app)];
+            g.is_secure = is_secure;
+        }
+    }
+
+    impl ContextProvider for MockContext {
+        fn query(&mut self) -> context::FocusContext {
+            self.0.lock().unwrap().clone()
+        }
+    }
+
+    fn key_for_char(c: char) -> (Key, bool) {
+        match c {
+            'a' => (Key::KeyA, false), 'b' => (Key::KeyB, false), 'c' => (Key::KeyC, false),
+            'd' => (Key::KeyD, false), 'e' => (Key::KeyE, false), 'f' => (Key::KeyF, false),
+            'g' => (Key::KeyG, false), 'h' => (Key::KeyH, false), 'i' => (Key::KeyI, false),
+            'j' => (Key::KeyJ, false), 'k' => (Key::KeyK, false), 'l' => (Key::KeyL, false),
+            'm' => (Key::KeyM, false), 'n' => (Key::KeyN, false), 'o' => (Key::KeyO, false),
+            'p' => (Key::KeyP, false), 'q' => (Key::KeyQ, false), 'r' => (Key::KeyR, false),
+            's' => (Key::KeyS, false), 't' => (Key::KeyT, false), 'u' => (Key::KeyU, false),
+            'v' => (Key::KeyV, false), 'w' => (Key::KeyW, false), 'x' => (Key::KeyX, false),
+            'y' => (Key::KeyY, false), 'z' => (Key::KeyZ, false),
+            ' ' => (Key::Space, false),
+            '.' => (Key::Dot, false),
+            ':' => (Key::SemiColon, true),
+            '/' => (Key::Slash, false),
+            '@' => (Key::Num2, true),
+            '#' => (Key::Num3, true),
+            _ => panic!("unsupported test char: {c:?}"),
+        }
+    }
+
+    fn type_str<P: ContextProvider>(hook: &mut HookState<P>, s: &str) {
+        for c in s.chars() {
+            let (k, shift) = key_for_char(c);
+            if shift {
+                hook.handle_event(EventType::KeyPress(Key::ShiftLeft));
+            }
+            hook.handle_event(EventType::KeyPress(k));
+            hook.handle_event(EventType::KeyRelease(k));
+            if shift {
+                hook.handle_event(EventType::KeyRelease(Key::ShiftLeft));
+            }
+        }
+    }
+
+    fn drain_jobs(rx: &Receiver<Job>) -> Vec<Job> {
+        let mut out = Vec::new();
+        while let Ok(j) = rx.try_recv() {
+            out.push(j);
+        }
+        out
+    }
+
+    #[test]
+    fn hook_guards_urls_emails_and_handles() {
+        let (tx, rx) = channel();
+        let ctx = MockContext::new(10, "Firefox", false);
+        let mut hook = HookState::new(
+            ctx,
+            tx,
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(RwLock::new(config::Config::default().excluded_apps)),
+            None,
+            true,
+        );
+
+        for token in [
+            "https://example.com ",
+            "www.nepal.gov.np ",
+            "user@example.com ",
+            "@handle ",
+            "https://example.com. ",
+            "www.nepal.gov.np: ",
+            "@handle. ",
+            "user@example.com: ",
+        ] {
+            type_str(&mut hook, token);
+        }
+
+        let jobs = drain_jobs(&rx);
+        let converts: Vec<_> = jobs
+            .iter()
+            .filter(|j| matches!(j, Job::Convert { .. } | Job::ConvertReturn { .. }))
+            .collect();
+        assert!(converts.is_empty(), "expected zero conversions for guarded tokens, got {}", converts.len());
+
+        // Normal Nepali word followed by space still converts.
+        type_str(&mut hook, "namaste ");
+        let jobs = drain_jobs(&rx);
+        assert!(
+            jobs.iter().any(|j| matches!(j, Job::Convert { roman, delimiter: ' ', .. } if roman == "namaste")),
+            "expected namaste to convert"
+        );
+    }
+
+    #[test]
+    fn hook_return_commits_before_forwarding_and_falls_back_on_timeout() {
+        // Case 1: Worker responds within timeout -> Return is swallowed so worker replaces & injects Return.
+        let (tx, rx) = channel();
+        let ctx = MockContext::new(10, "Slack", false);
+        let mut hook = HookState::new(
+            ctx,
+            tx,
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(RwLock::new(Vec::new())),
+            None,
+            true,
+        );
+        hook.return_timeout = Duration::from_millis(150);
+
+        type_str(&mut hook, "namaste");
+        let responder = std::thread::spawn(move || {
+            loop {
+                match rx.recv().unwrap() {
+                    Job::ConvertReturn { roman, reply, claimed, .. } => {
+                        assert_eq!(roman, "namaste");
+                        assert!(claimed.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok());
+                        let _ = reply.send(ReturnOutcome::Swallowed);
+                        break;
+                    }
+                    Job::Warm => {}
+                    _ => panic!("unexpected job"),
+                }
+            }
+        });
+
+        let decision = hook.handle_event(EventType::KeyPress(Key::Return));
+        assert_eq!(decision, HookDecision::Swallow);
+        assert!(hook.buf.is_empty());
+        responder.join().unwrap();
+
+        // Case 2: Worker exceeds timeout -> Return is forwarded untouched, buf cleared, claimed set.
+        let (tx2, rx2) = channel();
+        let ctx2 = MockContext::new(10, "Slack", false);
+        let mut hook2 = HookState::new(
+            ctx2,
+            tx2,
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(RwLock::new(Vec::new())),
+            None,
+            true,
+        );
+        hook2.return_timeout = Duration::from_millis(20);
+
+        type_str(&mut hook2, "nepal");
+        let decision2 = hook2.handle_event(EventType::KeyPress(Key::Return));
+        assert_eq!(decision2, HookDecision::Forward);
+        assert!(hook2.buf.is_empty());
+
+        let jobs = drain_jobs(&rx2);
+        let cr = jobs.into_iter().find_map(|j| match j {
+            Job::ConvertReturn { roman, claimed, .. } => Some((roman, claimed)),
+            _ => None,
+        });
+        let (roman, claimed) = cr.expect("expected ConvertReturn job");
+        assert_eq!(roman, "nepal");
+        assert!(claimed.load(Ordering::Acquire), "hook timeout must mark job claimed/canceled");
+    }
+
+    #[test]
+    fn hook_button_press_and_window_change_reset_all_state() {
+        let (tx, rx) = channel();
+        let ctx = MockContext::new(100, "Firefox", false);
+        let mut hook = HookState::new(
+            ctx.clone(),
+            tx,
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(RwLock::new(Vec::new())),
+            None,
+            true,
+        );
+
+        // Type a word and commit with space -> creates pending + sets fresh = true
+        type_str(&mut hook, "namaste ");
+        let pending_arc = hook.pending.clone().expect("pending should be set");
+        assert!(hook.fresh);
+        // Start typing a second word mid-way
+        type_str(&mut hook, "nep");
+        assert_eq!(hook.buf, "nep");
+        let _ = drain_jobs(&rx);
+
+        // Mouse click anywhere must clear buf, span, fresh, abort pending, and send Job::Reset
+        hook.handle_event(EventType::ButtonPress(rdev::Button::Left));
+        assert!(hook.buf.is_empty());
+        assert!(hook.span.is_empty());
+        assert!(!hook.fresh);
+        assert!(hook.pending.is_none());
+        assert!(pending_arc.lock().unwrap().abort);
+        let jobs = drain_jobs(&rx);
+        assert!(jobs.iter().any(|j| matches!(j, Job::Reset)));
+
+        // Subsequent Space or Ctrl+Alt+Z in the new target must emit no Convert or Revert
+        type_str(&mut hook, " ");
+        hook.handle_event(EventType::KeyPress(Key::ControlLeft));
+        hook.handle_event(EventType::KeyPress(Key::Alt));
+        hook.handle_event(EventType::KeyPress(Key::KeyZ));
+        hook.handle_event(EventType::KeyRelease(Key::KeyZ));
+        hook.handle_event(EventType::KeyRelease(Key::Alt));
+        hook.handle_event(EventType::KeyRelease(Key::ControlLeft));
+        let jobs = drain_jobs(&rx);
+        assert!(!jobs.iter().any(|j| matches!(j, Job::Convert { .. } | Job::Revert)));
+
+        // Now test active window ID change mid-word (e.g. Alt+Tab)
+        type_str(&mut hook, "kasto");
+        assert_eq!(hook.buf, "kasto");
+        let _ = drain_jobs(&rx);
+
+        // Simulate window switch to window 200
+        ctx.set(200, "Slack", false);
+        hook.ctx.invalidate();
+        type_str(&mut hook, " ");
+        let jobs = drain_jobs(&rx);
+        assert!(jobs.iter().any(|j| matches!(j, Job::Reset)));
+        assert!(!jobs.iter().any(|j| matches!(j, Job::Convert { .. })));
+    }
+
+    #[test]
+    fn hook_bypasses_secure_fields_and_excluded_apps() {
+        let (tx, rx) = channel();
+        let ctx = MockContext::new(300, "Firefox", true); // password field
+        let mut hook = HookState::new(
+            ctx.clone(),
+            tx,
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(RwLock::new(config::Config::default().excluded_apps)),
+            None,
+            true,
+        );
+
+        type_str(&mut hook, "secretpass ");
+        hook.handle_event(EventType::KeyPress(Key::Return));
+        assert!(hook.buf.is_empty());
+        assert!(hook.span.is_empty());
+        let jobs = drain_jobs(&rx);
+        assert!(!jobs.iter().any(|j| matches!(j, Job::Convert { .. } | Job::ConvertReturn { .. })));
+
+        // Excluded terminal app
+        ctx.set(301, "Alacritty", false);
+        hook.ctx.invalidate();
+        type_str(&mut hook, "ls ");
+        type_str(&mut hook, "namaste ");
+        hook.handle_event(EventType::KeyPress(Key::Return));
+        assert!(hook.buf.is_empty());
+        assert!(hook.span.is_empty());
+        let jobs = drain_jobs(&rx);
+        assert!(!jobs.iter().any(|j| matches!(j, Job::Convert { .. } | Job::ConvertReturn { .. })));
     }
 }
