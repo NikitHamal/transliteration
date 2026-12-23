@@ -85,20 +85,157 @@ impl Lex {
         self.find(w).is_some()
     }
 
+    /// Words and frequencies with exactly this skeleton key, most frequent first.
+    pub fn full_with_freq<'a>(&'a self, key: &str) -> impl Iterator<Item = (&'a str, u32)> + 'a {
+        let iter = run(&self.full, key);
+        let key = key.to_string();
+        iter.filter_map(move |i| {
+            let w = self.word(i);
+            (dkey(w) == key).then_some((w, self.freq[i as usize]))
+        })
+    }
+
     /// Words with exactly this skeleton key, most frequent first.
     pub fn full<'a>(&'a self, key: &str) -> impl Iterator<Item = &'a str> + 'a {
-        let key = key.to_string();
-        run(&self.full, &key).map(|i| self.word(i)).filter(move |w| dkey(w) == key).collect::<Vec<_>>().into_iter()
+        self.full_with_freq(key).map(|(w, _)| w)
+    }
+
+    /// Words and frequencies whose nasal-free key matches, most frequent first.
+    pub fn nn_with_freq<'a>(&'a self, nk: &str) -> impl Iterator<Item = (&'a str, u32)> + 'a {
+        let iter = run(&self.nn, nk);
+        let nk = nk.to_string();
+        iter.filter_map(move |i| {
+            let w = self.word(i);
+            (nokey(&dkey(w)) == nk).then_some((w, self.freq[i as usize]))
+        })
     }
 
     /// Words whose nasal-free key matches.
     pub fn nn<'a>(&'a self, nk: &str) -> impl Iterator<Item = &'a str> + 'a {
-        let nk = nk.to_string();
-        run(&self.nn, &nk).map(|i| self.word(i)).filter(move |w| nokey(&dkey(w)) == nk).collect::<Vec<_>>().into_iter()
+        self.nn_with_freq(nk).map(|(w, _)| w)
     }
 
     /// Most frequent word in a spelling-variant class.
     pub fn snap<'a>(&'a self, hkey: &str) -> Option<&'a str> {
         run(&self.snap, hkey).map(|i| self.word(i)).find(|w| hdkey(w) == hkey)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn full_and_nn_with_freq_match_order_and_freqs() {
+        // Words sharing dkey "kr" or nasal-free key "kr"
+        let text = "\
+कर\t100
+कार\t500
+करन\t300
+किरण\t250
+कर्ण\t400
+कनार\t200
+नमस्ते\t900
+";
+        let lex = Lex::parse(text);
+
+        let full_words: Vec<&str> = lex.full("kr").collect();
+        let full_wf: Vec<(&str, u32)> = lex.full_with_freq("kr").collect();
+        assert_eq!(full_words, vec!["कार", "कर"]);
+        assert_eq!(full_wf, vec![("कार", 500), ("कर", 100)]);
+        for (w, f) in &full_wf {
+            assert_eq!(lex.freq(w), Some(*f));
+        }
+
+        let nn_words: Vec<&str> = lex.nn("kr").collect();
+        let nn_wf: Vec<(&str, u32)> = lex.nn_with_freq("kr").collect();
+        assert_eq!(nn_words, vec!["कार", "कर्ण", "करन", "कनार", "कर"]);
+        assert_eq!(
+            nn_wf,
+            vec![("कार", 500), ("कर्ण", 400), ("करन", 300), ("कनार", 200), ("कर", 100)]
+        );
+        for (w, f) in &nn_wf {
+            assert_eq!(lex.freq(w), Some(*f));
+        }
+    }
+
+    #[test]
+    fn empty_and_missing_keys_return_empty() {
+        let empty = Lex::parse("");
+        assert_eq!(empty.full("kr").count(), 0);
+        assert_eq!(empty.full_with_freq("kr").count(), 0);
+        assert_eq!(empty.nn("kr").count(), 0);
+        assert_eq!(empty.nn_with_freq("kr").count(), 0);
+
+        let lex = Lex::parse("नमस्ते\t100\nनेपाल\t200\n");
+        assert_eq!(lex.full("nonexistent").count(), 0);
+        assert_eq!(lex.full_with_freq("nonexistent").count(), 0);
+        assert_eq!(lex.nn("nonexistent").count(), 0);
+        assert_eq!(lex.nn_with_freq("nonexistent").count(), 0);
+    }
+
+    #[test]
+    fn lazy_take_scales_with_k_not_bucket_size() {
+        // Build two lexicons whose "kr" bucket has 30 entries vs 1,500 entries by padding with halant/zwj
+        // or repeated 'ा' (all reducing to dkey "kr" and nokey "kr").
+        fn build_kr_lex(n: usize) -> Lex {
+            let mut buf = String::with_capacity(n * 32);
+            for i in 0..n {
+                // "क" + (i + 1) copies of 'ा' + "र" -> dkey is always "kr" (finish drops 'a' after first char)
+                buf.push('क');
+                for _ in 0..=(i % 12) {
+                    buf.push('ा');
+                }
+                for _ in 0..(i / 12) {
+                    buf.push('्');
+                }
+                buf.push('र');
+                buf.push('\t');
+                buf.push_str(&(n - i + 10).to_string());
+                buf.push('\n');
+            }
+            Lex::parse(&buf)
+        }
+
+        let small = build_kr_lex(30);
+        let large = build_kr_lex(1500);
+
+        assert_eq!(small.full("kr").count(), 30);
+        assert_eq!(large.full("kr").count(), 1500);
+        assert_eq!(small.full_with_freq("kr").take(2).count(), 2);
+        assert_eq!(large.full_with_freq("kr").take(2).count(), 2);
+        assert_eq!(small.nn_with_freq("kr").take(2).count(), 2);
+        assert_eq!(large.nn_with_freq("kr").take(2).count(), 2);
+
+        // In release builds, verify take(2) is O(K) rather than scaling 50x with bucket size.
+        #[cfg(not(debug_assertions))]
+        {
+            let iters = 2_000;
+            let measure = |f: &dyn Fn() -> u64| {
+                let t0 = Instant::now();
+                let mut acc = 0u64;
+                for _ in 0..iters {
+                    acc = acc.wrapping_add(f());
+                }
+                std::hint::black_box(acc);
+                t0.elapsed()
+            };
+
+            let full_small = measure(&|| small.full("kr").take(2).map(|w| w.len() as u64).sum());
+            let full_large = measure(&|| large.full("kr").take(2).map(|w| w.len() as u64).sum());
+            assert!(
+                full_large.as_nanos() < full_small.as_nanos().saturating_mul(10).max(50_000),
+                "expected O(K) scaling for full().take(2): small={full_small:?}, large={full_large:?}"
+            );
+
+            let nn_small = measure(&|| small.nn("kr").take(2).map(|w| w.len() as u64).sum());
+            let nn_large = measure(&|| large.nn("kr").take(2).map(|w| w.len() as u64).sum());
+            assert!(
+                nn_large.as_nanos() < nn_small.as_nanos().saturating_mul(10).max(50_000),
+                "expected O(K) scaling for nn().take(2): small={nn_small:?}, large={nn_large:?}"
+            );
+        }
+        let _ = Instant::now();
     }
 }
