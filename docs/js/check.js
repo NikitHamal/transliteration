@@ -2,6 +2,7 @@
 import { core, whenReady, onStatus, $ } from './core.js';
 import { cases as store } from './store.js';
 import { h, icon, seg, toast, openDialog, closeDialog, mountRecoveryBanner } from './ui.js';
+import { MODEL_CATALOG, resolveEngine } from './models.js';
 
 const BASE = [
   ['ma bholi school aauxu', 'म भोलि स्कुल आउँछु'],
@@ -115,14 +116,34 @@ function addCase() {
   openDialog({ title: 'New case', focus: 'input', body: h('div', { class: 'sheet-b stack' }, r, e, h('div', { class: 'row-end' }, h('button', { class: 'btn text', type: 'button', onclick: () => closeDialog() }, 'Cancel'), h('button', { class: 'btn filled', type: 'button', onclick: go }, 'Add'))) });
 }
 
+function renderBenchTable() {
+  const tbody = $('bench-body');
+  if (!tbody) return;
+  const activeEngine = resolveEngine(core.engine);
+  tbody.replaceChildren(...MODEL_CATALOG.map((m) => {
+    const isActive = m.id === activeEngine;
+    const badge = m.tier ? h('span', { class: 'bench-badge' + (isActive ? ' active' : '') }, isActive ? 'Active' : m.tier) : null;
+    return h('tr', { class: isActive ? 'hi' : (m.selectable ? '' : 'catalog-row'), 'data-model': m.id },
+      h('td', {}, h('span', { class: 'bench-name' }, m.name), badge),
+      h('td', {}, m.size),
+      h('td', {}, m.publicFull),
+      h('td', {}, m.frequent),
+      h('td', {}, m.entities),
+      h('td', {}, m.humanNe),
+      h('td', {}, m.longSent));
+  }));
+}
+
 seg($('filter-seg'), [{ value: 'all', label: 'All' }, { value: 'fail', label: 'Failing' }], 'all', (v) => { filter = v; render(); });
 $('runall').onclick = runAll; $('add-case').onclick = addCase;
 render();
+renderBenchTable();
 mountRecoveryBanner($('check-recovery'), { contextHint: 'Accuracy checks require a loaded model.' });
 syncRunBtn();
 onStatus(() => {
   syncRunBtn();
+  renderBenchTable();
   if (active && !started && core.ready) runAll();
 });
-whenReady(() => { syncRunBtn(); if (active && !started) runAll(); });
-export function activate(on) { active = on; syncRunBtn(); if (on && !started && core.ready) runAll(); }
+whenReady(() => { syncRunBtn(); renderBenchTable(); if (active && !started) runAll(); });
+export function activate(on) { active = on; syncRunBtn(); renderBenchTable(); if (on && !started && core.ready) runAll(); }

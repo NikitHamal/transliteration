@@ -1,0 +1,165 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import vm from 'node:vm';
+import { fileURLToPath } from 'node:url';
+import {
+  SCHEME_RE,
+  spanBefore,
+  isGuardedSpan,
+  isSchemePrefix,
+  isWwwPrefix,
+} from '../docs/js/guard.js';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+
+test('spanBefore extracts trailing non-whitespace span and handles empty/whitespace inputs', () => {
+  assert.equal(spanBefore(''), '');
+  assert.equal(spanBefore(null), '');
+  assert.equal(spanBefore(undefined), '');
+  assert.equal(spanBefore('   '), '');
+  assert.equal(spanBefore('namaste '), '');
+  assert.equal(spanBefore('namaste\n'), '');
+  assert.equal(spanBefore('namaste'), 'namaste');
+  assert.equal(spanBefore('hello https://example.com'), 'https://example.com');
+  assert.equal(spanBefore('line1\n(user@example.com'), '(user@example.com');
+  assert.equal(spanBefore('a\t/usr/local/bin'), '/usr/local/bin');
+});
+
+test('isGuardedSpan guards URLs, schemes, domains, emails, paths, handles, and hashtags', () => {
+  const guarded = [
+    // URLs & schemes
+    'https://example.com',
+    'http://localhost:3000/path',
+    'HTTPS://EXAMPLE.COM',
+    'www.nepal.gov.np',
+    'WWW.example.org',
+    'http:',
+    'https:',
+    'ftp://files.example.org',
+    'ftp:',
+    'mailto:user@example.com',
+    'mailto:',
+    'file:///tmp/test.txt',
+    'file:',
+    'custom://app/open',
+    // Domains
+    'example.com',
+    'sub.domain.co.uk',
+    'v2.api',
+    // Emails
+    'user@example.com',
+    'first.last@domain.org',
+    'a@b',
+    // Paths
+    '/usr/local/bin',
+    'docs/js/guard.js',
+    'foo/bar',
+    // Handles & hashtags
+    '@username',
+    '#nepal',
+    '#tag123',
+    // Leading punctuation wrappers
+    '(https://example.com',
+    '[www.example.com',
+    '{user@example.com',
+    '<docs/js/guard.js',
+    '"#hashtag',
+    "'@handle",
+    '(["<example.com',
+  ];
+
+  for (const span of guarded) {
+    assert.equal(isGuardedSpan(span), true, `expected guarded: ${JSON.stringify(span)}`);
+  }
+});
+
+test('isGuardedSpan allows plain words, numbers, and empty/punctuation-only inputs', () => {
+  const unguarded = [
+    '',
+    null,
+    undefined,
+    '(',
+    '([<"\'',
+    'namaste',
+    'nepal',
+    'ghar',
+    'http',
+    'https',
+    'www',
+    'ftp',
+    'mailto',
+    'file',
+    '123',
+    '1.5',
+    'namaste.',
+    '.',
+    '(namaste',
+    '"nepal',
+    "don't",
+  ];
+
+  for (const span of unguarded) {
+    assert.equal(isGuardedSpan(span), false, `expected unguarded: ${JSON.stringify(span)}`);
+  }
+});
+
+test('isSchemePrefix matches supported URL schemes case-insensitively with optional leading punctuation', () => {
+  for (const span of ['http', 'https', 'HTTP', 'HTTPS', 'ftp', 'FTP', 'mailto', 'file', '(https', '["http', '<mailto']) {
+    assert.equal(isSchemePrefix(span), true, `expected scheme prefix: ${JSON.stringify(span)}`);
+  }
+  assert.equal(SCHEME_RE.test('https'), true);
+  assert.equal(SCHEME_RE.test('http2'), false);
+
+  for (const span of ['', null, undefined, 'http:', 'https://', 'http2', 'www', 'namaste', '(']) {
+    assert.equal(isSchemePrefix(span), false, `expected non-scheme prefix: ${JSON.stringify(span)}`);
+  }
+});
+
+test('isWwwPrefix matches www case-insensitively with optional leading punctuation', () => {
+  for (const span of ['www', 'WWW', 'Www', '(www', '[WWW', '"www', "'www"]) {
+    assert.equal(isWwwPrefix(span), true, `expected www prefix: ${JSON.stringify(span)}`);
+  }
+
+  for (const span of ['', null, undefined, 'www.', 'wwww', 'ww', 'http', 'namaste', '(']) {
+    assert.equal(isWwwPrefix(span), false, `expected non-www prefix: ${JSON.stringify(span)}`);
+  }
+});
+
+test('classic IIFE wrapper mirrors docs/js/guard.js and supports idempotent re-injection', () => {
+  const src = fs.readFileSync(path.join(ROOT, 'docs/js/guard.js'), 'utf8').replace(/^export\s+/gm, '');
+  const classic = `(() => {\n${src.trimEnd()}\nglobalThis.__tlmGuard = { SCHEME_RE, spanBefore, isGuardedSpan, isSchemePrefix, isWwwPrefix };\n})();\n`;
+
+  const sandbox = { RegExp };
+  const ctx = vm.createContext(sandbox);
+  // First injection
+  vm.runInContext(classic, ctx, { filename: 'extension/engine/guard.js' });
+  // Second injection (extension reload on already-open tab) must not throw SyntaxError
+  vm.runInContext(classic, ctx, { filename: 'extension/engine/guard.js' });
+
+  const g = sandbox.__tlmGuard;
+  assert.ok(g, 'globalThis.__tlmGuard should be defined');
+  assert.equal(Object.prototype.toString.call(g.SCHEME_RE), '[object RegExp]');
+  assert.equal(g.SCHEME_RE.test('https'), true);
+  assert.equal(g.SCHEME_RE.test('http2'), false);
+  assert.equal(g.spanBefore('hi https://a.co'), 'https://a.co');
+  assert.equal(g.isGuardedSpan('https://a.co'), true);
+  assert.equal(g.isGuardedSpan('namaste'), false);
+  assert.equal(g.isSchemePrefix('(https'), true);
+  assert.equal(g.isWwwPrefix('(www'), true);
+});
+
+test('extension entry points load engine/guard.js before content.js', () => {
+  const manifest = JSON.parse(fs.readFileSync(path.join(ROOT, 'extension/manifest.json'), 'utf8'));
+  assert.deepEqual(manifest.content_scripts[0].js, ['engine/guard.js', 'content.js']);
+
+  const bg = fs.readFileSync(path.join(ROOT, 'extension/background.js'), 'utf8');
+  assert.match(bg, /files:\s*\[\s*'engine\/guard\.js'\s*,\s*'content\.js'\s*\]/);
+
+  const popup = fs.readFileSync(path.join(ROOT, 'extension/popup.html'), 'utf8');
+  const guardIdx = popup.indexOf('<script src="engine/guard.js"></script>');
+  const contentIdx = popup.indexOf('<script src="content.js"></script>');
+  assert.ok(guardIdx >= 0, 'popup.html must load engine/guard.js');
+  assert.ok(contentIdx > guardIdx, 'popup.html must load engine/guard.js before content.js');
+});

@@ -11,6 +11,10 @@
 //! Ctrl+Alt+F      fix spelling and spacing
 //! Ctrl+Alt+H      make it formal (तपाईं / उहाँ)
 //! Ctrl+Alt+S      summarize
+//!
+//! Preeti <-> Unicode conversion on selected text (instant, no model load):
+//! Ctrl+Alt+U      convert Preeti to Unicode
+//! Ctrl+Alt+P      convert Unicode to Preeti
 
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
@@ -299,7 +303,15 @@ fn chord(enigo: &mut Enigo, c: char) {
     let _ = enigo.key(COPY_MOD, Direction::Release);
 }
 
-/// Copies the selection, runs a writing tool on it and pastes the result over it. The clipboard is restored afterwards.
+fn run_tool_transform(state: &mut WorkerState, tool: &str, src: &str) -> Option<String> {
+    match tool {
+        "preeti2uni" => Some(tlm_core::preeti_to_unicode(src)),
+        "uni2preeti" => Some(tlm_core::unicode_to_preeti(src)),
+        _ => state.tools()?.run(tool, src),
+    }
+}
+
+/// Copies the selection, runs a writing or Preeti tool on it and pastes the result over it. The clipboard is restored afterwards.
 fn run_tool(enigo: &mut Enigo, state: &mut WorkerState, tool: &str) {
     let t0 = Instant::now();
     while MODS_DOWN.load(Ordering::SeqCst) && t0.elapsed() < Duration::from_millis(1500) {
@@ -324,8 +336,8 @@ fn run_tool(enigo: &mut Enigo, state: &mut WorkerState, tool: &str) {
     if src.trim().is_empty() {
         notify::notify_tool_empty(tool);
     } else {
-        match state.tools().map(|t| t.run(tool, &src)) {
-            Some(Some(out)) if out != src => {
+        match run_tool_transform(state, tool, &src) {
+            Some(out) if out != src => {
                 let _ = cb.set_text(out);
                 INJECTING.store(true, Ordering::SeqCst);
                 chord(enigo, 'v');
@@ -356,6 +368,19 @@ fn with_opt_delim(word: &str, d: Option<char>, danda: bool) -> String {
         Some(ch) => with_delim(word, ch, danda),
         None => word.to_string(),
     }
+}
+
+fn format_committed_opt(word: &str, delimiter: Option<char>, danda: bool, preeti: bool) -> String {
+    let text = with_opt_delim(word, delimiter, danda);
+    if preeti {
+        tlm_core::unicode_to_preeti(&text)
+    } else {
+        text
+    }
+}
+
+fn format_committed_word(word: &str, delimiter: char, danda: bool, preeti: bool) -> String {
+    format_committed_opt(word, Some(delimiter), danda, preeti)
 }
 
 fn learn_choice(state: &mut WorkerState, roman: &str, word: &str) {
@@ -514,6 +539,7 @@ fn worker(
     rx: Receiver<Job>,
     mut state: WorkerState,
     danda: Arc<AtomicBool>,
+    preeti: Arc<AtomicBool>,
     idle_secs: Arc<AtomicU64>,
 ) {
     let Ok(mut enigo) = Enigo::new(&Settings { linux_delay: 1, ..Settings::default() }) else {
@@ -537,6 +563,7 @@ fn worker(
             break;
         }
         let use_danda = danda.load(Ordering::SeqCst);
+        let use_preeti = preeti.load(Ordering::SeqCst);
         match job {
             Job::IdleUpdated => {}
             Job::Quit => break,
@@ -601,7 +628,7 @@ fn worker(
                 if abort {
                     continue;
                 }
-                let text = with_opt_delim(&word, delimiter, use_danda);
+                let text = format_committed_opt(&word, delimiter, use_danda, use_preeti && idx < cands.len());
                 let shown = text.chars().count();
                 let erase = roman.chars().count() + usize::from(delim_typed) + extra.chars().count();
                 if std::env::var_os("TLM_DEBUG").is_some() {
@@ -630,7 +657,7 @@ fn worker(
                 if abort {
                     continue;
                 }
-                let text = with_delim(&word, delimiter, use_danda);
+                let text = format_committed_word(&word, delimiter, use_danda, use_preeti);
                 let shown = text.chars().count();
                 if std::env::var_os("TLM_DEBUG").is_some() { eprintln!("convert {roman:?} -> {text:?} extra={extra:?}"); }
                 replace(&mut enigo, roman.chars().count() + 1 + extra.chars().count(), &format!("{text}{extra}"));
@@ -640,11 +667,12 @@ fn worker(
                 let Some(l) = last.as_mut() else { continue };
                 let cycle = matches!(job, Job::Cycle);
                 l.idx = if cycle { (l.idx + 1) % (l.cands.len() + 1) } else { l.cands.len() };
+                let is_cand = l.idx < l.cands.len();
                 let word = l.cands.get(l.idx).cloned().unwrap_or_else(|| l.roman.clone());
-                let text = with_opt_delim(&word, l.delimiter, use_danda);
+                let text = format_committed_opt(&word, l.delimiter, use_danda, use_preeti && is_cand);
                 replace(&mut enigo, l.shown, &text);
                 l.shown = text.chars().count();
-                if cycle && l.idx < l.cands.len() {
+                if cycle && is_cand {
                     learn_choice(&mut state, &l.roman, &word);
                 }
             }
@@ -655,6 +683,7 @@ fn worker(
 struct TrayMenuHandles {
     menu: Menu,
     toggle_item: CheckMenuItem,
+    preeti_item: CheckMenuItem,
     danda_item: CheckMenuItem,
     candidate_bar_item: CheckMenuItem,
     autostart_item: CheckMenuItem,
@@ -666,6 +695,7 @@ fn build_tray_menu(cfg: &config::Config) -> TrayMenuHandles {
     let menu = Menu::new();
 
     let toggle_item = CheckMenuItem::new("Nepali Typing (Ctrl+Alt+Space)", true, cfg.enabled, None);
+    let preeti_item = CheckMenuItem::new("Preeti Output", true, cfg.output_format.is_preeti(), None);
     let danda_item = CheckMenuItem::new("Convert '.' to Danda (।)", true, cfg.danda, None);
     let candidate_bar_item = CheckMenuItem::new("Show Candidate Bar", true, cfg.candidate_bar, None);
     let autostart_item = CheckMenuItem::new("Start at Login", true, autostart::is_installed(), None);
@@ -689,6 +719,9 @@ fn build_tray_menu(cfg: &config::Config) -> TrayMenuHandles {
         &MenuItem::new("Ctrl+Alt+F      —  Fix spelling & spacing", false, None),
         &MenuItem::new("Ctrl+Alt+H      —  Make formal (तपाईं / उहाँ)", false, None),
         &MenuItem::new("Ctrl+Alt+S      —  Summarize selection", false, None),
+        &PredefinedMenuItem::separator(),
+        &MenuItem::new("Ctrl+Alt+U      —  Preeti → Unicode (selection)", false, None),
+        &MenuItem::new("Ctrl+Alt+P      —  Unicode → Preeti (selection)", false, None),
     ]);
 
     let quit_item = MenuItem::new("Quit", true, None);
@@ -697,6 +730,7 @@ fn build_tray_menu(cfg: &config::Config) -> TrayMenuHandles {
     let _ = menu.append_items(&[
         &toggle_item,
         &PredefinedMenuItem::separator(),
+        &preeti_item,
         &danda_item,
         &candidate_bar_item,
         &autostart_item,
@@ -707,7 +741,7 @@ fn build_tray_menu(cfg: &config::Config) -> TrayMenuHandles {
         &quit_item,
     ]);
 
-    TrayMenuHandles { menu, toggle_item, danda_item, candidate_bar_item, autostart_item, idle_items, quit_id }
+    TrayMenuHandles { menu, toggle_item, preeti_item, danda_item, candidate_bar_item, autostart_item, idle_items, quit_id }
 }
 
 fn tray_state_and_tooltip(enabled: bool, error_reason: Option<&str>) -> (TrayState, String) {
@@ -753,7 +787,7 @@ fn main() {
     utf8_locale();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        println!("tlm-desktop {}\nType roman Nepali anywhere.\n\n  Ctrl+Alt+Space  turn on or off\n  Ctrl+Alt+J      next candidate for the last word\n  Ctrl+Alt+Z      undo the last conversion\n\n  On selected Nepali text:\n  Ctrl+Alt+F      fix spelling and spacing\n  Ctrl+Alt+H      make formal (तपाईं)\n  Ctrl+Alt+S      summarize\n\n  --install       start at login\n  --uninstall     do not start at login\n\nConfig: {}", env!("CARGO_PKG_VERSION"), config::path().display());
+        println!("tlm-desktop {}\nType roman Nepali anywhere.\n\n  Ctrl+Alt+Space  turn on or off\n  Ctrl+Alt+J      next candidate for the last word\n  Ctrl+Alt+Z      undo the last conversion\n\n  On selected Nepali text:\n  Ctrl+Alt+F      fix spelling and spacing\n  Ctrl+Alt+H      make formal (तपाईं)\n  Ctrl+Alt+S      summarize\n  Ctrl+Alt+U      convert Preeti to Unicode\n  Ctrl+Alt+P      convert Unicode to Preeti\n\n  --install       start at login\n  --uninstall     do not start at login\n\nConfig: {}", env!("CARGO_PKG_VERSION"), config::path().display());
         return;
     }
     if args.iter().any(|a| a == "--version") {
@@ -804,6 +838,7 @@ fn main() {
     })));
 
     let enabled_flag = Arc::new(AtomicBool::new(cfg.enabled));
+    let preeti_flag = Arc::new(AtomicBool::new(cfg.output_format.is_preeti()));
     let danda_flag = Arc::new(AtomicBool::new(cfg.danda));
     let candidate_bar_flag = Arc::new(AtomicBool::new(cfg.candidate_bar));
     let idle_secs_flag = Arc::new(AtomicU64::new(cfg.idle_secs));
@@ -818,11 +853,12 @@ fn main() {
     let (tx, rx) = channel::<Job>();
 
     let w_danda = danda_flag.clone();
+    let w_preeti = preeti_flag.clone();
     let w_idle_secs = idle_secs_flag.clone();
     let mut worker_handle = Some(
         std::thread::Builder::new()
             .name("tlm-worker".into())
-            .spawn(move || worker(rx, state, w_danda, w_idle_secs))
+            .spawn(move || worker(rx, state, w_danda, w_preeti, w_idle_secs))
             .expect("spawn worker thread"),
     );
 
@@ -996,7 +1032,7 @@ fn main() {
                                 let _ = listener_tx.send(Job::Revert);
                                 listener_fresh.store(false, Ordering::SeqCst);
                             }
-                            Key::KeyF | Key::KeyH | Key::KeyS => {
+                            Key::KeyF | Key::KeyH | Key::KeyS | Key::KeyU | Key::KeyP => {
                                 if let Ok(mut st) = listener_cand.lock() {
                                     st.clear();
                                 }
@@ -1006,7 +1042,9 @@ fn main() {
                                 let _ = listener_tx.send(Job::Tool(match k {
                                     Key::KeyF => "fix",
                                     Key::KeyH => "formal",
-                                    _ => "summary",
+                                    Key::KeyS => "summary",
+                                    Key::KeyU => "preeti2uni",
+                                    _ => "uni2preeti",
                                 }));
                             }
                             _ => {}
@@ -1325,6 +1363,11 @@ fn main() {
                         cfg.enabled = next;
                         let _ = config::save(&cfg);
                         update_tray(tray_icon.as_ref(), next, error_reason.as_deref());
+                    } else if ev.id == *h.preeti_item.id() {
+                        let next = h.preeti_item.is_checked();
+                        preeti_flag.store(next, Ordering::SeqCst);
+                        cfg.output_format = if next { config::OutputFormat::Preeti } else { config::OutputFormat::Unicode };
+                        let _ = config::save(&cfg);
                     } else if ev.id == *h.danda_item.id() {
                         let next = h.danda_item.is_checked();
                         danda_flag.store(next, Ordering::SeqCst);
@@ -1546,5 +1589,34 @@ mod tests {
 
         state.reclaim();
         let _ = std::fs::remove_dir_all(&cfg_dir);
+    }
+
+    #[test]
+    fn format_committed_word_handles_unicode_preeti_and_revert() {
+        assert_eq!(format_committed_word("राष्ट्रिय", ' ', true, false), "राष्ट्रिय ");
+        assert_eq!(format_committed_word("राष्ट्रिय", ' ', true, true), "/fli^«o ");
+        assert_eq!(format_committed_word("ट्रक", '.', true, true), "^«s.");
+        assert_eq!(format_committed_word("ट्रक", '.', false, true), "^«s=");
+        // Revert to Roman keeps ASCII untouched (preeti=false for non-candidate)
+        assert_eq!(format_committed_word("rastriya", '.', true, false), "rastriya.");
+        // Optional delimiter (e.g. Enter / digit pick from candidate bar) also converts to Preeti
+        assert_eq!(format_committed_opt("राष्ट्रिय", None, true, true), "/fli^«o");
+    }
+
+    #[test]
+    fn preeti_clipboard_tools_never_load_engine_or_lex() {
+        std::env::set_var("TLM_NO_NOTIFY", "1");
+        let mut state = WorkerState::new(Vec::new(), None, Arc::new(ErrorGate::new()), None);
+        assert!(!state.is_loaded());
+
+        assert_eq!(
+            run_tool_transform(&mut state, "preeti2uni", "/fli^«o *«fOe/"),
+            Some("राष्ट्रिय ड्राइभर".to_string())
+        );
+        assert_eq!(
+            run_tool_transform(&mut state, "uni2preeti", "राष्ट्रिय ट्रक"),
+            Some("/fli^«o ^«s".to_string())
+        );
+        assert!(!state.is_loaded(), "Preeti clipboard tools must not load engine, tools, or lex");
     }
 }

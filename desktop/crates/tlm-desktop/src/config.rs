@@ -2,6 +2,33 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputFormat {
+    Unicode,
+    Preeti,
+}
+
+impl OutputFormat {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unicode => "unicode",
+            Self::Preeti => "preeti",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        if s.eq_ignore_ascii_case("preeti") {
+            Self::Preeti
+        } else {
+            Self::Unicode
+        }
+    }
+
+    pub fn is_preeti(self) -> bool {
+        matches!(self, Self::Preeti)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     pub enabled: bool,
@@ -10,11 +37,18 @@ pub struct Config {
     pub candidate_bar: bool,
     /// Seconds without typing before the model is released from memory.
     pub idle_secs: u64,
+    pub output_format: OutputFormat,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self { enabled: true, danda: true, candidate_bar: true, idle_secs: 30 }
+        Self {
+            enabled: true,
+            danda: true,
+            candidate_bar: true,
+            idle_secs: 30,
+            output_format: OutputFormat::Unicode,
+        }
     }
 }
 
@@ -44,6 +78,7 @@ pub fn load_from(p: &Path) -> Config {
                     "danda" => c.danda = on,
                     "candidate_bar" => c.candidate_bar = on,
                     "idle_secs" => c.idle_secs = val.parse().unwrap_or(30).clamp(5, 3600),
+                    "output_format" => c.output_format = OutputFormat::from_str(val),
                     _ => {}
                 }
             }
@@ -62,11 +97,12 @@ pub fn save_to(p: &Path, cfg: &Config) -> io::Result<()> {
         fs::create_dir_all(dir)?;
     }
     let text = format!(
-        "enabled={}\ndanda={}\ncandidate_bar={}\nidle_secs={}\n",
+        "enabled={}\ndanda={}\ncandidate_bar={}\nidle_secs={}\noutput_format={}\n",
         if cfg.enabled { 1 } else { 0 },
         if cfg.danda { 1 } else { 0 },
         if cfg.candidate_bar { 1 } else { 0 },
         cfg.idle_secs.clamp(5, 3600),
+        cfg.output_format.as_str(),
     );
     fs::write(p, text)
 }
@@ -104,15 +140,28 @@ mod tests {
         assert_eq!(def, Config::default());
         assert!(def.candidate_bar);
 
-        let custom = Config { enabled: false, danda: false, candidate_bar: false, idle_secs: 300 };
+        let custom = Config {
+            enabled: false,
+            danda: false,
+            candidate_bar: false,
+            idle_secs: 300,
+            output_format: OutputFormat::Preeti,
+        };
         save_to(&file, &custom).expect("save_to should succeed");
         assert_eq!(load_from(&file), custom);
 
-        let clamped = Config { enabled: true, danda: true, candidate_bar: true, idle_secs: 99999 };
+        let clamped = Config {
+            enabled: true,
+            danda: true,
+            candidate_bar: true,
+            idle_secs: 99999,
+            output_format: OutputFormat::Unicode,
+        };
         save_to(&file, &clamped).expect("save_to should clamp");
         let loaded = load_from(&file);
         assert_eq!(loaded.idle_secs, 3600);
         assert!(loaded.candidate_bar);
+        assert_eq!(loaded.output_format, OutputFormat::Unicode);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -124,7 +173,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         fs::write(
             &file,
-            "enabled=0 # start disabled\ndanda=true # danda on\ncandidate_bar=0 # silent mode\nidle_secs=60 # 1 min\n",
+            "enabled=0 # start disabled\ndanda=true # danda on\ncandidate_bar=0 # silent mode\nidle_secs=60 # 1 min\noutput_format=preeti # legacy font\n",
         )
         .unwrap();
 
@@ -133,6 +182,7 @@ mod tests {
         assert!(loaded.danda);
         assert!(!loaded.candidate_bar);
         assert_eq!(loaded.idle_secs, 60);
+        assert_eq!(loaded.output_format, OutputFormat::Preeti);
 
         let _ = fs::remove_dir_all(&dir);
     }
