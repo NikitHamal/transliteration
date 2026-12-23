@@ -3,7 +3,24 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-const APP_NAME: &str = "TransliterationLM";
+const APP_NAME: &str = "Nepali Typing";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Platform {
+    MacOs,
+    Linux,
+    Other,
+}
+
+const fn current_platform() -> Platform {
+    if cfg!(target_os = "macos") {
+        Platform::MacOs
+    } else if cfg!(target_os = "linux") {
+        Platform::Linux
+    } else {
+        Platform::Other
+    }
+}
 
 /// Rate-limiting guards so each failure category notifies once per failure state.
 pub struct ErrorGate {
@@ -25,19 +42,23 @@ impl ErrorGate {
 
     pub fn notify_missing_model(&self) {
         if !self.missing_model.swap(true, Ordering::SeqCst) {
-            post_async(
-                "TransliterationLM: Model files not found",
-                "Could not locate s2s.tlmw. Reinstall TransliterationLM or set the TLM_DATA environment variable to your data folder.",
+            let (title, body) = missing_model_message();
+            post_async_with_detail(
+                title,
+                body,
+                Some("missing language data (s2s.tlmw not found in standard paths or TLM_DATA)"),
             );
         }
     }
 
+    pub fn clear_missing_model(&self) {
+        self.missing_model.store(false, Ordering::SeqCst);
+    }
+
     pub fn notify_model_load(&self, err: &str) {
         if !self.model_load.swap(true, Ordering::SeqCst) {
-            post_async(
-                "TransliterationLM: Cannot load model",
-                &format!("Failed to load model files ({err}). Try reinstalling TransliterationLM or checking TLM_DATA."),
-            );
+            let (title, body) = model_load_message();
+            post_async_with_detail(title, body, Some(err));
         }
     }
 
@@ -45,51 +66,137 @@ impl ErrorGate {
         self.model_load.store(false, Ordering::SeqCst);
     }
 
-    pub fn notify_injector(&self) {
+    pub fn notify_injector(&self, err: &str) {
         if !self.injector.swap(true, Ordering::SeqCst) {
-            post_async("TransliterationLM: Input injection unavailable", injector_help());
+            let (title, body) = injector_message_for(current_platform());
+            post_async_with_detail(title, body, Some(err));
         }
+    }
+
+    pub fn clear_injector(&self) {
+        self.injector.store(false, Ordering::SeqCst);
     }
 
     pub fn notify_listener(&self, err: &str) {
         if !self.listener.swap(true, Ordering::SeqCst) {
-            post_async("TransliterationLM: Keyboard listener unavailable", &listener_help(err));
+            let (title, body) = listener_message_for(current_platform());
+            post_async_with_detail(title, body, Some(err));
         }
+    }
+
+    pub fn clear_listener(&self) {
+        self.listener.store(false, Ordering::SeqCst);
     }
 }
 
-pub fn notify_duplicate_instance() {
-    post_sync(
-        "TransliterationLM is already running",
-        "Another copy of TransliterationLM is already active in your system tray.",
-    );
+fn missing_model_message() -> (&'static str, &'static str) {
+    (
+        "Language data missing",
+        "Nepali language files could not be found. Reinstall the app or restore the language data folder, then click Retry Setup in the menu.",
+    )
 }
 
-pub fn notify_tool_empty(tool: &str) {
+fn model_load_message() -> (&'static str, &'static str) {
+    (
+        "Could not load language data",
+        "The Nepali language files could not be loaded. Reinstall the app or restore the language data folder, then click Retry Setup in the menu.",
+    )
+}
+
+fn injector_message_for(platform: Platform) -> (&'static str, &'static str) {
+    match platform {
+        Platform::MacOs => (
+            "Accessibility permission needed",
+            "Allow Nepali Typing in System Settings > Privacy & Security > Accessibility, then click Retry Setup in the menu.",
+        ),
+        Platform::Linux => (
+            "Cannot type Nepali text",
+            "Could not connect to the desktop input service. Make sure you are using an X11 or XWayland session, then click Retry Setup in the menu.",
+        ),
+        Platform::Other => (
+            "Cannot type Nepali text",
+            "Could not start typing input. Click Retry Setup in the menu or restart the app.",
+        ),
+    }
+}
+
+fn listener_message_for(platform: Platform) -> (&'static str, &'static str) {
+    match platform {
+        Platform::MacOs => (
+            "Keyboard permission needed",
+            "Allow Nepali Typing in System Settings > Privacy & Security > Accessibility and Input Monitoring, then click Retry Setup in the menu.",
+        ),
+        Platform::Linux => (
+            "Cannot listen for shortcuts",
+            "Could not listen for global keyboard shortcuts. Make sure you are using an X11 or XWayland session, then click Retry Setup in the menu.",
+        ),
+        Platform::Other => (
+            "Cannot listen for shortcuts",
+            "Could not listen for global keyboard shortcuts. Click Retry Setup in the menu or restart the app.",
+        ),
+    }
+}
+
+fn duplicate_instance_message() -> (&'static str, &'static str) {
+    (
+        "Nepali Typing is already running",
+        "Another copy is already active in your menu bar or system tray.",
+    )
+}
+
+fn tool_empty_message(tool: &str) -> (String, &'static str) {
     let body = match tool {
         "preeti2uni" => "No text selected. Highlight Preeti text first, then press the shortcut.",
         "uni2preeti" => "No text selected. Highlight Unicode text first, then press the shortcut.",
-        _ => "No text selected. Highlight Devanagari text first, then press the shortcut.",
+        _ => "No text selected. Highlight Nepali text first, then press the shortcut.",
     };
-    post_async(&format!("TransliterationLM: {}", tool_label(tool)), body);
+    (format!("Nepali Typing: {}", tool_label(tool)), body)
+}
+
+fn tool_no_change_message(tool: &str) -> (String, &'static str) {
+    (
+        format!("Nepali Typing: {}", tool_label(tool)),
+        "No changes were needed for the selected text.",
+    )
+}
+
+fn tool_clipboard_error_message() -> (&'static str, &'static str) {
+    (
+        "Clipboard unavailable",
+        "Could not access the clipboard to run the writing tool.",
+    )
+}
+
+fn autostart_error_message() -> (&'static str, &'static str) {
+    (
+        "Could not update Start at Login",
+        "Unable to change the login startup setting. Check your system permissions and try again.",
+    )
+}
+
+pub fn notify_duplicate_instance() {
+    let (title, body) = duplicate_instance_message();
+    post_sync(title, body);
+}
+
+pub fn notify_tool_empty(tool: &str) {
+    let (title, body) = tool_empty_message(tool);
+    post_async(&title, body);
 }
 
 pub fn notify_tool_no_change(tool: &str) {
-    post_async(
-        &format!("TransliterationLM: {}", tool_label(tool)),
-        "No changes were needed for the selected text.",
-    );
+    let (title, body) = tool_no_change_message(tool);
+    post_async(&title, body);
 }
 
 pub fn notify_tool_clipboard_error() {
-    post_async(
-        "TransliterationLM: Clipboard unavailable",
-        "Could not access the system clipboard to run the writing tool.",
-    );
+    let (title, body) = tool_clipboard_error_message();
+    post_async(title, body);
 }
 
-pub fn notify_error(title: &str, body: &str) {
-    post_async(title, body);
+pub fn notify_autostart_error(err: &str) {
+    let (title, body) = autostart_error_message();
+    post_async_with_detail(title, body, Some(err));
 }
 
 fn tool_label(tool: &str) -> &'static str {
@@ -103,28 +210,11 @@ fn tool_label(tool: &str) -> &'static str {
     }
 }
 
-fn injector_help() -> &'static str {
-    if cfg!(target_os = "macos") {
-        "Cannot type Devanagari output. Allow TransliterationLM in System Settings > Privacy & Security > Accessibility, then restart."
-    } else if cfg!(target_os = "linux") {
-        "Cannot create the X11 input injector. Make sure you are running an X11 or XWayland session with libxdo installed."
-    } else {
-        "Cannot initialize input injection. Try restarting TransliterationLM."
+fn send_now(title: &str, body: &str, detail: Option<&str>) {
+    match detail {
+        Some(d) if !d.is_empty() => eprintln!("tlm-desktop: {title} — {body} (details: {d})"),
+        _ => eprintln!("tlm-desktop: {title} — {body}"),
     }
-}
-
-fn listener_help(err: &str) -> String {
-    if cfg!(target_os = "macos") {
-        format!("Cannot listen for keys ({err}). Allow TransliterationLM in System Settings > Privacy & Security > Accessibility and Input Monitoring, then restart.")
-    } else if cfg!(target_os = "linux") {
-        format!("Cannot listen for keys ({err}). TransliterationLM requires an X11 or XWayland session; pure Wayland blocks global key events.")
-    } else {
-        format!("Cannot listen for keys ({err}). Try restarting TransliterationLM.")
-    }
-}
-
-fn send_now(title: &str, body: &str) {
-    eprintln!("tlm-desktop: {title} — {body}");
     // Allow tests or headless environments to disable D-Bus/OS calls cleanly.
     if std::env::var_os("TLM_NO_NOTIFY").is_some() {
         return;
@@ -140,11 +230,16 @@ fn send_now(title: &str, body: &str) {
 
 /// Sends a notification on a detached thread so the caller never blocks on the OS notification daemon.
 pub fn post_async(title: &str, body: &str) {
+    post_async_with_detail(title, body, None);
+}
+
+fn post_async_with_detail(title: &str, body: &str, detail: Option<&str>) {
     let title = title.to_string();
     let body = body.to_string();
+    let detail = detail.map(str::to_string);
     let _ = std::thread::Builder::new()
         .name("tlm-notify".into())
-        .spawn(move || send_now(&title, &body));
+        .spawn(move || send_now(&title, &body, detail.as_deref()));
 }
 
 /// Sends a notification before exiting (bounded wait so a missing daemon never hangs exit).
@@ -155,7 +250,7 @@ pub fn post_sync(title: &str, body: &str) {
     let _ = std::thread::Builder::new()
         .name("tlm-notify-sync".into())
         .spawn(move || {
-            send_now(&title, &body);
+            send_now(&title, &body, None);
             let _ = tx.send(());
         });
     let _ = rx.recv_timeout(Duration::from_secs(2));
@@ -176,16 +271,56 @@ mod tests {
         // Second call is rate-limited (flag stays true)
         gate.notify_missing_model();
         assert!(gate.missing_model.load(Ordering::SeqCst));
+        gate.clear_missing_model();
+        assert!(!gate.missing_model.load(Ordering::SeqCst));
 
         gate.notify_model_load("corrupt file");
         assert!(gate.model_load.load(Ordering::SeqCst));
         gate.clear_model_load();
         assert!(!gate.model_load.load(Ordering::SeqCst));
 
-        gate.notify_injector();
+        gate.notify_injector("NewConError::EstablishCon");
         assert!(gate.injector.load(Ordering::SeqCst));
+        gate.clear_injector();
+        assert!(!gate.injector.load(Ordering::SeqCst));
 
-        gate.notify_listener("EventLoopError");
+        gate.notify_listener("ListenError::EventTapError");
         assert!(gate.listener.load(Ordering::SeqCst));
+        gate.clear_listener();
+        assert!(!gate.listener.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn plain_language_notifications_omit_internal_jargon_and_debug_braces() {
+        let mut all_messages: Vec<(String, String)> = vec![
+            (missing_model_message().0.into(), missing_model_message().1.into()),
+            (model_load_message().0.into(), model_load_message().1.into()),
+            (duplicate_instance_message().0.into(), duplicate_instance_message().1.into()),
+            (tool_clipboard_error_message().0.into(), tool_clipboard_error_message().1.into()),
+            (autostart_error_message().0.into(), autostart_error_message().1.into()),
+        ];
+        for tool in ["fix", "formal", "summary", "other"] {
+            let (t, b) = tool_empty_message(tool);
+            all_messages.push((t, b.into()));
+            let (t, b) = tool_no_change_message(tool);
+            all_messages.push((t, b.into()));
+        }
+        for platform in [Platform::MacOs, Platform::Linux, Platform::Other] {
+            let (t, b) = injector_message_for(platform);
+            all_messages.push((t.into(), b.into()));
+            let (t, b) = listener_message_for(platform);
+            all_messages.push((t.into(), b.into()));
+        }
+
+        let forbidden = ["TransliterationLM", "s2s.tlmw", "TLM_DATA", "libxdo", "{", "}"];
+        for (title, body) in &all_messages {
+            for term in forbidden {
+                assert!(
+                    !title.contains(term) && !body.contains(term),
+                    "notification contained forbidden term {term:?}: title={title:?}, body={body:?}"
+                );
+            }
+        }
+        assert!(!APP_NAME.contains("TransliterationLM"));
     }
 }
