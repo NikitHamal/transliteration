@@ -8,11 +8,13 @@ mod keys;
 mod lex;
 mod net;
 mod post;
+pub mod preeti;
 mod texttools;
 
 pub use hybrid::{Hybrid, Kind, Ranked};
 pub use keys::{alt_roman, dkey, norm_roman, rkey};
 pub use lex::Lex;
+pub use preeti::{preeti_to_unicode, unicode_to_preeti};
 pub use texttools::TextTools;
 
 use std::collections::HashMap;
