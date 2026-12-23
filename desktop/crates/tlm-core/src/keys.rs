@@ -193,6 +193,33 @@ pub(crate) fn is_nepali_6(t: &str) -> bool {
     bytes[i..].iter().all(|b| b.is_ascii_alphabetic() || *b == b'\'')
 }
 
+/// True when `t` is a Nepali digit-suffix token (`2tai`, `2ta`, `4jana`, etc.).
+pub(crate) fn is_nepali_num_suf(t: &str) -> bool {
+    let bs = t.as_bytes();
+    if bs.len() < 3 || !(b'1'..=b'9').contains(&bs[0]) {
+        return false;
+    }
+    matches!(
+        t[1..].to_ascii_lowercase().as_str(),
+        "tai" | "ta" | "ota" | "otai" | "jana" | "janai"
+    )
+}
+
+fn nepali_num_word(d: u8) -> &'static str {
+    match d {
+        b'1' => "ek",
+        b'2' => "dui",
+        b'3' => "tin",
+        b'4' => "char",
+        b'5' => "panch",
+        b'6' => "chha",
+        b'7' => "sat",
+        b'8' => "aath",
+        b'9' => "nau",
+        _ => "",
+    }
+}
+
 /// Key with nasals removed, used for the looser second lookup.
 pub fn nokey(k: &str) -> String {
     k.replace('n', "")
@@ -262,8 +289,11 @@ pub fn norm_roman(w: &str) -> String {
     out
 }
 
-/// Chat-style rewrites (`6` to `chh`, `ye` to `ya`, `te` to `tya`, `v` to `bh`, `eo` to `yo`, `-ey` to `-e`) so the model can score how people really text.
+/// Chat-style rewrites (`6` to `chh`, `ye` to `ya`, `te` to `tya`, `v` to `bh`, `eo` to `yo`, `-ey` to `-e`, `-Cw` to `-Ca`, digit-suffix) so the model can score how people really text.
 pub fn alt_roman(w: &str) -> String {
+    if is_nepali_num_suf(w) {
+        return format!("{}{}", nepali_num_word(w.as_bytes()[0]), &w[1..]);
+    }
     let mut a = w.to_string();
     if a.contains('6') && a.bytes().any(|b| b.is_ascii_lowercase()) {
         let bytes = a.as_bytes();
@@ -312,6 +342,16 @@ pub fn alt_roman(w: &str) -> String {
             }
         }
         a = out;
+        let bs = a.as_bytes();
+        if bs.len() >= 3
+            && bs[bs.len() - 1] == b'w'
+            && is_cons(bs[bs.len() - 2])
+            && bs[bs.len() - 2] != b'w'
+            && bs.iter().any(|&b| matches!(b, b'a' | b'e' | b'i' | b'o' | b'u'))
+        {
+            a.pop();
+            a.push('a');
+        }
     }
     a
 }

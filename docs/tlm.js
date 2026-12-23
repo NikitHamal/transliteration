@@ -9,19 +9,26 @@ export const JOIN_DEFAULT = ['ले', 'लाई', 'मा', 'बाट', 'द�
 // (ye->ya, te->tya, v->bh) so the model can score words typed the way people really text.
 export const normRoman = (w) => w.replace(/([a-zA-Z])\1{2,}/g, '$1');
 const ALT_EY_RE = /([bcdfghjklmnpqrstvwxz])ey(?=$|[bcdfghjklmnpqrstvwxz])/g;
+const ALT_CONS_W_RE = /([bcdfghjklmnpqrstvxz])w$/;
 const NEPALI_6_RE = /^[A-Za-z]*6[aeiouAEIOU][A-Za-z']*$/;
+const NEPALI_NUM_SUF_RE = /^[1-9](?:tai|ta|ota|otai|jana|janai)$/i;
+const NEPALI_NUM_WORDS = { 1: 'ek', 2: 'dui', 3: 'tin', 4: 'char', 5: 'panch', 6: 'chha', 7: 'sat', 8: 'aath', 9: 'nau' };
 export function altRoman(w) {
   let a = w;
+  if (NEPALI_NUM_SUF_RE.test(a)) return NEPALI_NUM_WORDS[a[0]] + a.slice(1);
   if (a.includes('6') && /[a-z]/.test(a)) a = a.replace(/6(?=[aeiou])/g, 'chh');
   if (a.length >= 4) {
     a = a.replace(/^ye(?=[a-z]{2})/, 'ya').replace(/^te(?=[sht])/, 'tya').replaceAll('v', 'bh').replace(/irakhe/, 'irahe').replaceAll('eo', 'yo');
   }
-  if (a.length >= 3) a = a.replace(ALT_EY_RE, '$1e');
+  if (a.length >= 3) {
+    a = a.replace(ALT_EY_RE, '$1e');
+    if (/[aeiou]/.test(a)) a = a.replace(ALT_CONS_W_RE, '$1a');
+  }
   return a;
 }
 const WHO_NEXT = new Set(['हो', 'हुन्', 'हुनुहुन्छ', 'होइन', 'छ', 'छन्', 'हुन्छ']);
 const PRONOUN = new Set(['तपाईं', 'तिमी', 'ऊ', 'यो', 'त्यो', 'उनी', 'को']);
-export const TOKEN_RE = /https?:\/\/\S+|www\.\S+|[\p{L}\p{N}_.+-]+@[\p{L}\p{N}_-]+\.[\p{L}\p{N}_.-]+|[#@][\p{L}\p{N}_]+|(?:6(?=[A-Za-z])|[A-Za-z])[A-Za-z0-9_]*(?:['\u2019]+[A-Za-z0-9_]+)*|\d+(?:[.,]\d+)*|\s+|[\s\S]/gu;
+export const TOKEN_RE = /https?:\/\/\S+|www\.\S+|[\p{L}\p{N}_.+-]+@[\p{L}\p{N}_-]+\.[\p{L}\p{N}_.-]+|[#@][\p{L}\p{N}_]+|(?:[0-9]+(?=[A-Za-z])|[A-Za-z])[A-Za-z0-9_]*(?:['\u2019]+[A-Za-z0-9_]+)*|\d+(?:[.,]\d+)*|\s+|[\s\S]/gu;
 const EN_CONTRACTION_RE = /^(?:[a-z]+n't+|[a-z]+'(?:s+|m+|re+|ve+|ll+|d+)|y'a+ll+)$/;
 const DEVA = /[\u0900-\u097F]/;
 const DEVL = /[\u0900-\u0963\u0971-\u097F]/;
@@ -630,8 +637,8 @@ export class Transliterator {
   }
 
   isWord(t) {
-    if (!/^(?:6(?=[A-Za-z])|[A-Za-z])[A-Za-z0-9_'\u2019]*$/.test(t)) return false;
-    if (/\d/.test(t) && (!NEPALI_6_RE.test(t) || t.toLowerCase() === '6am')) return false;
+    if (!/^(?:[0-9]+(?=[A-Za-z])|[A-Za-z])[A-Za-z0-9_'\u2019]*$/.test(t)) return false;
+    if (/\d/.test(t) && !((NEPALI_6_RE.test(t) && t.toLowerCase() !== '6am') || NEPALI_NUM_SUF_RE.test(t))) return false;
     if (this.keepsLatin(t)) return false;
     return true;
   }
