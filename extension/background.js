@@ -1,9 +1,15 @@
 // Service worker: owns the offscreen document that hosts the ONNX engine, relays requests, toggles state.
 const OFFSCREEN = 'offscreen.html';
+const SUPPORTED_URLS = ['http://*/*', 'https://*/*', 'file:///*'];
+const DEFAULT_ACTION_TITLE = 'Nepali keyboard';
+const BADGE_NORMAL_COLOR = '#64748b';
+const BADGE_ERROR_COLOR = '#b3261e';
+const ERROR_BADGE_MS = 4000;
 let creating = null;
 let engineReady = false;
 let ensuring = null;
 let engineGen = 0;
+let errorBadgeTimer = null;
 
 function isMissingReceiverError(e) {
   const msg = String((e && e.message) || e || '');
@@ -77,7 +83,63 @@ async function forwardToOffscreen(offMsg) {
   return r;
 }
 
-chrome.runtime.onMessage.addListener((m, _s, send) => {
+async function restoreActionBadge(enabled) {
+  if (enabled === undefined) {
+    try {
+      const res = await chrome.storage.local.get('enabled');
+      enabled = res && res.enabled !== false;
+    } catch {
+      enabled = true;
+    }
+  }
+  try { await chrome.action.setBadgeText({ text: enabled ? '' : 'off' }); } catch {}
+  try { await chrome.action.setBadgeBackgroundColor({ color: BADGE_NORMAL_COLOR }); } catch {}
+  try { if (chrome.action.setTitle) await chrome.action.setTitle({ title: DEFAULT_ACTION_TITLE }); } catch {}
+}
+
+function clearErrorBadgeTimer() {
+  if (errorBadgeTimer !== null) {
+    clearTimeout(errorBadgeTimer);
+    errorBadgeTimer = null;
+  }
+}
+
+async function flashActionError(message) {
+  clearErrorBadgeTimer();
+  const title = message ? `${DEFAULT_ACTION_TITLE} — ${message}` : `${DEFAULT_ACTION_TITLE} — Action unavailable on this page`;
+  try { await chrome.action.setBadgeText({ text: '!' }); } catch {}
+  try { await chrome.action.setBadgeBackgroundColor({ color: BADGE_ERROR_COLOR }); } catch {}
+  try { if (chrome.action.setTitle) await chrome.action.setTitle({ title }); } catch {}
+  errorBadgeTimer = setTimeout(() => {
+    errorBadgeTimer = null;
+    restoreActionBadge();
+  }, ERROR_BADGE_MS);
+}
+
+async function deliverToFrame(tabId, frameId, msg, errorMessage) {
+  const sendOpts = typeof frameId === 'number' ? { frameId } : undefined;
+  const sendOnce = () => (sendOpts ? chrome.tabs.sendMessage(tabId, msg, sendOpts) : chrome.tabs.sendMessage(tabId, msg));
+  try {
+    await sendOnce();
+    return true;
+  } catch (e) {
+    if (!isMissingReceiverError(e)) {
+      await flashActionError(errorMessage);
+      return false;
+    }
+  }
+  const target = typeof frameId === 'number' ? { tabId, frameIds: [frameId] } : { tabId };
+  try {
+    await chrome.scripting.executeScript({ target, files: ['content.js'] });
+    await sendOnce();
+    return true;
+  } catch {
+    await flashActionError(errorMessage);
+    return false;
+  }
+}
+
+chrome.runtime.onMessage.addListener((m, sender, send) => {
   if (m && m.t === 'bg:restart') {
     engineReady = false;
     engineGen++;
@@ -85,7 +147,24 @@ chrome.runtime.onMessage.addListener((m, _s, send) => {
     (async () => { try { await chrome.offscreen.closeDocument(); } catch { /* none open */ } send({ ok: true }); })();
     return true;
   }
-  if (m && m.t === 'bg:badge') { chrome.action.setBadgeText({ text: m.enabled ? '' : 'off' }); chrome.action.setBadgeBackgroundColor({ color: '#64748b' }); }
+  if (m && m.t === 'bg:badge') {
+    clearErrorBadgeTimer();
+    restoreActionBadge(!!m.enabled);
+    return;
+  }
+  if (m && m.t === 'bg:toast') {
+    const tabId = sender && sender.tab && sender.tab.id;
+    const msg = typeof m.msg === 'string' ? m.msg : '';
+    if (typeof tabId !== 'number' || !msg) {
+      send({ ok: false });
+      return;
+    }
+    (async () => {
+      const ok = await deliverToFrame(tabId, 0, { t: 'content:toast', msg, bad: !!m.bad }, msg);
+      send({ ok });
+    })();
+    return true;
+  }
 });
 chrome.runtime.onMessage.addListener((m, sender, send) => {
   if (!m || typeof m.t !== 'string' || !m.t.startsWith('tlm:')) return;
@@ -99,9 +178,9 @@ chrome.runtime.onMessage.addListener((m, sender, send) => {
 });
 
 async function setEnabled(v) {
+  clearErrorBadgeTimer();
   await chrome.storage.local.set({ enabled: v });
-  await chrome.action.setBadgeText({ text: v ? '' : 'off' });
-  await chrome.action.setBadgeBackgroundColor({ color: '#64748b' });
+  await restoreActionBadge(v);
 }
 
 chrome.commands.onCommand.addListener(async (c) => {
@@ -112,27 +191,36 @@ chrome.commands.onCommand.addListener(async (c) => {
 
 // Tabs that were already open when the extension was installed / reloaded never got the content script: inject it now.
 async function injectAll() {
-  const tabs = await chrome.tabs.query({ url: ['http://*/*', 'https://*/*', 'file:///*'] }).catch(() => []);
+  const tabs = await chrome.tabs.query({ url: SUPPORTED_URLS }).catch(() => []);
   for (const t of tabs) {
     chrome.scripting.executeScript({ target: { tabId: t.id, allFrames: true }, files: ['engine/guard.js', 'content.js'] }).catch(() => { /* restricted page (Web Store, chrome://) */ });
   }
 }
 
+async function registerMenus() {
+  try { await chrome.contextMenus.removeAll(); } catch { /* ignore */ }
+  const opts = { contexts: ['editable'], documentUrlPatterns: [...SUPPORTED_URLS] };
+  chrome.contextMenus.create({ id: 'tlm-convert', title: 'Convert selection to Devanagari', ...opts });
+  chrome.contextMenus.create({ id: 'tlm-write', title: 'Nepali writing tools', ...opts });
+  for (const [id, title] of [['fix', 'Fix spelling and spacing'], ['formal', 'Make formal (तपाईं)'], ['summary', 'Summarize']]) {
+    chrome.contextMenus.create({ id: 'tlm-tool-' + id, parentId: 'tlm-write', title, ...opts });
+  }
+}
+
 chrome.runtime.onInstalled.addListener(() => {
   injectAll();
-  chrome.contextMenus.create({ id: 'tlm-convert', title: 'Convert selection to Devanagari', contexts: ['selection', 'editable'] });
-  chrome.contextMenus.create({ id: 'tlm-write', title: 'Nepali writing tools', contexts: ['selection', 'editable'] });
-  for (const [id, title] of [['fix', 'Fix spelling and spacing'], ['formal', 'Make formal (तपाईं)'], ['summary', 'Summarize']]) {
-    chrome.contextMenus.create({ id: 'tlm-tool-' + id, parentId: 'tlm-write', title, contexts: ['selection', 'editable'] });
-  }
+  registerMenus();
   chrome.storage.local.get(['enabled']).then(({ enabled }) => setEnabled(enabled !== false));
   ensureEngine().catch(() => {});   // warm the model so the first keystroke is instant
 });
 chrome.runtime.onStartup.addListener(() => { injectAll(); chrome.storage.local.get(['enabled']).then(({ enabled }) => setEnabled(enabled !== false)); ensureEngine().catch(() => {}); });
 
 chrome.contextMenus.onClicked.addListener((info, tab) => {
-  if (info.menuItemId === 'tlm-convert' && tab) chrome.tabs.sendMessage(tab.id, { t: 'content:convertSelection' }, { frameId: info.frameId }).catch(() => {});
-  const id = String(info.menuItemId);
-  if (id.startsWith('tlm-tool-') && tab) chrome.tabs.sendMessage(tab.id, { t: 'content:textTool', tool: id.slice(9) }, { frameId: info.frameId }).catch(() => {});
+  if (!tab || typeof tab.id !== 'number') return;
+  let msg = null;
+  if (info.menuItemId === 'tlm-convert') msg = { t: 'content:convertSelection' };
+  else if (String(info.menuItemId).startsWith('tlm-tool-')) msg = { t: 'content:textTool', tool: String(info.menuItemId).slice(9) };
+  if (!msg) return;
+  deliverToFrame(tab.id, info.frameId, msg, 'Cannot run on this page');
 });
 self.injectAll = injectAll;   // exposed for the e2e test
