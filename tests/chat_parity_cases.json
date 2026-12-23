@@ -54,7 +54,18 @@
     ["yesto", "yasto"],
     ["vayo", "bhayo"],
     ["garirakheko", "gariraheko"],
-    ["6ey", "chhe"]
+    ["6ey", "chhe"],
+    ["batw", "bata"],
+    ["garerw", "garera"],
+    ["vayerw", "bhayera"],
+    ["new", "new"],
+    ["www", "www"],
+    ["btw", "btw"],
+    ["2tai", "duitai"],
+    ["2ta", "duita"],
+    ["4jana", "charjana"],
+    ["4k", "4k"],
+    ["mp3", "mp3"]
   ],
   "is_word_chat_on": [
     ["6a", true],
@@ -68,6 +79,11 @@
     ["6am", false],
     ["6AM", false],
     ["6pm", false],
+    ["2tai", true],
+    ["2ta", true],
+    ["4jana", true],
+    ["4k", false],
+    ["mp3", false],
     ["garey", true],
     ["bhayeo", true],
     ["namaste", true],
@@ -95,6 +111,11 @@
     ["60", false],
     ["2080", false],
     ["6am", false],
+    ["2tai", true],
+    ["2ta", true],
+    ["4jana", true],
+    ["4k", false],
+    ["mp3", false],
     ["preeti", false],
     ["bro", true],
     ["cringe", true],
@@ -114,6 +135,7 @@
   ],
   "tokenize": [
     ["6a garey bro lol 6 60 2080 6am", ["6a", " ", "garey", " ", "bro", " ", "lol", " ", "6", " ", "60", " ", "2080", " ", "6am"]],
-    ["k bhayeo 6aina", ["k", " ", "bhayeo", " ", "6aina"]]
+    ["k bhayeo 6aina", ["k", " ", "bhayeo", " ", "6aina"]],
+    ["2tai 2ta 4jana 4k mp3 24/7", ["2tai", " ", "2ta", " ", "4jana", " ", "4k", " ", "mp3", " ", "24", "/", "7"]]
   ]
 }
