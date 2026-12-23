@@ -70,7 +70,7 @@ async function defaultLoader(base) {
   return async (n) => { const r = await fetch(root + n); if (!r.ok) throw new Error(`tlm-nepali: cannot load ${n} (${r.status})`); return n.endsWith('.onnx') ? new Uint8Array(await r.arrayBuffer()) : r.text(); };
 }
 
-export async function createTransliterator({ profile = 'pro', ort, base, loader, sessionOptions, onProgress } = {}) {
+export async function createTransliterator({ profile = 'pro', ort, base, loader, sessionOptions, onProgress, chatKeep = true } = {}) {
   const P = PROFILES[profile];
   if (!P) throw new Error(`tlm-nepali: unknown profile "${profile}" (use ${Object.keys(PROFILES).join(' | ')})`);
   ort = ort || (await defaultOrt());
@@ -87,7 +87,7 @@ export async function createTransliterator({ profile = 'pro', ort, base, loader,
     const r = await raw(n); if (onProgress) onProgress(++done, total, n); return r;
   };
   const so = sessionOptions || { executionProviders: [isNode && ort.InferenceSession && !ort.env?.wasm?.wasmPaths ? 'cpu' : 'wasm'], graphOptimizationLevel: 'all' };
-  const t = await Transliterator.create({ ort, base, loader: L, sessionOptions: so, useCtx: P.useCtx });
+  const t = await Transliterator.create({ ort, base, loader: L, sessionOptions: so, useCtx: P.useCtx, chatKeep });
   t.profile = profile;
   return t;
 }

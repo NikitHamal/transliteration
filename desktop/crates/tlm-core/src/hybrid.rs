@@ -2,11 +2,12 @@
 //! orthography rules settles spelling variants. This follows the reference implementation used by the web
 //! playground and the browser extension, so the three give the same answers.
 
-use crate::keys::{alt_roman, dkey, hdkey, nokey, norm_roman, rkey};
+use crate::keys::{alt_roman, dkey, hdkey, is_nepali_6, nokey, norm_roman, rkey};
 use crate::lex::Lex;
 use crate::lm::CompactLM;
 use crate::net::{Seq2Seq, Weights};
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -113,6 +114,7 @@ struct Meta {
     suffixes: Vec<(String, String)>,
     join: HashSet<String>,
     keep: HashSet<String>,
+    chat_keep: HashSet<String>,
     src: Vec<String>,
     tgt: Vec<String>,
 }
@@ -129,6 +131,7 @@ fn parse_meta(text: &str) -> Result<Meta, String> {
         suffixes: vec![],
         join: HashSet::new(),
         keep: HashSet::new(),
+        chat_keep: HashSet::new(),
         src: vec![],
         tgt: vec![],
     };
@@ -161,6 +164,9 @@ fn parse_meta(text: &str) -> Result<Meta, String> {
                     }
                     ["k", w] => {
                         m.keep.insert(w.to_string());
+                    }
+                    ["kc", w] => {
+                        m.chat_keep.insert(w.to_string());
                     }
                     _ => {}
                 }
@@ -258,6 +264,8 @@ pub struct Hybrid {
     suffixes: Vec<(String, String)>,
     join: HashSet<String>,
     keep: HashSet<String>,
+    chat_keep_words: HashSet<String>,
+    chat_keep: AtomicBool,
     s2i: HashMap<String, usize>,
     t2i: HashMap<char, usize>,
     tgt: Vec<String>,
@@ -311,6 +319,8 @@ impl Hybrid {
             suffixes: m.suffixes,
             join: m.join,
             keep: m.keep,
+            chat_keep_words: m.chat_keep,
+            chat_keep: AtomicBool::new(true),
             s2i,
             t2i,
             tgt: m.tgt,
@@ -419,14 +429,14 @@ impl Hybrid {
         let mut out: Vec<(String, Kind, f64)> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
         let k = rkey(roman);
-        for w in self.lex.full(&k).take(p.n_full) {
+        for (w, freq) in self.lex.full_with_freq(&k).take(p.n_full) {
             if seen.insert(w.to_string()) {
-                out.push((w.to_string(), Kind::Lex, self.lex.freq(w).unwrap_or(0) as f64));
+                out.push((w.to_string(), Kind::Lex, freq as f64));
             }
         }
-        for w in self.lex.nn(&nokey(&k)).take(p.n_nn) {
+        for (w, freq) in self.lex.nn_with_freq(&nokey(&k)).take(p.n_nn) {
             if seen.insert(w.to_string()) {
-                out.push((w.to_string(), Kind::LexNn, self.lex.freq(w).unwrap_or(0) as f64));
+                out.push((w.to_string(), Kind::LexNn, freq as f64));
             }
         }
         let rl: String = roman.to_lowercase().chars().filter(|c| c.is_ascii_lowercase()).collect();
@@ -437,21 +447,22 @@ impl Hybrid {
                 if sk.is_empty() {
                     continue;
                 }
-                let mut stems: Vec<&str> = self.lex.full(&sk).take(p.n_stem).collect();
-                for w in self.lex.nn(&nokey(&sk)).take(2) {
-                    if !stems.contains(&w) {
-                        stems.push(w);
+                let mut stems: Vec<(&str, Option<u32>)> =
+                    self.lex.full_with_freq(&sk).take(p.n_stem).map(|(w, f)| (w, Some(f))).collect();
+                for (w, f) in self.lex.nn_with_freq(&nokey(&sk)).take(2) {
+                    if !stems.iter().any(|(s, _)| *s == w) {
+                        stems.push((w, Some(f)));
                     }
                 }
                 if let Some(ds) = self.direct.get(stem_r) {
                     for w in ds {
                         let ws = w.as_str();
-                        if !stems.contains(&ws) {
-                            stems.push(ws);
+                        if !stems.iter().any(|(s, _)| *s == ws) {
+                            stems.push((ws, None));
                         }
                     }
                 }
-                for st in stems {
+                for (st, st_freq) in stems {
                     if self.join.contains(st) {
                         continue;
                     }
@@ -459,7 +470,7 @@ impl Hybrid {
                     if seen.contains(&w) {
                         continue;
                     }
-                    let fs = self.lex.freq(st).map(|x| x as f64).unwrap_or(500.0);
+                    let fs = st_freq.or_else(|| self.lex.freq(st)).map(|x| x as f64).unwrap_or(500.0);
                     let f = match self.lex.freq(&w) {
                         Some(fw) => (fw as f64).max(fs),
                         None => fs,
@@ -479,12 +490,16 @@ impl Hybrid {
             return out;
         }
         for i in 3..rl.len() - 2 {
-            for x in self.lex.full(&rkey(&rl[..i])).take(2) {
-                for y in self.lex.full(&rkey(&rl[i..])).take(2) {
+            let left: Vec<(&str, u32)> = self.lex.full_with_freq(&rkey(&rl[..i])).take(2).collect();
+            if left.is_empty() {
+                continue;
+            }
+            let right: Vec<(&str, u32)> = self.lex.full_with_freq(&rkey(&rl[i..])).take(2).collect();
+            for &(x, fx) in &left {
+                for &(y, fy) in &right {
                     let w = format!("{x}{y}");
                     if x.chars().count() >= 2 && y.chars().count() >= 2 && !out.iter().any(|o| o.0 == w) {
-                        let f = self.lex.freq(x).unwrap_or(0).min(self.lex.freq(y).unwrap_or(0)) as f64;
-                        out.push((w, f));
+                        out.push((w, fx.min(fy) as f64));
                     }
                 }
             }
@@ -871,19 +886,261 @@ impl Hybrid {
         self.join.contains(w)
     }
 
-    /// Words that should be converted: letters only, not an acronym and not a known English word.
+    pub fn chat_keep(&self) -> bool {
+        self.chat_keep.load(Ordering::Relaxed)
+    }
+
+    pub fn set_chat_keep(&self, enabled: bool) {
+        self.chat_keep.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn keeps_latin(&self, t: &str) -> bool {
+        let lower = t.replace('\u{2019}', "'").to_lowercase();
+        let k = lower.trim_end_matches('\'');
+        if self.keep.contains(k)
+            || (self.chat_keep() && self.chat_keep_words.contains(k))
+            || is_english_contraction(k)
+        {
+            return true;
+        }
+        t.chars().count() >= 2 && t == t.to_uppercase()
+    }
+
+    /// Words that should be converted: letters (or Nepali numeric `6` words), not an acronym and not a known English/chat-keep word.
     pub fn is_word(&self, t: &str) -> bool {
         let mut cs = t.chars();
         match cs.next() {
             Some(c) if c.is_ascii_alphabetic() => {}
+            Some('6') if cs.next().is_some_and(|c| c.is_ascii_alphabetic()) => {}
             _ => return false,
         }
-        if !t.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '\'') || t.chars().any(|c| c.is_ascii_digit()) {
+        if !t.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '\'' || c == '\u{2019}') {
             return false;
         }
-        if self.keep.contains(t.to_lowercase().trim_end_matches('\'')) {
+        if t.chars().any(|c| c.is_ascii_digit()) && !is_nepali_6(t) {
+            return false;
+        }
+        !self.keeps_latin(t)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Engine;
+
+    fn make_stub_meta(include_chat: bool, base_keep: &[&str], chat_keep: &[&str]) -> String {
+        let mut lines = vec![
+            "d\t4".to_string(),
+            "h\t1".to_string(),
+            "enc\t1".to_string(),
+            "dec\t1".to_string(),
+            "max_src\t34".to_string(),
+        ];
+        for w in base_keep {
+            lines.push(format!("k\t{w}"));
+        }
+        if include_chat {
+            for w in chat_keep {
+                lines.push(format!("kc\t{w}"));
+            }
+        }
+        lines.push("#src".to_string());
+        lines.push("<ne>".to_string());
+        lines.push("#tgt".to_string());
+        lines.push("क".to_string());
+        lines.join("\n")
+    }
+
+    fn is_word_with_meta(m: &Meta, chat_keep_enabled: bool, t: &str) -> bool {
+        let mut cs = t.chars();
+        match cs.next() {
+            Some(c) if c.is_ascii_alphabetic() => {}
+            Some('6') if cs.next().is_some_and(|c| c.is_ascii_alphabetic()) => {}
+            _ => return false,
+        }
+        if !t.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '\'') {
+            return false;
+        }
+        if t.chars().any(|c| c.is_ascii_digit()) && !is_nepali_6(t) {
+            return false;
+        }
+        let lower = t.to_lowercase();
+        let k = lower.trim_end_matches('\'');
+        if m.keep.contains(k) || (chat_keep_enabled && m.chat_keep.contains(k)) || is_english_contraction(k) {
             return false;
         }
         !(t.chars().count() >= 2 && t == t.to_uppercase())
     }
+
+    fn parse_str_array(raw: &str, key: &str) -> Vec<String> {
+        let pat = format!("\"{key}\"");
+        let start = raw.find(&pat).expect("key missing") + pat.len();
+        let lb = raw[start..].find('[').unwrap() + start + 1;
+        let rb = raw[lb..].find(']').unwrap() + lb;
+        let mut out = Vec::new();
+        let mut it = raw[lb..rb].chars();
+        while let Some(c) = it.next() {
+            if c == '"' {
+                let mut s = String::new();
+                while let Some(ch) = it.next() {
+                    if ch == '"' {
+                        break;
+                    }
+                    s.push(ch);
+                }
+                out.push(s);
+            }
+        }
+        out
+    }
+
+    fn parse_str_pairs(raw: &str, key: &str) -> Vec<(String, String)> {
+        let pat = format!("\"{key}\"");
+        let start = raw.find(&pat).expect("key missing") + pat.len();
+        let lb = raw[start..].find('[').unwrap() + start + 1;
+        let mut depth = 1usize;
+        let mut end = lb;
+        for (i, b) in raw[lb..].bytes().enumerate() {
+            if b == b'[' {
+                depth += 1;
+            } else if b == b']' {
+                depth -= 1;
+                if depth == 0 {
+                    end = lb + i;
+                    break;
+                }
+            }
+        }
+        let mut out = Vec::new();
+        let mut strings = Vec::new();
+        let mut it = raw[lb..end].chars();
+        while let Some(c) = it.next() {
+            if c == '"' {
+                let mut s = String::new();
+                while let Some(ch) = it.next() {
+                    if ch == '"' {
+                        break;
+                    }
+                    s.push(ch);
+                }
+                strings.push(s);
+                if strings.len() == 2 {
+                    out.push((strings[0].clone(), strings[1].clone()));
+                    strings.clear();
+                }
+            }
+        }
+        out
+    }
+
+    fn parse_str_bool_pairs(raw: &str, key: &str) -> Vec<(String, bool)> {
+        let pat = format!("\"{key}\"");
+        let start = raw.find(&pat).expect("key missing") + pat.len();
+        let lb = raw[start..].find('[').unwrap() + start + 1;
+        let mut depth = 1usize;
+        let mut end = lb;
+        for (i, b) in raw[lb..].bytes().enumerate() {
+            if b == b'[' {
+                depth += 1;
+            } else if b == b']' {
+                depth -= 1;
+                if depth == 0 {
+                    end = lb + i;
+                    break;
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for line in raw[lb..end].lines() {
+            let line = line.trim();
+            if let Some(q1) = line.find('"') {
+                if let Some(q2) = line[q1 + 1..].find('"') {
+                    let tok = line[q1 + 1..q1 + 1 + q2].to_string();
+                    let rest = &line[q1 + 1 + q2 + 1..];
+                    let val = if rest.contains("true") {
+                        true
+                    } else if rest.contains("false") {
+                        false
+                    } else {
+                        continue;
+                    };
+                    out.push((tok, val));
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn shared_chat_parity_fixture() {
+        let fixture = include_str!("../../../../tests/chat_parity_cases.json");
+        let base_keep = parse_str_array(fixture, "base_keep");
+        let chat_keep = parse_str_array(fixture, "chat_keep_words");
+        assert_eq!(chat_keep.len(), 15);
+
+        for (inp, exp) in parse_str_pairs(fixture, "rkey") {
+            assert_eq!(rkey(&inp), exp, "rkey({inp:?})");
+        }
+        for (inp, exp) in parse_str_pairs(fixture, "alt_roman") {
+            assert_eq!(alt_roman(&inp), exp, "alt_roman({inp:?})");
+        }
+
+        let bk_refs: Vec<&str> = base_keep.iter().map(String::as_str).collect();
+        let ck_refs: Vec<&str> = chat_keep.iter().map(String::as_str).collect();
+        let meta = parse_meta(&make_stub_meta(true, &bk_refs, &ck_refs)).expect("valid meta with kc");
+        assert_eq!(meta.chat_keep.len(), 15);
+
+        for (tok, exp) in parse_str_bool_pairs(fixture, "is_word_chat_on") {
+            assert_eq!(is_word_with_meta(&meta, true, &tok), exp, "chat_on is_word({tok:?})");
+        }
+        for (tok, exp) in parse_str_bool_pairs(fixture, "is_word_chat_off") {
+            assert_eq!(is_word_with_meta(&meta, false, &tok), exp, "chat_off is_word({tok:?})");
+        }
+
+        // Backward compatibility: older model.meta without kc lines still loads cleanly
+        let legacy = parse_meta(&make_stub_meta(false, &bk_refs, &ck_refs)).expect("valid legacy meta");
+        assert!(legacy.chat_keep.is_empty());
+        assert!(!is_word_with_meta(&legacy, true, "preeti"));
+        assert!(is_word_with_meta(&legacy, true, "bro"));
+
+        // Tokenizer parity for numeric 6 and pure numbers
+        let toks: Vec<String> = Engine::tokenize_text("6a garey bro lol 6 60 2080 6am")
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect();
+        assert_eq!(toks, vec!["6a", " ", "garey", " ", "bro", " ", "lol", " ", "6", " ", "60", " ", "2080", " ", "6am"]);
+    }
+}
+
+fn is_english_contraction(norm: &str) -> bool {
+    let Some((head, tail)) = norm.split_once('\'') else {
+        return false;
+    };
+    if head.is_empty() || tail.is_empty() {
+        return false;
+    }
+    if !head.bytes().all(|b| b.is_ascii_alphabetic()) || !tail.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return false;
+    }
+    if head.len() >= 2 && head.ends_with('n') && tail.bytes().all(|b| b == b't') {
+        return true;
+    }
+    if tail.bytes().all(|b| b == b's')
+        || tail.bytes().all(|b| b == b'm')
+        || tail.bytes().all(|b| b == b'd')
+        || (tail.len() >= 2 && tail.bytes().all(|b| b == b'l'))
+        || (tail.len() >= 2 && tail.starts_with('r') && tail[1..].bytes().all(|b| b == b'e'))
+        || (tail.len() >= 2 && tail.starts_with('v') && tail[1..].bytes().all(|b| b == b'e'))
+    {
+        return true;
+    }
+    if head == "y" {
+        let a_len = tail.bytes().take_while(|&b| b == b'a').count();
+        let l_len = tail.len() - a_len;
+        if a_len >= 1 && l_len >= 2 && tail[a_len..].bytes().all(|b| b == b'l') {
+            return true;
+        }
+    }
+    false
 }

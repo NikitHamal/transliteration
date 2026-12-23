@@ -66,10 +66,12 @@ pub fn notify_duplicate_instance() {
 }
 
 pub fn notify_tool_empty(tool: &str) {
-    post_async(
-        &format!("TransliterationLM: {}", tool_label(tool)),
-        "No text selected. Highlight Devanagari text first, then press the shortcut.",
-    );
+    let body = match tool {
+        "preeti2uni" => "No text selected. Highlight Preeti text first, then press the shortcut.",
+        "uni2preeti" => "No text selected. Highlight Unicode text first, then press the shortcut.",
+        _ => "No text selected. Highlight Devanagari text first, then press the shortcut.",
+    };
+    post_async(&format!("TransliterationLM: {}", tool_label(tool)), body);
 }
 
 pub fn notify_tool_no_change(tool: &str) {
@@ -93,6 +95,8 @@ pub fn notify_error(title: &str, body: &str) {
 fn tool_label(tool: &str) -> &'static str {
     match tool {
         "fix" => "Fix Spelling & Spacing",
+        "preeti2uni" => "Preeti to Unicode",
+        "uni2preeti" => "Unicode to Preeti",
         _ => "Writing Tool",
     }
 }
