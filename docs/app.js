@@ -1,5 +1,5 @@
 // Boot: model loading, navigation, theme, language, command palette, settings, dictionary and shortcuts sheets.
-import { Transliterator, UniTLM } from './tlm.js';
+import { Transliterator } from './tlm.js';
 import { core, setLoading, setModel, setError, setEngineActions, registerCommand, $, MOD } from './js/core.js';
 import { S, set, prefs, onChange } from './js/store.js';
 import { h, icon, select, seg, switchRow, openDialog, closeDialog, closeMenu, toast } from './js/ui.js';
