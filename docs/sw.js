@@ -2,7 +2,7 @@
 const SHELL = 'tlm-shell-1.5.1';
 const ORT = 'tlm-ort-1.20.1';
 const FILES = ['./', 'index.html', 'style.css', 'app.js', 'tlm.js', 'texttools.js', 'texttools.json', 'manifest.webmanifest', 'favicon.svg', 'icon-192.png',
-  'js/core.js', 'js/ui.js', 'js/store.js', 'js/guard.js', 'js/write.js', 'js/convert.js', 'js/check.js', 'js/tools.js', 'js/preeti.js', 'js/shapes.js', 'js/cheatsheet-data.js', 'js/cheatsheet.js', 'js/worker.js'];
+  'js/core.js', 'js/ui.js', 'js/store.js', 'js/guard.js', 'js/write.js', 'js/convert.js', 'js/check.js', 'js/tools.js', 'js/preeti.js', 'js/shapes.js', 'js/cheatsheet-data.js', 'js/cheatsheet.js', 'js/model-loader.js', 'js/worker.js'];
 
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(SHELL).then((c) => c.addAll(FILES)).then(() => self.skipWaiting()));
@@ -20,7 +20,6 @@ self.addEventListener('fetch', (e) => {
   const req = e.request;
   if (req.method !== 'GET') return;
   const url = new URL(req.url);
-  if (url.pathname.includes('/model/')) return;
   if (url.hostname === 'cdn.jsdelivr.net' && url.pathname.includes('onnxruntime-web')) {
     e.respondWith(caches.open(ORT).then(async (c) => {
       const hit = await c.match(req);

@@ -7,8 +7,8 @@ import { morphLoader } from './js/shapes.js';
 import { renderCheatsheet } from './js/cheatsheet.js';
 import * as write from './js/write.js';
 import * as convert from './js/convert.js';
+import { loadModelProfile } from './js/model-loader.js';
 
-const ORT_URL = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/';
 window.__tlm = core;
 
 /* ---------- model (runs off-thread in Web Worker so UI never blocks) ---------- */
@@ -72,6 +72,22 @@ function classifyLoadError(e, engine = S.engine || 'v6_pro') {
   };
 }
 
+function formatProgress(m) {
+  if (m.stage === 'Downloading') {
+    if (m.bytesTotal > 0) {
+      const totalMb = m.bytesTotal / (1024 * 1024);
+      if (totalMb >= 0.05) {
+        const loadedMb = Math.min(m.bytesLoaded || 0, m.bytesTotal) / (1024 * 1024);
+        return `Downloading ${loadedMb.toFixed(1)} / ${totalMb.toFixed(1)} MB`;
+      }
+    }
+    if (m.total > 1) return `Downloading ${m.done}/${m.total}`;
+    return 'Downloading';
+  }
+  if (m.stage === 'Starting' || m.stage === 'Starting engine') return 'Starting…';
+  return 'Loading';
+}
+
 function ensureWorker() {
   if (worker) return worker;
   worker = new Worker(new URL('./js/worker.js', import.meta.url), { type: 'module' });
@@ -79,9 +95,7 @@ function ensureWorker() {
     const m = e.data;
     if (m.type === 'progress') {
       if (status.dataset.state === 'loading') {
-        statusT.textContent = m.stage === 'Downloading' && m.total > 1
-          ? `Loading ${m.done}/${m.total}`
-          : (m.stage === 'Starting' || m.stage === 'Starting engine' ? 'Starting…' : 'Loading');
+        statusT.textContent = formatProgress(m);
       }
       return;
     }
@@ -172,17 +186,19 @@ async function loadModel(engine = S.engine || 'v6_pro') {
       document.dispatchEvent(new CustomEvent('tlm:model', { detail: { engine } }));
       return;
     }
-    let ort;
-    try {
-      ort = await import(ORT_URL + 'ort.wasm.min.mjs');
-    } catch (err) {
-      err.code = navigator.onLine === false ? 'offline' : 'cdn';
-      throw err;
-    }
-    ort.env.wasm.wasmPaths = ORT_URL; ort.env.wasm.numThreads = 1;
     const t0 = performance.now();
-    const T = await Transliterator.create({ ort, base: './model', useCtx: engine !== 'tiny' });
-    if (myLoad !== loadSeq) return;
+    const T = await loadModelProfile({
+      profile: engine,
+      Transliterator,
+      UniTLM,
+      isCanceled: () => myLoad !== loadSeq,
+      onProgress: (m) => {
+        if (myLoad === loadSeq && status.dataset.state === 'loading') {
+          statusT.textContent = formatProgress(m);
+        }
+      },
+    });
+    if (!T || myLoad !== loadSeq) return;
     setModel(T, performance.now() - t0, engine);
     setStatus('ready', ENGINE_SHORT[engine]);
     document.dispatchEvent(new CustomEvent('tlm:model', { detail: { engine } }));
