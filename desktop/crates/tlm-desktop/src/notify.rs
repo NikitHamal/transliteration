@@ -202,8 +202,6 @@ pub fn notify_autostart_error(err: &str) {
 fn tool_label(tool: &str) -> &'static str {
     match tool {
         "fix" => "Fix Spelling & Spacing",
-        "formal" => "Make Formal",
-        "summary" => "Summarize",
         "preeti2uni" => "Preeti to Unicode",
         "uni2preeti" => "Unicode to Preeti",
         _ => "Writing Tool",

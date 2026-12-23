@@ -4,6 +4,7 @@
 
 use crate::keys::{alt_roman, dkey, hdkey, is_nepali_6, nokey, norm_roman, rkey};
 use crate::lex::Lex;
+use crate::lm::CompactLM;
 use crate::net::{Seq2Seq, Weights};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -57,6 +58,9 @@ struct Params {
     sh_att: f64,
     sh_beam: f64,
     sh_lock: f64,
+    lm_mu: f64,
+    lm_lam: f64,
+    lm_margin: f64,
 }
 
 impl Params {
@@ -92,11 +96,15 @@ impl Params {
             sh_att: g("sh_att", 0.0),
             sh_beam: g("sh_beam", -0.3),
             sh_lock: g("sh_lock", 15.0),
+            lm_mu: g("lm_mu", 0.3),
+            lm_lam: g("lm_lam", 0.85),
+            lm_margin: g("lm_margin", 4.0),
         }
     }
 }
 
 struct Meta {
+    model_name: Option<String>,
     d: usize,
     h: usize,
     enc: usize,
@@ -113,6 +121,7 @@ struct Meta {
 
 fn parse_meta(text: &str) -> Result<Meta, String> {
     let mut m = Meta {
+        model_name: None,
         d: 0,
         h: 0,
         enc: 0,
@@ -138,6 +147,7 @@ fn parse_meta(text: &str) -> Result<Meta, String> {
             _ => {
                 let p: Vec<&str> = line.split('\t').collect();
                 match p.as_slice() {
+                    ["model", v] => m.model_name = Some(v.to_string()),
                     ["d", v] => m.d = v.parse().map_err(|_| "bad d")?,
                     ["h", v] => m.h = v.parse().map_err(|_| "bad h")?,
                     ["enc", v] => m.enc = v.parse().map_err(|_| "bad enc")?,
@@ -244,7 +254,9 @@ fn drop_last(s: &str, n: usize) -> &str {
 }
 
 pub struct Hybrid {
+    model_name: Option<String>,
     lex: Arc<Lex>,
+    lm: Option<CompactLM>,
     direct: HashMap<String, Vec<String>>,
     definitive: HashSet<String>,
     net: Seq2Seq,
@@ -297,7 +309,9 @@ impl Hybrid {
             }
         }
         Ok(Hybrid {
+            model_name: m.model_name,
             lex,
+            lm: None,
             direct,
             definitive,
             net,
@@ -313,6 +327,19 @@ impl Hybrid {
             max_src: m.max_src,
             cache: Mutex::new(HashMap::new()),
         })
+    }
+
+    pub fn with_lm(mut self, lm: Option<CompactLM>) -> Self {
+        self.lm = lm.filter(|m| !m.is_empty());
+        self
+    }
+
+    pub fn model_name(&self) -> Option<&str> {
+        self.model_name.as_deref()
+    }
+
+    pub fn has_lm(&self) -> bool {
+        self.lm.is_some()
     }
 
     pub fn word_count(&self) -> usize {
@@ -642,6 +669,44 @@ impl Hybrid {
         }
         c.insert(ck, res.clone());
         res
+    }
+
+    /// Ranked candidates with optional previous Devanagari word context rescoring (v8 bigram LM).
+    pub fn rank_with_context(&self, roman: &str, prev_word: Option<&str>, sent: bool) -> Vec<Ranked> {
+        let mut cands = self.rank(roman, sent);
+        let Some(prev) = prev_word.filter(|p| !p.is_empty()) else {
+            return cands;
+        };
+        let Some(lm) = &self.lm else {
+            return cands;
+        };
+        if self.p.lm_mu <= 0.0 || cands.len() < 2 || self.join.contains(&cands[0].word) {
+            return cands;
+        }
+        let rl = roman.to_ascii_lowercase();
+        if matches!(rl.as_str(), "ma" | "k" | "baba" | "paani" | "sir") {
+            return cands;
+        }
+        if self.definitive.contains(&rl)
+            && self.direct.get(&rl).and_then(|v| v.first()).map(String::as_str) == Some(cands[0].word.as_str())
+        {
+            return cands;
+        }
+        let top = cands[0].score;
+        let mut eligible = 0usize;
+        for c in cands.iter_mut() {
+            if eligible >= 5 {
+                break;
+            }
+            if top - c.score <= self.p.lm_margin && !self.join.contains(&c.word) {
+                c.score += self.p.lm_mu * lm.lp(Some(prev), &c.word, self.p.lm_lam);
+                eligible += 1;
+            }
+        }
+        if eligible > 1 {
+            cands.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+        }
+        cands
     }
 
     fn rank_uncached(&self, w: &str, sent: bool) -> Vec<Ranked> {

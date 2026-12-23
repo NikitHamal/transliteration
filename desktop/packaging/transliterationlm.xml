@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<component>
+  <name>org.freedesktop.IBus.TransliterationLM</name>
+  <description>Offline Romanized Nepali transliteration engine (Wayland and X11)</description>
+  <exec>/usr/bin/tlm-ibus --ibus</exec>
+  <version>1.0.0</version>
+  <author>Nikit Hamal</author>
+  <license>MIT</license>
+  <homepage>https://github.com/NikitHamal/transliteration</homepage>
+  <textdomain>transliterationlm</textdomain>
+  <engines>
+    <engine>
+      <name>tlm-nepali</name>
+      <language>ne</language>
+      <license>MIT</license>
+      <author>Nikit Hamal</author>
+      <layout>us</layout>
+      <longname>TransliterationLM (Nepali)</longname>
+      <description>Type Romanized Nepali and pick Devanagari candidates offline</description>
+      <rank>50</rank>
+      <symbol>ने</symbol>
+    </engine>
+  </engines>
+</component>
