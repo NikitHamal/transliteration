@@ -374,6 +374,17 @@ function setupDocsEnv() {
   register('dir-seg', new MockElement('div', hooks));
   register('mode-seg', new MockElement('div', hooks));
   register('s-stat', new MockElement('span', hooks));
+  register('s-drop-zone', new MockElement('div', hooks));
+  register('s-file', new MockInput('input', hooks));
+  register('s-file-bar', new MockElement('div', hooks));
+  register('s-file-name', new MockElement('span', hooks));
+  register('s-file-meta', new MockElement('span', hooks));
+  register('sin-preview', new MockElement('div', hooks));
+  register('s-preview', new MockElement('button', hooks));
+  register('s-strip-html', new MockElement('button', hooks));
+  register('s-swap', new MockElement('button', hooks));
+  register('s-upload', new MockElement('button', hooks));
+  register('s-file-clear', new MockElement('button', hooks));
   register('s-clear', new MockElement('button', hooks));
   register('s-paste', new MockElement('button', hooks));
   register('s-copy', new MockElement('button', hooks));
