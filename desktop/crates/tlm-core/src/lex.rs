@@ -1,7 +1,7 @@
 //! Compact frequency lexicon. Words are stored once, in frequency order, and found through sorted hash tables
 //! of their phonetic keys, so 147k words fit in a few MB and load in a few tens of milliseconds.
 
-use crate::keys::{dkey, h32, hdkey, nokey};
+use crate::keys::{dkey, h32, hash_dkey_and_nokey, hash_hdkey, hdkey, nokey};
 
 type Index = Vec<(u32, u32)>;
 
@@ -32,20 +32,24 @@ impl Lex {
             }
             rows.push((w, c.trim().parse().unwrap_or(1)));
         }
-        rows.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+        rows.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+        let n = rows.len();
         let mut words = String::with_capacity(text.len() / 2);
-        let mut offs = Vec::with_capacity(rows.len() + 1);
-        let mut freq = Vec::with_capacity(rows.len());
-        let (mut full, mut nn, mut snap, mut byw) = (Index::new(), Index::new(), Index::new(), Index::new());
+        let mut offs = Vec::with_capacity(n + 1);
+        let mut freq = Vec::with_capacity(n);
+        let mut full = Vec::with_capacity(n);
+        let mut nn = Vec::with_capacity(n);
+        let mut snap = Vec::with_capacity(n);
+        let mut byw = Vec::with_capacity(n);
         for (i, (w, c)) in rows.iter().enumerate() {
             let i = i as u32;
             offs.push(words.len() as u32);
             words.push_str(w);
             freq.push(*c);
-            let k = dkey(w);
-            nn.push((h32(&nokey(&k)), i));
-            full.push((h32(&k), i));
-            snap.push((h32(&hdkey(w)), i));
+            let (full_h, nn_h) = hash_dkey_and_nokey(w);
+            nn.push((nn_h, i));
+            full.push((full_h, i));
+            snap.push((hash_hdkey(w), i));
             byw.push((h32(w), i));
         }
         offs.push(words.len() as u32);
@@ -100,5 +104,73 @@ impl Lex {
     /// Most frequent word in a spelling-variant class.
     pub fn snap<'a>(&'a self, hkey: &str) -> Option<&'a str> {
         run(&self.snap, hkey).map(|i| self.word(i)).find(|w| hdkey(w) == hkey)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_indexes_match_reference_hashes_and_lookups() {
+        let tsv = "\
+नमस्ते\t500
+क्षमा\t300
+ज्ञान\t300
+कंप\t200
+कंत\t150
+शहर\t100
+सहर\t250
+अआ\t50
+";
+        let lex = Lex::parse(tsv);
+        assert_eq!(lex.len(), 8);
+        assert_eq!(lex.freq("नमस्ते"), Some(500));
+        assert!(lex.has("क्षमा"));
+        assert!(!lex.has("छैन"));
+        // Frequency ties sort ascending by word.
+        let ordered: Vec<(&str, u32)> = lex.iter().collect();
+        assert_eq!(ordered[1], ("क्षमा", 300));
+        assert_eq!(ordered[2], ("ज्ञान", 300));
+
+        // Every indexed entry matches reference h32 over string keys.
+        let mut expected_full: Vec<(u32, u32)> = Vec::new();
+        let mut expected_nn: Vec<(u32, u32)> = Vec::new();
+        let mut expected_snap: Vec<(u32, u32)> = Vec::new();
+        let mut expected_byw: Vec<(u32, u32)> = Vec::new();
+        for (i, (w, _)) in lex.iter().enumerate() {
+            let i = i as u32;
+            let k = dkey(w);
+            expected_full.push((h32(&k), i));
+            expected_nn.push((h32(&nokey(&k)), i));
+            expected_snap.push((h32(&hdkey(w)), i));
+            expected_byw.push((h32(w), i));
+        }
+        expected_full.sort_unstable();
+        expected_nn.sort_unstable();
+        expected_snap.sort_unstable();
+        expected_byw.sort_unstable();
+        assert_eq!(lex.full, expected_full);
+        assert_eq!(lex.nn, expected_nn);
+        assert_eq!(lex.snap, expected_snap);
+        assert_eq!(lex.byw, expected_byw);
+
+        // Lookup methods agree with the rebuilt indexes.
+        assert_eq!(lex.full(&dkey("नमस्ते")).collect::<Vec<_>>(), vec!["नमस्ते"]);
+        assert_eq!(lex.nn(&nokey(&dkey("कंत"))).collect::<Vec<_>>(), vec!["कंत"]);
+        assert_eq!(lex.snap(&hdkey("शहर")), Some("सहर"));
+    }
+
+    #[cfg(feature = "bundled")]
+    #[test]
+    fn bundled_lex_streaming_hashes_match_string_hashes() {
+        let text = include_str!("../../../data/lex_ne.tsv");
+        let lex = Lex::parse(text);
+        assert!(lex.len() > 100_000);
+        for (w, _) in lex.iter() {
+            let k = dkey(w);
+            assert_eq!(hash_dkey_and_nokey(w), (h32(&k), h32(&nokey(&k))), "mismatch for {w}");
+            assert_eq!(hash_hdkey(w), h32(&hdkey(w)), "hdkey mismatch for {w}");
+        }
     }
 }
