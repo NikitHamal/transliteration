@@ -27,8 +27,9 @@ export async function copyText(t) {
     let ok = false; try { ok = document.execCommand('copy'); } catch { /* ignore */ } a.remove(); return ok;
   }
 }
-export function download(name, text) {
-  const a = h('a', { href: URL.createObjectURL(new Blob([text], { type: 'text/plain;charset=utf-8' })), download: name });
+export function download(name, data, mime = 'text/plain;charset=utf-8') {
+  const blob = data instanceof Blob ? data : new Blob([data], { type: mime });
+  const a = h('a', { href: URL.createObjectURL(blob), download: name });
   document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 2000);
 }
 
