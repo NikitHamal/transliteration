@@ -430,9 +430,25 @@ kbd { font: 500 10px/1 var(--font-mono); padding: 3px 5px; border-radius: 6px; b
 /* convert */
 .out.rom { font: 400 calc(var(--fs) * .8)/1.9 var(--font-ui); }
 .out.preeti { font: 400 calc(var(--fs) * .8)/1.9 var(--font-mono); }
+.out.preeti.preview { font: 400 var(--fs)/1.9 var(--font-dev); }
 .pane textarea.rom-in { font-family: var(--font-dev); }
 .pane textarea.preeti-in { font: 400 calc(var(--fs) * .8)/1.8 var(--font-mono); }
-#mode-seg[hidden], #dir-seg[hidden] { display: none; }
+.pane.in { position: relative; }
+.pane.in.drag-over { border-color: var(--pri); box-shadow: 0 0 0 3px color-mix(in srgb, var(--pri) 18%, transparent); }
+.drop-overlay { position: absolute; inset: 8px; z-index: 5; display: none; flex-direction: column; align-items: center; justify-content: center; gap: 8px; border: 2px dashed var(--pri); border-radius: calc(var(--r-l) - 6px); background: color-mix(in srgb, var(--pri-c) 82%, var(--s1)); color: var(--on-pri-c); font: 600 13px/1.4 var(--font-ui); pointer-events: none; }
+.drop-overlay .ic { width: 24px; height: 24px; }
+.pane.in.drag-over .drop-overlay { display: flex; }
+.file-bar { display: flex; align-items: center; gap: 8px; margin: 10px 14px 0; padding: 5px 6px 5px 10px; border-radius: 10px; background: var(--pri-c); color: var(--on-pri-c); font: 600 12px/1.3 var(--font-ui); }
+.file-bar[hidden] { display: none; }
+.file-bar .ic { width: 15px; height: 15px; flex: none; }
+.file-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.file-meta { margin-left: auto; font: 500 10.5px var(--font-mono); opacity: .82; white-space: nowrap; }
+.file-bar .icon-btn { width: 24px; height: 24px; border-radius: 7px; color: inherit; }
+.preeti-preview { padding: 10px 20px 12px; border-top: 1px solid var(--line); background: var(--s2); font: 400 var(--fs)/1.75 var(--font-dev); color: var(--on); white-space: pre-wrap; overflow-wrap: break-word; max-height: 45%; overflow-y: auto; }
+.preeti-preview[hidden] { display: none; }
+.preeti-preview:empty::before { content: attr(data-ph); color: var(--on-var); opacity: .38; }
+.chip-btn.tg[aria-pressed="true"] { background: var(--pri-c); color: var(--on-pri-c); border-color: color-mix(in srgb, var(--pri) 28%, transparent); }
+#s-preview[hidden], #mode-seg[hidden], #dir-seg[hidden] { display: none; }
 #dir-seg { max-width: 100%; }
 .bar { gap: 6px 10px; }
 
