@@ -392,14 +392,14 @@ impl Hybrid {
         let mut out: Vec<(String, Kind, f64)> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
         let k = rkey(roman);
-        for w in self.lex.full(&k).take(p.n_full) {
+        for (w, freq) in self.lex.full_with_freq(&k).take(p.n_full) {
             if seen.insert(w.to_string()) {
-                out.push((w.to_string(), Kind::Lex, self.lex.freq(w).unwrap_or(0) as f64));
+                out.push((w.to_string(), Kind::Lex, freq as f64));
             }
         }
-        for w in self.lex.nn(&nokey(&k)).take(p.n_nn) {
+        for (w, freq) in self.lex.nn_with_freq(&nokey(&k)).take(p.n_nn) {
             if seen.insert(w.to_string()) {
-                out.push((w.to_string(), Kind::LexNn, self.lex.freq(w).unwrap_or(0) as f64));
+                out.push((w.to_string(), Kind::LexNn, freq as f64));
             }
         }
         let rl: String = roman.to_lowercase().chars().filter(|c| c.is_ascii_lowercase()).collect();
@@ -410,21 +410,22 @@ impl Hybrid {
                 if sk.is_empty() {
                     continue;
                 }
-                let mut stems: Vec<&str> = self.lex.full(&sk).take(p.n_stem).collect();
-                for w in self.lex.nn(&nokey(&sk)).take(2) {
-                    if !stems.contains(&w) {
-                        stems.push(w);
+                let mut stems: Vec<(&str, Option<u32>)> =
+                    self.lex.full_with_freq(&sk).take(p.n_stem).map(|(w, f)| (w, Some(f))).collect();
+                for (w, f) in self.lex.nn_with_freq(&nokey(&sk)).take(2) {
+                    if !stems.iter().any(|(s, _)| *s == w) {
+                        stems.push((w, Some(f)));
                     }
                 }
                 if let Some(ds) = self.direct.get(stem_r) {
                     for w in ds {
                         let ws = w.as_str();
-                        if !stems.contains(&ws) {
-                            stems.push(ws);
+                        if !stems.iter().any(|(s, _)| *s == ws) {
+                            stems.push((ws, None));
                         }
                     }
                 }
-                for st in stems {
+                for (st, st_freq) in stems {
                     if self.join.contains(st) {
                         continue;
                     }
@@ -432,7 +433,7 @@ impl Hybrid {
                     if seen.contains(&w) {
                         continue;
                     }
-                    let fs = self.lex.freq(st).map(|x| x as f64).unwrap_or(500.0);
+                    let fs = st_freq.or_else(|| self.lex.freq(st)).map(|x| x as f64).unwrap_or(500.0);
                     let f = match self.lex.freq(&w) {
                         Some(fw) => (fw as f64).max(fs),
                         None => fs,
@@ -452,12 +453,16 @@ impl Hybrid {
             return out;
         }
         for i in 3..rl.len() - 2 {
-            for x in self.lex.full(&rkey(&rl[..i])).take(2) {
-                for y in self.lex.full(&rkey(&rl[i..])).take(2) {
+            let left: Vec<(&str, u32)> = self.lex.full_with_freq(&rkey(&rl[..i])).take(2).collect();
+            if left.is_empty() {
+                continue;
+            }
+            let right: Vec<(&str, u32)> = self.lex.full_with_freq(&rkey(&rl[i..])).take(2).collect();
+            for &(x, fx) in &left {
+                for &(y, fy) in &right {
                     let w = format!("{x}{y}");
                     if x.chars().count() >= 2 && y.chars().count() >= 2 && !out.iter().any(|o| o.0 == w) {
-                        let f = self.lex.freq(x).unwrap_or(0).min(self.lex.freq(y).unwrap_or(0)) as f64;
-                        out.push((w, f));
+                        out.push((w, fx.min(fy) as f64));
                     }
                 }
             }
