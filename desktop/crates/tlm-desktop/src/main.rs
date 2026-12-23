@@ -19,6 +19,8 @@ mod config;
 mod data;
 mod icons;
 mod notify;
+mod os_context;
+mod span;
 
 use enigo::{Direction, Enigo, Key as EKey, Keyboard, Settings};
 use icons::TrayState;
@@ -29,7 +31,7 @@ use std::net::TcpListener;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tao::event::{Event, StartCause};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
@@ -56,6 +58,10 @@ const IDLE_PRESETS: &[(&str, u64)] = &[
 enum AppEvent {
     Menu(MenuEvent),
     ToggleChanged(bool),
+    FocusChanged {
+        app_id: Option<String>,
+        paused_reason: Option<String>,
+    },
     ErrorState(String),
     ClearError,
 }
@@ -321,10 +327,145 @@ fn run_tool(enigo: &mut Enigo, state: &mut WorkerState, tool: &str) {
     if std::env::var_os("TLM_DEBUG").is_some() { eprintln!("{tool} took {:?}", t0.elapsed()); }
 }
 
-fn with_delim(word: &str, d: char, danda: bool) -> String {
+fn with_delim(word: &str, d: char, danda: bool, guarded: bool) -> String {
     let mut s = word.to_string();
-    s.push(if d == '.' && danda && word.chars().last().is_some_and(|c| ('\u{0900}'..='\u{097F}').contains(&c)) { '।' } else { d });
+    let use_danda = d == '.'
+        && danda
+        && !guarded
+        && !span::is_guarded_span(word)
+        && word.chars().last().is_some_and(|c| ('\u{0900}'..='\u{097F}').contains(&c));
+    s.push(if use_danda { '।' } else { d });
     s
+}
+
+enum KeyAction {
+    None,
+    Warm,
+    Convert {
+        roman: String,
+        delimiter: char,
+        typed: Arc<Mutex<Typed>>,
+    },
+}
+
+#[derive(Default)]
+struct InputGuard {
+    buf: String,
+    span: span::SpanBuffer,
+    fresh: bool,
+    pending: Option<Arc<Mutex<Typed>>>,
+    last_app_id: Option<String>,
+    last_paused_reason: Option<String>,
+}
+
+impl InputGuard {
+    fn reset_buffers(&mut self) {
+        self.buf.clear();
+        self.span.clear();
+        self.fresh = false;
+        if let Some(ref pending) = self.pending {
+            if let Ok(mut t) = pending.lock() {
+                if !t.started {
+                    t.abort = true;
+                }
+            }
+        }
+        self.pending = None;
+    }
+
+    /// Updates focus and auto-pause state. Clears buffers on focus change or auto-pause entry.
+    /// Returns `(paused_reason, state_changed)`.
+    fn update_focus(
+        &mut self,
+        focus: &os_context::FocusContext,
+        excluded_apps: &[String],
+    ) -> (Option<String>, bool) {
+        let paused_reason = if focus.is_password_field {
+            Some("Password field".to_string())
+        } else if let Some(ref app) = focus.app_id {
+            if config::is_app_in_list(excluded_apps, app) {
+                Some(format!("Paused in {app}"))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let app_changed = focus.app_id != self.last_app_id;
+        let pause_changed = paused_reason != self.last_paused_reason;
+
+        if app_changed || paused_reason.is_some() {
+            self.reset_buffers();
+        }
+
+        if app_changed {
+            self.last_app_id = focus.app_id.clone();
+        }
+        if pause_changed {
+            self.last_paused_reason = paused_reason.clone();
+        }
+
+        (paused_reason, app_changed || pause_changed)
+    }
+
+    fn handle_key_press(
+        &mut self,
+        k: Key,
+        shift: bool,
+        ctrl: bool,
+        alt: bool,
+        meta: bool,
+    ) -> KeyAction {
+        if ctrl || alt || meta {
+            self.reset_buffers();
+            return KeyAction::None;
+        }
+        if k == Key::Backspace {
+            self.buf.pop();
+            self.span.pop();
+            self.fresh = false;
+            return KeyAction::None;
+        }
+        if let Some(d) = delimiter(k, shift) {
+            let skip = self.span.should_skip_delimiter(d);
+            let roman = std::mem::take(&mut self.buf);
+            if d.is_whitespace() {
+                self.span.clear();
+            } else {
+                self.span.push(d);
+            }
+            if !skip && !roman.is_empty() {
+                let typed = Arc::new(Mutex::new(Typed::default()));
+                self.pending = Some(typed.clone());
+                self.fresh = true;
+                return KeyAction::Convert { roman, delimiter: d, typed };
+            }
+            self.fresh = false;
+            return KeyAction::None;
+        }
+        if let Some(c) = letter(k, shift) {
+            let warm = self.buf.is_empty() && !self.span.is_guarded();
+            if self.buf.len() < 40 {
+                self.buf.push(c);
+            }
+            self.span.push(c);
+            self.fresh = false;
+            return if warm { KeyAction::Warm } else { KeyAction::None };
+        }
+        if span::is_navigation_or_boundary_key(k) {
+            self.reset_buffers();
+            return KeyAction::None;
+        }
+        if let Some(c) = span::key_to_span_char(k, shift) {
+            self.buf.clear();
+            self.span.push(c);
+            self.fresh = false;
+            return KeyAction::None;
+        }
+        self.reset_buffers();
+        KeyAction::None
+    }
 }
 
 fn recv_job_with_idle<F: Fn() -> Duration>(
@@ -412,9 +553,16 @@ fn worker(
                 if abort {
                     continue;
                 }
-                let text = with_delim(&word, delimiter, use_danda);
+                let text = with_delim(&word, delimiter, use_danda, false);
                 let shown = text.chars().count();
-                if std::env::var_os("TLM_DEBUG").is_some() { eprintln!("convert {roman:?} -> {text:?} extra={extra:?}"); }
+                if std::env::var_os("TLM_DEBUG").is_some() {
+                    eprintln!(
+                        "convert len={} -> len={} extra_len={}",
+                        roman.chars().count(),
+                        shown,
+                        extra.chars().count()
+                    );
+                }
                 replace(&mut enigo, roman.chars().count() + 1 + extra.chars().count(), &format!("{text}{extra}"));
                 last = Some(Last { roman, cands, idx: 0, delimiter, shown });
             }
@@ -423,7 +571,7 @@ fn worker(
                 let cycle = matches!(job, Job::Cycle);
                 l.idx = if cycle { (l.idx + 1) % (l.cands.len() + 1) } else { l.cands.len() };
                 let word = l.cands.get(l.idx).cloned().unwrap_or_else(|| l.roman.clone());
-                let text = with_delim(&word, l.delimiter, use_danda);
+                let text = with_delim(&word, l.delimiter, use_danda, false);
                 replace(&mut enigo, l.shown, &text);
                 l.shown = text.chars().count();
                 if cycle && l.idx < l.cands.len() {
@@ -443,6 +591,7 @@ fn worker(
 struct TrayMenuHandles {
     menu: Menu,
     toggle_item: CheckMenuItem,
+    pause_app_item: CheckMenuItem,
     danda_item: CheckMenuItem,
     autostart_item: CheckMenuItem,
     idle_items: Vec<(u64, CheckMenuItem)>,
@@ -453,6 +602,7 @@ fn build_tray_menu(cfg: &config::Config) -> TrayMenuHandles {
     let menu = Menu::new();
 
     let toggle_item = CheckMenuItem::new("Nepali Typing (Ctrl+Alt+Space)", true, cfg.enabled, None);
+    let pause_app_item = CheckMenuItem::new("Pause in Current App", true, false, None);
     let danda_item = CheckMenuItem::new("Convert '.' to Danda (।)", true, cfg.danda, None);
     let autostart_item = CheckMenuItem::new("Start at Login", true, autostart::is_installed(), None);
 
@@ -480,6 +630,7 @@ fn build_tray_menu(cfg: &config::Config) -> TrayMenuHandles {
 
     let _ = menu.append_items(&[
         &toggle_item,
+        &pause_app_item,
         &PredefinedMenuItem::separator(),
         &danda_item,
         &autostart_item,
@@ -490,22 +641,33 @@ fn build_tray_menu(cfg: &config::Config) -> TrayMenuHandles {
         &quit_item,
     ]);
 
-    TrayMenuHandles { menu, toggle_item, danda_item, autostart_item, idle_items, quit_id }
+    TrayMenuHandles { menu, toggle_item, pause_app_item, danda_item, autostart_item, idle_items, quit_id }
 }
 
-fn tray_state_and_tooltip(enabled: bool, error_reason: Option<&str>) -> (TrayState, String) {
+fn tray_state_and_tooltip(
+    enabled: bool,
+    paused_reason: Option<&str>,
+    error_reason: Option<&str>,
+) -> (TrayState, String) {
     if let Some(reason) = error_reason {
         (TrayState::Error, format!("TransliterationLM — Error: {reason}"))
-    } else if enabled {
-        (TrayState::On, "TransliterationLM — Nepali ON (Ctrl+Alt+Space)".into())
-    } else {
+    } else if !enabled {
         (TrayState::Off, "TransliterationLM — Nepali OFF (Ctrl+Alt+Space)".into())
+    } else if let Some(reason) = paused_reason {
+        (TrayState::Off, format!("TransliterationLM — Paused ({reason})"))
+    } else {
+        (TrayState::On, "TransliterationLM — Nepali ON (Ctrl+Alt+Space)".into())
     }
 }
 
-fn update_tray(tray: Option<&TrayIcon>, enabled: bool, error_reason: Option<&str>) {
+fn update_tray(
+    tray: Option<&TrayIcon>,
+    enabled: bool,
+    paused_reason: Option<&str>,
+    error_reason: Option<&str>,
+) {
     let Some(tray) = tray else { return };
-    let (state, tooltip) = tray_state_and_tooltip(enabled, error_reason);
+    let (state, tooltip) = tray_state_and_tooltip(enabled, paused_reason, error_reason);
     if let Ok(icon) = icons::build(state) {
         let _ = tray.set_icon(Some(icon));
     }
@@ -590,6 +752,7 @@ fn main() {
     let danda_flag = Arc::new(AtomicBool::new(cfg.danda));
     let idle_secs_flag = Arc::new(AtomicU64::new(cfg.idle_secs));
     let reset_buf = Arc::new(AtomicBool::new(false));
+    let excluded_apps = Arc::new(RwLock::new(cfg.excluded_apps.clone()));
 
     let state = WorkerState::new(config::load_user(), dir, errors.clone(), Some(proxy.clone()));
     let (tx, rx) = channel::<Job>();
@@ -607,13 +770,13 @@ fn main() {
     let listener_tx = tx.clone();
     let listener_enabled = enabled_flag.clone();
     let listener_reset = reset_buf.clone();
+    let listener_excluded = excluded_apps.clone();
     let listener_errors = errors.clone();
     let listener_proxy = proxy.clone();
     let _ = std::thread::Builder::new().name("tlm-listener".into()).spawn(move || {
         let (mut shift, mut ctrl, mut alt, mut meta) = (false, false, false, false);
-        let mut buf = String::new();
-        let mut fresh = false;
-        let mut pending: Option<Arc<Mutex<Typed>>> = None;
+        let mut guard = InputGuard::default();
+        let mut focus_cache = os_context::FocusCache::new();
 
         let cb_proxy = listener_proxy.clone();
         let result = listen(move |event| {
@@ -621,10 +784,14 @@ fn main() {
                 return;
             }
             if listener_reset.swap(false, Ordering::SeqCst) {
-                buf.clear();
-                fresh = false;
+                guard.reset_buffers();
+                focus_cache.invalidate();
             }
             match event.event_type {
+                EventType::ButtonPress(_) => {
+                    focus_cache.invalidate();
+                    guard.reset_buffers();
+                }
                 EventType::KeyRelease(k) => match k {
                     Key::ShiftLeft | Key::ShiftRight => shift = false,
                     Key::ControlLeft | Key::ControlRight => { ctrl = false; MODS_DOWN.store(alt, Ordering::SeqCst); }
@@ -640,10 +807,24 @@ fn main() {
                         Key::MetaLeft | Key::MetaRight => return meta = true,
                         _ => {}
                     }
-                    if let Some(t) = &pending {
+                    if ctrl || alt || meta || matches!(k, Key::Tab | Key::Return | Key::KpReturn) {
+                        focus_cache.invalidate();
+                    }
+                    let focus = focus_cache.get();
+                    let (paused_reason, focus_changed) = {
+                        let list = listener_excluded.read().unwrap_or_else(|e| e.into_inner());
+                        guard.update_focus(&focus, &list)
+                    };
+                    if focus_changed {
+                        let _ = cb_proxy.send_event(AppEvent::FocusChanged {
+                            app_id: focus.app_id.clone(),
+                            paused_reason: paused_reason.clone(),
+                        });
+                    }
+                    if let Some(t) = &guard.pending {
                         let mut t = t.lock().unwrap();
                         if !t.started {
-                            if ctrl || alt || meta {
+                            if paused_reason.is_some() || ctrl || alt || meta {
                                 t.abort = true;
                             } else if let Some(c) = letter(k, shift) {
                                 t.extra.push(c);
@@ -663,52 +844,37 @@ fn main() {
                             Key::Space => {
                                 let next = !listener_enabled.load(Ordering::SeqCst);
                                 listener_enabled.store(next, Ordering::SeqCst);
-                                buf.clear();
-                                fresh = false;
+                                guard.reset_buffers();
                                 let _ = cb_proxy.send_event(AppEvent::ToggleChanged(next));
                             }
-                            Key::KeyJ if listener_enabled.load(Ordering::SeqCst) && fresh => {
+                            Key::KeyJ if listener_enabled.load(Ordering::SeqCst) && paused_reason.is_none() && guard.fresh => {
                                 let _ = listener_tx.send(Job::Cycle);
                             }
-                            Key::KeyZ if listener_enabled.load(Ordering::SeqCst) && fresh => {
+                            Key::KeyZ if listener_enabled.load(Ordering::SeqCst) && paused_reason.is_none() && guard.fresh => {
                                 let _ = listener_tx.send(Job::Revert);
-                                fresh = false;
+                                guard.fresh = false;
                             }
-                            Key::KeyF | Key::KeyH | Key::KeyS => {
-                                buf.clear();
-                                fresh = false;
+                            Key::KeyF | Key::KeyH | Key::KeyS if paused_reason.is_none() => {
+                                guard.reset_buffers();
                                 let _ = listener_tx.send(Job::Tool(match k { Key::KeyF => "fix", Key::KeyH => "formal", _ => "summary" }));
                             }
                             _ => {}
                         }
                         return;
                     }
-                    if !listener_enabled.load(Ordering::SeqCst) {
+                    if !listener_enabled.load(Ordering::SeqCst) || paused_reason.is_some() {
                         return;
                     }
-                    fresh = false;
-                    if ctrl || alt || meta {
-                        buf.clear();
-                        return;
-                    }
-                    if let Some(c) = letter(k, shift) {
-                        if buf.is_empty() && should_queue_warm(&ENGINE_LOADED, &WARM_PENDING) {
-                            let _ = listener_tx.send(Job::Warm);
+                    match guard.handle_key_press(k, shift, ctrl, alt, meta) {
+                        KeyAction::None => {}
+                        KeyAction::Warm => {
+                            if should_queue_warm(&ENGINE_LOADED, &WARM_PENDING) {
+                                let _ = listener_tx.send(Job::Warm);
+                            }
                         }
-                        if buf.len() < 40 {
-                            buf.push(c);
+                        KeyAction::Convert { roman, delimiter, typed } => {
+                            let _ = listener_tx.send(Job::Convert { roman, delimiter, typed });
                         }
-                    } else if k == Key::Backspace {
-                        buf.pop();
-                    } else if let Some(d) = delimiter(k, shift) {
-                        if !buf.is_empty() {
-                            let typed = Arc::new(Mutex::new(Typed::default()));
-                            pending = Some(typed.clone());
-                            let _ = listener_tx.send(Job::Convert { roman: std::mem::take(&mut buf), delimiter: d, typed });
-                            fresh = true;
-                        }
-                    } else {
-                        buf.clear();
                     }
                 }
                 _ => {}
@@ -725,6 +891,8 @@ fn main() {
     let mut tray_icon: Option<TrayIcon> = None;
     let mut handles: Option<TrayMenuHandles> = None;
     let mut error_reason = initial_error;
+    let mut current_app_id: Option<String> = None;
+    let mut paused_reason: Option<String> = None;
     let mut job_tx = Some(tx);
     let mut tcp_lock = Some(tcp_lock);
 
@@ -734,7 +902,11 @@ fn main() {
         match event {
             Event::NewEvents(StartCause::Init) => {
                 let built = build_tray_menu(&cfg);
-                let (state, tooltip) = tray_state_and_tooltip(cfg.enabled, error_reason.as_deref());
+                let (state, tooltip) = tray_state_and_tooltip(
+                    cfg.enabled,
+                    paused_reason.as_deref(),
+                    error_reason.as_deref(),
+                );
                 let mut builder = TrayIconBuilder::new()
                     .with_menu(Box::new(built.menu.clone()))
                     .with_tooltip(tooltip);
@@ -753,15 +925,48 @@ fn main() {
                     if let Some(ref h) = handles {
                         h.toggle_item.set_checked(is_on);
                     }
-                    update_tray(tray_icon.as_ref(), is_on, error_reason.as_deref());
+                    update_tray(
+                        tray_icon.as_ref(),
+                        is_on,
+                        paused_reason.as_deref(),
+                        error_reason.as_deref(),
+                    );
+                }
+                AppEvent::FocusChanged { app_id, paused_reason: next_paused } => {
+                    if let Some(id) = app_id.filter(|id| !os_context::is_self_app(id)) {
+                        current_app_id = Some(id);
+                    }
+                    paused_reason = next_paused;
+                    if let Some(ref h) = handles {
+                        let excluded = current_app_id
+                            .as_deref()
+                            .is_some_and(|id| cfg.is_app_excluded(id));
+                        h.pause_app_item.set_checked(excluded);
+                    }
+                    update_tray(
+                        tray_icon.as_ref(),
+                        enabled_flag.load(Ordering::SeqCst),
+                        paused_reason.as_deref(),
+                        error_reason.as_deref(),
+                    );
                 }
                 AppEvent::ErrorState(reason) => {
                     error_reason = Some(reason);
-                    update_tray(tray_icon.as_ref(), enabled_flag.load(Ordering::SeqCst), error_reason.as_deref());
+                    update_tray(
+                        tray_icon.as_ref(),
+                        enabled_flag.load(Ordering::SeqCst),
+                        paused_reason.as_deref(),
+                        error_reason.as_deref(),
+                    );
                 }
                 AppEvent::ClearError => {
                     error_reason = None;
-                    update_tray(tray_icon.as_ref(), enabled_flag.load(Ordering::SeqCst), None);
+                    update_tray(
+                        tray_icon.as_ref(),
+                        enabled_flag.load(Ordering::SeqCst),
+                        paused_reason.as_deref(),
+                        None,
+                    );
                 }
                 AppEvent::Menu(ev) => {
                     let Some(ref h) = handles else { return };
@@ -771,7 +976,40 @@ fn main() {
                         reset_buf.store(true, Ordering::SeqCst);
                         cfg.enabled = next;
                         let _ = config::save(&cfg);
-                        update_tray(tray_icon.as_ref(), next, error_reason.as_deref());
+                        update_tray(
+                            tray_icon.as_ref(),
+                            next,
+                            paused_reason.as_deref(),
+                            error_reason.as_deref(),
+                        );
+                    } else if ev.id == *h.pause_app_item.id() {
+                        let target_app = current_app_id.clone().or_else(|| {
+                            os_context::query_focus_once()
+                                .app_id
+                                .filter(|id| !os_context::is_self_app(id))
+                        });
+                        if let Some(app) = target_app {
+                            let want_pause = h.pause_app_item.is_checked();
+                            cfg.set_app_excluded(&app, want_pause);
+                            if let Ok(mut list) = excluded_apps.write() {
+                                *list = cfg.excluded_apps.clone();
+                            }
+                            let _ = config::save(&cfg);
+                            reset_buf.store(true, Ordering::SeqCst);
+                            paused_reason = if want_pause {
+                                Some(format!("Paused in {app}"))
+                            } else {
+                                None
+                            };
+                            update_tray(
+                                tray_icon.as_ref(),
+                                enabled_flag.load(Ordering::SeqCst),
+                                paused_reason.as_deref(),
+                                error_reason.as_deref(),
+                            );
+                        } else {
+                            h.pause_app_item.set_checked(false);
+                        }
                     } else if ev.id == *h.danda_item.id() {
                         let next = h.danda_item.is_checked();
                         danda_flag.store(next, Ordering::SeqCst);
@@ -823,18 +1061,187 @@ mod tests {
 
     #[test]
     fn tray_state_and_tooltip_reflects_mode_and_error() {
-        let (st, tip) = tray_state_and_tooltip(true, None);
+        let (st, tip) = tray_state_and_tooltip(true, None, None);
         assert_eq!(st, TrayState::On);
         assert!(tip.contains("ON"));
 
-        let (st, tip) = tray_state_and_tooltip(false, None);
+        let (st, tip) = tray_state_and_tooltip(false, None, None);
         assert_eq!(st, TrayState::Off);
         assert!(tip.contains("OFF"));
 
-        let (st, tip) = tray_state_and_tooltip(true, Some("Model files not found"));
+        let (st, tip) = tray_state_and_tooltip(true, Some("Password field"), None);
+        assert_eq!(st, TrayState::Off);
+        assert!(tip.contains("Paused"));
+        assert!(tip.contains("Password field"));
+
+        let (st, tip) = tray_state_and_tooltip(true, Some("Paused in com.apple.terminal"), None);
+        assert_eq!(st, TrayState::Off);
+        assert!(tip.contains("Paused"));
+        assert!(tip.contains("com.apple.terminal"));
+
+        let (st, tip) = tray_state_and_tooltip(true, None, Some("Model files not found"));
         assert_eq!(st, TrayState::Error);
         assert!(tip.contains("Error"));
         assert!(tip.contains("Model files not found"));
+    }
+
+    #[test]
+    fn with_delim_suppresses_danda_for_guarded_and_ascii() {
+        // Devanagari word in normal context converts '.' to danda.
+        assert_eq!(with_delim("नमस्ते", '.', true, false), "नमस्ते।");
+        // Danda disabled keeps '.'.
+        assert_eq!(with_delim("नमस्ते", '.', false, false), "नमस्ते.");
+        // Guarded context suppresses danda even for Devanagari text.
+        assert_eq!(with_delim("नमस्ते", '.', true, true), "नमस्ते.");
+        // ASCII text always keeps '.' instead of danda.
+        assert_eq!(with_delim("nepal", '.', true, false), "nepal.");
+        assert_eq!(with_delim("example.com", '.', true, false), "example.com.");
+        assert_eq!(with_delim("https://example", '.', true, false), "https://example.");
+        // Non-period delimiters stay unchanged.
+        assert_eq!(with_delim("नमस्ते", ' ', true, false), "नमस्ते ");
+    }
+
+    fn key_for_char(c: char) -> (Key, bool) {
+        match c {
+            'a'..='z' => {
+                let k = match c {
+                    'a' => Key::KeyA, 'b' => Key::KeyB, 'c' => Key::KeyC, 'd' => Key::KeyD,
+                    'e' => Key::KeyE, 'f' => Key::KeyF, 'g' => Key::KeyG, 'h' => Key::KeyH,
+                    'i' => Key::KeyI, 'j' => Key::KeyJ, 'k' => Key::KeyK, 'l' => Key::KeyL,
+                    'm' => Key::KeyM, 'n' => Key::KeyN, 'o' => Key::KeyO, 'p' => Key::KeyP,
+                    'q' => Key::KeyQ, 'r' => Key::KeyR, 's' => Key::KeyS, 't' => Key::KeyT,
+                    'u' => Key::KeyU, 'v' => Key::KeyV, 'w' => Key::KeyW, 'x' => Key::KeyX,
+                    'y' => Key::KeyY, _ => Key::KeyZ,
+                };
+                (k, false)
+            }
+            ' ' => (Key::Space, false),
+            '.' => (Key::Dot, false),
+            ':' => (Key::SemiColon, true),
+            '/' => (Key::Slash, false),
+            '@' => (Key::Num2, true),
+            _ => panic!("unsupported test char: {c:?}"),
+        }
+    }
+
+    #[test]
+    fn input_guard_skips_urls_emails_mentions_paths_and_converts_normal_words() {
+        let mut guard = InputGuard::default();
+
+        for guarded_input in [
+            "https://example.com ",
+            "www.nepal.gov.np ",
+            "name@example.com ",
+            "@handle ",
+            "/usr/local/bin ",
+        ] {
+            let mut conversions = Vec::new();
+            for c in guarded_input.chars() {
+                let (k, shift) = key_for_char(c);
+                if let KeyAction::Convert { roman, delimiter, .. } =
+                    guard.handle_key_press(k, shift, false, false, false)
+                {
+                    conversions.push((roman, delimiter));
+                }
+            }
+            assert!(
+                conversions.is_empty(),
+                "expected zero conversions for {guarded_input:?}, got {conversions:?}"
+            );
+        }
+
+        // Normal Nepali word after guarded spans still converts properly.
+        let mut normal_conversions = Vec::new();
+        for c in "namaste.".chars() {
+            let (k, shift) = key_for_char(c);
+            if let KeyAction::Convert { roman, delimiter, .. } =
+                guard.handle_key_press(k, shift, false, false, false)
+            {
+                normal_conversions.push((roman, delimiter));
+            }
+        }
+        assert_eq!(normal_conversions, vec![("namaste".to_string(), '.')]);
+    }
+
+    #[test]
+    fn input_guard_clears_buffers_on_focus_change_password_and_nav_keys() {
+        let mut guard = InputGuard::default();
+        let excluded = config::default_excluded_apps();
+
+        // Type partial word in normal chat app
+        let chat = os_context::FocusContext {
+            app_id: Some("slack".into()),
+            is_password_field: false,
+        };
+        let (paused, changed) = guard.update_focus(&chat, &excluded);
+        assert!(paused.is_none());
+        assert!(changed);
+        for c in "namas".chars() {
+            let (k, shift) = key_for_char(c);
+            guard.handle_key_press(k, shift, false, false, false);
+        }
+        assert_eq!(guard.buf, "namas");
+        assert_eq!(guard.span.as_str(), "namas");
+
+        // Switching to password field pauses and clears buffers
+        let pwd = os_context::FocusContext {
+            app_id: Some("slack".into()),
+            is_password_field: true,
+        };
+        let (paused, changed) = guard.update_focus(&pwd, &excluded);
+        assert_eq!(paused.as_deref(), Some("Password field"));
+        assert!(changed);
+        assert!(guard.buf.is_empty());
+        assert!(guard.span.as_str().is_empty());
+
+        // Switching to an excluded terminal pauses and clears buffers
+        let term = os_context::FocusContext {
+            app_id: Some("com.apple.terminal".into()),
+            is_password_field: false,
+        };
+        let (paused, changed) = guard.update_focus(&term, &excluded);
+        assert_eq!(paused.as_deref(), Some("Paused in com.apple.terminal"));
+        assert!(changed);
+
+        // Returning to chat resumes
+        let (paused, changed) = guard.update_focus(&chat, &excluded);
+        assert!(paused.is_none());
+        assert!(changed);
+
+        // Navigation key clears both buffers
+        for c in "nepal".chars() {
+            let (k, shift) = key_for_char(c);
+            guard.handle_key_press(k, shift, false, false, false);
+        }
+        guard.handle_key_press(Key::LeftArrow, false, false, false, false);
+        assert!(guard.buf.is_empty());
+        assert!(guard.span.as_str().is_empty());
+    }
+
+    #[test]
+    fn keystroke_guard_overhead_is_under_2ms() {
+        let mut guard = InputGuard::default();
+        let excluded = config::default_excluded_apps();
+        let focus = os_context::FocusContext {
+            app_id: Some("slack".into()),
+            is_password_field: false,
+        };
+        guard.update_focus(&focus, &excluded);
+
+        let iterations = 1000;
+        let t0 = Instant::now();
+        for _ in 0..iterations {
+            for c in "https://example.com namaste.".chars() {
+                let (k, shift) = key_for_char(c);
+                let _ = guard.update_focus(&focus, &excluded);
+                let _ = guard.handle_key_press(k, shift, false, false, false);
+            }
+        }
+        let per_keystroke = t0.elapsed() / (iterations * 28);
+        assert!(
+            per_keystroke < Duration::from_millis(2),
+            "expected < 2ms per keystroke, got {per_keystroke:?}"
+        );
     }
 
     #[test]
