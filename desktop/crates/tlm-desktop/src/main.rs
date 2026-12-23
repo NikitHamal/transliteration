@@ -15,20 +15,27 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod autostart;
+mod candidate;
+mod caret;
 mod config;
 mod data;
 mod icons;
+mod intercept;
 mod notify;
+mod overlay;
 
+use candidate::{CandidateState, CommitOutcome, NavDir};
 use enigo::{Direction, Enigo, Key as EKey, Keyboard, Settings};
 use icons::TrayState;
+use intercept::{InterceptKey, InterceptState, KeyInterceptor};
 use muda::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu};
 use notify::ErrorGate;
-use rdev::{listen, EventType, Key};
+use overlay::{CandidateOverlay, SharedBounds};
+use rdev::{EventType, Key};
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tao::event::{Event, StartCause};
@@ -58,6 +65,11 @@ enum AppEvent {
     ToggleChanged(bool),
     ErrorState(String),
     ClearError,
+    SuggestionsReady { seq: u64, roman: String, cands: Vec<String> },
+    SyncOverlay { reposition: bool },
+    HideOverlay,
+    ChipClicked(usize),
+    OverlayDismissKeepRoman,
 }
 
 fn should_queue_warm(loaded: &AtomicBool, warm_pending: &AtomicBool) -> bool {
@@ -190,7 +202,19 @@ struct Typed {
 }
 
 enum Job {
+    Suggest { seq: u64, roman: String },
     Convert { roman: String, delimiter: char, typed: Arc<Mutex<Typed>> },
+    Commit {
+        roman: String,
+        word: String,
+        cands: Vec<String>,
+        idx: usize,
+        delimiter: Option<char>,
+        delim_typed: bool,
+        learn: bool,
+        typed: Option<Arc<Mutex<Typed>>>,
+    },
+    InjectSpace,
     Cycle,
     Revert,
     Warm,
@@ -203,7 +227,7 @@ struct Last {
     roman: String,
     cands: Vec<String>,
     idx: usize,
-    delimiter: char,
+    delimiter: Option<char>,
     shown: usize,
 }
 
@@ -327,6 +351,127 @@ fn with_delim(word: &str, d: char, danda: bool) -> String {
     s
 }
 
+fn with_opt_delim(word: &str, d: Option<char>, danda: bool) -> String {
+    match d {
+        Some(ch) => with_delim(word, ch, danda),
+        None => word.to_string(),
+    }
+}
+
+fn learn_choice(state: &mut WorkerState, roman: &str, word: &str) {
+    state.used = Instant::now();
+    let key = roman.to_ascii_lowercase();
+    state.user.retain(|(r, _)| *r != key);
+    state.user.push((key, word.to_string()));
+    if let Some(e) = state.engine.as_mut() {
+        e.learn(roman, word);
+    }
+    config::save_user(&state.user);
+}
+
+const SUGGEST_DEBOUNCE: Duration = Duration::from_millis(12);
+const SUGGEST_MAX_WAIT: Duration = Duration::from_millis(18);
+
+fn handle_intercept_key(
+    key: InterceptKey,
+    cand_state: &Arc<Mutex<CandidateState>>,
+    intercept_state: &Arc<InterceptState>,
+    tx: &Sender<Job>,
+    proxy: &EventLoopProxy<AppEvent>,
+    fresh: &Arc<AtomicBool>,
+) {
+    match key {
+        InterceptKey::Up | InterceptKey::Left => {
+            if let Ok(mut st) = cand_state.lock() {
+                if st.navigate(NavDir::Prev) {
+                    let _ = proxy.send_event(AppEvent::SyncOverlay { reposition: false });
+                }
+            }
+        }
+        InterceptKey::Down | InterceptKey::Right => {
+            if let Ok(mut st) = cand_state.lock() {
+                if st.navigate(NavDir::Next) {
+                    let _ = proxy.send_event(AppEvent::SyncOverlay { reposition: false });
+                }
+            }
+        }
+        InterceptKey::Escape => {
+            if let Ok(mut st) = cand_state.lock() {
+                st.dismiss_keep_roman();
+            }
+            intercept_state.clear();
+            fresh.store(false, Ordering::SeqCst);
+            let _ = proxy.send_event(AppEvent::HideOverlay);
+        }
+        InterceptKey::Digit(d) => {
+            let outcome = cand_state.lock().ok().and_then(|mut st| st.pick_digit(d));
+            if let Some(CommitOutcome::Replace { roman, word, cands, idx, delimiter, learn }) = outcome {
+                intercept_state.clear();
+                fresh.store(true, Ordering::SeqCst);
+                let _ = tx.send(Job::Commit {
+                    roman,
+                    word,
+                    cands,
+                    idx,
+                    delimiter,
+                    delim_typed: false,
+                    learn,
+                    typed: None,
+                });
+                let _ = proxy.send_event(AppEvent::HideOverlay);
+            }
+        }
+        InterceptKey::Enter => {
+            let outcome = cand_state.lock().ok().and_then(|mut st| st.commit_selected(None));
+            intercept_state.clear();
+            match outcome {
+                Some(CommitOutcome::Replace { roman, word, cands, idx, delimiter, learn }) => {
+                    fresh.store(true, Ordering::SeqCst);
+                    let _ = tx.send(Job::Commit {
+                        roman,
+                        word,
+                        cands,
+                        idx,
+                        delimiter,
+                        delim_typed: false,
+                        learn,
+                        typed: None,
+                    });
+                }
+                Some(CommitOutcome::KeepRoman { .. }) | None => {
+                    fresh.store(false, Ordering::SeqCst);
+                }
+            }
+            let _ = proxy.send_event(AppEvent::HideOverlay);
+        }
+        InterceptKey::Space => {
+            let outcome = cand_state.lock().ok().and_then(|mut st| st.commit_selected(Some(' ')));
+            intercept_state.clear();
+            match outcome {
+                Some(CommitOutcome::Replace { roman, word, cands, idx, delimiter, learn }) => {
+                    fresh.store(true, Ordering::SeqCst);
+                    let _ = tx.send(Job::Commit {
+                        roman,
+                        word,
+                        cands,
+                        idx,
+                        delimiter,
+                        delim_typed: false,
+                        learn,
+                        typed: None,
+                    });
+                }
+                Some(CommitOutcome::KeepRoman { .. }) => {
+                    fresh.store(false, Ordering::SeqCst);
+                    let _ = tx.send(Job::InjectSpace);
+                }
+                None => {}
+            }
+            let _ = proxy.send_event(AppEvent::HideOverlay);
+        }
+    }
+}
+
 fn recv_job_with_idle<F: Fn() -> Duration>(
     rx: &Receiver<Job>,
     state: &mut WorkerState,
@@ -377,9 +522,17 @@ fn worker(
         return;
     };
     let mut last: Option<Last> = None;
-    while let Some(job) = recv_job_with_idle(&rx, &mut state, || {
-        Duration::from_secs(idle_secs.load(Ordering::SeqCst))
-    }) {
+    let mut deferred: Option<Job> = None;
+    loop {
+        let job = match deferred.take() {
+            Some(j) => j,
+            None => match recv_job_with_idle(&rx, &mut state, || {
+                Duration::from_secs(idle_secs.load(Ordering::SeqCst))
+            }) {
+                Some(j) => j,
+                None => break,
+            },
+        };
         if QUITTING.load(Ordering::SeqCst) {
             break;
         }
@@ -391,9 +544,74 @@ fn worker(
                 let _ = state.engine();
                 WARM_PENDING.store(false, Ordering::Release);
             }
+            Job::Suggest { mut seq, mut roman } => {
+                // Debounce rapid keystrokes and coalesce to the latest buffer.
+                let start = Instant::now();
+                let mut superseded = false;
+                loop {
+                    let left = SUGGEST_MAX_WAIT.saturating_sub(start.elapsed());
+                    if left.is_zero() {
+                        break;
+                    }
+                    match rx.recv_timeout(left.min(SUGGEST_DEBOUNCE)) {
+                        Ok(Job::Suggest { seq: s2, roman: r2 }) => {
+                            seq = s2;
+                            roman = r2;
+                        }
+                        Ok(other) => {
+                            deferred = Some(other);
+                            superseded = true;
+                            break;
+                        }
+                        Err(RecvTimeoutError::Timeout) => break,
+                        Err(RecvTimeoutError::Disconnected) => return,
+                    }
+                }
+                if superseded || QUITTING.load(Ordering::SeqCst) {
+                    continue;
+                }
+                let Some(engine) = state.engine() else { continue };
+                if !engine.is_word(&roman) {
+                    state.send_event(AppEvent::HideOverlay);
+                    continue;
+                }
+                let cands = engine.suggest(&roman, 5);
+                state.send_event(AppEvent::SuggestionsReady { seq, roman, cands });
+            }
+            Job::InjectSpace => {
+                INJECTING.store(true, Ordering::SeqCst);
+                let _ = enigo.key(EKey::Space, Direction::Click);
+                std::thread::sleep(Duration::from_millis(8));
+                INJECTING.store(false, Ordering::SeqCst);
+            }
             Job::Tool(tool) => {
                 last = None;
                 run_tool(&mut enigo, &mut state, tool);
+            }
+            Job::Commit { roman, word, cands, idx, delimiter, delim_typed, learn, typed } => {
+                last = None;
+                let (extra, abort) = match typed {
+                    Some(ref t_arc) => {
+                        let mut t = t_arc.lock().unwrap();
+                        t.started = true;
+                        (std::mem::take(&mut t.extra), t.abort)
+                    }
+                    None => (String::new(), false),
+                };
+                if abort {
+                    continue;
+                }
+                let text = with_opt_delim(&word, delimiter, use_danda);
+                let shown = text.chars().count();
+                let erase = roman.chars().count() + usize::from(delim_typed) + extra.chars().count();
+                if std::env::var_os("TLM_DEBUG").is_some() {
+                    eprintln!("commit {roman:?} -> {text:?} idx={idx} learn={learn} erase={erase}");
+                }
+                replace(&mut enigo, erase, &format!("{text}{extra}"));
+                if learn && idx < cands.len() {
+                    learn_choice(&mut state, &roman, &word);
+                }
+                last = Some(Last { roman, cands, idx, delimiter, shown });
             }
             Job::Convert { roman, delimiter, typed } => {
                 last = None;
@@ -416,24 +634,18 @@ fn worker(
                 let shown = text.chars().count();
                 if std::env::var_os("TLM_DEBUG").is_some() { eprintln!("convert {roman:?} -> {text:?} extra={extra:?}"); }
                 replace(&mut enigo, roman.chars().count() + 1 + extra.chars().count(), &format!("{text}{extra}"));
-                last = Some(Last { roman, cands, idx: 0, delimiter, shown });
+                last = Some(Last { roman, cands, idx: 0, delimiter: Some(delimiter), shown });
             }
             Job::Cycle | Job::Revert => {
                 let Some(l) = last.as_mut() else { continue };
                 let cycle = matches!(job, Job::Cycle);
                 l.idx = if cycle { (l.idx + 1) % (l.cands.len() + 1) } else { l.cands.len() };
                 let word = l.cands.get(l.idx).cloned().unwrap_or_else(|| l.roman.clone());
-                let text = with_delim(&word, l.delimiter, use_danda);
+                let text = with_opt_delim(&word, l.delimiter, use_danda);
                 replace(&mut enigo, l.shown, &text);
                 l.shown = text.chars().count();
                 if cycle && l.idx < l.cands.len() {
-                    state.used = Instant::now();
-                    state.user.retain(|(r, _)| *r != l.roman);
-                    state.user.push((l.roman.to_ascii_lowercase(), word.clone()));
-                    if let Some(e) = state.engine.as_mut() {
-                        e.learn(&l.roman, &word);
-                    }
-                    config::save_user(&state.user);
+                    learn_choice(&mut state, &l.roman, &word);
                 }
             }
         }
@@ -444,6 +656,7 @@ struct TrayMenuHandles {
     menu: Menu,
     toggle_item: CheckMenuItem,
     danda_item: CheckMenuItem,
+    candidate_bar_item: CheckMenuItem,
     autostart_item: CheckMenuItem,
     idle_items: Vec<(u64, CheckMenuItem)>,
     quit_id: MenuId,
@@ -454,6 +667,7 @@ fn build_tray_menu(cfg: &config::Config) -> TrayMenuHandles {
 
     let toggle_item = CheckMenuItem::new("Nepali Typing (Ctrl+Alt+Space)", true, cfg.enabled, None);
     let danda_item = CheckMenuItem::new("Convert '.' to Danda (।)", true, cfg.danda, None);
+    let candidate_bar_item = CheckMenuItem::new("Show Candidate Bar", true, cfg.candidate_bar, None);
     let autostart_item = CheckMenuItem::new("Start at Login", true, autostart::is_installed(), None);
 
     let idle_submenu = Submenu::new("Unload Model After", true);
@@ -467,6 +681,8 @@ fn build_tray_menu(cfg: &config::Config) -> TrayMenuHandles {
     let shortcuts_submenu = Submenu::new("Shortcuts", true);
     let _ = shortcuts_submenu.append_items(&[
         &MenuItem::new("Ctrl+Alt+Space  —  Toggle Nepali typing", false, None),
+        &MenuItem::new("1–5 / Arrows    —  Pick candidate in bar", false, None),
+        &MenuItem::new("Esc             —  Keep Roman word", false, None),
         &MenuItem::new("Ctrl+Alt+J      —  Next candidate", false, None),
         &MenuItem::new("Ctrl+Alt+Z      —  Undo last word", false, None),
         &PredefinedMenuItem::separator(),
@@ -482,6 +698,7 @@ fn build_tray_menu(cfg: &config::Config) -> TrayMenuHandles {
         &toggle_item,
         &PredefinedMenuItem::separator(),
         &danda_item,
+        &candidate_bar_item,
         &autostart_item,
         &idle_submenu,
         &PredefinedMenuItem::separator(),
@@ -490,7 +707,7 @@ fn build_tray_menu(cfg: &config::Config) -> TrayMenuHandles {
         &quit_item,
     ]);
 
-    TrayMenuHandles { menu, toggle_item, danda_item, autostart_item, idle_items, quit_id }
+    TrayMenuHandles { menu, toggle_item, danda_item, candidate_bar_item, autostart_item, idle_items, quit_id }
 }
 
 fn tray_state_and_tooltip(enabled: bool, error_reason: Option<&str>) -> (TrayState, String) {
@@ -588,8 +805,14 @@ fn main() {
 
     let enabled_flag = Arc::new(AtomicBool::new(cfg.enabled));
     let danda_flag = Arc::new(AtomicBool::new(cfg.danda));
+    let candidate_bar_flag = Arc::new(AtomicBool::new(cfg.candidate_bar));
     let idle_secs_flag = Arc::new(AtomicU64::new(cfg.idle_secs));
     let reset_buf = Arc::new(AtomicBool::new(false));
+    let fresh_flag = Arc::new(AtomicBool::new(false));
+    let cand_state = Arc::new(Mutex::new(CandidateState::new()));
+    let intercept_state = Arc::new(InterceptState::new());
+    intercept::install_panic_release(intercept_state.clone());
+    let overlay_bounds: SharedBounds = Arc::new(Mutex::new(None));
 
     let state = WorkerState::new(config::load_user(), dir, errors.clone(), Some(proxy.clone()));
     let (tx, rx) = channel::<Job>();
@@ -603,51 +826,146 @@ fn main() {
             .expect("spawn worker thread"),
     );
 
-    // Move rdev::listen to a dedicated listener thread so the main thread runs the native UI event loop.
+    let grab_cand = cand_state.clone();
+    let grab_intercept = intercept_state.clone();
+    let grab_tx = tx.clone();
+    let grab_proxy = proxy.clone();
+    let grab_fresh = fresh_flag.clone();
+    let focus_cand = cand_state.clone();
+    let focus_proxy = proxy.clone();
+    let mut interceptor = KeyInterceptor::start(
+        intercept_state.clone(),
+        move |key| {
+            handle_intercept_key(
+                key,
+                &grab_cand,
+                &grab_intercept,
+                &grab_tx,
+                &grab_proxy,
+                &grab_fresh,
+            );
+        },
+        move || {
+            if let Ok(mut st) = focus_cand.lock() {
+                st.clear();
+            }
+            let _ = focus_proxy.send_event(AppEvent::HideOverlay);
+        },
+    );
+
+    // Move rdev listener/grabber to a dedicated thread so the main thread runs the native UI event loop.
     let listener_tx = tx.clone();
     let listener_enabled = enabled_flag.clone();
+    let listener_bar = candidate_bar_flag.clone();
     let listener_reset = reset_buf.clone();
+    let listener_fresh = fresh_flag.clone();
+    let listener_cand = cand_state.clone();
+    let listener_intercept = intercept_state.clone();
+    let listener_bounds = overlay_bounds.clone();
     let listener_errors = errors.clone();
     let listener_proxy = proxy.clone();
     let _ = std::thread::Builder::new().name("tlm-listener".into()).spawn(move || {
-        let (mut shift, mut ctrl, mut alt, mut meta) = (false, false, false, false);
-        let mut buf = String::new();
-        let mut fresh = false;
-        let mut pending: Option<Arc<Mutex<Typed>>> = None;
+        struct ListenerLocal {
+            shift: bool,
+            ctrl: bool,
+            alt: bool,
+            meta: bool,
+            mouse_pos: (i32, i32),
+            pending: Option<Arc<Mutex<Typed>>>,
+        }
+        let local = Mutex::new(ListenerLocal {
+            shift: false,
+            ctrl: false,
+            alt: false,
+            meta: false,
+            mouse_pos: (0, 0),
+            pending: None,
+        });
 
         let cb_proxy = listener_proxy.clone();
-        let result = listen(move |event| {
+        // Returns `true` to pass the event through to the host app, `false` to suppress it.
+        let process = move |event: rdev::Event| -> bool {
             if QUITTING.load(Ordering::SeqCst) || INJECTING.load(Ordering::SeqCst) {
-                return;
+                return true;
             }
+            let Ok(mut loc) = local.lock() else { return true };
             if listener_reset.swap(false, Ordering::SeqCst) {
-                buf.clear();
-                fresh = false;
+                if let Ok(mut st) = listener_cand.lock() {
+                    st.clear();
+                }
+                listener_intercept.clear();
+                listener_fresh.store(false, Ordering::SeqCst);
+                let _ = cb_proxy.send_event(AppEvent::HideOverlay);
             }
             match event.event_type {
+                EventType::MouseMove { x, y } => {
+                    loc.mouse_pos = (x.round() as i32, y.round() as i32);
+                }
+                EventType::ButtonPress(_) => {
+                    let inside = overlay::bounds_contain(
+                        &listener_bounds,
+                        loc.mouse_pos.0,
+                        loc.mouse_pos.1,
+                    );
+                    if !inside {
+                        let was_active = listener_cand
+                            .lock()
+                            .map(|mut st| {
+                                let active = !st.is_empty() || st.is_visible();
+                                st.clear();
+                                active
+                            })
+                            .unwrap_or(false);
+                        if was_active {
+                            listener_intercept.clear();
+                            listener_fresh.store(false, Ordering::SeqCst);
+                            let _ = cb_proxy.send_event(AppEvent::HideOverlay);
+                        }
+                    }
+                }
                 EventType::KeyRelease(k) => match k {
-                    Key::ShiftLeft | Key::ShiftRight => shift = false,
-                    Key::ControlLeft | Key::ControlRight => { ctrl = false; MODS_DOWN.store(alt, Ordering::SeqCst); }
-                    Key::Alt | Key::AltGr => { alt = false; MODS_DOWN.store(ctrl, Ordering::SeqCst); }
-                    Key::MetaLeft | Key::MetaRight => meta = false,
+                    Key::ShiftLeft | Key::ShiftRight => loc.shift = false,
+                    Key::ControlLeft | Key::ControlRight => {
+                        loc.ctrl = false;
+                        MODS_DOWN.store(loc.alt, Ordering::SeqCst);
+                    }
+                    Key::Alt | Key::AltGr => {
+                        loc.alt = false;
+                        MODS_DOWN.store(loc.ctrl, Ordering::SeqCst);
+                    }
+                    Key::MetaLeft | Key::MetaRight => loc.meta = false,
                     _ => {}
                 },
                 EventType::KeyPress(k) => {
                     match k {
-                        Key::ShiftLeft | Key::ShiftRight => return shift = true,
-                        Key::ControlLeft | Key::ControlRight => { MODS_DOWN.store(true, Ordering::SeqCst); return ctrl = true; }
-                        Key::Alt | Key::AltGr => { MODS_DOWN.store(true, Ordering::SeqCst); return alt = true; }
-                        Key::MetaLeft | Key::MetaRight => return meta = true,
+                        Key::ShiftLeft | Key::ShiftRight => {
+                            loc.shift = true;
+                            return true;
+                        }
+                        Key::ControlLeft | Key::ControlRight => {
+                            MODS_DOWN.store(true, Ordering::SeqCst);
+                            loc.ctrl = true;
+                            return true;
+                        }
+                        Key::Alt | Key::AltGr => {
+                            MODS_DOWN.store(true, Ordering::SeqCst);
+                            loc.alt = true;
+                            return true;
+                        }
+                        Key::MetaLeft | Key::MetaRight => {
+                            loc.meta = true;
+                            return true;
+                        }
                         _ => {}
                     }
-                    if let Some(t) = &pending {
+                    if let Some(t) = &loc.pending {
                         let mut t = t.lock().unwrap();
                         if !t.started {
-                            if ctrl || alt || meta {
+                            if loc.ctrl || loc.alt || loc.meta {
                                 t.abort = true;
-                            } else if let Some(c) = letter(k, shift) {
+                            } else if let Some(c) = letter(k, loc.shift) {
                                 t.extra.push(c);
-                            } else if let Some(d) = delimiter(k, shift) {
+                            } else if let Some(d) = delimiter(k, loc.shift) {
                                 t.extra.push(d);
                             } else if k == Key::Backspace {
                                 if t.extra.pop().is_none() {
@@ -658,65 +976,187 @@ fn main() {
                             }
                         }
                     }
-                    if ctrl && alt {
+                    if loc.ctrl && loc.alt {
                         match k {
                             Key::Space => {
                                 let next = !listener_enabled.load(Ordering::SeqCst);
                                 listener_enabled.store(next, Ordering::SeqCst);
-                                buf.clear();
-                                fresh = false;
+                                if let Ok(mut st) = listener_cand.lock() {
+                                    st.clear();
+                                }
+                                listener_intercept.clear();
+                                listener_fresh.store(false, Ordering::SeqCst);
+                                let _ = cb_proxy.send_event(AppEvent::HideOverlay);
                                 let _ = cb_proxy.send_event(AppEvent::ToggleChanged(next));
                             }
-                            Key::KeyJ if listener_enabled.load(Ordering::SeqCst) && fresh => {
+                            Key::KeyJ if listener_enabled.load(Ordering::SeqCst) && listener_fresh.load(Ordering::SeqCst) => {
                                 let _ = listener_tx.send(Job::Cycle);
                             }
-                            Key::KeyZ if listener_enabled.load(Ordering::SeqCst) && fresh => {
+                            Key::KeyZ if listener_enabled.load(Ordering::SeqCst) && listener_fresh.load(Ordering::SeqCst) => {
                                 let _ = listener_tx.send(Job::Revert);
-                                fresh = false;
+                                listener_fresh.store(false, Ordering::SeqCst);
                             }
                             Key::KeyF | Key::KeyH | Key::KeyS => {
-                                buf.clear();
-                                fresh = false;
-                                let _ = listener_tx.send(Job::Tool(match k { Key::KeyF => "fix", Key::KeyH => "formal", _ => "summary" }));
+                                if let Ok(mut st) = listener_cand.lock() {
+                                    st.clear();
+                                }
+                                listener_intercept.clear();
+                                listener_fresh.store(false, Ordering::SeqCst);
+                                let _ = cb_proxy.send_event(AppEvent::HideOverlay);
+                                let _ = listener_tx.send(Job::Tool(match k {
+                                    Key::KeyF => "fix",
+                                    Key::KeyH => "formal",
+                                    _ => "summary",
+                                }));
                             }
                             _ => {}
                         }
-                        return;
+                        return true;
                     }
                     if !listener_enabled.load(Ordering::SeqCst) {
-                        return;
+                        return true;
                     }
-                    fresh = false;
-                    if ctrl || alt || meta {
-                        buf.clear();
-                        return;
+                    if loc.ctrl || loc.alt || loc.meta {
+                        let was_active = listener_cand
+                            .lock()
+                            .map(|mut st| {
+                                let active = !st.is_empty() || st.is_visible();
+                                st.clear();
+                                active
+                            })
+                            .unwrap_or(false);
+                        if was_active {
+                            listener_intercept.clear();
+                            let _ = cb_proxy.send_event(AppEvent::HideOverlay);
+                        }
+                        listener_fresh.store(false, Ordering::SeqCst);
+                        return true;
                     }
-                    if let Some(c) = letter(k, shift) {
-                        if buf.is_empty() && should_queue_warm(&ENGINE_LOADED, &WARM_PENDING) {
+
+                    // Active candidate bar key interception:
+                    // - On macOS & Windows (rdev::grab), handle and suppress here by returning false.
+                    // - On Linux (XGrabKey), X11 grabber handles these keys; skip them here to avoid double-handling.
+                    if let Some(ikey) = listener_intercept.matches_rdev_key(k, loc.shift) {
+                        #[cfg(not(target_os = "linux"))]
+                        {
+                            handle_intercept_key(
+                                ikey,
+                                &listener_cand,
+                                &listener_intercept,
+                                &listener_tx,
+                                &cb_proxy,
+                                &listener_fresh,
+                            );
+                            return false;
+                        }
+                        #[cfg(target_os = "linux")]
+                        {
+                            let _ = ikey;
+                            return true;
+                        }
+                    }
+
+                    listener_fresh.store(false, Ordering::SeqCst);
+                    let bar_on = listener_bar.load(Ordering::SeqCst);
+
+                    if let Some(c) = letter(k, loc.shift) {
+                        let was_empty = listener_cand.lock().map(|st| st.is_empty()).unwrap_or(true);
+                        if was_empty && should_queue_warm(&ENGINE_LOADED, &WARM_PENDING) {
                             let _ = listener_tx.send(Job::Warm);
                         }
-                        if buf.len() < 40 {
-                            buf.push(c);
+                        if let Ok(mut st) = listener_cand.lock() {
+                            if let Some((seq, roman)) = st.push_char(c) {
+                                if bar_on {
+                                    let _ = listener_tx.send(Job::Suggest { seq, roman });
+                                }
+                            }
                         }
                     } else if k == Key::Backspace {
-                        buf.pop();
-                    } else if let Some(d) = delimiter(k, shift) {
-                        if !buf.is_empty() {
-                            let typed = Arc::new(Mutex::new(Typed::default()));
-                            pending = Some(typed.clone());
-                            let _ = listener_tx.send(Job::Convert { roman: std::mem::take(&mut buf), delimiter: d, typed });
-                            fresh = true;
+                        if let Ok(mut st) = listener_cand.lock() {
+                            match st.pop_char() {
+                                Some((seq, roman)) if bar_on => {
+                                    let _ = listener_tx.send(Job::Suggest { seq, roman });
+                                }
+                                Some(_) => {}
+                                None => {
+                                    listener_intercept.clear();
+                                    let _ = cb_proxy.send_event(AppEvent::HideOverlay);
+                                }
+                            }
+                        }
+                    } else if let Some(d) = delimiter(k, loc.shift) {
+                        let outcome = listener_cand.lock().ok().and_then(|mut st| {
+                            if st.is_visible() {
+                                st.commit_selected(Some(d))
+                            } else {
+                                None
+                            }
+                        });
+                        listener_intercept.clear();
+                        match outcome {
+                            Some(CommitOutcome::Replace { roman, word, cands, idx, delimiter, learn }) => {
+                                let typed = Arc::new(Mutex::new(Typed::default()));
+                                loc.pending = Some(typed.clone());
+                                let _ = listener_tx.send(Job::Commit {
+                                    roman,
+                                    word,
+                                    cands,
+                                    idx,
+                                    delimiter,
+                                    delim_typed: true,
+                                    learn,
+                                    typed: Some(typed),
+                                });
+                                listener_fresh.store(true, Ordering::SeqCst);
+                                let _ = cb_proxy.send_event(AppEvent::HideOverlay);
+                            }
+                            Some(CommitOutcome::KeepRoman { .. }) => {
+                                let _ = cb_proxy.send_event(AppEvent::HideOverlay);
+                            }
+                            None => {
+                                // Fast touch-typing path or candidate bar disabled: silent top-1 commit.
+                                if let Some(roman) = listener_cand.lock().ok().and_then(|mut st| st.take_roman()) {
+                                    let typed = Arc::new(Mutex::new(Typed::default()));
+                                    loc.pending = Some(typed.clone());
+                                    let _ = listener_tx.send(Job::Convert { roman, delimiter: d, typed });
+                                    listener_fresh.store(true, Ordering::SeqCst);
+                                    let _ = cb_proxy.send_event(AppEvent::HideOverlay);
+                                }
+                            }
                         }
                     } else {
-                        buf.clear();
+                        let was_active = listener_cand
+                            .lock()
+                            .map(|mut st| {
+                                let active = !st.is_empty() || st.is_visible();
+                                st.clear();
+                                active
+                            })
+                            .unwrap_or(false);
+                        if was_active {
+                            listener_intercept.clear();
+                            let _ = cb_proxy.send_event(AppEvent::HideOverlay);
+                        }
                     }
                 }
                 _ => {}
             }
-        });
+            true
+        };
+
+        #[cfg(target_os = "linux")]
+        let result = rdev::listen(move |event| {
+            let _ = process(event);
+        })
+        .map_err(|e| format!("{e:?}"));
+
+        #[cfg(not(target_os = "linux"))]
+        let result = rdev::grab(move |event| if process(event.clone()) { Some(event) } else { None })
+            .map_err(|e| format!("{e:?}"));
+
         if let Err(e) = result {
             if !QUITTING.load(Ordering::SeqCst) {
-                listener_errors.notify_listener(&format!("{e:?}"));
+                listener_errors.notify_listener(&e);
                 let _ = listener_proxy.send_event(AppEvent::ErrorState("Keyboard listener unavailable".into()));
             }
         }
@@ -724,13 +1164,13 @@ fn main() {
 
     let mut tray_icon: Option<TrayIcon> = None;
     let mut handles: Option<TrayMenuHandles> = None;
+    let mut overlay: Option<CandidateOverlay> = None;
+    let mut anchor_win: Option<u64> = None;
     let mut error_reason = initial_error;
     let mut job_tx = Some(tx);
     let mut tcp_lock = Some(tcp_lock);
 
-    event_loop.run(move |event, _, control_flow| {
-        *control_flow = ControlFlow::Wait;
-
+    event_loop.run(move |event, target, control_flow| {
         match event {
             Event::NewEvents(StartCause::Init) => {
                 let built = build_tray_menu(&cfg);
@@ -746,12 +1186,45 @@ fn main() {
                     Err(e) => eprintln!("tlm-desktop: cannot create tray icon: {e}"),
                 }
                 handles = Some(built);
+
+                match CandidateOverlay::new(target, proxy.clone(), overlay_bounds.clone()) {
+                    Ok(ov) => overlay = Some(ov),
+                    Err(e) => eprintln!("tlm-desktop: {e}"),
+                }
+            }
+            Event::NewEvents(StartCause::ResumeTimeReached { .. }) => {
+                if overlay.as_ref().is_some_and(|ov| ov.is_visible()) {
+                    if let (Some(prev), Some(now)) = (anchor_win, caret::active_window_id()) {
+                        if now != prev {
+                            if let Ok(mut st) = cand_state.lock() {
+                                st.clear();
+                            }
+                            interceptor.sync(false, 0);
+                            if let Some(ov) = overlay.as_mut() {
+                                ov.hide();
+                            }
+                            anchor_win = None;
+                        }
+                    }
+                }
+            }
+            Event::WindowEvent { event: win_ev, .. } => {
+                if let Some(ov) = overlay.as_mut() {
+                    ov.handle_window_event(&win_ev);
+                }
             }
             Event::UserEvent(app_event) => match app_event {
                 AppEvent::ToggleChanged(is_on) => {
                     cfg.enabled = is_on;
                     if let Some(ref h) = handles {
                         h.toggle_item.set_checked(is_on);
+                    }
+                    if !is_on {
+                        interceptor.sync(false, 0);
+                        if let Some(ov) = overlay.as_mut() {
+                            ov.hide();
+                        }
+                        anchor_win = None;
                     }
                     update_tray(tray_icon.as_ref(), is_on, error_reason.as_deref());
                 }
@@ -763,12 +1236,92 @@ fn main() {
                     error_reason = None;
                     update_tray(tray_icon.as_ref(), enabled_flag.load(Ordering::SeqCst), None);
                 }
+                AppEvent::SuggestionsReady { seq, roman, cands } => {
+                    if !enabled_flag.load(Ordering::SeqCst) || !candidate_bar_flag.load(Ordering::SeqCst) {
+                        continue_or_hide(&mut overlay, &interceptor, &mut anchor_win);
+                    } else {
+                        let snap = cand_state.lock().ok().and_then(|mut st| {
+                            if st.apply_suggestions(seq, &roman, cands) {
+                                Some(st.snapshot())
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some(snap) = snap {
+                            if snap.visible {
+                                let was_visible = overlay.as_ref().is_some_and(|ov| ov.is_visible());
+                                if !was_visible {
+                                    anchor_win = caret::active_window_id();
+                                }
+                                interceptor.sync(true, snap.candidates.len());
+                                if let Some(ov) = overlay.as_mut() {
+                                    ov.show_or_update(&snap.roman, &snap.candidates, snap.selected, !was_visible);
+                                }
+                            } else {
+                                continue_or_hide(&mut overlay, &interceptor, &mut anchor_win);
+                            }
+                        }
+                    }
+                }
+                AppEvent::SyncOverlay { reposition } => {
+                    let snap = cand_state.lock().ok().map(|st| st.snapshot());
+                    if let Some(snap) = snap {
+                        if snap.visible {
+                            interceptor.sync(true, snap.candidates.len());
+                            if let Some(ov) = overlay.as_mut() {
+                                ov.show_or_update(&snap.roman, &snap.candidates, snap.selected, reposition);
+                            }
+                        } else {
+                            continue_or_hide(&mut overlay, &interceptor, &mut anchor_win);
+                        }
+                    }
+                }
+                AppEvent::HideOverlay => {
+                    continue_or_hide(&mut overlay, &interceptor, &mut anchor_win);
+                }
+                AppEvent::ChipClicked(idx) => {
+                    let outcome = cand_state.lock().ok().and_then(|mut st| st.pick_chip(idx));
+                    continue_or_hide(&mut overlay, &interceptor, &mut anchor_win);
+                    match outcome {
+                        Some(CommitOutcome::Replace { roman, word, cands, idx, delimiter, learn }) => {
+                            fresh_flag.store(true, Ordering::SeqCst);
+                            if let Some(ref tx) = job_tx {
+                                let _ = tx.send(Job::Commit {
+                                    roman,
+                                    word,
+                                    cands,
+                                    idx,
+                                    delimiter,
+                                    delim_typed: false,
+                                    learn,
+                                    typed: None,
+                                });
+                            }
+                        }
+                        Some(CommitOutcome::KeepRoman { .. }) | None => {
+                            fresh_flag.store(false, Ordering::SeqCst);
+                        }
+                    }
+                }
+                AppEvent::OverlayDismissKeepRoman => {
+                    if let Ok(mut st) = cand_state.lock() {
+                        st.dismiss_keep_roman();
+                    }
+                    fresh_flag.store(false, Ordering::SeqCst);
+                    continue_or_hide(&mut overlay, &interceptor, &mut anchor_win);
+                }
                 AppEvent::Menu(ev) => {
                     let Some(ref h) = handles else { return };
                     if ev.id == *h.toggle_item.id() {
                         let next = h.toggle_item.is_checked();
                         enabled_flag.store(next, Ordering::SeqCst);
                         reset_buf.store(true, Ordering::SeqCst);
+                        if !next {
+                            if let Ok(mut st) = cand_state.lock() {
+                                st.clear();
+                            }
+                            continue_or_hide(&mut overlay, &interceptor, &mut anchor_win);
+                        }
                         cfg.enabled = next;
                         let _ = config::save(&cfg);
                         update_tray(tray_icon.as_ref(), next, error_reason.as_deref());
@@ -776,6 +1329,17 @@ fn main() {
                         let next = h.danda_item.is_checked();
                         danda_flag.store(next, Ordering::SeqCst);
                         cfg.danda = next;
+                        let _ = config::save(&cfg);
+                    } else if ev.id == *h.candidate_bar_item.id() {
+                        let next = h.candidate_bar_item.is_checked();
+                        candidate_bar_flag.store(next, Ordering::SeqCst);
+                        if !next {
+                            if let Ok(mut st) = cand_state.lock() {
+                                st.clear();
+                            }
+                            continue_or_hide(&mut overlay, &interceptor, &mut anchor_win);
+                        }
+                        cfg.candidate_bar = next;
                         let _ = config::save(&cfg);
                     } else if ev.id == *h.autostart_item.id() {
                         let want = h.autostart_item.is_checked();
@@ -786,6 +1350,10 @@ fn main() {
                         }
                     } else if ev.id == h.quit_id {
                         QUITTING.store(true, Ordering::SeqCst);
+                        interceptor.shutdown();
+                        if let Some(ov) = overlay.as_mut() {
+                            ov.hide();
+                        }
                         if let Some(tx) = job_tx.take() {
                             let _ = tx.send(Job::Quit);
                         }
@@ -795,6 +1363,7 @@ fn main() {
                         tcp_lock.take();
                         tray_icon.take();
                         *control_flow = ControlFlow::Exit;
+                        return;
                     } else if let Some(&(secs, _)) = h.idle_items.iter().find(|(_, item)| ev.id == *item.id()) {
                         for (s, item) in &h.idle_items {
                             item.set_checked(*s == secs);
@@ -810,7 +1379,25 @@ fn main() {
             },
             _ => {}
         }
+
+        if overlay.as_ref().is_some_and(|ov| ov.is_visible()) {
+            *control_flow = ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(100));
+        } else {
+            *control_flow = ControlFlow::Wait;
+        }
     });
+}
+
+fn continue_or_hide(
+    overlay: &mut Option<CandidateOverlay>,
+    interceptor: &KeyInterceptor,
+    anchor_win: &mut Option<u64>,
+) {
+    interceptor.sync(false, 0);
+    if let Some(ov) = overlay.as_mut() {
+        ov.hide();
+    }
+    *anchor_win = None;
 }
 
 #[cfg(test)]
@@ -917,5 +1504,47 @@ mod tests {
         assert!(!ENGINE_LOADED.load(Ordering::Acquire));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn with_opt_delim_handles_danda_and_none() {
+        assert_eq!(with_opt_delim("नमस्ते", None, true), "नमस्ते");
+        assert_eq!(with_opt_delim("नमस्ते", Some('.'), true), "नमस्ते।");
+        assert_eq!(with_opt_delim("नमस्ते", Some('.'), false), "नमस्ते.");
+        assert_eq!(with_opt_delim("hello", Some('.'), true), "hello.");
+    }
+
+    #[test]
+    fn manual_non_top1_selection_learns_and_ranks_first() {
+        std::env::set_var("TLM_NO_NOTIFY", "1");
+        let src_dir = data_dir();
+        if !src_dir.join("s2s.tlmw").is_file() {
+            return;
+        }
+        let cfg_dir = std::env::temp_dir().join(format!("tlm-learn-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cfg_dir);
+        std::env::set_var("XDG_CONFIG_HOME", &cfg_dir);
+
+        let mut state = WorkerState::new(
+            Vec::new(),
+            Some(src_dir),
+            Arc::new(ErrorGate::new()),
+            None,
+        );
+        let cands = state.engine().expect("engine loads").suggest("namaste", 5);
+        assert!(cands.len() >= 2, "expected multiple candidates for namaste");
+        let second = cands[1].clone();
+
+        // Simulate picking candidate #2 from the candidate bar.
+        learn_choice(&mut state, "namaste", &second);
+        let after = state.engine().unwrap().suggest("namaste", 5);
+        assert_eq!(after.first().map(String::as_str), Some(second.as_str()));
+
+        // Verify persistence in learned.tsv.
+        let saved = config::load_user();
+        assert_eq!(saved, vec![("namaste".to_string(), second)]);
+
+        state.reclaim();
+        let _ = std::fs::remove_dir_all(&cfg_dir);
     }
 }
