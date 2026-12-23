@@ -6,6 +6,7 @@
 mod hybrid;
 mod keys;
 mod lex;
+mod lm;
 mod net;
 mod post;
 pub mod preeti;
@@ -14,6 +15,7 @@ mod texttools;
 pub use hybrid::{Hybrid, Kind, Ranked};
 pub use keys::{alt_roman, dkey, norm_roman, rkey};
 pub use lex::Lex;
+pub use lm::CompactLM;
 pub use preeti::{preeti_to_unicode, unicode_to_preeti};
 pub use texttools::TextTools;
 
@@ -32,13 +34,18 @@ impl Engine {
     /// Engine with the model embedded in the binary (feature `bundled`).
     #[cfg(feature = "bundled")]
     pub fn bundled() -> Engine {
-        Engine::from_parts(
+        let mut e = Engine::from_parts(
             include_str!("../../../data/lex_ne.tsv"),
             include_str!("../../../data/direct_ne.tsv"),
             include_str!("../../../data/model.meta"),
             include_bytes!("../../../data/s2s.tlmw").to_vec(),
         )
-        .expect("bundled model is valid")
+        .expect("bundled model is valid");
+        let lm_raw = include_str!("../../../data/subword_lm.tsv");
+        if !lm_raw.is_empty() {
+            e.h = e.h.with_lm(Some(CompactLM::parse(lm_raw)));
+        }
+        e
     }
 
     pub fn from_parts(lex: &str, direct: &str, meta: &str, weights: Vec<u8>) -> Result<Engine, String> {
@@ -55,11 +62,24 @@ impl Engine {
         Engine::load_dir_with_lex(dir, lex)
     }
 
-    /// Loads `direct_ne.tsv`, `model.meta` and `s2s.tlmw` from a directory using an already parsed lexicon.
+    /// Loads `direct_ne.tsv`, `model.meta`, `s2s.tlmw`, and optional `subword_lm.tsv` from a directory using an already parsed lexicon.
     pub fn load_dir_with_lex(dir: &Path, lex: Arc<Lex>) -> Result<Engine, String> {
         let text = |n: &str| std::fs::read_to_string(dir.join(n)).map_err(|e| format!("{}: {e}", dir.join(n).display()));
         let weights = std::fs::read(dir.join("s2s.tlmw")).map_err(|e| format!("s2s.tlmw: {e}"))?;
-        Ok(Engine { h: Hybrid::with_lex(lex, &text("direct_ne.tsv")?, &text("model.meta")?, weights)?, user: HashMap::new() })
+        let lm = std::fs::read_to_string(dir.join("subword_lm.tsv"))
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(|s| CompactLM::parse(&s));
+        let h = Hybrid::with_lex(lex, &text("direct_ne.tsv")?, &text("model.meta")?, weights)?.with_lm(lm);
+        Ok(Engine { h, user: HashMap::new() })
+    }
+
+    pub fn model_name(&self) -> Option<&str> {
+        self.h.model_name()
+    }
+
+    pub fn has_context_lm(&self) -> bool {
+        self.h.has_lm()
     }
 
     pub fn lex(&self) -> Arc<Lex> {
@@ -109,11 +129,20 @@ impl Engine {
 
     /// Up to `n` Devanagari candidates, best first.
     pub fn suggest(&self, roman: &str, n: usize) -> Vec<String> {
-        self.suggest_in(roman, n, false)
+        self.suggest_with_context(roman, None, n)
+    }
+
+    /// Up to `n` Devanagari candidates, optionally reranked using the previous Devanagari word.
+    pub fn suggest_with_context(&self, roman: &str, prev_word: Option<&str>, n: usize) -> Vec<String> {
+        self.suggest_in_with_context(roman, prev_word, n, false)
     }
 
     /// Like [`suggest`](Self::suggest); `sentence` ranks the way multi-word input is ranked.
     pub fn suggest_in(&self, roman: &str, n: usize, sentence: bool) -> Vec<String> {
+        self.suggest_in_with_context(roman, None, n, sentence)
+    }
+
+    fn suggest_in_with_context(&self, roman: &str, prev_word: Option<&str>, n: usize, sentence: bool) -> Vec<String> {
         if !roman.chars().any(|c| c.is_ascii_alphabetic()) {
             return vec![roman.to_string()];
         }
@@ -121,7 +150,7 @@ impl Engine {
         if let Some(w) = self.user.get(&roman.to_ascii_lowercase()) {
             out.push(w.clone());
         }
-        for r in self.h.rank(roman, sentence) {
+        for r in self.h.rank_with_context(roman, prev_word, sentence) {
             if !out.contains(&r.word) {
                 out.push(r.word);
             }

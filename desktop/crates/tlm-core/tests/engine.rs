@@ -68,3 +68,28 @@ fn sentence_grammar_and_padayog_parity() {
     assert_eq!(top(&e, "sarak"), "सडक");
     assert_eq!(top(&e, "bigriyepachhi"), "बिग्रिएपछि");
 }
+
+#[test]
+fn v8_model_and_context_scoring() {
+    let e = Engine::bundled();
+    assert!(
+        e.model_name().is_some_and(|m| m.starts_with("v8")),
+        "expected v8 model, got {:?}",
+        e.model_name()
+    );
+    assert!(e.has_context_lm(), "expected bundled v8 CompactLM");
+
+    // Previous-word context scoring returns valid bounded candidates
+    let with_ctx = e.suggest_with_context("pani", Some("तातो"), 5);
+    assert!(!with_ctx.is_empty() && with_ctx.len() <= 5);
+    assert!(with_ctx.contains(&"पानी".to_string()));
+
+    // Verify per-word lookup latency stays under 15ms (warm cache-miss words)
+    let words = ["namaste", "kathmandu", "nepal", "ramro", "dhanyabad", "samachar", "bikas", "shiksha"];
+    let t0 = std::time::Instant::now();
+    for w in &words {
+        let _ = e.suggest_with_context(w, Some("नेपाल"), 5);
+    }
+    let avg_ms = t0.elapsed().as_secs_f64() * 1000.0 / words.len() as f64;
+    assert!(avg_ms < 15.0, "expected < 15ms per lookup, got {avg_ms:.2}ms");
+}
