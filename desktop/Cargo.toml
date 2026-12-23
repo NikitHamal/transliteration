@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/tlm-core", "crates/tlm-cli", "crates/tlm-desktop"]
+members = ["crates/tlm-core", "crates/tlm-cli", "crates/tlm-desktop", "crates/tlm-ibus"]
 
 [workspace.package]
 version = "1.0.0"

@@ -10,7 +10,14 @@ STAGE="$(mktemp -d)/$NAME"
 mkdir -p "$STAGE/data" "$OUT"
 EXT=""; case "$TARGET" in *windows*) EXT=".exe";; esac
 cp "$BIN/tlm-desktop$EXT" "$BIN/tlm$EXT" "$STAGE/"
+if [[ "$TARGET" == *linux* ]] && [ -f "$BIN/tlm-ibus" ]; then
+  cp "$BIN/tlm-ibus" "$STAGE/"
+  sed "s|<version>[^<]*</version>|<version>$VERSION</version>|" "$ROOT/packaging/transliterationlm.xml" > "$STAGE/transliterationlm.xml"
+fi
 cp "$ROOT"/data/{lex_ne.tsv,direct_ne.tsv,model.meta,s2s.tlmw} "$STAGE/data/"
+if [ -f "$ROOT/data/subword_lm.tsv" ]; then
+  cp "$ROOT/data/subword_lm.tsv" "$STAGE/data/"
+fi
 cp "$ROOT/README.md" "$STAGE/README.md"
 case "$TARGET" in
   *windows*)
