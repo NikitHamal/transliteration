@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
+import * as guardMod from '../docs/js/guard.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
@@ -701,6 +702,7 @@ function setupExtensionEnv() {
   };
   sandbox.window = sandbox;
   sandbox.window.top = sandbox.window;
+  sandbox.__tlmGuard = { ...guardMod };
 
   const code = fs.readFileSync(path.join(ROOT, 'extension/content.js'), 'utf8');
   vm.runInNewContext(code, sandbox, { filename: 'extension/content.js' });

@@ -50,27 +50,7 @@
   const SKIP_TYPES = new Set(['password', 'email', 'url', 'number', 'tel', 'date', 'time', 'color', 'range', 'file', 'checkbox', 'radio', 'hidden']);
   const CODE_ED = '.monaco-editor,.cm-editor,.CodeMirror,.ace_editor,.jp-CodeCell,[data-language]';
   const DELIMS = new Set([' ', 'Enter', ',', '.', '!', '?', ';', ':', ')', '(', '"', '-']);
-  const SCHEME_RE = /^(?:https?|ftp|mailto|file)$/i;
-  function spanBefore(before) {
-    const m = /\S+$/.exec(before || '');
-    return m ? m[0] : '';
-  }
-  function isGuardedSpan(span) {
-    if (!span) return false;
-    const s = span.replace(/^[\(\[\{<"']+/, '');
-    if (!s) return false;
-    if (/^(?:https?:\/\/|www\.|[#@])/i.test(s)) return true;
-    if (/^(?:https?|ftp|mailto|file):/i.test(s)) return true;
-    if (/:\/\/|[@/]/.test(s)) return true;
-    if (/[A-Za-z0-9]\.[A-Za-z]/.test(s)) return true;
-    return false;
-  }
-  function isSchemePrefix(span) {
-    return SCHEME_RE.test((span || '').replace(/^[\(\[\{<"']+/, ''));
-  }
-  function isWwwPrefix(span) {
-    return /^www$/i.test((span || '').replace(/^[\(\[\{<"']+/, ''));
-  }
+  const { spanBefore, isGuardedSpan, isSchemePrefix, isWwwPrefix } = globalThis.__tlmGuard;
 
   const st = { el: null, word: '', cands: [], sel: 0, seq: 0, skip: '', converted: false, loading: false, pending: null, last: null };
   const cache = new Map();           // `${lang}|${word}` -> cands
