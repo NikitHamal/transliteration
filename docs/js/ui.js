@@ -83,9 +83,36 @@ export function openDialog({ title, body, cls = '', onClose, focus } = {}) {
     title ? h('div', { class: 'sheet-h' }, h('h2', {}, title), h('button', { class: 'icon-btn', type: 'button', 'aria-label': 'Close', onclick: () => close() }, icon('x'))) : null,
     body);
   layer().append(scrim, sheet);
+  const scrollBody = body?.classList?.contains('sheet-b') ? body : sheet.querySelector('.sheet-b');
+  let ro = null, mo = null;
+  const syncScrollCue = () => {
+    if (!scrollBody) return;
+    const canDown = scrollBody.scrollHeight - scrollBody.clientHeight - scrollBody.scrollTop > 2;
+    sheet.classList.toggle('has-scroll-cue', canDown);
+    scrollBody.classList.toggle('can-scroll-down', canDown);
+  };
+  if (scrollBody) {
+    scrollBody.addEventListener('scroll', syncScrollCue, { passive: true });
+    addEventListener('resize', syncScrollCue);
+    if (typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(syncScrollCue);
+      ro.observe(scrollBody);
+      ro.observe(sheet);
+    }
+    if (typeof MutationObserver !== 'undefined') {
+      mo = new MutationObserver(syncScrollCue);
+      mo.observe(scrollBody, { subtree: true, childList: true, attributes: true, attributeFilter: ['hidden', 'aria-expanded'] });
+    }
+  }
   let closed = false;
   function close() {
     if (closed) return; closed = true; dlg = null; closeMenu(false); document.removeEventListener('keydown', onKey, true);
+    if (scrollBody) {
+      scrollBody.removeEventListener('scroll', syncScrollCue);
+      removeEventListener('resize', syncScrollCue);
+      ro?.disconnect();
+      mo?.disconnect();
+    }
     scrim.classList.remove('in'); sheet.classList.remove('in');
     setTimeout(() => { scrim.remove(); sheet.remove(); }, 320);
     onClose?.(); if (prev?.focus) prev.focus({ preventScroll: true });
@@ -101,8 +128,12 @@ export function openDialog({ title, body, cls = '', onClose, focus } = {}) {
   }
   scrim.addEventListener('pointerdown', () => close());
   document.addEventListener('keydown', onKey, true);
-  requestAnimationFrame(() => { scrim.classList.add('in'); sheet.classList.add('in'); (focus ? sheet.querySelector(focus) : sheet.querySelector('input,textarea,.sw-row,button'))?.focus({ preventScroll: true }); });
-  dlg = { close, sheet };
+  requestAnimationFrame(() => {
+    scrim.classList.add('in'); sheet.classList.add('in');
+    syncScrollCue();
+    (focus ? sheet.querySelector(focus) : sheet.querySelector('input,textarea,.sw-row:not([disabled]),button:not([disabled])'))?.focus({ preventScroll: true });
+  });
+  dlg = { close, sheet, syncScrollCue };
   return dlg;
 }
 
@@ -121,7 +152,29 @@ export function seg(host, items, value, onChange) {
   host.style.setProperty('--n', items.length); host.setAttribute('role', 'radiogroup');
   const thumb = h('span', { class: 'thumb' });
   host.replaceChildren(thumb);
-  const btns = items.map((it) => { const b = h('button', { type: 'button', role: 'radio', 'data-v': it.value, onclick: () => api.set(it.value, true) }, it.icon ? icon(it.icon) : null, h('span', {}, it.label)); host.append(b); return b; });
+  const btns = items.map((it, idx) => {
+    const b = h('button', {
+      type: 'button',
+      role: 'radio',
+      'data-v': it.value,
+      onclick: () => api.set(it.value, true),
+      onkeydown: (e) => {
+        if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
+          e.preventDefault();
+          const next = (idx + 1) % items.length;
+          api.set(items[next].value, true);
+          btns[next].focus();
+        } else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
+          e.preventDefault();
+          const prev = (idx - 1 + items.length) % items.length;
+          api.set(items[prev].value, true);
+          btns[prev].focus();
+        }
+      },
+    }, it.icon ? icon(it.icon) : null, h('span', {}, it.label));
+    host.append(b);
+    return b;
+  });
   const api = {
     value,
     set(v, emit) { api.value = v; const i = items.findIndex((x) => x.value === v); thumb.hidden = i < 0; if (i >= 0) host.style.setProperty('--i', i); btns.forEach((b, j) => b.setAttribute('aria-checked', String(j === i))); if (emit) onChange?.(v); },
@@ -130,17 +183,52 @@ export function seg(host, items, value, onChange) {
 }
 
 /* ---- switch row ---- */
-export function switchRow(label, value, onChange) {
-  const b = h('button', { type: 'button', role: 'switch', class: 'sw-row', 'aria-checked': String(!!value) }, h('span', {}, label), h('span', { class: 'sw' }, h('span', { class: 'sw-t' })));
-  b.onclick = () => { const v = b.getAttribute('aria-checked') !== 'true'; b.setAttribute('aria-checked', String(v)); onChange?.(v); };
+export function switchRow(label, value, onChange, { subtitle = '', disabled = false, disabledReason = '' } = {}) {
+  const labelEl = h('span', { class: 'sw-label' }, label);
+  const subEl = h('span', { class: 'sw-sub' });
+  const copyEl = h('span', { class: 'sw-copy' }, labelEl, subEl);
+  const b = h('button', { type: 'button', role: 'switch', class: 'sw-row', 'aria-checked': String(!!value) }, copyEl, h('span', { class: 'sw' }, h('span', { class: 'sw-t' })));
+
+  let isDisabled = !!disabled;
+  let currentReason = disabledReason;
+
+  const syncSub = () => {
+    const text = isDisabled && currentReason ? currentReason : subtitle;
+    subEl.textContent = text;
+    subEl.hidden = !text;
+    subEl.classList.toggle('is-note', Boolean(isDisabled && currentReason));
+  };
+
+  b.setChecked = (v) => {
+    b.setAttribute('aria-checked', String(!!v));
+  };
+
+  b.setDisabled = (nextDisabled, reason = currentReason) => {
+    isDisabled = !!nextDisabled;
+    currentReason = reason || '';
+    b.disabled = isDisabled;
+    if (isDisabled) b.setAttribute('aria-disabled', 'true');
+    else b.removeAttribute('aria-disabled');
+    b.classList.toggle('is-disabled', isDisabled);
+    syncSub();
+  };
+
+  b.onclick = () => {
+    if (isDisabled) return;
+    const v = b.getAttribute('aria-checked') !== 'true';
+    b.setAttribute('aria-checked', String(v));
+    onChange?.(v);
+  };
+
+  b.setDisabled(isDisabled, currentReason);
   return b;
 }
 
 /* ---- custom select (chip button that opens a menu) ---- */
-export function select(host, { items, value, ic, onChange }) {
+export function select(host, { items, value, ic, onChange, placeholder = '' }) {
   const lab = h('span', { class: 'sel-l' });
   const b = h('button', { type: 'button', class: 'chip-btn', 'aria-haspopup': 'listbox', 'aria-expanded': 'false' }, ic ? icon(ic) : null, lab, icon('chev', 'ic chev'));
-  const api = { value, set(v) { api.value = v; lab.textContent = items.find((x) => x.value === v)?.label ?? ''; } };
+  const api = { value, set(v) { api.value = v; lab.textContent = items.find((x) => x.value === v)?.label ?? placeholder; } };
   b.onclick = () => { if (b.getAttribute('aria-expanded') === 'true') return closeMenu(); openMenu(b, items, { selected: api.value, align: 'end', onPick: (v) => { api.set(v); onChange?.(v); } }); };
   api.set(value); host.replaceChildren(b); return api;
 }
