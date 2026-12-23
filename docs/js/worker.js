@@ -48,7 +48,7 @@ function openCache() {
 }
 
 let fromNetwork = 0;
-async function fetchOne(baseUrl, name) {
+async function fetchOne(name) {
   const url = new URL(name, 'https://huggingface.co/NikitHamal/transliteration-lm/resolve/main/').href;
   const bin = name.endsWith('.onnx');
   const read = async (r) => (bin ? new Uint8Array(await r.arrayBuffer()) : await r.text());
@@ -74,13 +74,13 @@ async function fetchOne(baseUrl, name) {
   return read(r);
 }
 
-async function loadProfile(baseUrl, profile, gen) {
+async function loadProfile(profile, gen) {
   const postProg = (stage, done = 0, total = 0) => {
     if (gen === loadGen) self.postMessage({ type: 'progress', stage, done, total });
   };
   postProg('Loading', 0, 1);
 
-  const [ort, cfgRaw] = await Promise.all([getOrt(), fetchOne(baseUrl, 'config.json')]);
+  const [ort, cfgRaw] = await Promise.all([getOrt(), fetchOne('config.json')]);
   if (gen !== loadGen) return null;
   const baseCfg = JSON.parse(cfgRaw);
 
@@ -129,7 +129,7 @@ async function loadProfile(baseUrl, profile, gen) {
   postProg('Loading', 0, total);
 
   await Promise.all(fileList.map(async (name) => {
-    const data = await fetchOne(baseUrl, name);
+    const data = await fetchOne(name);
     mem.set(name, data);
     done++;
     postProg(fromNetwork ? 'Downloading' : 'Loading', done, total);
@@ -158,7 +158,7 @@ async function loadProfile(baseUrl, profile, gen) {
       }
     }
     if (mem.has(name)) return mem.get(name);
-    return fetchOne(baseUrl, name);
+    return fetchOne(name);
   };
 
   let T;
@@ -183,7 +183,7 @@ async function getTools() {
   const r = await fetch(new URL('texttools.json', baseUrlLoaded).href);
   if (!r.ok) throw new Error(`HTTP ${r.status} texttools.json`);
   const rules = await r.json();
-  tools = await createTextToolsFrom({ rules, transliterator: engine, loadLexicon: () => fetchOne(baseUrlLoaded, 'lex_ne.tsv') });
+  tools = await createTextToolsFrom({ rules, transliterator: engine, loadLexicon: () => fetchOne('lex_ne.tsv') });
   toolsFor = engine;
   return tools;
 }
@@ -243,7 +243,7 @@ const scheduler = createJobQueue({
     if (job.op === 'init') {
       const t0 = performance.now();
       const myGen = ++loadGen;
-      const T = await loadProfile(job.baseUrl, job.profile, myGen);
+      const T = await loadProfile(job.profile, myGen);
       if (myGen !== loadGen || !T) {
         self.postMessage({ type: 'res', id: job.id, canceled: true });
         return;
