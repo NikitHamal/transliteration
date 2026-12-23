@@ -31,6 +31,8 @@ def main(src, out):
         lines.append(f"j\t{w}")
     for w in cfg["keep"]:
         lines.append(f"k\t{w}")
+    for w in (cfg.get("keep_tiers") or {}).get("chat") or []:
+        lines.append(f"kc\t{w}")
     for name in ("src", "tgt"):
         lines.append(f"#{name}")
         for t in voc[name]:
