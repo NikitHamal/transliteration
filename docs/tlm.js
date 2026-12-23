@@ -15,7 +15,8 @@ export function altRoman(w) {
 }
 const WHO_NEXT = new Set(['हो', 'हुन्', 'हुनुहुन्छ', 'होइन', 'छ', 'छन्', 'हुन्छ']);
 const PRONOUN = new Set(['तपाईं', 'तिमी', 'ऊ', 'यो', 'त्यो', 'उनी', 'को']);
-const TOKEN_RE = /https?:\/\/\S+|www\.\S+|[\p{L}\p{N}_.+-]+@[\p{L}\p{N}_-]+\.[\p{L}\p{N}_.-]+|[#@][\p{L}\p{N}_]+|[A-Za-z][A-Za-z0-9_']*|\d+(?:[.,]\d+)*|\s+|[\s\S]/gu;
+const TOKEN_RE = /https?:\/\/\S+|www\.\S+|[\p{L}\p{N}_.+-]+@[\p{L}\p{N}_-]+\.[\p{L}\p{N}_.-]+|[#@][\p{L}\p{N}_]+|[A-Za-z][A-Za-z0-9_]*(?:['\u2019]+[A-Za-z0-9_]+)*|\d+(?:[.,]\d+)*|\s+|[\s\S]/gu;
+const EN_CONTRACTION_RE = /^(?:[a-z]+n't+|[a-z]+'(?:s+|m+|re+|ve+|ll+|d+)|y'a+ll+)$/;
 const DEVA = /[\u0900-\u097F]/;
 const DEVL = /[\u0900-\u0963\u0971-\u097F]/;
 const SUBJ1P = new Set(['हामी', 'हामीले']), SUBJ1S = new Set(['म', 'मैले']), SUBJ2 = new Set(['तिमी', 'तिमीले']);
@@ -522,8 +523,9 @@ export class Transliterator {
   async suggest(prefix, lang = 'ne', k = 3) { return this.candidates(prefix, { lang, n: k }); }
 
   isWord(t) {
-    if (!/^[A-Za-z][A-Za-z0-9_']*$/.test(t)) return false;
-    if (/\d/.test(t) || this.keep.has(t.toLowerCase().replace(/'+$/, '')) || (t.length >= 2 && t === t.toUpperCase())) return false;
+    if (!/^[A-Za-z][A-Za-z0-9_'\u2019]*$/.test(t)) return false;
+    const k = t.replaceAll('\u2019', "'").toLowerCase().replace(/'+$/, '');
+    if (/\d/.test(t) || this.keep.has(k) || (k.includes("'") && EN_CONTRACTION_RE.test(k)) || (t.length >= 2 && t === t.toUpperCase())) return false;
     return true;
   }
 
@@ -833,8 +835,9 @@ export class UniTLM {
     return res;
   }
   isWord(t) {
-    if (!/^[A-Za-z][A-Za-z0-9_']*$/.test(t)) return false;
-    if (/\d/.test(t) || this.keep.has(t.toLowerCase().replace(/'+$/, '')) || (t.length >= 2 && t === t.toUpperCase())) return false;
+    if (!/^[A-Za-z][A-Za-z0-9_'\u2019]*$/.test(t)) return false;
+    const k = t.replaceAll('\u2019', "'").toLowerCase().replace(/'+$/, '');
+    if (/\d/.test(t) || this.keep.has(k) || (k.includes("'") && EN_CONTRACTION_RE.test(k)) || (t.length >= 2 && t === t.toUpperCase())) return false;
     return true;
   }
   async candidates(tok, { lang = 'ne', n = 5 } = {}) {
@@ -847,7 +850,11 @@ export class UniTLM {
   }
   async analyze(text, { lang = 'ne', mode = 'byakaran' } = {}) {
     const toks = text.match(TOKEN_RE) || [];
-    const isW = toks.map((t) => /^[A-Za-z][A-Za-z0-9_']*$/.test(t) && !/\d/.test(t));
+    const isW = toks.map((t) => {
+      if (!/^[A-Za-z][A-Za-z0-9_'\u2019]*$/.test(t) || /\d/.test(t)) return false;
+      const k = t.replaceAll('\u2019', "'").toLowerCase().replace(/'+$/, '');
+      return !(k.includes("'") && EN_CONTRACTION_RE.test(k));
+    });
     const idx = []; isW.forEach((v, i) => { if (v) idx.push(i); });
     const words = idx.map((i) => toks[i]);
     const windows = idx.map((i, j) => this.formatWindow(toks[i], words.slice(Math.max(0, j - 2), j), words.slice(j + 1, j + 3)));
