@@ -164,18 +164,51 @@ class Seq2Seq {
     this.ort = ort; this.enc = enc; this.dec = dec;
     this.s2i = new Map(vocab.src.map((c, i) => [c, i])); this.tgt = vocab.tgt; this.t2i = new Map(vocab.tgt.map((c, i) => [c, i]));
     this.maxSrc = cfg.max_src; this.D = cfg.d; this.rev = !!cfg.rev; this.lower = vocab.src.length < 50;
+    const outNames = enc.outputNames || [];
+    this.isKv = outNames.includes('ca_k_0');
+    this.nDec = this.isKv ? outNames.filter((n) => n.startsWith('ca_k_')).length : 0;
+    this.heads = (cfg.cfg && cfg.cfg.h) || (this.D / 32);
+    this.dk = this.D / this.heads;
   }
   _ids(word, lang) { if (this.lower) word = word.toLowerCase(); const ids = [this.s2i.get(`<${lang}>`)]; for (const c of word) if (this.s2i.has(c)) ids.push(this.s2i.get(c)); ids.length = Math.min(ids.length, this.maxSrc); return ids; }
   async encode(word, lang) {
     const ids = this._ids(word, lang), T = this.ort.Tensor;
-    const mem = (await this.enc.run({ src: new T('int64', BigInt64Array.from(ids, BigInt), [1, ids.length]) })).mem.data;
-    return { ids, mem, S: ids.length, word, lang };
+    const outs = await this.enc.run({ src: new T('int64', BigInt64Array.from(ids, BigInt), [1, ids.length]) });
+    if (this.isKv) {
+      const caK = [], caV = [];
+      for (let l = 0; l < this.nDec; l++) { caK.push(outs[`ca_k_${l}`].data); caV.push(outs[`ca_v_${l}`].data); }
+      return { ids, mem: outs.mem ? outs.mem.data : null, caK, caV, S: ids.length, word, lang };
+    }
+    return { ids, mem: outs.mem.data, S: ids.length, word, lang };
   }
   _tile(e, K) {
     const T = this.ort.Tensor, { ids, mem, S } = e, D = this.D;
-    const memK = new Float32Array(K * S * D); for (let k = 0; k < K; k++) memK.set(mem, k * S * D);
     const one = BigInt64Array.from(ids, BigInt), srcK = new BigInt64Array(K * S); for (let k = 0; k < K; k++) srcK.set(one, k * S);
-    return { memT: new T('float32', memK, [K, S, D]), srcT: new T('int64', srcK, [K, S]) };
+    const srcT = new T('int64', srcK, [K, S]);
+    if (this.isKv) {
+      const caKT = [], caVT = [], stride = this.heads * S * this.dk;
+      for (let l = 0; l < this.nDec; l++) {
+        const bk = new Float32Array(K * stride), bv = new Float32Array(K * stride);
+        for (let k = 0; k < K; k++) { bk.set(e.caK[l], k * stride); bv.set(e.caV[l], k * stride); }
+        caKT.push(new T('float32', bk, [K, this.heads, S, this.dk]));
+        caVT.push(new T('float32', bv, [K, this.heads, S, this.dk]));
+      }
+      return { srcT, caKT, caVT };
+    }
+    const memK = new Float32Array(K * S * D); for (let k = 0; k < K; k++) memK.set(mem, k * S * D);
+    return { memT: new T('float32', memK, [K, S, D]), srcT };
+  }
+  _decFeed(tiled, tg, K, L, pastK = null, pastV = null, pastLen = 0) {
+    const T = this.ort.Tensor;
+    if (!this.isKv) return { mem: tiled.memT, src: tiled.srcT, tgt: new T('int64', tg, [K, L]) };
+    const feed = { src: tiled.srcT, tgt: new T('int64', tg, [K, L]) };
+    for (let l = 0; l < this.nDec; l++) {
+      feed[`ca_k_${l}`] = tiled.caKT[l];
+      feed[`ca_v_${l}`] = tiled.caVT[l];
+      feed[`past_k_${l}`] = pastK ? pastK[l] : new T('float32', new Float32Array(0), [K, this.heads, pastLen, this.dk]);
+      feed[`past_v_${l}`] = pastV ? pastV[l] : new T('float32', new Float32Array(0), [K, this.heads, pastLen, this.dk]);
+    }
+    return feed;
   }
   /** teacher-forced log P(native | roman) for a list of candidate words.
    *  s38 parity: int8 dynamic quantisation makes the score depend on the decoder batch composition, so (like model/onnx_backend.py
@@ -193,22 +226,28 @@ class Seq2Seq {
     const ok = []; for (let i = 0; i < N; i++) if ([...cands[i]].every((c) => this.t2i.has(c)) && cands[i].length <= 32) ok.push(i);
     if (!ok.length) return out;
     const Lm = Math.max(...ok.map((i) => [...cands[i]].length)) + 1, M = ok.length;
-    const { memT, srcT } = this._tile(e, M), tg = new BigInt64Array(M * Lm), lab = new Int32Array(M * Lm);
+    const tiled = this._tile(e, M), tg = new BigInt64Array(M * Lm), lab = new Int32Array(M * Lm);
     ok.forEach((ci, a) => {
       const t = [1, ...[...cands[ci]].map((c) => this.t2i.get(c)), 2];
       for (let j = 0; j < t.length - 1; j++) { tg[a * Lm + j] = BigInt(t[j]); lab[a * Lm + j] = t[j + 1]; }
     });
-    const lp = (await this.dec.run({ mem: memT, src: srcT, tgt: new T('int64', tg, [M, Lm]) })).logp.data;
+    const lp = (await this.dec.run(this._decFeed(tiled, tg, M, Lm))).logp.data;
     ok.forEach((ci, a) => { let s = 0; for (let j = 0; j < Lm; j++) { if (lab[a * Lm + j] === 0) break; s += lp[(a * Lm + j) * V + lab[a * Lm + j]]; } out[ci] = s; });
     return out;
   }
   async beam(e, K) {
-    const T = this.ort.Tensor, V = this.tgt.length, { memT, srcT } = this._tile(e, K);
+    const T = this.ort.Tensor, V = this.tgt.length, tiled = this._tile(e, K);
     let ys = Array.from({ length: K }, () => [1]); let sc = new Float32Array(K).fill(-1e9); sc[0] = 0; let fin = new Array(K).fill(false);
+    let pastK = null, pastV = null;
     for (let step = 0; step < 34; step++) {
-      const L = ys[0].length, tg = new BigInt64Array(K * L);
-      for (let k = 0; k < K; k++) for (let j = 0; j < L; j++) tg[k * L + j] = BigInt(ys[k][j]);
-      const lp = (await this.dec.run({ mem: memT, src: srcT, tgt: new T('int64', tg, [K, L]) })).logp.data;
+      const L = this.isKv ? 1 : ys[0].length, tg = new BigInt64Array(K * L);
+      if (this.isKv) {
+        for (let k = 0; k < K; k++) tg[k] = BigInt(ys[k][ys[k].length - 1]);
+      } else {
+        for (let k = 0; k < K; k++) for (let j = 0; j < L; j++) tg[k * L + j] = BigInt(ys[k][j]);
+      }
+      const outs = await this.dec.run(this._decFeed(tiled, tg, K, L, pastK, pastV, step));
+      const lp = outs.logp.data;
       const topS = new Float64Array(K).fill(-1e30), topK = new Int32Array(K), topV = new Int32Array(K);
       const insertTop = (s, k, v) => {
         const tie = k * V + v;
@@ -231,6 +270,22 @@ class Seq2Seq {
         for (let v = 2; v < V; v++) insertTop(sk + lp[base + v], k, v);
       }
       const top = Array.from({ length: K }, (_, j) => [topS[j], topK[j], topV[j]]);
+      if (this.isKv) {
+        const nextLen = step + 1, stride = this.heads * nextLen * this.dk;
+        const nPK = [], nPV = [];
+        for (let l = 0; l < this.nDec; l++) {
+          const pk = outs[`present_k_${l}`].data, pv = outs[`present_v_${l}`].data;
+          const bk = new Float32Array(K * stride), bv = new Float32Array(K * stride);
+          for (let j = 0; j < K; j++) {
+            const srcK = top[j][1];
+            bk.set(pk.subarray(srcK * stride, (srcK + 1) * stride), j * stride);
+            bv.set(pv.subarray(srcK * stride, (srcK + 1) * stride), j * stride);
+          }
+          nPK.push(new T('float32', bk, [K, this.heads, nextLen, this.dk]));
+          nPV.push(new T('float32', bv, [K, this.heads, nextLen, this.dk]));
+        }
+        pastK = nPK; pastV = nPV;
+      }
       ys = top.map(([, k, v]) => ys[k].concat([v])); fin = top.map(([, k, v]) => fin[k] || v === 2); sc = Float32Array.from(top, (x) => x[0]);
       if (fin.every(Boolean)) break;
     }
@@ -265,23 +320,43 @@ export class Transliterator {
     this.definitive = new Set(); this.cache = new Map(); this.stats = { beam: 0, words: 0 };
   }
   /** loader(name) -> Uint8Array | string ; defaults to fetch(base + '/' + name) */
-  static async create({ ort, base = './model', loader, sessionOptions = { executionProviders: ['wasm'], graphOptimizationLevel: 'all' }, quant = 'int8', useCtx = true, chatKeep = true }) {
-    const L = loader || (async (n) => { const r = await fetch(`${base}/${n}`); if (!r.ok) throw new Error(n); return n.endsWith('.onnx') ? new Uint8Array(await r.arrayBuffer()) : await r.text(); });
-    const [encB, decB, vocab, cfg, lne, lhi, dne] = await Promise.all([L(`encoder.${quant}.onnx`), L(`decoder.${quant}.onnx`), L('vocab.json'), L('config.json'), L('lex_ne.tsv'), L('lex_hi.tsv'), L('direct_ne.tsv')]);
-    const enc = await ort.InferenceSession.create(encB, sessionOptions), dec = await ort.InferenceSession.create(decB, sessionOptions);
+  static async create({ ort, gguf = null, base = './model', loader, sessionOptions = { executionProviders: ['wasm'], graphOptimizationLevel: 'all' }, quant = 'int8', useCtx = true, chatKeep = true }) {
+    const L = loader || (async (n) => { const r = await fetch(`${base}/${n}`); if (!r.ok) throw new Error(n); return (n.endsWith('.onnx') || n.endsWith('.gguf')) ? new Uint8Array(await r.arrayBuffer()) : await r.text(); });
     const S = (x) => (typeof x === 'string' ? x : new TextDecoder().decode(x)), J = (x) => JSON.parse(S(x));
+    let vocab, cfg, lne, lhi, dne, primary;
+    if (gguf) {
+      let modelB;
+      [modelB, vocab, cfg, lne, lhi, dne] = await Promise.all([L('model.q8_0.gguf'), L('vocab.json'), L('config.json'), L('lex_ne.tsv'), L('lex_hi.tsv'), L('direct_ne.tsv')]);
+      primary = await gguf.GgufSeq2Seq.create(modelB, J(vocab), J(cfg));
+    } else {
+      let encB, decB;
+      [encB, decB, vocab, cfg, lne, lhi, dne] = await Promise.all([L(`encoder.${quant}.onnx`), L(`decoder.${quant}.onnx`), L('vocab.json'), L('config.json'), L('lex_ne.tsv'), L('lex_hi.tsv'), L('direct_ne.tsv')]);
+      const enc = await ort.InferenceSession.create(encB, sessionOptions), dec = await ort.InferenceSession.create(decB, sessionOptions);
+      primary = new Seq2Seq(ort, enc, dec, J(vocab), J(cfg));
+    }
     const direct = new Map(), definitive = new Set(); for (const l of S(dne).split('\n')) { const p = l.split('\t'); if (p.length >= 2) { const v = p.slice(1); if (v[0].startsWith('!')) { v[0] = v[0].slice(1); definitive.add(p[0]); } direct.set(p[0], v); } }   // '!' = definitive entry (Stage 2 never overrides it)
-    const cfgo = J(cfg), members = [new Seq2Seq(ort, enc, dec, J(vocab), cfgo)];
+    const cfgo = J(cfg), members = [primary];
     for (const sub of cfgo.ensemble || []) {   // extra ensemble members live in <base>/<sub>/ (own vocab); score = mean log-prob
-      const [eB, dB, vB, cB] = await Promise.all([L(`${sub}/encoder.${quant}.onnx`), L(`${sub}/decoder.${quant}.onnx`), L(`${sub}/vocab.json`), L(`${sub}/config.json`)]);
-      members.push(new Seq2Seq(ort, await ort.InferenceSession.create(eB, sessionOptions), await ort.InferenceSession.create(dB, sessionOptions), J(vB), J(cB)));
+      if (gguf) {
+        const [mB, vB, cB] = await Promise.all([L(`${sub}/model.q8_0.gguf`), L(`${sub}/vocab.json`), L(`${sub}/config.json`)]);
+        members.push(await gguf.GgufSeq2Seq.create(mB, J(vB), J(cB)));
+      } else {
+        const [eB, dB, vB, cB] = await Promise.all([L(`${sub}/encoder.${quant}.onnx`), L(`${sub}/decoder.${quant}.onnx`), L(`${sub}/vocab.json`), L(`${sub}/config.json`)]);
+        members.push(new Seq2Seq(ort, await ort.InferenceSession.create(eB, sessionOptions), await ort.InferenceSession.create(dB, sessionOptions), J(vB), J(cB)));
+      }
     }
     const T = new Transliterator(ort, members, cfgo, { ne: new Lexicon(S(lne)), hi: new Lexicon(S(lhi)) }, direct, { chatKeep });
+    T.backend = gguf ? 'gguf' : 'onnx';
     T.definitive = definitive;
     if (cfgo.rerank) { T.rr = J(await L('rerank.json')); T.P.beam_thr = T.rr.beam_thr; }
     if (cfgo.ctx && useCtx) {
-      const [cb, cv] = await Promise.all([L(`ctx.${quant}.onnx`), L('ctx_vocab.txt')]);
-      T.cx = new CtxScorer(ort, await ort.InferenceSession.create(cb, sessionOptions), S(cv).split('\n'));
+      if (gguf) {
+        const [cb, cv] = await Promise.all([L('ctx.q8_0.gguf'), L('ctx_vocab.txt')]);
+        T.cx = await gguf.GgufCtxScorer.create(cb, S(cv).split('\n'));
+      } else {
+        const [cb, cv] = await Promise.all([L(`ctx.${quant}.onnx`), L('ctx_vocab.txt')]);
+        T.cx = new CtxScorer(ort, await ort.InferenceSession.create(cb, sessionOptions), S(cv).split('\n'));
+      }
     }
     if (cfgo.lm_file) { try { T.lm = new CompactLM(S(await L(cfgo.lm_file))); } catch (e) { T.lm = null; } }
     return T;
@@ -289,6 +364,7 @@ export class Transliterator {
 
   // ------------------------------------------------------------ layer 2: neural primitives
   async _encode(word, lang) { const es = []; for (const m of this.members) es.push(await m.encode(word, lang)); es.word = word; return es; }
+  _disposeEnc(es) { if (es) for (const e of es) if (e && typeof e.dispose === 'function') e.dispose(); }
   /** ensemble teacher-forced log P: mean over members, or Dual-Core Specialist PoE when base + specialist members are present */
   async _score(es, cands) {
     const n = this.members.length;
@@ -322,7 +398,7 @@ export class Transliterator {
     return names.map((w, i) => [w, sc[i]]).sort((a, b) => b[1] - a[1]).slice(0, K).filter((x) => x[1] > -1e8);
   }
   /** neural-only beam (kept for diagnostics) */
-  async topkWord(word, lang = 'ne', K = 5) { return this._beam(await this._encode(word, lang), K); }
+  async topkWord(word, lang = 'ne', K = 5) { const es = await this._encode(word, lang); try { return await this._beam(es, K); } finally { this._disposeEnc(es); } }
 
   // ------------------------------------------------------------ layer 1: lexicon + morphology candidates
   lexCands(roman) {
@@ -458,6 +534,8 @@ export class Transliterator {
     let res = this.cache.get(ck);
     if (!res) {
       const P = this.P, e = await this._encode(w, lang), pool = new Map();
+      let alt = null, ea = null;
+      try {
       const isCom = lang === 'ne' && this._capCommon(w), capOn = ENS.cap !== null && sent && lang === 'ne' && !isCom; e.cap = capOn; e.capv = capOn ? this._capVal(w) : null; e.swc = !sent && isCom;   // s38/s41 multi-word cap gate + single-word common protection
       if (lang === 'ne') {
         for (const [n, [kind, f]] of this.lexCands(w)) pool.set(n, [kind, f, null]);
@@ -466,7 +544,6 @@ export class Transliterator {
         if (names.length) (await this._score(e, names)).forEach((s, i) => { pool.get(names[i])[2] = s; });
       }
       // s14: informal-typing view (v->bh, ye->ya, te->tya, -Co->-Cyo): candidates from both views, lp = max(lp(w), lp(alt) - alt_pen)
-      let alt = null, ea = null;
       if (lang === 'ne') { const a = altRoman(w); if (a !== w) { alt = a; ea = await this._encode(a, lang); ea.cap = capOn; ea.capv = e.capv; ea.swc = e.swc; } }
       if (alt) {
         for (const [n, [kind, f]] of this.lexCands(alt)) if (!pool.has(n)) pool.set(n, [kind, f, null]);
@@ -491,6 +568,7 @@ export class Transliterator {
           if (addW.length) (await this._score(ea, addW)).forEach((s, i) => { const v = pool.get(addW[i]); v[2] = Math.max(v[2], s - P.alt_pen); });
         }
       }
+      } finally { this._disposeEnc(e); this._disposeEnc(ea); }
       const best = new Map();
       if (this.rr && lang === 'ne' && pool.size) {
         for (const { n, m, x, hs } of this._features(w, pool, sent)) { const sc = hs + this._mlp(x); if (!best.has(m) || sc > best.get(m)[0]) best.set(m, [sc, pool.get(n)[0]]); }
@@ -567,7 +645,7 @@ export class Transliterator {
       const t = toks[i];
       if (this.isWord(t)) {
         let alts, out;
-        if (mode === 'fast') { const b = await this._beam(await this._encode(t.toLowerCase(), lang), 1); out = b.length ? b[0][0] : t; alts = [out]; }
+        if (mode === 'fast') { const es = await this._encode(t.toLowerCase(), lang); let b; try { b = await this._beam(es, 1); } finally { this._disposeEnc(es); } out = b.length ? b[0][0] : t; alts = [out]; }
         else { const r = await this.rankWord(t, { lang, topn: 5, sent }); ranked.set(segs.length, r); out = this._pick(r) || t; alts = r.map((x) => x[0]); if (!alts.includes(out)) alts.unshift(out); alts = [out, ...alts.filter((a) => a !== out)]; }
         this.stats.words++;
         segs.push({ src: t, out, word: true, alts, low: mode !== 'fast' && !this.lex[lang].freq.has(out) });
