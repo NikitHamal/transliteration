@@ -2,13 +2,14 @@
 import { Transliterator, UniTLM } from './tlm.js';
 import { core, setLoading, setModel, setError, setEngineActions, registerCommand, $, MOD } from './js/core.js';
 import { S, set, prefs, onChange } from './js/store.js';
-import { h, icon, select, seg, switchRow, openDialog, closeDialog, closeMenu, toast } from './js/ui.js';
+import { h, icon, select, seg, tabs, switchRow, openDialog, closeDialog, closeMenu, toast } from './js/ui.js';
+import { DEFAULT_ENGINE, QUALITY_PRESETS, LEGACY_MODELS, getModel, resolveEngine, supportsContext, getEngineStatusTip, getEngineToastLabel } from './js/models.js';
 import { morphLoader } from './js/shapes.js';
 import { renderCheatsheet } from './js/cheatsheet.js';
 import * as write from './js/write.js';
 import * as convert from './js/convert.js';
+import { loadModelProfile } from './js/model-loader.js';
 
-const ORT_URL = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/';
 window.__tlm = core;
 
 /* ---------- model (runs off-thread in Web Worker so UI never blocks) ---------- */
@@ -72,6 +73,22 @@ function classifyLoadError(e, engine = S.engine || 'v6_pro') {
   };
 }
 
+function formatProgress(m) {
+  if (m.stage === 'Downloading') {
+    if (m.bytesTotal > 0) {
+      const totalMb = m.bytesTotal / (1024 * 1024);
+      if (totalMb >= 0.05) {
+        const loadedMb = Math.min(m.bytesLoaded || 0, m.bytesTotal) / (1024 * 1024);
+        return `Downloading ${loadedMb.toFixed(1)} / ${totalMb.toFixed(1)} MB`;
+      }
+    }
+    if (m.total > 1) return `Downloading ${m.done}/${m.total}`;
+    return 'Downloading';
+  }
+  if (m.stage === 'Starting' || m.stage === 'Starting engine') return 'Starting…';
+  return 'Loading';
+}
+
 function ensureWorker() {
   if (worker) return worker;
   worker = new Worker(new URL('./js/worker.js', import.meta.url), { type: 'module' });
@@ -79,9 +96,7 @@ function ensureWorker() {
     const m = e.data;
     if (m.type === 'progress') {
       if (status.dataset.state === 'loading') {
-        statusT.textContent = m.stage === 'Downloading' && m.total > 1
-          ? `Loading ${m.done}/${m.total}`
-          : (m.stage === 'Starting' || m.stage === 'Starting engine' ? 'Starting…' : 'Loading');
+        statusT.textContent = formatProgress(m);
       }
       return;
     }
@@ -134,31 +149,15 @@ function makeWorkerProxy(profile) {
   };
 }
 
-function setStatus(state, msg) {
+function setStatus(state, msg, tip) {
   status.dataset.state = state;
   if (state === 'loading') { loader ||= morphLoader(status.querySelector('.mload')); } else { loader?.stop(); loader = null; }
   statusT.textContent = state === 'loading' ? (msg || 'Loading') : state === 'error' ? (msg || 'Model unavailable') : (msg || 'Ready');
-  status.setAttribute('data-tip', state === 'error' ? 'Retry loading model' : state === 'ready' ? 'Switch model' : 'Loading model');
+  status.setAttribute('data-tip', tip || (state === 'error' ? 'Retry loading model' : state === 'ready' ? 'Ready' : 'Loading model'));
 }
 
-const ENGINE_LABELS = {
-  v6_pro: 'v6 Pro · 6.1 MB',
-  v5_pro: 'v5 Pro · 6.1 MB',
-  v5_tiny: 'v5 Tiny · 3.2 MB',
-  full: 'v4 Full · 22 MB',
-  tiny: 'v4 Tiny · 2.9 MB',
-};
-
-const ENGINE_SHORT = {
-  v6_pro: 'v6 Pro',
-  v5_pro: 'v5 Pro',
-  v5_tiny: 'v5 Tiny',
-  full: 'v4 Full',
-  tiny: 'v4 Tiny',
-};
-
-async function loadModel(engine = S.engine || 'v6_pro') {
-  if (!ENGINE_LABELS[engine]) engine = 'v6_pro';
+async function loadModel(engine = S.engine || DEFAULT_ENGINE) {
+  engine = resolveEngine(engine);
   const myLoad = ++loadSeq;
   setLoading(engine);
   setStatus('loading', 'Loading');
@@ -168,23 +167,25 @@ async function loadModel(engine = S.engine || 'v6_pro') {
       if (!info || myLoad !== loadSeq) return;
       const T = makeWorkerProxy(engine);
       setModel(T, info.loadMs || 0, engine);
-      setStatus('ready', ENGINE_SHORT[engine]);
+      setStatus('ready', 'Ready', getEngineStatusTip(engine));
       document.dispatchEvent(new CustomEvent('tlm:model', { detail: { engine } }));
       return;
     }
-    let ort;
-    try {
-      ort = await import(ORT_URL + 'ort.wasm.min.mjs');
-    } catch (err) {
-      err.code = navigator.onLine === false ? 'offline' : 'cdn';
-      throw err;
-    }
-    ort.env.wasm.wasmPaths = ORT_URL; ort.env.wasm.numThreads = 1;
     const t0 = performance.now();
-    const T = await Transliterator.create({ ort, base: './model', useCtx: engine !== 'tiny' });
-    if (myLoad !== loadSeq) return;
+    const T = await loadModelProfile({
+      profile: engine,
+      Transliterator,
+      UniTLM,
+      isCanceled: () => myLoad !== loadSeq,
+      onProgress: (m) => {
+        if (myLoad === loadSeq && status.dataset.state === 'loading') {
+          statusT.textContent = formatProgress(m);
+        }
+      },
+    });
+    if (!T || myLoad !== loadSeq) return;
     setModel(T, performance.now() - t0, engine);
-    setStatus('ready', ENGINE_SHORT[engine]);
+    setStatus('ready', 'Ready', getEngineStatusTip(engine));
     document.dispatchEvent(new CustomEvent('tlm:model', { detail: { engine } }));
   } catch (e) {
     if (myLoad !== loadSeq) return;
@@ -220,6 +221,7 @@ function go(view, { focus = true } = {}) {
       else if (!on) sec.classList.remove('on');
     }
   }
+  document.dispatchEvent(new CustomEvent('tlm:viewchange', { detail: view }));
   convert.activate(view === 'convert');
   if (view === 'check') {
     loadCheck().then((m) => { if (currentView === 'check') m.activate(true); }).catch((e) => { console.error(e); toast('Failed to load diagnostics'); });
@@ -257,34 +259,78 @@ $('theme').onclick = (e) => setTheme(!isDark(), e);
 registerCommand({ id: 'theme', label: 'Toggle theme', icon: 'sun', run: () => setTheme(!isDark()) });
 
 /* ---------- language ---------- */
-const langSel = select($('lang-host'), { ic: 'lang', value: S.lang, items: [{ value: 'ne', label: 'नेपाली', dev: true }, { value: 'hi', label: 'हिन्दी', dev: true }], onChange: (v) => set({ lang: v }) });
+function syncContentLang(lang = S.lang) {
+  const code = lang === 'hi' ? 'hi' : 'ne';
+  for (const id of ['ime', 'sout', 'cands']) {
+    const el = $(id);
+    if (el) el.setAttribute('lang', code);
+  }
+}
+const langSel = select($('lang-host'), { ic: 'lang', label: 'Language', value: S.lang, items: [{ value: 'ne', label: 'नेपाली', dev: true }, { value: 'hi', label: 'हिन्दी', dev: true }], onChange: (v) => set({ lang: v }) });
+syncContentLang();
 registerCommand({ id: 'lang-ne', label: 'Language: Nepali', icon: 'lang', run: () => { set({ lang: 'ne' }); langSel.set('ne'); } });
 registerCommand({ id: 'lang-hi', label: 'Language: Hinglish', icon: 'lang', run: () => { set({ lang: 'hi' }); langSel.set('hi'); } });
 
 /* ---------- sheets ---------- */
 function openSettings() {
-  const themeSeg = h('div', { class: 'seg' }); seg(themeSeg, [{ value: 'light', label: 'Light', icon: 'sun' }, { value: 'dark', label: 'Dark', icon: 'moon' }], isDark() ? 'dark' : 'light', (v) => setTheme(v === 'dark'));
-  const curEng = ENGINE_LABELS[S.engine] ? S.engine : 'v6_pro';
-  const engHost = h('div');
-  const pickEng = (v) => {
-    if (v === S.engine) return;
-    set({ engine: v });
-    loadModel(v);
-    toast(`Switched to ${ENGINE_LABELS[v]}`);
-    closeDialog();
+  const themeSeg = h('div', { class: 'seg', 'aria-label': 'Theme' });
+  seg(themeSeg, [{ value: 'light', label: 'Light', icon: 'sun' }, { value: 'dark', label: 'Dark', icon: 'moon' }], isDark() ? 'dark' : 'light', (v) => setTheme(v === 'dark'));
+  const curEng = resolveEngine(S.engine);
+  const qualHost = h('div', { class: 'seg', 'aria-label': 'Typing quality' });
+  const legacyHost = h('div');
+
+  const joinSw = switchRow('Join vibhakti', S.autojoin, (v) => set({ autojoin: v }), {
+    subtitle: 'Attach postpositions like ram ko → रामको',
+  });
+  const ctxSw = switchRow('Use context', S.ctx, (v) => set({ ctx: v }), {
+    subtitle: 'Use surrounding words for better matches',
+  });
+  const digitsSw = switchRow('Nepali digits', S.digits, (v) => set({ digits: v }), {
+    subtitle: 'Type ०-९ instead of 0-9',
+  });
+  const learnSw = switchRow('Learn my choices', S.learn, (v) => set({ learn: v }), {
+    subtitle: 'Remember preferred spellings',
+  });
+
+  const advSub = h('span', { class: 'set-disclosure-sub' }, 'Legacy models & benchmarks');
+
+  let qualSeg = null, legacySel = null;
+  const syncEngineUi = (eng) => {
+    const resolved = resolveEngine(eng);
+    const model = getModel(resolved);
+    const isLegacy = LEGACY_MODELS.some((m) => m.id === resolved);
+    qualSeg?.set(resolved);
+    legacySel?.set(isLegacy ? resolved : null);
+    const canCtx = supportsContext(resolved);
+    ctxSw.setDisabled(!canCtx, model?.contextDisabledNote || 'Not supported by this model');
+    ctxSw.setChecked(canCtx ? S.ctx : false);
+    advSub.textContent = isLegacy && model ? `Using ${model.shortLabel} · Benchmarks` : 'Legacy models & benchmarks';
   };
-  select(engHost, {
-    ic: 'spark',
-    value: curEng,
-    items: [
-      { value: 'v6_pro', label: ENGINE_LABELS.v6_pro, icon: 'spark' },
-      { value: 'v5_pro', label: ENGINE_LABELS.v5_pro, icon: 'spark' },
-      { value: 'v5_tiny', label: ENGINE_LABELS.v5_tiny, icon: 'zap' },
-      { value: 'full', label: ENGINE_LABELS.full, icon: 'spark' },
-      { value: 'tiny', label: ENGINE_LABELS.tiny, icon: 'zap' },
-    ],
+
+  const pickEng = (v) => {
+    const next = resolveEngine(v);
+    if (next === resolveEngine(S.engine)) return;
+    set({ engine: next });
+    syncEngineUi(next);
+    loadModel(next);
+    toast(`Switched to ${getEngineToastLabel(next)}`);
+  };
+
+  qualSeg = seg(
+    qualHost,
+    QUALITY_PRESETS.map((m) => ({ value: m.id, label: m.presetLabel, icon: m.icon })),
+    curEng,
+    pickEng,
+  );
+  legacySel = select(legacyHost, {
+    ic: 'code',
+    label: 'Legacy model',
+    value: LEGACY_MODELS.some((m) => m.id === curEng) ? curEng : null,
+    placeholder: 'Select legacy',
+    items: LEGACY_MODELS.map((m) => ({ value: m.id, label: m.label, icon: m.icon })),
     onChange: pickEng,
   });
+
   const fsVal = h('span', { class: 'fs-val', 'aria-live': 'polite' }, `${S.fs}px`);
   const fsDn = h('button', { class: 'btn sm', type: 'button', 'aria-label': 'Smaller text', onclick: () => stepFs(-2) }, 'A-');
   const fsUp = h('button', { class: 'btn sm', type: 'button', 'aria-label': 'Larger text', onclick: () => stepFs(2) }, 'A+');
@@ -293,22 +339,41 @@ function openSettings() {
   syncFs();
   const fsRow = h('div', { class: 'set-row' }, h('span', {}, 'Text size'), h('div', { class: 'fs-step', role: 'group', 'aria-label': 'Text size' }, fsDn, fsVal, fsUp));
   const actRow = (ic, label, run) => h('button', { class: 'set-act', type: 'button', onclick: run }, icon(ic), h('span', {}, label), icon('chev', 'ic go'));
+
+  const advPanel = h('div', { class: 'set-disclosure-body', id: 'adv-panel', hidden: true },
+    h('div', { class: 'set-row' }, h('span', {}, 'Legacy model'), legacyHost),
+    h('div', { class: 'sheet-act' },
+      h('span', {}, 'Model diagnostics'),
+      h('button', { class: 'btn tonal sm', id: 'open-diagnostics', type: 'button', onclick: () => { closeDialog(); go('check'); } }, 'Open benchmarks')));
+  const advBtn = h('button', {
+    class: 'set-disclosure',
+    type: 'button',
+    'aria-expanded': 'false',
+    'aria-controls': 'adv-panel',
+    onclick: () => {
+      const open = advPanel.hidden;
+      advPanel.hidden = !open;
+      advBtn.setAttribute('aria-expanded', String(open));
+      if (open) advPanel.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    },
+  }, h('span', { class: 'set-disclosure-copy' }, h('span', { class: 'set-disclosure-title' }, 'Advanced & diagnostics'), advSub), icon('chev', 'ic set-disclosure-chev'));
+
+  syncEngineUi(curEng);
+
   const body = h('div', { class: 'sheet-b stack' },
-    h('div', { style: 'display:flex;justify-content:center;padding-bottom:6px' }, themeSeg),
-    h('div', { class: 'set-row' }, h('span', {}, 'Engine'), engHost),
+    h('div', { style: 'display:flex;justify-content:center;padding-bottom:4px' }, themeSeg),
+    h('div', { class: 'set-row' }, h('span', {}, 'Typing quality'), qualHost),
     fsRow,
-    switchRow('Join vibhakti', S.autojoin, (v) => set({ autojoin: v })),
-    switchRow('Use context', S.ctx, (v) => set({ ctx: v })),
-    switchRow('Nepali digits', S.digits, (v) => set({ digits: v })),
-    switchRow('Learn my choices', S.learn, (v) => set({ learn: v })),
+    joinSw,
+    ctxSw,
+    digitsSw,
+    learnSw,
     h('div', { class: 'msep' }),
     actRow('book', 'Dictionary', openDict),
     actRow('keyboard', 'Shortcuts', openKeys),
-    h('div', { class: 'sheet-sec' },
-      h('div', { class: 'sheet-sec-h' }, 'Developer'),
-      h('div', { class: 'sheet-act' },
-        h('span', {}, 'Model diagnostics'),
-        h('button', { class: 'btn tonal sm', id: 'open-diagnostics', type: 'button', onclick: () => { closeDialog(); go('check'); } }, 'Open benchmarks'))));
+    h('div', { class: 'msep' }),
+    advBtn,
+    advPanel);
   openDialog({ title: 'Settings', body });
 }
 function openDict() {
@@ -337,12 +402,12 @@ function openKeys(initialTab = 'shortcuts') {
       panel.replaceChildren(renderCheatsheet(tab));
     }
   };
-  seg(tabHost, [
+  tabs(tabHost, panel, [
     { value: 'shortcuts', label: 'Shortcuts' },
     { value: 'vowels', label: 'Vowels' },
     { value: 'consonants', label: 'Consonants' },
     { value: 'specials', label: 'Specials' },
-  ], start, drawTab);
+  ], start, drawTab, { idPrefix: 'guide-tab', label: 'Guide sections' });
   drawTab(start);
   const body = h('div', { class: 'sheet-b' }, h('div', { class: 'cs-tabs' }, tabHost), panel);
   openDialog({ title: 'Shortcuts & guide', body });
@@ -393,7 +458,7 @@ document.addEventListener('keydown', (e) => {
   const tag = document.activeElement?.tagName;
   if (e.key === '?' && tag !== 'TEXTAREA' && tag !== 'INPUT') { e.preventDefault(); openKeys(); }
 });
-onChange((p) => { if ('lang' in p) langSel.set(S.lang); });
+onChange((p) => { if ('lang' in p) { langSel.set(S.lang); syncContentLang(S.lang); } });
 
 /* ---------- start ---------- */
 go(location.hash.slice(1) || S.view, { focus: matchMedia('(pointer: fine)').matches });

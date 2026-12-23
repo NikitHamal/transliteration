@@ -1,15 +1,8 @@
 // Pure text tools: word and sentence hit-testing, Devanagari to Roman, cleanup transforms, statistics.
 export const WORD_RE = /[\u0900-\u0963\u0966-\u097F\u200c\u200dA-Za-z0-9']+/g;
 export const DEVA = /[\u0900-\u097F]/;
-const NOT_WORD = /[^\u0900-\u0963\u0966-\u097F\u200c\u200dA-Za-z0-9']/;
 const DIG = '०१२३४५६७८९';
 
-export function wordAt(text, i) {
-  let s = Math.min(i, text.length), e = s;
-  while (s > 0 && !NOT_WORD.test(text[s - 1])) s--;
-  while (e < text.length && !NOT_WORD.test(text[e])) e++;
-  return e > s ? { start: s, end: e, text: text.slice(s, e) } : null;
-}
 export function sentenceAt(text, i) {
   const stop = /[।?!\n.]/;
   let s = Math.min(i, text.length), e = s;
