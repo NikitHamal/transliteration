@@ -123,7 +123,7 @@ kbd { font: 500 10px/1 var(--font-mono); padding: 3px 5px; border-radius: 6px; b
 .seg .thumb { position: absolute; z-index: -1; top: 3px; bottom: 3px; left: 3px; width: calc((100% - 6px) / var(--n)); border-radius: 14px; background: var(--pri-c); translate: calc(var(--i) * 100%) 0; transition: translate .5s var(--spring); }
 .seg button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; height: 29px; padding: 0 14px; border-radius: 14px; color: var(--on-var); font-weight: 600; font-size: 11px; white-space: nowrap; transition: color .25s; }
 .seg button .ic { width: 14px; height: 14px; }
-.seg button[aria-checked="true"] { color: var(--on-pri-c); }
+.seg button[aria-checked="true"], .seg button[aria-selected="true"] { color: var(--on-pri-c); }
 .seg.compact button { padding: 0 13px; min-width: 38px; font-family: var(--font-dev); font-size: 13px; }
 
 /* switch */
@@ -255,8 +255,9 @@ kbd { font: 500 10px/1 var(--font-mono); padding: 3px 5px; border-radius: 6px; b
 .out { flex: 1; padding: 19px 22px 6px; font: 400 var(--fs)/1.9 var(--font-dev); white-space: pre-wrap; overflow-wrap: break-word; }
 .out:empty::before { content: attr(data-ph); color: var(--on-var); opacity: .35; }
 .pane-tools { display: flex; align-items: center; gap: 6px; padding: 6px 13px 13px; }
-.w { border-radius: 6px; cursor: pointer; transition: background-color .2s; }
+.w { border-radius: 6px; cursor: pointer; transition: background-color .2s, color .2s; }
 .w:hover { background: var(--pri-c); }
+.w:focus-visible, .w[aria-expanded="true"] { background: var(--pri-c); color: var(--on-pri-c); outline: 2px solid var(--pri); outline-offset: 1px; }
 .w.low { text-decoration: underline wavy var(--tert); text-decoration-thickness: 1.5px; text-underline-offset: 6px; }
 .w.flash { animation: flash .7s var(--emph-out); }
 @keyframes flash { from { background: var(--pri-c); } }
@@ -362,9 +363,10 @@ kbd { font: 500 10px/1 var(--font-mono); padding: 3px 5px; border-radius: 6px; b
 @keyframes fb-out { to { opacity: 0; transform: translateY(-8px) scale(.96); } }
 .fb-row { display: flex; align-items: center; gap: 6px; }
 .fb-in { flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px; height: 35px; padding: 0 11px; border-radius: 18px; background: var(--bg); border: 1px solid transparent; transition: border-color .2s, border-radius .35s var(--spring); }
-.fb-in:focus-within { border-color: var(--pri); border-radius: 13px; }
+.fb-in:focus-within { border-color: var(--pri); box-shadow: 0 0 0 3px color-mix(in srgb, var(--pri) 14%, transparent); border-radius: 13px; }
 .fb-in .ic { width: 16px; height: 16px; color: var(--on-var); }
 .fb-in input { flex: 1; min-width: 0; height: 100%; border: 0; background: transparent; outline: 0; font: 500 13px var(--font-dev); }
+#f-q:focus-visible, #f-r:focus-visible { outline: 2px solid var(--pri); outline-offset: -2px; border-radius: 6px; }
 .fb-n { font: 500 10px var(--font-mono); color: var(--on-var); }
 .findbar.none .fb-n { color: var(--bad); }
 .findbar .grp > .icon-btn { background: var(--bg); }
@@ -502,7 +504,7 @@ kbd { font-size: 10.5px; padding: 3px 5px; border-radius: 6px; }
 .seg { padding: 3px; border-radius: 11px; }
 .seg .thumb { top: 3px; bottom: 3px; left: 3px; width: calc((100% - 6px) / var(--n)); border-radius: 8px; background: var(--s1); box-shadow: 0 1px 2px rgb(0 0 0 / .12), 0 0 0 1px var(--line); }
 .seg button { height: 26px; padding: 0 12px; border-radius: 8px; font-size: 12.5px; }
-.seg button[aria-checked="true"] { color: var(--on); }
+.seg button[aria-checked="true"], .seg button[aria-selected="true"] { color: var(--on); }
 .seg.compact button { padding: 0 11px; min-width: 38px; font-size: 14px; }
 [data-theme="dark"] .seg .thumb { background: var(--s4); box-shadow: none; }
 
@@ -612,7 +614,7 @@ kbd { font-size: 10.5px; padding: 3px 5px; border-radius: 6px; }
 .tools > .icon-btn:hover { background: var(--s3); }
 .findbar .grp > .icon-btn { background: transparent; }
 .foot .btn { height: 30px; }
-.editor:focus-within { border-color: color-mix(in srgb, var(--pri) 55%, var(--line)); box-shadow: 0 0 0 3px color-mix(in srgb, var(--pri) 14%, transparent); }
+.editor:focus-within, .pane:focus-within { border-color: color-mix(in srgb, var(--pri) 55%, var(--line)); box-shadow: 0 0 0 3px color-mix(in srgb, var(--pri) 14%, transparent); }
 
 /* ---------- inline model load recovery banner & degraded states ---------- */
 .recovery-host { margin: 0 0 10px; }

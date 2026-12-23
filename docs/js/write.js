@@ -280,7 +280,10 @@ if (window.visualViewport) {
 }
 
 /* ---------- toolbar ---------- */
-const typing = seg($('typing-seg'), [{ value: 'ne', label: 'अ' }, { value: 'en', label: 'A' }], S.typing, (v) => { set({ typing: v }); cands = []; paint(null); ta.focus(); });
+const typing = seg($('typing-seg'), [
+  { value: 'ne', label: 'अ', ariaLabel: 'Nepali typing' },
+  { value: 'en', label: 'A', ariaLabel: 'English typing' },
+], S.typing, (v) => { set({ typing: v }); cands = []; paint(null); ta.focus(); });
 $('typing-seg').querySelector('[data-v="ne"]').setAttribute('data-tip', `Nepali  ${MOD}+Space`);
 $('typing-seg').querySelector('[data-v="en"]').setAttribute('data-tip', 'English');
 const applyFs = () => { document.documentElement.style.setProperty('--fs', S.fs + 'px'); fit(); };

@@ -18,7 +18,8 @@ export const icon = (name, cls = 'ic') => {
   s.append(u); return s;
 };
 const layer = () => document.getElementById('layer');
-const FOCUSABLE = 'button:not([disabled]),input,textarea,[tabindex]:not([tabindex="-1"])';
+const FOCUSABLE = 'a[href],button:not([disabled]),input:not([disabled]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])';
+const isFocusable = (el) => !!el && el.isConnected && typeof el.focus === 'function' && el.tabIndex >= 0;
 
 export async function copyText(t) {
   try { await navigator.clipboard.writeText(t); return true; } catch {
@@ -38,7 +39,7 @@ export function closeMenu(restore = true) {
   s.off(); s.el.classList.add('out'); setTimeout(() => s.el.remove(), 150);
   if (s.scrim) { s.scrim.classList.remove('in'); setTimeout(() => s.scrim.remove(), 250); }
   s.anchor?.setAttribute?.('aria-expanded', 'false');
-  if (restore && s.anchor?.focus && s.anchor.tagName === 'BUTTON') s.anchor.focus({ preventScroll: true });
+  if (restore && isFocusable(s.anchor)) s.anchor.focus({ preventScroll: true });
 }
 export function openMenu(anchor, items, { selected, onPick, align = 'start' } = {}) {
   closeMenu(false);
@@ -61,8 +62,12 @@ export function openMenu(anchor, items, { selected, onPick, align = 'start' } = 
   const onKey = (e) => {
     const its = [...m.querySelectorAll('.mi')], i = its.indexOf(document.activeElement);
     if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeMenu(); }
+    else if (e.key === 'Tab') { e.preventDefault(); closeMenu(); }
+    else if (!its.length) return;
     else if (e.key === 'ArrowDown') { e.preventDefault(); its[(i + 1) % its.length]?.focus(); }
     else if (e.key === 'ArrowUp') { e.preventDefault(); its[(i - 1 + its.length) % its.length]?.focus(); }
+    else if (e.key === 'Home') { e.preventDefault(); its[0]?.focus(); }
+    else if (e.key === 'End') { e.preventDefault(); its[its.length - 1]?.focus(); }
   };
   const close = (e) => { if (e?.type === 'scroll' && m.contains(e.target)) return; closeMenu(false); };
   document.addEventListener('pointerdown', onDown, true); document.addEventListener('keydown', onKey, true);
@@ -78,14 +83,17 @@ export function closeDialog() { dlg?.close(); }
 export function openDialog({ title, body, cls = '', onClose, focus } = {}) {
   closeDialog(); closeMenu(false);
   const prev = document.activeElement;
+  const appEl = document.querySelector('.app');
   const scrim = h('div', { class: 'scrim' });
   const sheet = h('div', { class: 'sheet ' + cls, role: 'dialog', 'aria-modal': 'true', 'aria-label': title || 'Dialog', tabindex: '-1' },
     title ? h('div', { class: 'sheet-h' }, h('h2', {}, title), h('button', { class: 'icon-btn', type: 'button', 'aria-label': 'Close', onclick: () => close() }, icon('x'))) : null,
     body);
+  if (appEl) appEl.inert = true;
   layer().append(scrim, sheet);
   let closed = false;
   function close() {
     if (closed) return; closed = true; dlg = null; closeMenu(false); document.removeEventListener('keydown', onKey, true);
+    if (appEl) appEl.inert = false;
     scrim.classList.remove('in'); sheet.classList.remove('in');
     setTimeout(() => { scrim.remove(); sheet.remove(); }, 320);
     onClose?.(); if (prev?.focus) prev.focus({ preventScroll: true });
@@ -93,10 +101,13 @@ export function openDialog({ title, body, cls = '', onClose, focus } = {}) {
   function onKey(e) {
     if (e.key === 'Escape') { if (openMenuState) return; e.preventDefault(); e.stopPropagation(); close(); return; }
     if (e.key === 'Tab') {
-      const f = [...sheet.querySelectorAll(FOCUSABLE)].filter((x) => x.offsetParent !== null); if (!f.length) return;
-      const first = f[0], last = f[f.length - 1];
-      if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
-      else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+      if (openMenuState) return;
+      const f = [...sheet.querySelectorAll(FOCUSABLE)].filter((x) => x.offsetParent !== null);
+      if (!f.length) { e.preventDefault(); sheet.focus(); return; }
+      const first = f[0], last = f[f.length - 1], cur = document.activeElement;
+      if (!sheet.contains(cur) || cur === sheet) { e.preventDefault(); (e.shiftKey ? last : first).focus(); }
+      else if (e.shiftKey && cur === first) { e.preventDefault(); last.focus(); }
+      else if (!e.shiftKey && cur === last) { e.preventDefault(); first.focus(); }
     }
   }
   scrim.addEventListener('pointerdown', () => close());
@@ -121,10 +132,100 @@ export function seg(host, items, value, onChange) {
   host.style.setProperty('--n', items.length); host.setAttribute('role', 'radiogroup');
   const thumb = h('span', { class: 'thumb' });
   host.replaceChildren(thumb);
-  const btns = items.map((it) => { const b = h('button', { type: 'button', role: 'radio', 'data-v': it.value, onclick: () => api.set(it.value, true) }, it.icon ? icon(it.icon) : null, h('span', {}, it.label)); host.append(b); return b; });
+  const btns = items.map((it, idx) => {
+    const b = h('button', {
+      type: 'button',
+      role: 'radio',
+      'data-v': it.value,
+      'aria-label': it.ariaLabel || null,
+      onclick: () => api.set(it.value, true),
+      onkeydown: (e) => {
+        let next = -1;
+        if (e.key === 'ArrowRight' || e.key === 'ArrowDown') next = (idx + 1) % btns.length;
+        else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') next = (idx - 1 + btns.length) % btns.length;
+        else if (e.key === 'Home') next = 0;
+        else if (e.key === 'End') next = btns.length - 1;
+        if (next >= 0) {
+          e.preventDefault();
+          api.set(items[next].value, true);
+          btns[next].focus();
+        }
+      },
+    }, it.icon ? icon(it.icon) : null, h('span', {}, it.label));
+    host.append(b);
+    return b;
+  });
   const api = {
     value,
-    set(v, emit) { api.value = v; const i = items.findIndex((x) => x.value === v); thumb.hidden = i < 0; if (i >= 0) host.style.setProperty('--i', i); btns.forEach((b, j) => b.setAttribute('aria-checked', String(j === i))); if (emit) onChange?.(v); },
+    set(v, emit) {
+      api.value = v;
+      const i = items.findIndex((x) => x.value === v);
+      const focusIdx = i >= 0 ? i : 0;
+      thumb.hidden = i < 0;
+      if (i >= 0) host.style.setProperty('--i', i);
+      btns.forEach((b, j) => {
+        b.setAttribute('aria-checked', String(j === i));
+        b.setAttribute('tabindex', j === focusIdx ? '0' : '-1');
+      });
+      if (emit) onChange?.(v);
+    },
+  };
+  api.set(value); return api;
+}
+
+/* ---- tabs ---- */
+let tabUid = 0;
+export function tabs(host, panel, items, value, onChange, { idPrefix = 'tab', label } = {}) {
+  const uid = ++tabUid;
+  const panelId = panel.id || `${idPrefix}-panel-${uid}`;
+  host.style.setProperty('--n', items.length);
+  host.setAttribute('role', 'tablist');
+  if (label) host.setAttribute('aria-label', label);
+  panel.setAttribute('role', 'tabpanel');
+  panel.id = panelId;
+  const thumb = h('span', { class: 'thumb' });
+  host.replaceChildren(thumb);
+  const btns = items.map((it, idx) => {
+    const id = `${idPrefix}-${uid}-${it.value}`;
+    const b = h('button', {
+      type: 'button',
+      role: 'tab',
+      id,
+      'data-v': it.value,
+      'aria-controls': panelId,
+      'aria-label': it.ariaLabel || null,
+      onclick: () => api.set(it.value, true),
+      onkeydown: (e) => {
+        let next = -1;
+        if (e.key === 'ArrowRight') next = (idx + 1) % btns.length;
+        else if (e.key === 'ArrowLeft') next = (idx - 1 + btns.length) % btns.length;
+        else if (e.key === 'Home') next = 0;
+        else if (e.key === 'End') next = btns.length - 1;
+        if (next >= 0) {
+          e.preventDefault();
+          api.set(items[next].value, true);
+          btns[next].focus();
+        }
+      },
+    }, it.icon ? icon(it.icon) : null, h('span', {}, it.label));
+    host.append(b);
+    return b;
+  });
+  const api = {
+    value,
+    set(v, emit) {
+      api.value = v;
+      const i = items.findIndex((x) => x.value === v);
+      const activeIdx = i >= 0 ? i : 0;
+      thumb.hidden = i < 0;
+      if (i >= 0) host.style.setProperty('--i', i);
+      btns.forEach((b, j) => {
+        b.setAttribute('aria-selected', String(j === i));
+        b.setAttribute('tabindex', j === activeIdx ? '0' : '-1');
+      });
+      if (btns[activeIdx]) panel.setAttribute('aria-labelledby', btns[activeIdx].id);
+      if (emit) onChange?.(v);
+    },
   };
   api.set(value); return api;
 }
@@ -137,10 +238,18 @@ export function switchRow(label, value, onChange) {
 }
 
 /* ---- custom select (chip button that opens a menu) ---- */
-export function select(host, { items, value, ic, onChange }) {
+export function select(host, { items, value, ic, label, onChange }) {
   const lab = h('span', { class: 'sel-l' });
   const b = h('button', { type: 'button', class: 'chip-btn', 'aria-haspopup': 'listbox', 'aria-expanded': 'false' }, ic ? icon(ic) : null, lab, icon('chev', 'ic chev'));
-  const api = { value, set(v) { api.value = v; lab.textContent = items.find((x) => x.value === v)?.label ?? ''; } };
+  const api = {
+    value,
+    set(v) {
+      api.value = v;
+      const cur = items.find((x) => x.value === v)?.label ?? '';
+      lab.textContent = cur;
+      if (label) b.setAttribute('aria-label', cur ? `${label}: ${cur}` : label);
+    },
+  };
   b.onclick = () => { if (b.getAttribute('aria-expanded') === 'true') return closeMenu(); openMenu(b, items, { selected: api.value, align: 'end', onPick: (v) => { api.set(v); onChange?.(v); } }); };
   api.set(value); host.replaceChildren(b); return api;
 }
@@ -198,13 +307,16 @@ export function openContext({ x = 0, y = 0, header, chips, items, anchor = null,
   const onKey = (e) => {
     const its = [...m.querySelectorAll('.mi:not([disabled]),.cx')], i = its.indexOf(document.activeElement);
     if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeMenu(); }
+    else if (e.key === 'Tab') { e.preventDefault(); closeMenu(); }
+    else if (!its.length) return;
     else if (e.key === 'ArrowDown' || e.key === 'ArrowRight') { e.preventDefault(); its[(i + 1) % its.length]?.focus(); }
     else if (e.key === 'ArrowUp' || e.key === 'ArrowLeft') { e.preventDefault(); its[(i - 1 + its.length) % its.length]?.focus(); }
   };
   const close = (e) => { if (e?.type === 'scroll' && m.contains(e.target)) return; closeMenu(false); };
   document.addEventListener('pointerdown', onDown, true); document.addEventListener('keydown', onKey, true);
   addEventListener('resize', close); addEventListener('blur', close); addEventListener('scroll', close, true);
-  openMenuState = { el: m, anchor, scrim, off: () => { document.removeEventListener('pointerdown', onDown, true); document.removeEventListener('keydown', onKey, true); removeEventListener('resize', close); removeEventListener('blur', close); removeEventListener('scroll', close, true); onClose?.(); } };
+  const restoreAnchor = anchor || (prev && prev !== document.body && isFocusable(prev) ? prev : null);
+  openMenuState = { el: m, anchor: restoreAnchor, scrim, off: () => { document.removeEventListener('pointerdown', onDown, true); document.removeEventListener('keydown', onKey, true); removeEventListener('resize', close); removeEventListener('blur', close); removeEventListener('scroll', close, true); onClose?.(); } };
   handle = { setChips(list) { if (openMenuState?.el !== m || stack.length) return; const old = body.querySelector('.cx-wrap'); const next = chipRow(list); if (old) old.replaceWith(next); else body.insertBefore(next, body.children[header ? 1 : 0] || null); } };
   return handle;
 }
@@ -212,8 +324,10 @@ export function openContext({ x = 0, y = 0, header, chips, items, anchor = null,
 /* ---- inline model load recovery banner ---- */
 export function mountRecoveryBanner(host, { contextHint = '' } = {}) {
   if (!host) return () => {};
+  const view = host.closest('.view');
   const render = () => {
-    if (core.status !== 'error' || !core.error) {
+    const viewActive = !view || view.classList.contains('on');
+    if (core.status !== 'error' || !core.error || !viewActive) {
       host.hidden = true;
       host.replaceChildren();
       return;
@@ -250,5 +364,10 @@ export function mountRecoveryBanner(host, { contextHint = '' } = {}) {
     host.hidden = false;
   };
   render();
-  return onStatus(render);
+  const offStatus = onStatus(render);
+  document.addEventListener('tlm:viewchange', render);
+  return () => {
+    offStatus();
+    document.removeEventListener('tlm:viewchange', render);
+  };
 }
