@@ -1,29 +1,33 @@
 //! System-wide Nepali typing.
 //!
-//! Type a roman word in any app. When you press Space or punctuation the word is replaced by its Devanagari
-//! spelling. The model is only in memory while you type and is released after a short idle period.
+//! Type a roman word in any app. A non-focus-stealing candidate popup shows up to five ranked
+//! Devanagari suggestions near the caret. Press Space to commit the selected candidate, `1`-`5`
+//! to pick a specific candidate (and remember the choice), arrows to move selection, or Escape
+//! to keep the raw Roman text. The model is only in memory while you type and is released after
+//! a short idle period.
 //!
 //! Ctrl+Alt+Space  turn conversion on or off
 //! Ctrl+Alt+J      swap the last word for the next candidate (and remember the choice)
 //! Ctrl+Alt+Z      put the last word back as typed
 //!
-//! Writing tools on the selected Devanagari text (copied, rewritten on this machine, pasted back):
+//! Writing tool on selected Devanagari text (copied, rewritten on this machine, pasted back):
 //! Ctrl+Alt+F      fix spelling and spacing
-//! Ctrl+Alt+H      make it formal (तपाईं / उहाँ)
-//! Ctrl+Alt+S      summarize
 
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod autostart;
+mod caret;
 mod config;
 mod data;
 mod icons;
 mod notify;
+mod popup;
 
 use enigo::{Direction, Enigo, Key as EKey, Keyboard, Settings};
 use icons::TrayState;
 use muda::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu};
 use notify::ErrorGate;
+use popup::{CandidatePopup, PopupModel};
 use rdev::{listen, EventType, Key};
 use std::net::TcpListener;
 use std::path::PathBuf;
@@ -58,6 +62,39 @@ enum AppEvent {
     ToggleChanged(bool),
     ErrorState(String),
     ClearError,
+    ShowPopup(PopupModel),
+    HidePopup,
+}
+
+/// Shared state for the active live candidate popup.
+#[derive(Default)]
+struct LiveState {
+    roman: String,
+    candidates: Vec<String>,
+    selected: usize,
+    seq: u64,
+}
+
+impl LiveState {
+    fn clear(&mut self) {
+        self.roman.clear();
+        self.candidates.clear();
+        self.selected = 0;
+        self.seq = self.seq.wrapping_add(1);
+    }
+
+    fn move_selection(&mut self, delta: isize) -> Option<PopupModel> {
+        if self.candidates.is_empty() {
+            return None;
+        }
+        let len = self.candidates.len() as isize;
+        self.selected = (self.selected as isize + delta).rem_euclid(len) as usize;
+        Some(PopupModel::new(
+            self.roman.clone(),
+            self.candidates.clone(),
+            self.selected,
+        ))
+    }
 }
 
 fn should_queue_warm(loaded: &AtomicBool, warm_pending: &AtomicBool) -> bool {
@@ -190,7 +227,9 @@ struct Typed {
 }
 
 enum Job {
-    Convert { roman: String, delimiter: char, typed: Arc<Mutex<Typed>> },
+    Preview { roman: String, seq: u64 },
+    Convert { roman: String, delimiter: char, selected: usize, typed: Arc<Mutex<Typed>> },
+    CommitPick { roman: String, idx: usize, extra_erase: usize },
     Cycle,
     Revert,
     Warm,
@@ -203,8 +242,22 @@ struct Last {
     roman: String,
     cands: Vec<String>,
     idx: usize,
-    delimiter: char,
+    delimiter: Option<char>,
     shown: usize,
+}
+
+fn candidate_digit(k: Key, shift: bool) -> Option<usize> {
+    if shift {
+        return None;
+    }
+    match k {
+        Key::Num1 | Key::Kp1 => Some(0),
+        Key::Num2 | Key::Kp2 => Some(1),
+        Key::Num3 | Key::Kp3 => Some(2),
+        Key::Num4 | Key::Kp4 => Some(3),
+        Key::Num5 | Key::Kp5 => Some(4),
+        _ => None,
+    }
 }
 
 fn letter(k: Key, shift: bool) -> Option<char> {
@@ -321,10 +374,23 @@ fn run_tool(enigo: &mut Enigo, state: &mut WorkerState, tool: &str) {
     if std::env::var_os("TLM_DEBUG").is_some() { eprintln!("{tool} took {:?}", t0.elapsed()); }
 }
 
-fn with_delim(word: &str, d: char, danda: bool) -> String {
+fn with_delim(word: &str, d: Option<char>, danda: bool) -> String {
     let mut s = word.to_string();
-    s.push(if d == '.' && danda && word.chars().last().is_some_and(|c| ('\u{0900}'..='\u{097F}').contains(&c)) { '।' } else { d });
+    if let Some(d) = d {
+        s.push(if d == '.' && danda && word.chars().last().is_some_and(|c| ('\u{0900}'..='\u{097F}').contains(&c)) { '।' } else { d });
+    }
     s
+}
+
+fn record_learned(state: &mut WorkerState, roman: &str, word: &str) {
+    let key = roman.to_ascii_lowercase();
+    state.used = Instant::now();
+    state.user.retain(|(r, _)| *r != key);
+    state.user.push((key, word.to_string()));
+    if let Some(e) = state.engine.as_mut() {
+        e.learn(roman, word);
+    }
+    config::save_user(&state.user);
 }
 
 fn recv_job_with_idle<F: Fn() -> Duration>(
@@ -368,6 +434,7 @@ fn recv_job_with_idle<F: Fn() -> Duration>(
 fn worker(
     rx: Receiver<Job>,
     mut state: WorkerState,
+    live: Arc<Mutex<LiveState>>,
     danda: Arc<AtomicBool>,
     idle_secs: Arc<AtomicU64>,
 ) {
@@ -377,6 +444,7 @@ fn worker(
         return;
     };
     let mut last: Option<Last> = None;
+    let mut prev_word: Option<String> = None;
     while let Some(job) = recv_job_with_idle(&rx, &mut state, || {
         Duration::from_secs(idle_secs.load(Ordering::SeqCst))
     }) {
@@ -393,16 +461,60 @@ fn worker(
             }
             Job::Tool(tool) => {
                 last = None;
+                prev_word = None;
                 run_tool(&mut enigo, &mut state, tool);
             }
-            Job::Convert { roman, delimiter, typed } => {
+            Job::Preview { roman, seq } => {
+                // Drop stale preview jobs if newer keystrokes arrived
+                if live.lock().unwrap().seq != seq {
+                    continue;
+                }
+                let Some(engine) = state.engine() else { continue };
+                if !engine.is_word(&roman) {
+                    state.send_event(AppEvent::HidePopup);
+                    continue;
+                }
+                let cands = engine.suggest_with_context(&roman, prev_word.as_deref(), 5);
+                let model = {
+                    let mut st = live.lock().unwrap();
+                    if st.seq != seq {
+                        continue;
+                    }
+                    st.roman = roman.clone();
+                    st.candidates = cands.clone();
+                    st.selected = 0;
+                    PopupModel::new(roman, cands, 0)
+                };
+                state.send_event(AppEvent::ShowPopup(model));
+            }
+            Job::CommitPick { roman, idx, extra_erase } => {
                 last = None;
                 let Some(engine) = state.engine() else { continue };
                 if !engine.is_word(&roman) {
                     continue;
                 }
-                let cands = engine.suggest(&roman, 5);
-                let Some(word) = cands.first().cloned() else { continue };
+                let cands = engine.suggest_with_context(&roman, prev_word.as_deref(), 5);
+                let picked_idx = idx.min(cands.len().saturating_sub(1));
+                let Some(word) = cands.get(picked_idx).cloned() else { continue };
+                let shown = word.chars().count();
+                if std::env::var_os("TLM_DEBUG").is_some() {
+                    eprintln!("pick {roman:?}[{picked_idx}] -> {word:?}");
+                }
+                replace(&mut enigo, roman.chars().count() + extra_erase, &word);
+                record_learned(&mut state, &roman, &word);
+                prev_word = Some(word);
+                last = Some(Last { roman, cands, idx: picked_idx, delimiter: None, shown });
+            }
+            Job::Convert { roman, delimiter, selected, typed } => {
+                last = None;
+                let Some(engine) = state.engine() else { continue };
+                if !engine.is_word(&roman) {
+                    prev_word = None;
+                    continue;
+                }
+                let cands = engine.suggest_with_context(&roman, prev_word.as_deref(), 5);
+                let picked_idx = selected.min(cands.len().saturating_sub(1));
+                let Some(word) = cands.get(picked_idx).cloned() else { continue };
                 // keys typed while the model was working are still on screen after the word: put them back
                 let (extra, abort) = {
                     let mut t = typed.lock().unwrap();
@@ -412,11 +524,19 @@ fn worker(
                 if abort {
                     continue;
                 }
-                let text = with_delim(&word, delimiter, use_danda);
+                let text = with_delim(&word, Some(delimiter), use_danda);
                 let shown = text.chars().count();
                 if std::env::var_os("TLM_DEBUG").is_some() { eprintln!("convert {roman:?} -> {text:?} extra={extra:?}"); }
                 replace(&mut enigo, roman.chars().count() + 1 + extra.chars().count(), &format!("{text}{extra}"));
-                last = Some(Last { roman, cands, idx: 0, delimiter, shown });
+                if picked_idx > 0 {
+                    record_learned(&mut state, &roman, &word);
+                }
+                prev_word = if matches!(delimiter, '.' | '?' | '!' | ';' | ':') {
+                    None
+                } else {
+                    Some(word)
+                };
+                last = Some(Last { roman, cands, idx: picked_idx, delimiter: Some(delimiter), shown });
             }
             Job::Cycle | Job::Revert => {
                 let Some(l) = last.as_mut() else { continue };
@@ -427,17 +547,33 @@ fn worker(
                 replace(&mut enigo, l.shown, &text);
                 l.shown = text.chars().count();
                 if cycle && l.idx < l.cands.len() {
-                    state.used = Instant::now();
-                    state.user.retain(|(r, _)| *r != l.roman);
-                    state.user.push((l.roman.to_ascii_lowercase(), word.clone()));
-                    if let Some(e) = state.engine.as_mut() {
-                        e.learn(&l.roman, &word);
-                    }
-                    config::save_user(&state.user);
+                    record_learned(&mut state, &l.roman, &word);
+                    prev_word = Some(word);
+                } else {
+                    prev_word = None;
                 }
             }
         }
     }
+}
+
+fn shortcut_labels() -> &'static [&'static str] {
+    &[
+        "Ctrl+Alt+Space  —  Toggle Nepali typing",
+        "1-5 / Arrows    —  Pick candidate from popup",
+        "Space / Esc     —  Commit candidate / Keep Roman",
+        "Ctrl+Alt+J      —  Next candidate",
+        "Ctrl+Alt+Z      —  Undo last word",
+        "Ctrl+Alt+F      —  Fix spelling & spacing",
+    ]
+}
+
+fn help_text() -> String {
+    format!(
+        "tlm-desktop {}\nType roman Nepali anywhere with inline candidate suggestions.\n\n  1-5 / Arrows    pick a candidate from the popup\n  Space / Esc     commit selected candidate / keep raw Roman text\n  Ctrl+Alt+Space  turn on or off\n  Ctrl+Alt+J      next candidate for the last word\n  Ctrl+Alt+Z      undo the last conversion\n\n  On selected Nepali text:\n  Ctrl+Alt+F      fix spelling and spacing\n\n  --install       start at login\n  --uninstall     do not start at login\n\nConfig: {}",
+        env!("CARGO_PKG_VERSION"),
+        config::path().display()
+    )
 }
 
 struct TrayMenuHandles {
@@ -465,14 +601,15 @@ fn build_tray_menu(cfg: &config::Config) -> TrayMenuHandles {
     }
 
     let shortcuts_submenu = Submenu::new("Shortcuts", true);
+    let labels = shortcut_labels();
     let _ = shortcuts_submenu.append_items(&[
-        &MenuItem::new("Ctrl+Alt+Space  —  Toggle Nepali typing", false, None),
-        &MenuItem::new("Ctrl+Alt+J      —  Next candidate", false, None),
-        &MenuItem::new("Ctrl+Alt+Z      —  Undo last word", false, None),
+        &MenuItem::new(labels[0], false, None),
+        &MenuItem::new(labels[1], false, None),
+        &MenuItem::new(labels[2], false, None),
+        &MenuItem::new(labels[3], false, None),
+        &MenuItem::new(labels[4], false, None),
         &PredefinedMenuItem::separator(),
-        &MenuItem::new("Ctrl+Alt+F      —  Fix spelling & spacing", false, None),
-        &MenuItem::new("Ctrl+Alt+H      —  Make formal (तपाईं / उहाँ)", false, None),
-        &MenuItem::new("Ctrl+Alt+S      —  Summarize selection", false, None),
+        &MenuItem::new(labels[5], false, None),
     ]);
 
     let quit_item = MenuItem::new("Quit", true, None);
@@ -536,7 +673,7 @@ fn main() {
     utf8_locale();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        println!("tlm-desktop {}\nType roman Nepali anywhere.\n\n  Ctrl+Alt+Space  turn on or off\n  Ctrl+Alt+J      next candidate for the last word\n  Ctrl+Alt+Z      undo the last conversion\n\n  On selected Nepali text:\n  Ctrl+Alt+F      fix spelling and spacing\n  Ctrl+Alt+H      make formal (तपाईं)\n  Ctrl+Alt+S      summarize\n\n  --install       start at login\n  --uninstall     do not start at login\n\nConfig: {}", env!("CARGO_PKG_VERSION"), config::path().display());
+        println!("{}", help_text());
         return;
     }
     if args.iter().any(|a| a == "--version") {
@@ -590,16 +727,18 @@ fn main() {
     let danda_flag = Arc::new(AtomicBool::new(cfg.danda));
     let idle_secs_flag = Arc::new(AtomicU64::new(cfg.idle_secs));
     let reset_buf = Arc::new(AtomicBool::new(false));
+    let live_state = Arc::new(Mutex::new(LiveState::default()));
 
     let state = WorkerState::new(config::load_user(), dir, errors.clone(), Some(proxy.clone()));
     let (tx, rx) = channel::<Job>();
 
     let w_danda = danda_flag.clone();
     let w_idle_secs = idle_secs_flag.clone();
+    let w_live = live_state.clone();
     let mut worker_handle = Some(
         std::thread::Builder::new()
             .name("tlm-worker".into())
-            .spawn(move || worker(rx, state, w_danda, w_idle_secs))
+            .spawn(move || worker(rx, state, w_live, w_danda, w_idle_secs))
             .expect("spawn worker thread"),
     );
 
@@ -607,6 +746,7 @@ fn main() {
     let listener_tx = tx.clone();
     let listener_enabled = enabled_flag.clone();
     let listener_reset = reset_buf.clone();
+    let listener_live = live_state.clone();
     let listener_errors = errors.clone();
     let listener_proxy = proxy.clone();
     let _ = std::thread::Builder::new().name("tlm-listener".into()).spawn(move || {
@@ -623,6 +763,8 @@ fn main() {
             if listener_reset.swap(false, Ordering::SeqCst) {
                 buf.clear();
                 fresh = false;
+                listener_live.lock().unwrap().clear();
+                let _ = cb_proxy.send_event(AppEvent::HidePopup);
             }
             match event.event_type {
                 EventType::KeyRelease(k) => match k {
@@ -665,6 +807,8 @@ fn main() {
                                 listener_enabled.store(next, Ordering::SeqCst);
                                 buf.clear();
                                 fresh = false;
+                                listener_live.lock().unwrap().clear();
+                                let _ = cb_proxy.send_event(AppEvent::HidePopup);
                                 let _ = cb_proxy.send_event(AppEvent::ToggleChanged(next));
                             }
                             Key::KeyJ if listener_enabled.load(Ordering::SeqCst) && fresh => {
@@ -674,10 +818,12 @@ fn main() {
                                 let _ = listener_tx.send(Job::Revert);
                                 fresh = false;
                             }
-                            Key::KeyF | Key::KeyH | Key::KeyS => {
+                            Key::KeyF => {
                                 buf.clear();
                                 fresh = false;
-                                let _ = listener_tx.send(Job::Tool(match k { Key::KeyF => "fix", Key::KeyH => "formal", _ => "summary" }));
+                                listener_live.lock().unwrap().clear();
+                                let _ = cb_proxy.send_event(AppEvent::HidePopup);
+                                let _ = listener_tx.send(Job::Tool("fix"));
                             }
                             _ => {}
                         }
@@ -688,7 +834,11 @@ fn main() {
                     }
                     fresh = false;
                     if ctrl || alt || meta {
-                        buf.clear();
+                        if !buf.is_empty() {
+                            buf.clear();
+                            listener_live.lock().unwrap().clear();
+                            let _ = cb_proxy.send_event(AppEvent::HidePopup);
+                        }
                         return;
                     }
                     if let Some(c) = letter(k, shift) {
@@ -698,17 +848,78 @@ fn main() {
                         if buf.len() < 40 {
                             buf.push(c);
                         }
+                        let seq = {
+                            let mut st = listener_live.lock().unwrap();
+                            st.seq = st.seq.wrapping_add(1);
+                            st.seq
+                        };
+                        let _ = listener_tx.send(Job::Preview { roman: buf.clone(), seq });
                     } else if k == Key::Backspace {
                         buf.pop();
+                        if buf.is_empty() {
+                            listener_live.lock().unwrap().clear();
+                            let _ = cb_proxy.send_event(AppEvent::HidePopup);
+                        } else {
+                            let seq = {
+                                let mut st = listener_live.lock().unwrap();
+                                st.seq = st.seq.wrapping_add(1);
+                                st.seq
+                            };
+                            let _ = listener_tx.send(Job::Preview { roman: buf.clone(), seq });
+                        }
+                    } else if k == Key::Escape && !buf.is_empty() {
+                        buf.clear();
+                        listener_live.lock().unwrap().clear();
+                        let _ = cb_proxy.send_event(AppEvent::HidePopup);
+                    } else if k == Key::DownArrow && !buf.is_empty() {
+                        if let Some(model) = listener_live.lock().unwrap().move_selection(1) {
+                            let _ = cb_proxy.send_event(AppEvent::ShowPopup(model));
+                        }
+                    } else if k == Key::UpArrow && !buf.is_empty() {
+                        if let Some(model) = listener_live.lock().unwrap().move_selection(-1) {
+                            let _ = cb_proxy.send_event(AppEvent::ShowPopup(model));
+                        }
+                    } else if let Some(idx) = candidate_digit(k, shift) {
+                        if !buf.is_empty() {
+                            let can_pick = {
+                                let st = listener_live.lock().unwrap();
+                                idx < st.candidates.len()
+                            };
+                            if can_pick {
+                                let roman = std::mem::take(&mut buf);
+                                listener_live.lock().unwrap().clear();
+                                let _ = cb_proxy.send_event(AppEvent::HidePopup);
+                                let _ = listener_tx.send(Job::CommitPick { roman, idx, extra_erase: 1 });
+                                fresh = true;
+                            } else {
+                                buf.clear();
+                                listener_live.lock().unwrap().clear();
+                                let _ = cb_proxy.send_event(AppEvent::HidePopup);
+                            }
+                        }
                     } else if let Some(d) = delimiter(k, shift) {
                         if !buf.is_empty() {
+                            let selected = {
+                                let mut st = listener_live.lock().unwrap();
+                                let s = st.selected;
+                                st.clear();
+                                s
+                            };
+                            let _ = cb_proxy.send_event(AppEvent::HidePopup);
                             let typed = Arc::new(Mutex::new(Typed::default()));
                             pending = Some(typed.clone());
-                            let _ = listener_tx.send(Job::Convert { roman: std::mem::take(&mut buf), delimiter: d, typed });
+                            let _ = listener_tx.send(Job::Convert {
+                                roman: std::mem::take(&mut buf),
+                                delimiter: d,
+                                selected,
+                                typed,
+                            });
                             fresh = true;
                         }
-                    } else {
+                    } else if !buf.is_empty() {
                         buf.clear();
+                        listener_live.lock().unwrap().clear();
+                        let _ = cb_proxy.send_event(AppEvent::HidePopup);
                     }
                 }
                 _ => {}
@@ -724,11 +935,12 @@ fn main() {
 
     let mut tray_icon: Option<TrayIcon> = None;
     let mut handles: Option<TrayMenuHandles> = None;
+    let mut candidate_popup: Option<CandidatePopup> = None;
     let mut error_reason = initial_error;
     let mut job_tx = Some(tx);
     let mut tcp_lock = Some(tcp_lock);
 
-    event_loop.run(move |event, _, control_flow| {
+    event_loop.run(move |event, target, control_flow| {
         *control_flow = ControlFlow::Wait;
 
         match event {
@@ -745,11 +957,30 @@ fn main() {
                     Ok(t) => tray_icon = Some(t),
                     Err(e) => eprintln!("tlm-desktop: cannot create tray icon: {e}"),
                 }
+                match CandidatePopup::new(target) {
+                    Ok(p) => candidate_popup = Some(p),
+                    Err(e) => eprintln!("tlm-desktop: cannot create candidate popup: {e}"),
+                }
                 handles = Some(built);
             }
             Event::UserEvent(app_event) => match app_event {
+                AppEvent::ShowPopup(model) => {
+                    if let Some(ref mut p) = candidate_popup {
+                        p.show(&model);
+                    }
+                }
+                AppEvent::HidePopup => {
+                    if let Some(ref mut p) = candidate_popup {
+                        p.hide();
+                    }
+                }
                 AppEvent::ToggleChanged(is_on) => {
                     cfg.enabled = is_on;
+                    if !is_on {
+                        if let Some(ref mut p) = candidate_popup {
+                            p.hide();
+                        }
+                    }
                     if let Some(ref h) = handles {
                         h.toggle_item.set_checked(is_on);
                     }
@@ -793,6 +1024,7 @@ fn main() {
                             let _ = wh.join();
                         }
                         tcp_lock.take();
+                        candidate_popup.take();
                         tray_icon.take();
                         *control_flow = ControlFlow::Exit;
                     } else if let Some(&(secs, _)) = h.idle_items.iter().find(|(_, item)| ev.id == *item.id()) {
@@ -917,5 +1149,44 @@ mod tests {
         assert!(!ENGINE_LOADED.load(Ordering::Acquire));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn deprecated_formal_and_summarize_shortcuts_are_removed() {
+        let help = help_text();
+        assert!(help.contains("Ctrl+Alt+F"));
+        assert!(!help.contains("Ctrl+Alt+H"));
+        assert!(!help.contains("Ctrl+Alt+S "));
+        assert!(!help.to_lowercase().contains("summarize"));
+        assert!(!help.to_lowercase().contains("formal"));
+
+        let labels = shortcut_labels().join("\n");
+        assert!(labels.contains("Ctrl+Alt+F"));
+        assert!(!labels.contains("Ctrl+Alt+H"));
+        assert!(!labels.contains("Ctrl+Alt+S "));
+        assert!(!labels.to_lowercase().contains("summarize"));
+        assert!(!labels.to_lowercase().contains("formal"));
+    }
+
+    #[test]
+    fn live_state_navigation_and_digit_mapping() {
+        let mut live = LiveState {
+            roman: "kam".into(),
+            candidates: vec!["काम".into(), "कम".into(), "कम्".into()],
+            selected: 0,
+            seq: 1,
+        };
+        let m = live.move_selection(1).unwrap();
+        assert_eq!(m.selected, 1);
+        let m = live.move_selection(-2).unwrap();
+        assert_eq!(m.selected, 2);
+        live.clear();
+        assert!(live.candidates.is_empty());
+        assert_eq!(live.selected, 0);
+
+        assert_eq!(candidate_digit(Key::Num1, false), Some(0));
+        assert_eq!(candidate_digit(Key::Num3, false), Some(2));
+        assert_eq!(candidate_digit(Key::Num5, false), Some(4));
+        assert_eq!(candidate_digit(Key::Num1, true), None);
     }
 }
