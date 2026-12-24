@@ -1,4 +1,4 @@
-//! Programmatically rendered 32x32 RGBA tray icons for ON, OFF, and Error states.
+//! Programmatically rendered 32x32 RGBA tray icons for ON, Preeti, Paused, OFF, and Error states.
 //!
 //! Avoids external image decoder dependencies to keep the single-binary footprint minimal.
 
@@ -9,6 +9,8 @@ pub const ICON_SIZE: u32 = 32;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayState {
     On,
+    OnPreeti,
+    Paused,
     Off,
     Error,
 }
@@ -19,9 +21,13 @@ pub fn render_rgba(state: TrayState) -> Vec<u8> {
     let mut buf = vec![0u8; size * size * 4];
 
     let (bg, border, fg) = match state {
-        // Active Nepali mode: Nepal crimson badge with crisp white Devanagari "न"
+        // Active Nepali Unicode mode: Nepal crimson badge with crisp white Devanagari "न"
         TrayState::On => ([220, 20, 60, 255], [165, 14, 44, 255], [255, 255, 255, 255]),
-        // Inactive / muted mode: slate gray badge with dimmed Devanagari "न"
+        // Active Nepali Preeti mode: deep indigo badge with white "न" and amber-gold corner dot
+        TrayState::OnPreeti => ([79, 70, 229, 255], [55, 48, 163, 255], [255, 255, 255, 255]),
+        // Auto-paused (excluded app or password field): warm amber badge with white pause bars
+        TrayState::Paused => ([217, 119, 6, 255], [161, 86, 4, 255], [255, 255, 255, 255]),
+        // Inactive / manually OFF mode: slate gray badge with dimmed Devanagari "न"
         TrayState::Off => ([100, 110, 125, 215], [72, 80, 92, 235], [220, 224, 230, 220]),
         // Error state: amber-red warning badge with crisp white "!"
         TrayState::Error => ([217, 70, 20, 255], [160, 42, 8, 255], [255, 255, 255, 255]),
@@ -31,7 +37,7 @@ pub fn render_rgba(state: TrayState) -> Vec<u8> {
     draw_rounded_rect(&mut buf, size, 1.0, 1.0, 30.0, 30.0, 7.0, bg, border);
 
     match state {
-        TrayState::On | TrayState::Off => {
+        TrayState::On | TrayState::OnPreeti | TrayState::Off => {
             // Draw Devanagari "न" (na):
             // 1. Top shirorekha (headline bar)
             fill_capsule(&mut buf, size, 7.0, 9.0, 25.0, 9.0, 1.4, fg);
@@ -42,6 +48,17 @@ pub fn render_rgba(state: TrayState) -> Vec<u8> {
             // 4. Rounded left drop / loop of "न"
             fill_circle(&mut buf, size, 11.0, 17.8, 3.0, fg);
             fill_circle(&mut buf, size, 11.0, 17.8, 1.15, bg);
+
+            if state == TrayState::OnPreeti {
+                // Distinct gold indicator dot in the bottom-right corner for Preeti mode
+                fill_circle(&mut buf, size, 25.0, 25.0, 4.6, border);
+                fill_circle(&mut buf, size, 25.0, 25.0, 3.6, [251, 191, 36, 255]);
+            }
+        }
+        TrayState::Paused => {
+            // Two crisp vertical pause bars "||"
+            fill_capsule(&mut buf, size, 12.0, 9.5, 12.0, 22.5, 2.2, fg);
+            fill_capsule(&mut buf, size, 20.0, 9.5, 20.0, 22.5, 2.2, fg);
         }
         TrayState::Error => {
             // Bold exclamation mark "!"
@@ -167,21 +184,32 @@ mod tests {
 
     #[test]
     fn renders_distinct_valid_icons() {
-        let on = render_rgba(TrayState::On);
-        let off = render_rgba(TrayState::Off);
-        let err = render_rgba(TrayState::Error);
-
+        let states = [
+            TrayState::On,
+            TrayState::OnPreeti,
+            TrayState::Paused,
+            TrayState::Off,
+            TrayState::Error,
+        ];
         let expected_len = (ICON_SIZE * ICON_SIZE * 4) as usize;
-        assert_eq!(on.len(), expected_len);
-        assert_eq!(off.len(), expected_len);
-        assert_eq!(err.len(), expected_len);
+        let rendered: Vec<(TrayState, Vec<u8>)> = states
+            .iter()
+            .map(|&s| {
+                let px = render_rgba(s);
+                assert_eq!(px.len(), expected_len, "unexpected buffer len for {s:?}");
+                assert!(build(s).is_ok(), "build failed for {s:?}");
+                (s, px)
+            })
+            .collect();
 
-        assert_ne!(on, off);
-        assert_ne!(on, err);
-        assert_ne!(off, err);
-
-        assert!(build(TrayState::On).is_ok());
-        assert!(build(TrayState::Off).is_ok());
-        assert!(build(TrayState::Error).is_ok());
+        for i in 0..rendered.len() {
+            for j in (i + 1)..rendered.len() {
+                assert_ne!(
+                    rendered[i].1, rendered[j].1,
+                    "icons for {:?} and {:?} must be visually distinct",
+                    rendered[i].0, rendered[j].0
+                );
+            }
+        }
     }
 }

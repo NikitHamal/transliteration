@@ -14,39 +14,55 @@ pub struct PopupModel {
     pub roman: String,
     pub candidates: Vec<String>,
     pub selected: usize,
+    pub preeti: bool,
 }
 
 impl PopupModel {
-    pub fn new(roman: String, mut candidates: Vec<String>, selected: usize) -> Self {
+    pub fn new(roman: String, mut candidates: Vec<String>, selected: usize, preeti: bool) -> Self {
         candidates.truncate(5);
         let sel = if candidates.is_empty() {
             0
         } else {
             selected.min(candidates.len() - 1)
         };
-        Self { roman, candidates, selected: sel }
+        Self { roman, candidates, selected: sel, preeti }
     }
 
     /// Computes compact popup dimensions in logical pixels.
     pub fn dimensions(&self) -> (u32, u32) {
+        let header_chars = self.roman.chars().count() + if self.preeti { 10 } else { 0 };
         let max_chars = self
             .candidates
             .iter()
             .map(|c| c.chars().count())
             .max()
             .unwrap_or(4)
-            .max(self.roman.chars().count());
-        let width = (max_chars as u32 * 14 + 88).clamp(180, 360);
+            .max(header_chars);
+        let width = (max_chars as u32 * 14 + 88).clamp(180, 380);
         let rows = self.candidates.len().max(1) as u32;
         let height = 28 + rows * 28 + 10;
         (width, height)
+    }
+
+    /// Header text for Windows GDI popup rendering (and cross-platform tests).
+    #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+    pub fn windows_header_text(&self) -> String {
+        if self.preeti {
+            format!("{}  [Preeti]  (1-5 / Space / Esc)", self.roman)
+        } else {
+            format!("{}  (1-5 / Space / Esc)", self.roman)
+        }
     }
 
     /// Plain-text representation for macOS / debugging.
     #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     pub fn format_lines(&self) -> Vec<String> {
         let mut lines = Vec::with_capacity(self.candidates.len() + 1);
-        lines.push(format!("  {}   (Esc: keep)", self.roman));
+        if self.preeti {
+            lines.push(format!("  {}  [Preeti]   (Esc: keep)", self.roman));
+        } else {
+            lines.push(format!("  {}   (Esc: keep)", self.roman));
+        }
         for (i, c) in self.candidates.iter().enumerate() {
             let marker = if i == self.selected { "▸" } else { " " };
             lines.push(format!("{marker} {}. {c}", i + 1));
@@ -173,9 +189,15 @@ mod linux_ui {
     }
 
     pub fn build_markup(model: &PopupModel) -> String {
+        let badge = if model.preeti {
+            " <span background='#4f46e5' foreground='#fef08a' size='small'><b> Preeti </b></span>"
+        } else {
+            ""
+        };
         let mut s = format!(
-            "<span foreground='#94a3b8' size='small'><b>{}</b>  (1-5 / Space / Esc)</span>",
-            escape_pango(&model.roman)
+            "<span foreground='#94a3b8' size='small'><b>{}</b>{}  (1-5 / Space / Esc)</span>",
+            escape_pango(&model.roman),
+            badge
         );
         for (i, c) in model.candidates.iter().enumerate() {
             let esc = escape_pango(c);
@@ -349,7 +371,7 @@ mod windows_ui {
             // Header
             SetTextColor(hdc, 0x00B8_A394);
             let mut hdr_rect = RECT { left: 10, top: 4, right: w - 10, bottom: 26 };
-            let hdr = wide(&format!("{}  (1-5 / Space / Esc)", model.roman));
+            let hdr = wide(&model.windows_header_text());
             DrawTextW(hdc, hdr.as_ptr(), (hdr.len() - 1) as i32, &mut hdr_rect, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
             // Candidate rows
@@ -533,13 +555,37 @@ mod tests {
             "namaste".into(),
             vec!["नमस्ते".into(), "नमश्ते".into(), "नमास्ते".into(), "नमस्त".into(), "नम्स्ते".into(), "extra".into()],
             99,
+            false,
         );
         assert_eq!(m.candidates.len(), 5);
         assert_eq!(m.selected, 4);
+        assert!(!m.preeti);
         let (w, h) = m.dimensions();
         assert!(w >= 180 && h >= 150);
         let lines = m.format_lines();
         assert_eq!(lines.len(), 6);
+        assert!(!lines[0].contains("Preeti"));
         assert!(lines[5].starts_with("▸ 5."));
+        assert!(!m.windows_header_text().contains("Preeti"));
+    }
+
+    #[test]
+    fn popup_model_shows_preeti_badge_in_headers() {
+        let m = PopupModel::new("namaste".into(), vec!["नमस्ते".into()], 0, true);
+        assert!(m.preeti);
+        let lines = m.format_lines();
+        assert!(lines[0].contains("[Preeti]"), "macOS header should show Preeti badge: {}", lines[0]);
+        assert!(
+            m.windows_header_text().contains("[Preeti]"),
+            "Windows header should show Preeti badge: {}",
+            m.windows_header_text()
+        );
+        #[cfg(target_os = "linux")]
+        {
+            let markup = linux_ui::build_markup(&m);
+            assert!(markup.contains("Preeti"), "Linux Pango header should show Preeti badge: {markup}");
+            let uni = PopupModel::new("namaste".into(), vec!["नमस्ते".into()], 0, false);
+            assert!(!linux_ui::build_markup(&uni).contains("Preeti"));
+        }
     }
 }
