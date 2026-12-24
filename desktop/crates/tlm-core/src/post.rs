@@ -136,11 +136,12 @@ fn agree(segs: &mut [Seg], h: &Hybrid) {
         }
 
         let nr = norm_roman(&src_l);
-        if (nr == "para" || nr == "paraa") && matches!(t.as_str(), "पर" | "परा" | "पार" | "पारा") {
-            if next_word_src_lower(segs, i).as_deref() == Some("ma") {
-                t = "पारा".to_string();
-                segs[i].out = t.clone();
-            }
+        if (nr == "para" || nr == "paraa")
+            && matches!(t.as_str(), "पर" | "परा" | "पार" | "पारा")
+            && next_word_src_lower(segs, i).as_deref() == Some("ma")
+        {
+            t = "पारा".to_string();
+            segs[i].out = t.clone();
         }
 
         if src_l == "khana" && (t == "खाना" || t == "खान") {
