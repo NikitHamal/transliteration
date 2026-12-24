@@ -4,10 +4,15 @@
 //! highlighting, using native platform text shaping (GDI on Windows, CoreText/AppKit on macOS,
 //! Pango/GTK3 on Linux) so Devanagari conjuncts and matras render accurately.
 
-use crate::caret::{caret_anchor, clamp_to_work_area, CaretAnchor};
+use crate::caret::{caret_anchor, clamp_to_work_area, monitor_metrics_for, CaretAnchor, MonitorMetrics, WorkArea};
+#[cfg(not(target_os = "windows"))]
 use tao::dpi::{LogicalPosition, LogicalSize};
+#[cfg(target_os = "windows")]
+use tao::dpi::LogicalSize;
 use tao::event_loop::EventLoopWindowTarget;
 use tao::window::{Window, WindowBuilder};
+
+pub const POPUP_WINDOW_TITLE: &str = "Nepali Candidates";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PopupModel {
@@ -54,8 +59,16 @@ impl PopupModel {
         }
     }
 
-    /// Plain-text representation for macOS / debugging.
-    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    /// Computes popup dimensions scaled to physical pixels for a monitor DPI `scale_factor`.
+    #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+    pub fn scaled_dimensions(&self, scale_factor: f64) -> (i32, i32) {
+        let (w, h) = self.dimensions();
+        let sf = scale_factor.max(1.0);
+        (((w as f64) * sf).round() as i32, ((h as f64) * sf).round() as i32)
+    }
+
+    /// Plain-text representation for debugging and tests.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn format_lines(&self) -> Vec<String> {
         let mut lines = Vec::with_capacity(self.candidates.len() + 1);
         if self.preeti {
@@ -77,13 +90,13 @@ pub struct CandidatePopup {
     #[cfg(target_os = "linux")]
     label: gtk::Label,
     #[cfg(target_os = "macos")]
-    text_field: *mut std::ffi::c_void,
+    ui: macos_ui::MacPopupUi,
 }
 
 impl CandidatePopup {
     pub fn new<T>(target: &EventLoopWindowTarget<T>) -> Result<Self, String> {
         let window = WindowBuilder::new()
-            .with_title("TransliterationLM Candidates")
+            .with_title(POPUP_WINDOW_TITLE)
             .with_decorations(false)
             .with_always_on_top(true)
             .with_resizable(false)
@@ -97,7 +110,7 @@ impl CandidatePopup {
         windows_ui::configure_non_activating(&window);
 
         #[cfg(target_os = "macos")]
-        let text_field = macos_ui::configure_non_activating(&window);
+        let ui = macos_ui::configure_non_activating(&window);
 
         #[cfg(target_os = "linux")]
         let label = linux_ui::configure_non_activating(&window);
@@ -108,7 +121,7 @@ impl CandidatePopup {
             #[cfg(target_os = "linux")]
             label,
             #[cfg(target_os = "macos")]
-            text_field,
+            ui,
         })
     }
 
@@ -117,36 +130,42 @@ impl CandidatePopup {
             self.hide();
             return;
         }
-        let (w, h) = model.dimensions();
-        let (sw, sh) = self
-            .window
-            .current_monitor()
-            .or_else(|| self.window.primary_monitor())
-            .map(|m| {
-                let s = m.size();
-                let sf = m.scale_factor();
-                ((s.width as f64 / sf) as i32, (s.height as f64 / sf) as i32)
-            })
-            .unwrap_or((1920, 1080));
         let anchor = caret_anchor().unwrap_or(CaretAnchor { x: 240, y: 240, line_height: 22 });
-        let (x, y) = clamp_to_work_area(anchor, w as i32, h as i32, sw, sh);
+        let metrics = monitor_metrics_for(anchor).unwrap_or(MonitorMetrics {
+            work_area: WorkArea { left: 0, top: 0, right: 1920, bottom: 1080 },
+            scale_factor: 1.0,
+        });
 
         #[cfg(target_os = "windows")]
         {
-            windows_ui::show_and_paint(&self.window, model, x, y, w as i32, h as i32);
+            let (phys_w, phys_h) = model.scaled_dimensions(metrics.scale_factor);
+            let (x, y) = clamp_to_work_area(anchor, phys_w, phys_h, metrics.work_area);
+            windows_ui::show_and_paint(
+                &self.window,
+                model,
+                x,
+                y,
+                phys_w,
+                phys_h,
+                metrics.scale_factor,
+            );
             self.visible = true;
         }
 
         #[cfg(target_os = "macos")]
         {
+            let (w, h) = model.dimensions();
+            let (x, y) = clamp_to_work_area(anchor, w as i32, h as i32, metrics.work_area);
             self.window.set_inner_size(LogicalSize::new(w as f64, h as f64));
             self.window.set_outer_position(LogicalPosition::new(x as f64, y as f64));
-            macos_ui::show_and_update(&self.window, self.text_field, model, w as f64, h as f64);
+            macos_ui::show_and_update(&self.window, &self.ui, model, w as f64, h as f64);
             self.visible = true;
         }
 
         #[cfg(target_os = "linux")]
         {
+            let (w, h) = model.dimensions();
+            let (x, y) = clamp_to_work_area(anchor, w as i32, h as i32, metrics.work_area);
             self.window.set_inner_size(LogicalSize::new(w as f64, h as f64));
             self.window.set_outer_position(LogicalPosition::new(x as f64, y as f64));
             linux_ui::show_and_update(&self.window, &self.label, model);
@@ -308,6 +327,7 @@ mod windows_ui {
         fn GetDC(hwnd: HWND) -> HDC;
         fn ReleaseDC(hwnd: HWND, hdc: HDC) -> i32;
         fn FillRect(hdc: HDC, lprc: *const RECT, hbr: HBRUSH) -> i32;
+        fn FrameRect(hdc: HDC, lprc: *const RECT, hbr: HBRUSH) -> i32;
         fn DrawTextW(hdc: HDC, text: *const u16, count: i32, rect: *mut RECT, format: u32) -> i32;
     }
 
@@ -349,8 +369,19 @@ mod windows_ui {
         }
     }
 
-    pub fn show_and_paint(window: &Window, model: &PopupModel, x: i32, y: i32, w: i32, h: i32) {
+    pub fn show_and_paint(
+        window: &Window,
+        model: &PopupModel,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        scale: f64,
+    ) {
         let hwnd = window.hwnd() as HWND;
+        let sf = scale.max(1.0);
+        let px = |logical: i32| ((logical as f64) * sf).round() as i32;
+
         // SAFETY: Valid HWND and GDI resources released before returning.
         unsafe {
             SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
@@ -359,39 +390,84 @@ mod windows_ui {
                 return;
             }
             let bg_brush = CreateSolidBrush(0x003B_291E); // #1e293b (BGR)
+            let border_brush = CreateSolidBrush(0x0069_5547); // #475569 (BGR)
             let sel_brush = CreateSolidBrush(0x00EB_6325); // #2563eb (BGR)
             let full = RECT { left: 0, top: 0, right: w, bottom: h };
             FillRect(hdc, &full, bg_brush);
+            FrameRect(hdc, &full, border_brush);
 
             let face = wide("Nirmala UI");
-            let font = CreateFontW(-16, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
-            let old_font = SelectObject(hdc, font);
+            let hdr_font = CreateFontW(
+                -px(13).max(10),
+                0,
+                0,
+                0,
+                600,
+                0,
+                0,
+                0,
+                1,
+                0,
+                0,
+                5,
+                0,
+                face.as_ptr(),
+            );
+            let row_font = CreateFontW(
+                -px(16).max(12),
+                0,
+                0,
+                0,
+                400,
+                0,
+                0,
+                0,
+                1,
+                0,
+                0,
+                5,
+                0,
+                face.as_ptr(),
+            );
+            let old_font = SelectObject(hdc, hdr_font);
             SetBkMode(hdc, TRANSPARENT);
 
             // Header
-            SetTextColor(hdc, 0x00B8_A394);
-            let mut hdr_rect = RECT { left: 10, top: 4, right: w - 10, bottom: 26 };
+            SetTextColor(hdc, 0x00B8_A394); // #94a3b8 (BGR)
+            let mut hdr_rect = RECT {
+                left: px(10),
+                top: px(4),
+                right: w - px(10),
+                bottom: px(26),
+            };
             let hdr = wide(&model.windows_header_text());
             DrawTextW(hdc, hdr.as_ptr(), (hdr.len() - 1) as i32, &mut hdr_rect, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
             // Candidate rows
+            SelectObject(hdc, row_font);
+            let row_start = px(28);
+            let row_step = px(28);
+            let row_h = px(26);
+            let pad_x = px(6);
             for (i, cand) in model.candidates.iter().enumerate() {
-                let top = 28 + (i as i32) * 28;
-                let mut row = RECT { left: 6, top, right: w - 6, bottom: top + 26 };
+                let top = row_start + (i as i32) * row_step;
+                let mut row = RECT { left: pad_x, top, right: w - pad_x, bottom: top + row_h };
                 if i == model.selected {
                     FillRect(hdc, &row, sel_brush);
                     SetTextColor(hdc, 0x00FF_FFFF);
                 } else {
-                    SetTextColor(hdc, 0x00F0_E8E2);
+                    SetTextColor(hdc, 0x00F0_E8E2); // #e2e8f0 (BGR)
                 }
-                row.left += 6;
+                row.left += pad_x;
                 let txt = wide(&format!("{}. {cand}", i + 1));
                 DrawTextW(hdc, txt.as_ptr(), (txt.len() - 1) as i32, &mut row, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
             }
 
             SelectObject(hdc, old_font);
-            DeleteObject(font);
+            DeleteObject(hdr_font);
+            DeleteObject(row_font);
             DeleteObject(bg_brush);
+            DeleteObject(border_brush);
             DeleteObject(sel_brush);
             ReleaseDC(hwnd, hdc);
         }
@@ -414,6 +490,13 @@ mod macos_ui {
 
     type Id = *mut c_void;
     type Sel = *const c_void;
+
+    const MAX_ROWS: usize = 5;
+
+    pub struct MacPopupUi {
+        header: Id,
+        rows: [(Id, Id); MAX_ROWS],
+    }
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -476,9 +559,25 @@ mod macos_ui {
         f(obj, s, v);
     }
 
+    unsafe fn msg_void_f64(obj: Id, s: Sel, v: f64) {
+        let f: extern "C" fn(Id, Sel, f64) = std::mem::transmute(objc_msgSend as *const ());
+        f(obj, s, v);
+    }
+
     unsafe fn msg_void_id(obj: Id, s: Sel, v: Id) {
         let f: extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc_msgSend as *const ());
         f(obj, s, v);
+    }
+
+    unsafe fn msg_id_f64(obj: Id, s: Sel, v: f64) -> Id {
+        let f: extern "C" fn(Id, Sel, f64) -> Id = std::mem::transmute(objc_msgSend as *const ());
+        f(obj, s, v)
+    }
+
+    unsafe fn msg_id_rgba(obj: Id, s: Sel, r: f64, g: f64, b: f64, a: f64) -> Id {
+        let f: extern "C" fn(Id, Sel, f64, f64, f64, f64) -> Id =
+            std::mem::transmute(objc_msgSend as *const ());
+        f(obj, s, r, g, b, a)
     }
 
     unsafe fn msg_id_rect(obj: Id, s: Sel, r: NSRect) -> Id {
@@ -498,7 +597,36 @@ mod macos_ui {
         f(cls("NSString"), sel("stringWithUTF8String:"), c.as_ptr())
     }
 
-    pub fn configure_non_activating(window: &Window) -> Id {
+    unsafe fn ns_color(r: u8, g: u8, b: u8, a: f64) -> Id {
+        msg_id_rgba(
+            cls("NSColor"),
+            sel("colorWithSRGBRed:green:blue:alpha:"),
+            f64::from(r) / 255.0,
+            f64::from(g) / 255.0,
+            f64::from(b) / 255.0,
+            a,
+        )
+    }
+
+    unsafe fn cg_color(r: u8, g: u8, b: u8, a: f64) -> Id {
+        msg_id(ns_color(r, g, b, a), sel("CGColor"))
+    }
+
+    unsafe fn make_label(frame: NSRect, font: Id, color: Id) -> Id {
+        let tf = msg_id_rect(msg_id(cls("NSTextField"), sel("alloc")), sel("initWithFrame:"), frame);
+        msg_void_bool(tf, sel("setEditable:"), false);
+        msg_void_bool(tf, sel("setSelectable:"), false);
+        msg_void_bool(tf, sel("setBezeled:"), false);
+        msg_void_bool(tf, sel("setDrawsBackground:"), false);
+        msg_void_id(tf, sel("setFont:"), font);
+        msg_void_id(tf, sel("setTextColor:"), color);
+        // NSLineBreakByTruncatingTail = 4
+        msg_void_usize(tf, sel("setLineBreakMode:"), 4);
+        msg_void_isize(tf, sel("setMaximumNumberOfLines:"), 1);
+        tf
+    }
+
+    pub fn configure_non_activating(window: &Window) -> MacPopupUi {
         let ns_win = window.ns_window() as Id;
         unsafe {
             // NSFloatingWindowLevel = 3
@@ -506,32 +634,119 @@ mod macos_ui {
             // CanJoinAllSpaces (1 << 0) | FullScreenAuxiliary (1 << 8)
             msg_void_usize(ns_win, sel("setCollectionBehavior:"), (1 << 0) | (1 << 8));
             msg_void_bool(ns_win, sel("setIgnoresMouseEvents:"), true);
+            msg_void_bool(ns_win, sel("setOpaque:"), false);
+            msg_void_id(ns_win, sel("setBackgroundColor:"), msg_id(cls("NSColor"), sel("clearColor")));
+            msg_void_bool(ns_win, sel("setHasShadow:"), true);
 
+            // Layer-backed dark rounded container matching GTK3 and Win32 (#1e293b surface, #475569 border).
             let content = msg_id(ns_win, sel("contentView"));
-            let frame = NSRect {
-                origin: NSPoint { x: 8.0, y: 6.0 },
-                size: NSSize { width: 204.0, height: 158.0 },
+            msg_void_bool(content, sel("setWantsLayer:"), true);
+            let layer = msg_id(content, sel("layer"));
+            if !layer.is_null() {
+                msg_void_id(layer, sel("setBackgroundColor:"), cg_color(0x1e, 0x29, 0x3b, 1.0));
+                msg_void_id(layer, sel("setBorderColor:"), cg_color(0x47, 0x55, 0x69, 1.0));
+                msg_void_f64(layer, sel("setBorderWidth:"), 1.0);
+                msg_void_f64(layer, sel("setCornerRadius:"), 8.0);
+                msg_void_bool(layer, sel("setMasksToBounds:"), true);
+            }
+
+            let zero = NSRect {
+                origin: NSPoint { x: 0.0, y: 0.0 },
+                size: NSSize { width: 100.0, height: 20.0 },
             };
-            let tf = msg_id_rect(msg_id(cls("NSTextField"), sel("alloc")), sel("initWithFrame:"), frame);
-            msg_void_bool(tf, sel("setEditable:"), false);
-            msg_void_bool(tf, sel("setSelectable:"), false);
-            msg_void_bool(tf, sel("setBezeled:"), false);
-            msg_void_bool(tf, sel("setDrawsBackground:"), false);
-            msg_void_id(content, sel("addSubview:"), tf);
-            tf
+            let hdr_font = msg_id_f64(cls("NSFont"), sel("boldSystemFontOfSize:"), 11.0);
+            let row_font = msg_id_f64(cls("NSFont"), sel("systemFontOfSize:"), 15.0);
+            let hdr_color = ns_color(0x94, 0xa3, 0xb8, 1.0);
+            let row_color = ns_color(0xe2, 0xe8, 0xf0, 1.0);
+
+            let header = make_label(zero, hdr_font, hdr_color);
+            msg_void_id(content, sel("addSubview:"), header);
+
+            let mut rows = [(std::ptr::null_mut(), std::ptr::null_mut()); MAX_ROWS];
+            for slot in &mut rows {
+                let row_view = msg_id_rect(
+                    msg_id(cls("NSView"), sel("alloc")),
+                    sel("initWithFrame:"),
+                    zero,
+                );
+                msg_void_bool(row_view, sel("setWantsLayer:"), true);
+                let row_layer = msg_id(row_view, sel("layer"));
+                if !row_layer.is_null() {
+                    msg_void_f64(row_layer, sel("setCornerRadius:"), 5.0);
+                    msg_void_bool(row_layer, sel("setMasksToBounds:"), true);
+                }
+                let label = make_label(zero, row_font, row_color);
+                msg_void_id(row_view, sel("addSubview:"), label);
+                msg_void_id(content, sel("addSubview:"), row_view);
+                *slot = (row_view, label);
+            }
+
+            MacPopupUi { header, rows }
         }
     }
 
-    pub fn show_and_update(window: &Window, text_field: Id, model: &PopupModel, w: f64, h: f64) {
+    pub fn show_and_update(
+        window: &Window,
+        ui: &MacPopupUi,
+        model: &PopupModel,
+        w: f64,
+        h: f64,
+    ) {
         let ns_win = window.ns_window() as Id;
-        let text = model.format_lines().join("\n");
         unsafe {
-            let frame = NSRect {
-                origin: NSPoint { x: 8.0, y: 6.0 },
-                size: NSSize { width: (w - 16.0).max(80.0), height: (h - 12.0).max(40.0) },
+            let hdr_frame = NSRect {
+                origin: NSPoint { x: 10.0, y: (h - 24.0).max(4.0) },
+                size: NSSize { width: (w - 20.0).max(80.0), height: 18.0 },
             };
-            msg_void_rect(text_field, sel("setFrame:"), frame);
-            msg_void_id(text_field, sel("setStringValue:"), ns_string(&text));
+            msg_void_rect(ui.header, sel("setFrame:"), hdr_frame);
+            msg_void_id(
+                ui.header,
+                sel("setStringValue:"),
+                ns_string(&format!("{}  (1-5 / Space / Esc)", model.roman)),
+            );
+
+            let sel_bg = cg_color(0x25, 0x63, 0xeb, 1.0); // #2563eb
+            let clear_bg = cg_color(0, 0, 0, 0.0);
+            let sel_fg = ns_color(0xff, 0xff, 0xff, 1.0);
+            let normal_fg = ns_color(0xe2, 0xe8, 0xf0, 1.0);
+
+            for (i, &(row_view, label)) in ui.rows.iter().enumerate() {
+                if let Some(cand) = model.candidates.get(i) {
+                    msg_void_bool(row_view, sel("setHidden:"), false);
+                    let row_y = (h - 28.0 - ((i + 1) as f64) * 28.0 + 2.0).max(4.0);
+                    let row_frame = NSRect {
+                        origin: NSPoint { x: 6.0, y: row_y },
+                        size: NSSize { width: (w - 12.0).max(80.0), height: 26.0 },
+                    };
+                    let lbl_frame = NSRect {
+                        origin: NSPoint { x: 8.0, y: 3.0 },
+                        size: NSSize { width: (w - 28.0).max(60.0), height: 20.0 },
+                    };
+                    msg_void_rect(row_view, sel("setFrame:"), row_frame);
+                    msg_void_rect(label, sel("setFrame:"), lbl_frame);
+                    msg_void_id(
+                        label,
+                        sel("setStringValue:"),
+                        ns_string(&format!("{}. {cand}", i + 1)),
+                    );
+
+                    let row_layer = msg_id(row_view, sel("layer"));
+                    if i == model.selected {
+                        if !row_layer.is_null() {
+                            msg_void_id(row_layer, sel("setBackgroundColor:"), sel_bg);
+                        }
+                        msg_void_id(label, sel("setTextColor:"), sel_fg);
+                    } else {
+                        if !row_layer.is_null() {
+                            msg_void_id(row_layer, sel("setBackgroundColor:"), clear_bg);
+                        }
+                        msg_void_id(label, sel("setTextColor:"), normal_fg);
+                    }
+                } else {
+                    msg_void_bool(row_view, sel("setHidden:"), true);
+                }
+            }
+
             // orderFrontRegardless shows the popup without activating or stealing keyboard focus
             msg_void(ns_win, sel("orderFrontRegardless"));
         }
@@ -548,6 +763,12 @@ mod macos_ui {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn popup_window_title_is_user_facing() {
+        assert_eq!(POPUP_WINDOW_TITLE, "Nepali Candidates");
+        assert!(!POPUP_WINDOW_TITLE.contains("TransliterationLM"));
+    }
 
     #[test]
     fn popup_model_bounds_candidates_and_selection() {
@@ -587,5 +808,21 @@ mod tests {
             let uni = PopupModel::new("namaste".into(), vec!["नमस्ते".into()], 0, false);
             assert!(!linux_ui::build_markup(&uni).contains("Preeti"));
         }
+    }
+
+    #[test]
+    fn popup_model_scaled_dimensions_match_dpi_factors() {
+        let m = PopupModel::new("namaste".into(), vec!["नमस्ते".into(), "नमश्ते".into()], 0, false);
+        let (lw, lh) = m.dimensions();
+        assert_eq!(m.scaled_dimensions(1.0), (lw as i32, lh as i32));
+        assert_eq!(
+            m.scaled_dimensions(1.25),
+            (((lw as f64) * 1.25).round() as i32, ((lh as f64) * 1.25).round() as i32)
+        );
+        assert_eq!(
+            m.scaled_dimensions(1.5),
+            (((lw as f64) * 1.5).round() as i32, ((lh as f64) * 1.5).round() as i32)
+        );
+        assert_eq!(m.scaled_dimensions(2.0), ((lw * 2) as i32, (lh * 2) as i32));
     }
 }
