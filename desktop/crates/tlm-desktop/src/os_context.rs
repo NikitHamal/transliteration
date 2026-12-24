@@ -72,7 +72,7 @@ where
     F: FnMut(&mut PlatformState) -> FocusContext,
 {
     #[cfg(test)]
-    fn with_query(ttl: Duration, query_fn: F) -> Self {
+    pub(crate) fn with_query(ttl: Duration, query_fn: F) -> Self {
         Self {
             ttl,
             cached: None,
