@@ -1089,7 +1089,7 @@ mod tests {
         let fixture = include_str!("../../../../tests/chat_parity_cases.json");
         let base_keep = parse_str_array(fixture, "base_keep");
         let chat_keep = parse_str_array(fixture, "chat_keep_words");
-        assert_eq!(chat_keep.len(), 15);
+        assert_eq!(chat_keep.len(), 25);
 
         for (inp, exp) in parse_str_pairs(fixture, "rkey") {
             assert_eq!(rkey(&inp), exp, "rkey({inp:?})");
@@ -1101,7 +1101,7 @@ mod tests {
         let bk_refs: Vec<&str> = base_keep.iter().map(String::as_str).collect();
         let ck_refs: Vec<&str> = chat_keep.iter().map(String::as_str).collect();
         let meta = parse_meta(&make_stub_meta(true, &bk_refs, &ck_refs)).expect("valid meta with kc");
-        assert_eq!(meta.chat_keep.len(), 15);
+        assert_eq!(meta.chat_keep.len(), 25);
 
         for (tok, exp) in parse_str_bool_pairs(fixture, "is_word_chat_on") {
             assert_eq!(is_word_with_meta(&meta, true, &tok), exp, "chat_on is_word({tok:?})");
