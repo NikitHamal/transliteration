@@ -11,24 +11,21 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Self { danda: true, idle_secs: 30 }
+        Self { danda: true, idle_secs: tlm_common::config::DEFAULT_IDLE_SECS }
     }
 }
 
+#[allow(dead_code)]
 pub fn config_dir() -> PathBuf {
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-        .unwrap_or_else(|| PathBuf::from("."));
-    base.join("tlm")
+    tlm_common::config::config_dir()
 }
 
 pub fn config_path() -> PathBuf {
-    config_dir().join("config")
+    tlm_common::config::config_path()
 }
 
 pub fn learned_path() -> PathBuf {
-    config_dir().join("learned.tsv")
+    tlm_common::config::learned_path()
 }
 
 pub fn load() -> Config {
@@ -38,15 +35,11 @@ pub fn load() -> Config {
 pub fn load_from(p: &Path) -> Config {
     let mut c = Config::default();
     if let Ok(text) = fs::read_to_string(p) {
-        for line in text.lines() {
-            if let Some((k, v)) = line.split_once('=') {
-                let val = v.split('#').next().unwrap_or("").trim();
-                let on = matches!(val, "1" | "true" | "on" | "yes");
-                match k.trim() {
-                    "danda" => c.danda = on,
-                    "idle_secs" => c.idle_secs = val.parse().unwrap_or(30).clamp(5, 3600),
-                    _ => {}
-                }
+        for (key, val) in tlm_common::config::parse_entries(&text) {
+            match key {
+                "danda" => c.danda = tlm_common::config::parse_bool(val),
+                "idle_secs" => c.idle_secs = tlm_common::config::parse_idle_secs(val),
+                _ => {}
             }
         }
     }
@@ -54,19 +47,9 @@ pub fn load_from(p: &Path) -> Config {
 }
 
 pub fn load_user_from(p: &Path) -> Vec<(String, String)> {
-    let Ok(text) = fs::read_to_string(p) else {
-        return Vec::new();
-    };
-    text.lines()
-        .filter_map(|l| l.split_once('\t'))
-        .map(|(a, b)| (a.to_string(), b.to_string()))
-        .collect()
+    tlm_common::config::load_user_from(p)
 }
 
 pub fn save_user_to(p: &Path, list: &[(String, String)]) {
-    if let Some(dir) = p.parent() {
-        let _ = fs::create_dir_all(dir);
-    }
-    let text: String = list.iter().map(|(a, b)| format!("{a}\t{b}\n")).collect();
-    let _ = fs::write(p, text);
+    tlm_common::config::save_user_to(p, list);
 }

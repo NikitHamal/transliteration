@@ -2130,6 +2130,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "tlm-common"
+version = "1.0.0"
+
+[[package]]
 name = "tlm-core"
 version = "1.0.0"
 
@@ -2144,6 +2148,7 @@ dependencies = [
  "notify-rust",
  "rdev",
  "tao",
+ "tlm-common",
  "tlm-core",
  "tray-icon",
  "windows 0.62.2",
@@ -2154,6 +2159,7 @@ dependencies = [
 name = "tlm-ibus"
 version = "1.0.0"
 dependencies = [
+ "tlm-common",
  "tlm-core",
  "zbus",
 ]

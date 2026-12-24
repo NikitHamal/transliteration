@@ -1,7 +1,6 @@
 //! Native Linux IBus engine for TransliterationLM (pure Wayland & X11).
 
 mod config;
-mod data;
 #[cfg(target_os = "linux")]
 mod dbus;
 mod engine;
