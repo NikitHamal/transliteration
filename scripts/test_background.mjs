@@ -114,7 +114,7 @@ function createHarness(opts = {}) {
     tabs: {
       query: async (q) => {
         calls.push({ api: 'tabs.query', query: q });
-        return [];
+        return opts.queryTabs ? opts.queryTabs(q) : [];
       },
       sendMessage: async (tabId, msg, sendOpts) => {
         calls.push({ api: 'tabs.sendMessage', tabId, msg: structuredClone(msg), opts: sendOpts ? { ...sendOpts } : undefined });
@@ -159,6 +159,7 @@ function createHarness(opts = {}) {
   return {
     calls,
     menus,
+    self: sandbox.self,
     dispatch,
     triggerInstalled: async () => {
       for (const fn of installedListeners) fn({ reason: 'install' });
@@ -422,7 +423,7 @@ test('onInstalled calls contextMenus.removeAll() before registering editable-onl
   assert.equal(h.menus.size, 5);
 });
 
-test('context menu click injects content.js into target frame and retries once on missing-receiver error', async () => {
+test('context menu click injects engine/guard.js and content.js into target frame and retries once on missing-receiver error', async () => {
   let injected = false;
   const h = createHarness({
     manualTimers: true,
@@ -444,7 +445,7 @@ test('context menu click injects content.js into target frame and retries once o
   assert.deepEqual(sendCalls[0], { api: 'tabs.sendMessage', tabId: 12, msg: { t: 'content:textTool', tool: 'fix' }, opts: { frameId: 5 } });
   assert.deepEqual(sendCalls[1], { api: 'tabs.sendMessage', tabId: 12, msg: { t: 'content:textTool', tool: 'fix' }, opts: { frameId: 5 } });
   assert.equal(injectCalls.length, 1);
-  assert.deepEqual(injectCalls[0].spec, { target: { tabId: 12, frameIds: [5] }, files: ['content.js'] });
+  assert.deepEqual(injectCalls[0].spec, { target: { tabId: 12, frameIds: [5] }, files: ['engine/guard.js', 'content.js'] });
   assert.equal(h.getBadge().badgeText, '', 'successful retry must not flash error badge');
   assert.equal(h.getScheduledTimers().length, 0);
 });
@@ -533,7 +534,7 @@ test('bg:toast relays iframe toast requests to top frame (frameId 0) with inject
   assert.deepEqual(res2, { ok: true });
   assert.deepEqual(
     h2.calls.filter((c) => c.api === 'scripting.executeScript')[0].spec,
-    { target: { tabId: 55, frameIds: [0] }, files: ['content.js'] },
+    { target: { tabId: 55, frameIds: [0] }, files: ['engine/guard.js', 'content.js'] },
   );
 
   // Top frame uninjectable -> flashes error badge with message
@@ -549,4 +550,17 @@ test('bg:toast relays iframe toast requests to top frame (frameId 0) with inject
   assert.deepEqual(res3, { ok: false });
   assert.equal(h3.getBadge().badgeText, '!');
   assert.match(h3.getBadge().actionTitle, /Keyboard engine unavailable/);
+});
+
+test('injectAll injects engine/guard.js and content.js into all frames of open supported tabs', async () => {
+  const h = createHarness({
+    queryTabs: () => [{ id: 101 }, { id: 202 }],
+  });
+
+  await h.self.injectAll();
+
+  const injectCalls = h.calls.filter((c) => c.api === 'scripting.executeScript');
+  assert.equal(injectCalls.length, 2);
+  assert.deepEqual(injectCalls[0].spec, { target: { tabId: 101, allFrames: true }, files: ['engine/guard.js', 'content.js'] });
+  assert.deepEqual(injectCalls[1].spec, { target: { tabId: 202, allFrames: true }, files: ['engine/guard.js', 'content.js'] });
 });
