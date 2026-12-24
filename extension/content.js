@@ -21,7 +21,7 @@
   const S = { enabled: true, lang: 'ne', danda: true, bar: true, off: [], pref: {}, en: {} };   // pref: on-device learned picks, en: words the user keeps in English
   const THEME_CSS = ':host{--p:#185bbb;--onp:#fff;--pc:#d8e2ff;--sc:#dbe2f9;--onsc:#141b2c;--s:#f5f3f7;--s2:#e9e7ec;--on:#1b1b1f;--onv:#44474f;--ol:#75777f;--olv:#c4c6d0;--inv:#303034;--oninv:#f2f0f4}@media (prefers-color-scheme:dark){:host{--p:#aec6ff;--onp:#002e6a;--pc:#004395;--sc:#3f4759;--onsc:#dbe2f9;--s:#1f1f23;--s2:#292a2d;--on:#e3e2e6;--onv:#c4c6d0;--ol:#8e9099;--olv:#44474f;--inv:#e3e2e6;--oninv:#303034}}';
   let toastHost = null, toastTimer = 0;
-  function toast(msg, bad) {
+  function toast(msg, bad, ms) {
     if (window !== window.top) {
       try { chrome.runtime.sendMessage({ t: 'bg:toast', msg: String(msg || ''), bad: !!bad }, () => { void chrome.runtime.lastError; }); } catch { /* orphaned */ }
       return;
@@ -33,7 +33,7 @@
       toastHost.__t = r.querySelector('.t'); (document.documentElement || document).appendChild(toastHost);
     }
     const t = toastHost.__t; t.textContent = msg; t.classList.toggle('bad', !!bad); t.classList.add('on');
-    clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.remove('on'), bad ? 4000 : 1800);
+    clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.remove('on'), ms || (bad ? 4000 : 1800));
   }
   const toggleMsg = () => S.lang === 'hi'
     ? (S.enabled ? 'हिन्दी ON' : 'Hinglish typing OFF')
@@ -47,7 +47,23 @@
   }).catch(() => {});
   load(); chrome.storage.onChanged.addListener(load);
   let errShown = false;
+  let docsNoticeShown = false;
+  const DOCS_CANVAS_MSG = 'Google Docs canvas isn’t supported — use the extension popup scratchpad to type & copy';
   const siteOff = () => S.off.includes(location.hostname);
+  function isGoogleDocsDocument() {
+    try {
+      const h = location.hostname, p = location.pathname || '';
+      return h === 'docs.google.com' && (p === '/document' || p.startsWith('/document/'));
+    } catch {
+      return false;
+    }
+  }
+  function isGoogleDocsCanvasTarget(t) {
+    if (!t || !(t instanceof Element)) return true;
+    if (t instanceof HTMLInputElement || t instanceof HTMLTextAreaElement) return false;
+    const tag = (t.tagName || '').toUpperCase();
+    return tag !== 'BUTTON' && tag !== 'A' && tag !== 'SELECT';
+  }
 
   const WORD_RE = /[A-Za-z][A-Za-z0-9']*$/;
   const SKIP_TYPES = new Set(['password', 'email', 'url', 'number', 'tel', 'date', 'time', 'color', 'range', 'file', 'checkbox', 'radio', 'hidden']);
@@ -425,7 +441,15 @@
   on('keydown', (e) => {
     if (e.__tlmReplay) return;
     if (!active() || e.isComposing || e.ctrlKey || e.metaKey || e.altKey) return;
-    const el = editableOf(composedTarget(e)); if (!el) return;
+    const target = composedTarget(e);
+    const el = editableOf(target);
+    if (!el) {
+      if (!docsNoticeShown && isGoogleDocsDocument() && /^[A-Za-z]$/.test(e.key || '') && isGoogleDocsCanvasTarget(target)) {
+        docsNoticeShown = true;
+        toast(DOCS_CANVAS_MSG, false, 4500);
+      }
+      return;
+    }
     const k = e.key;
     if (busy) { if (k === 'Escape' && st.word) { e.preventDefault(); e.stopImmediatePropagation(); escHeld = true; return; } if (k.length === 1 || k === 'Enter') { e.preventDefault(); e.stopImmediatePropagation(); kq.push(k); } return; }
     if (!st.word || st.el !== el) {
