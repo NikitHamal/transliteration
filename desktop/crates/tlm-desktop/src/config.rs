@@ -1,3 +1,6 @@
+use crate::hotkeys::{
+    optional_chord_to_config, parse_optional_chord, HotkeyAction, HotkeyPreset, Hotkeys,
+};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -312,16 +315,23 @@ pub struct Config {
     pub output_format: OutputFormat,
     /// Normalized lowercase app identifiers where Nepali conversion is automatically paused.
     pub excluded_apps: Vec<String>,
+    /// Active shortcut preset (`ctrl_alt`, `ctrl_shift`, `alt_shift`, or `custom`).
+    pub hotkey_preset: HotkeyPreset,
+    /// Per-action global shortcut bindings.
+    pub hotkeys: Hotkeys,
 }
 
 impl Default for Config {
     fn default() -> Self {
+        let hotkey_preset = HotkeyPreset::platform_default();
         Self {
             enabled: true,
             danda: true,
             idle_secs: tlm_common::config::DEFAULT_IDLE_SECS,
             output_format: OutputFormat::Unicode,
             excluded_apps: default_excluded_apps(),
+            hotkey_preset,
+            hotkeys: Hotkeys::from_preset(hotkey_preset),
         }
     }
 }
@@ -370,6 +380,8 @@ pub fn load() -> Config {
 pub fn load_from(p: &Path) -> Config {
     let mut c = Config::default();
     if let Ok(text) = fs::read_to_string(p) {
+        let mut parsed_preset: Option<HotkeyPreset> = None;
+        let mut overrides: Vec<(HotkeyAction, Option<crate::hotkeys::HotkeyChord>)> = Vec::new();
         for (key, val) in tlm_common::config::parse_entries(&text) {
             match key {
                 "enabled" => c.enabled = tlm_common::config::parse_bool(val),
@@ -377,9 +389,65 @@ pub fn load_from(p: &Path) -> Config {
                 "idle_secs" => c.idle_secs = tlm_common::config::parse_idle_secs(val),
                 "output_format" => c.output_format = OutputFormat::from_str(val),
                 "excluded_apps" => c.excluded_apps = parse_excluded_apps(val),
+                "hotkey_preset" => {
+                    if let Some(preset) = HotkeyPreset::from_str(val) {
+                        parsed_preset = Some(preset);
+                    }
+                }
+                "hotkey_toggle" => {
+                    if let Ok(chord) = parse_optional_chord(val) {
+                        overrides.push((HotkeyAction::Toggle, chord));
+                    }
+                }
+                "hotkey_cycle" => {
+                    if let Ok(chord) = parse_optional_chord(val) {
+                        overrides.push((HotkeyAction::Cycle, chord));
+                    }
+                }
+                "hotkey_revert" => {
+                    if let Ok(chord) = parse_optional_chord(val) {
+                        overrides.push((HotkeyAction::Revert, chord));
+                    }
+                }
+                "hotkey_fix" => {
+                    if let Ok(chord) = parse_optional_chord(val) {
+                        overrides.push((HotkeyAction::Fix, chord));
+                    }
+                }
+                "hotkey_preeti2uni" => {
+                    if let Ok(chord) = parse_optional_chord(val) {
+                        overrides.push((HotkeyAction::Preeti2Uni, chord));
+                    }
+                }
+                "hotkey_uni2preeti" => {
+                    if let Ok(chord) = parse_optional_chord(val) {
+                        overrides.push((HotkeyAction::Uni2Preeti, chord));
+                    }
+                }
                 _ => {}
             }
         }
+        if let Some(preset) = parsed_preset {
+            if preset != HotkeyPreset::Custom {
+                c.hotkeys = Hotkeys::from_preset(preset);
+            }
+        }
+        if !overrides.is_empty() {
+            // Clear overridden slots first so swapping two bindings in the file succeeds.
+            let mut candidate = c.hotkeys.clone();
+            for &(action, _) in &overrides {
+                let _ = candidate.set(action, None);
+            }
+            for (action, chord) in overrides {
+                if candidate.set(action, chord).is_err() {
+                    // Fall back to previous slot value if the override conflicts.
+                    let prev = c.hotkeys.get(action);
+                    let _ = candidate.set(action, prev);
+                }
+            }
+            c.hotkeys = candidate;
+        }
+        c.hotkey_preset = c.hotkeys.detect_preset();
     }
     c
 }
@@ -400,14 +468,22 @@ pub fn save_to(p: &Path, cfg: &Config) -> io::Result<()> {
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
         .join(",");
-    let text = format!(
-        "enabled={}\ndanda={}\nidle_secs={}\noutput_format={}\nexcluded_apps={}\n",
+    let mut text = format!(
+        "enabled={}\ndanda={}\nidle_secs={}\noutput_format={}\nexcluded_apps={}\nhotkey_preset={}\n",
         if cfg.enabled { 1 } else { 0 },
         if cfg.danda { 1 } else { 0 },
         tlm_common::config::clamp_idle_secs(cfg.idle_secs),
         cfg.output_format.as_str(),
         excluded,
+        cfg.hotkey_preset.as_str(),
     );
+    for action in HotkeyAction::ALL {
+        text.push_str(&format!(
+            "{}={}\n",
+            action.config_key(),
+            optional_chord_to_config(cfg.hotkeys.get(action)),
+        ));
+    }
     fs::write(p, text)
 }
 
@@ -432,12 +508,23 @@ mod tests {
 
         assert_eq!(load_from(&file), Config::default());
 
+        let mut custom_hotkeys = Hotkeys::from_preset(HotkeyPreset::CtrlShift);
+        custom_hotkeys
+            .set(
+                HotkeyAction::Toggle,
+                Some(crate::hotkeys::HotkeyChord::parse("Super+Shift+Space").unwrap()),
+            )
+            .unwrap();
+        custom_hotkeys.set(HotkeyAction::Revert, None).unwrap();
+
         let custom = Config {
             enabled: false,
             danda: false,
             idle_secs: 300,
             output_format: OutputFormat::Preeti,
             excluded_apps: vec!["com.apple.terminal".into(), "my.custom.tool".into()],
+            hotkey_preset: HotkeyPreset::Custom,
+            hotkeys: custom_hotkeys,
         };
         save_to(&file, &custom).expect("save_to should succeed");
         assert_eq!(load_from(&file), custom);
@@ -448,12 +535,16 @@ mod tests {
             idle_secs: 99999,
             output_format: OutputFormat::Unicode,
             excluded_apps: Vec::new(),
+            hotkey_preset: HotkeyPreset::CtrlShift,
+            hotkeys: Hotkeys::from_preset(HotkeyPreset::CtrlShift),
         };
         save_to(&file, &clamped).expect("save_to should clamp");
         let loaded = load_from(&file);
         assert_eq!(loaded.idle_secs, 3600);
         assert_eq!(loaded.output_format, OutputFormat::Unicode);
         assert!(loaded.excluded_apps.is_empty(), "explicit empty excluded_apps must round-trip");
+        assert_eq!(loaded.hotkey_preset, HotkeyPreset::CtrlShift);
+        assert_eq!(loaded.hotkeys, Hotkeys::from_preset(HotkeyPreset::CtrlShift));
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -476,6 +567,8 @@ mod tests {
         assert_eq!(loaded.idle_secs, 60);
         assert_eq!(loaded.output_format, OutputFormat::Preeti);
         assert_eq!(loaded.excluded_apps, default_excluded_apps());
+        assert_eq!(loaded.hotkey_preset, HotkeyPreset::platform_default());
+        assert_eq!(loaded.hotkeys, Hotkeys::from_preset(HotkeyPreset::platform_default()));
         assert!(loaded.is_app_excluded("com.apple.Terminal"));
         assert!(loaded.is_app_excluded("com.googlecode.iterm2"));
         assert!(loaded.is_app_excluded("WindowsTerminal.exe"));
@@ -552,5 +645,48 @@ mod tests {
         );
         assert_eq!(resolve_app_display_name("com.vendor.app.4", None), "App");
         assert_eq!(resolve_app_display_name("slack", None), "Slack");
+    }
+
+    #[test]
+    fn load_supports_hotkey_presets_swaps_and_disabled_actions() {
+        let dir = std::env::temp_dir().join(format!("tlm-cfg-hotkeys-{}", std::process::id()));
+        let file = dir.join("config");
+        fs::create_dir_all(&dir).unwrap();
+
+        // Preset + override + disabled chord (with inline comment)
+        fs::write(
+            &file,
+            "hotkey_preset=ctrl_shift # AltGr-safe\nhotkey_toggle=Ctrl+Shift+K\nhotkey_uni2preeti=none # unused\n",
+        )
+        .unwrap();
+        let loaded = load_from(&file);
+        assert_eq!(loaded.hotkey_preset, HotkeyPreset::Custom);
+        assert_eq!(
+            loaded.hotkeys.toggle,
+            Some(crate::hotkeys::HotkeyChord::parse("Ctrl+Shift+K").unwrap())
+        );
+        assert_eq!(
+            loaded.hotkeys.fix,
+            Some(crate::hotkeys::HotkeyChord::parse("Ctrl+Shift+F").unwrap())
+        );
+        assert_eq!(loaded.hotkeys.uni2preeti, None);
+
+        // Swapping two actions in the config file succeeds cleanly
+        fs::write(
+            &file,
+            "hotkey_preset=ctrl_alt\nhotkey_toggle=Ctrl+Alt+F\nhotkey_fix=Ctrl+Alt+Space\n",
+        )
+        .unwrap();
+        let swapped = load_from(&file);
+        assert_eq!(
+            swapped.hotkeys.toggle,
+            Some(crate::hotkeys::HotkeyChord::parse("Ctrl+Alt+F").unwrap())
+        );
+        assert_eq!(
+            swapped.hotkeys.fix,
+            Some(crate::hotkeys::HotkeyChord::parse("Ctrl+Alt+Space").unwrap())
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
