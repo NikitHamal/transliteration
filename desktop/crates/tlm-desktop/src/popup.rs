@@ -5,6 +5,7 @@
 //! Pango/GTK3 on Linux) so Devanagari conjuncts and matras render accurately.
 
 use crate::caret::{caret_anchor, clamp_to_work_area, monitor_metrics_for, CaretAnchor, MonitorMetrics, WorkArea};
+use std::sync::{Arc, Mutex};
 #[cfg(not(target_os = "windows"))]
 use tao::dpi::{LogicalPosition, LogicalSize};
 #[cfg(target_os = "windows")]
@@ -13,6 +14,56 @@ use tao::event_loop::EventLoopWindowTarget;
 use tao::window::{Window, WindowBuilder};
 
 pub const POPUP_WINDOW_TITLE: &str = "Nepali Candidates";
+pub const MAX_CANDIDATES: usize = 5;
+pub const HEADER_HEIGHT: i32 = 28;
+pub const ROW_HEIGHT: i32 = 28;
+pub const BOTTOM_PADDING: i32 = 10;
+
+pub type SharedPopupBounds = Arc<Mutex<Option<PopupBounds>>>;
+pub type ClickCallback = Arc<dyn Fn(usize) + Send + Sync>;
+
+/// Screen-space bounding box of the visible candidate popup, used to coordinate global
+/// `ButtonPress` events with in-popup candidate clicks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PopupBounds {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub candidate_count: usize,
+}
+
+impl PopupBounds {
+    pub fn contains(&self, px: f64, py: f64) -> bool {
+        px >= self.x as f64
+            && px < (self.x + self.width) as f64
+            && py >= self.y as f64
+            && py < (self.y + self.height) as f64
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn row_at_screen_point(&self, px: f64, py: f64) -> Option<usize> {
+        if !self.contains(px, py) {
+            return None;
+        }
+        row_at_local_y(py - self.y as f64, self.candidate_count)
+    }
+}
+
+/// Maps a window-local vertical coordinate (top-left origin, logical pixels) to a 0-based
+/// candidate row index.
+#[cfg_attr(all(target_os = "linux", not(test)), allow(dead_code))]
+pub fn row_at_local_y(local_y: f64, candidate_count: usize) -> Option<usize> {
+    if candidate_count == 0 || local_y < HEADER_HEIGHT as f64 {
+        return None;
+    }
+    let idx = ((local_y - HEADER_HEIGHT as f64) / ROW_HEIGHT as f64).floor() as usize;
+    if idx < candidate_count {
+        Some(idx)
+    } else {
+        None
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PopupModel {
@@ -24,7 +75,7 @@ pub struct PopupModel {
 
 impl PopupModel {
     pub fn new(roman: String, mut candidates: Vec<String>, selected: usize, preeti: bool) -> Self {
-        candidates.truncate(5);
+        candidates.truncate(MAX_CANDIDATES);
         let sel = if candidates.is_empty() {
             0
         } else {
@@ -43,19 +94,19 @@ impl PopupModel {
             .max()
             .unwrap_or(4)
             .max(header_chars);
-        let width = (max_chars as u32 * 14 + 88).clamp(180, 380);
+        let width = (max_chars as u32 * 14 + 104).clamp(200, 380);
         let rows = self.candidates.len().max(1) as u32;
-        let height = 28 + rows * 28 + 10;
+        let height = HEADER_HEIGHT as u32 + rows * ROW_HEIGHT as u32 + BOTTOM_PADDING as u32;
         (width, height)
     }
 
-    /// Header text for Windows GDI popup rendering (and cross-platform tests).
-    #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+    /// Header text for Windows GDI / macOS popup rendering (and cross-platform tests).
+    #[cfg_attr(not(any(target_os = "windows", target_os = "macos", test)), allow(dead_code))]
     pub fn windows_header_text(&self) -> String {
         if self.preeti {
-            format!("{}  [Preeti]  (1-5 / Space / Esc)", self.roman)
+            format!("{}  [Preeti]  (1-5 / Enter / Space / Esc)", self.roman)
         } else {
-            format!("{}  (1-5 / Space / Esc)", self.roman)
+            format!("{}  (1-5 / Enter / Space / Esc)", self.roman)
         }
     }
 
@@ -72,9 +123,9 @@ impl PopupModel {
     pub fn format_lines(&self) -> Vec<String> {
         let mut lines = Vec::with_capacity(self.candidates.len() + 1);
         if self.preeti {
-            lines.push(format!("  {}  [Preeti]   (Esc: keep)", self.roman));
+            lines.push(format!("  {}  [Preeti]   (1-5 / Enter / Space / Esc)", self.roman));
         } else {
-            lines.push(format!("  {}   (Esc: keep)", self.roman));
+            lines.push(format!("  {}   (1-5 / Enter / Space / Esc)", self.roman));
         }
         for (i, c) in self.candidates.iter().enumerate() {
             let marker = if i == self.selected { "▸" } else { " " };
@@ -87,14 +138,21 @@ impl PopupModel {
 pub struct CandidatePopup {
     window: Window,
     visible: bool,
+    bounds: SharedPopupBounds,
     #[cfg(target_os = "linux")]
-    label: gtk::Label,
+    ui: linux_ui::LinuxUi,
+    #[cfg(target_os = "windows")]
+    win_state: *mut windows_ui::WinPopupState,
     #[cfg(target_os = "macos")]
     ui: macos_ui::MacPopupUi,
 }
 
 impl CandidatePopup {
-    pub fn new<T>(target: &EventLoopWindowTarget<T>) -> Result<Self, String> {
+    pub fn new<T>(
+        target: &EventLoopWindowTarget<T>,
+        bounds: SharedPopupBounds,
+        on_click: ClickCallback,
+    ) -> Result<Self, String> {
         let window = WindowBuilder::new()
             .with_title(POPUP_WINDOW_TITLE)
             .with_decorations(false)
@@ -107,19 +165,22 @@ impl CandidatePopup {
             .map_err(|e| format!("cannot create popup window: {e}"))?;
 
         #[cfg(target_os = "windows")]
-        windows_ui::configure_non_activating(&window);
+        let win_state = windows_ui::configure_non_activating(&window, on_click);
 
         #[cfg(target_os = "macos")]
-        let ui = macos_ui::configure_non_activating(&window);
+        let ui = macos_ui::configure_non_activating(&window, on_click);
 
         #[cfg(target_os = "linux")]
-        let label = linux_ui::configure_non_activating(&window);
+        let ui = linux_ui::configure_non_activating(&window, on_click);
 
         Ok(Self {
             window,
             visible: false,
+            bounds,
             #[cfg(target_os = "linux")]
-            label,
+            ui,
+            #[cfg(target_os = "windows")]
+            win_state,
             #[cfg(target_os = "macos")]
             ui,
         })
@@ -142,6 +203,7 @@ impl CandidatePopup {
             let (x, y) = clamp_to_work_area(anchor, phys_w, phys_h, metrics.work_area);
             windows_ui::show_and_paint(
                 &self.window,
+                self.win_state,
                 model,
                 x,
                 y,
@@ -150,6 +212,15 @@ impl CandidatePopup {
                 metrics.scale_factor,
             );
             self.visible = true;
+            if let Ok(mut b) = self.bounds.lock() {
+                *b = Some(PopupBounds {
+                    x,
+                    y,
+                    width: phys_w,
+                    height: phys_h,
+                    candidate_count: model.candidates.len(),
+                });
+            }
         }
 
         #[cfg(target_os = "macos")]
@@ -160,6 +231,15 @@ impl CandidatePopup {
             self.window.set_outer_position(LogicalPosition::new(x as f64, y as f64));
             macos_ui::show_and_update(&self.window, &self.ui, model, w as f64, h as f64);
             self.visible = true;
+            if let Ok(mut b) = self.bounds.lock() {
+                *b = Some(PopupBounds {
+                    x,
+                    y,
+                    width: w as i32,
+                    height: h as i32,
+                    candidate_count: model.candidates.len(),
+                });
+            }
         }
 
         #[cfg(target_os = "linux")]
@@ -168,12 +248,25 @@ impl CandidatePopup {
             let (x, y) = clamp_to_work_area(anchor, w as i32, h as i32, metrics.work_area);
             self.window.set_inner_size(LogicalSize::new(w as f64, h as f64));
             self.window.set_outer_position(LogicalPosition::new(x as f64, y as f64));
-            linux_ui::show_and_update(&self.window, &self.label, model);
+            linux_ui::show_and_update(&self.window, &self.ui, model);
             self.visible = true;
+            let sf = metrics.scale_factor.max(1.0);
+            if let Ok(mut b) = self.bounds.lock() {
+                *b = Some(PopupBounds {
+                    x: (x as f64 * sf).round() as i32,
+                    y: (y as f64 * sf).round() as i32,
+                    width: (w as f64 * sf).round() as i32,
+                    height: (h as f64 * sf).round() as i32,
+                    candidate_count: model.candidates.len(),
+                });
+            }
         }
     }
 
     pub fn hide(&mut self) {
+        if let Ok(mut b) = self.bounds.lock() {
+            *b = None;
+        }
         if !self.visible {
             return;
         }
@@ -189,10 +282,15 @@ impl CandidatePopup {
 
 #[cfg(target_os = "linux")]
 mod linux_ui {
-    use super::PopupModel;
+    use super::{ClickCallback, PopupModel, HEADER_HEIGHT, MAX_CANDIDATES, ROW_HEIGHT};
     use gtk::prelude::*;
     use tao::platform::unix::WindowExtUnix;
     use tao::window::Window;
+
+    pub struct LinuxUi {
+        header: gtk::Label,
+        rows: Vec<(gtk::EventBox, gtk::Label)>,
+    }
 
     fn escape_pango(s: &str) -> String {
         let mut out = String::with_capacity(s.len());
@@ -213,31 +311,31 @@ mod linux_ui {
         } else {
             ""
         };
-        let mut s = format!(
-            "<span foreground='#94a3b8' size='small'><b>{}</b>{}  (1-5 / Space / Esc)</span>",
+        format!(
+            "<span foreground='#94a3b8' size='small'><b>{}</b>{}  (1-5 / Enter / Space / Esc)</span>",
             escape_pango(&model.roman),
             badge
-        );
-        for (i, c) in model.candidates.iter().enumerate() {
-            let esc = escape_pango(c);
-            if i == model.selected {
-                s.push_str(&format!(
-                    "\n<span background='#2563eb' foreground='#ffffff' size='large'><b> {}. {} </b></span>",
-                    i + 1,
-                    esc
-                ));
-            } else {
-                s.push_str(&format!(
-                    "\n<span foreground='#e2e8f0' size='large'> {}. {} </span>",
-                    i + 1,
-                    esc
-                ));
-            }
-        }
-        s
+        )
     }
 
-    pub fn configure_non_activating(window: &Window) -> gtk::Label {
+    fn row_markup(idx: usize, candidate: &str, selected: bool) -> String {
+        let esc = escape_pango(candidate);
+        if selected {
+            format!(
+                "<span foreground='#ffffff' size='large'><b> {}. {} </b></span>",
+                idx + 1,
+                esc
+            )
+        } else {
+            format!(
+                "<span foreground='#e2e8f0' size='large'> {}. {} </span>",
+                idx + 1,
+                esc
+            )
+        }
+    }
+
+    pub fn configure_non_activating(window: &Window, on_click: ClickCallback) -> LinuxUi {
         let gtk_win = window.gtk_window();
         gtk_win.set_accept_focus(false);
         gtk_win.set_focus_on_map(false);
@@ -250,7 +348,11 @@ mod linux_ui {
         let css = gtk::CssProvider::new();
         let _ = css.load_from_data(
             b"window { background-color: #1e293b; border: 1px solid #475569; border-radius: 8px; }
-              label { padding: 8px 12px; color: #f8fafc; }",
+              .tlm-header { padding: 4px 10px; color: #94a3b8; }
+              .tlm-row-box { border-radius: 4px; margin: 0 4px; }
+              .tlm-row-box:hover { background-color: #334155; }
+              .tlm-row-selected { background-color: #2563eb; }
+              .tlm-row-label { padding: 2px 6px; color: #f8fafc; }",
         );
         if let Some(screen) = gtk::gdk::Screen::default() {
             gtk::StyleContext::add_provider_for_screen(
@@ -260,23 +362,71 @@ mod linux_ui {
             );
         }
 
-        let label = gtk::Label::new(None);
-        label.set_xalign(0.0);
-        label.set_yalign(0.0);
-        label.set_use_markup(true);
+        let container = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let header = gtk::Label::new(None);
+        header.set_xalign(0.0);
+        header.set_yalign(0.5);
+        header.set_use_markup(true);
+        header.set_size_request(-1, HEADER_HEIGHT);
+        header.style_context().add_class("tlm-header");
+        container.pack_start(&header, false, false, 0);
+
+        let mut rows = Vec::with_capacity(MAX_CANDIDATES);
+        for i in 0..MAX_CANDIDATES {
+            let event_box = gtk::EventBox::new();
+            event_box.set_above_child(true);
+            event_box.add_events(gtk::gdk::EventMask::BUTTON_PRESS_MASK);
+            event_box.style_context().add_class("tlm-row-box");
+
+            let label = gtk::Label::new(None);
+            label.set_xalign(0.0);
+            label.set_yalign(0.5);
+            label.set_use_markup(true);
+            label.set_size_request(-1, ROW_HEIGHT);
+            label.style_context().add_class("tlm-row-label");
+            event_box.add(&label);
+
+            let cb = on_click.clone();
+            event_box.connect_button_press_event(move |_, ev| {
+                if ev.button() == 1 {
+                    cb(i);
+                }
+                gtk::glib::Propagation::Stop
+            });
+
+            container.pack_start(&event_box, false, false, 0);
+            rows.push((event_box, label));
+        }
 
         if let Some(vbox) = window.default_vbox() {
-            vbox.pack_start(&label, true, true, 0);
+            vbox.pack_start(&container, true, true, 0);
         } else {
-            gtk_win.add(&label);
+            gtk_win.add(&container);
         }
-        label
+        container.show();
+
+        LinuxUi { header, rows }
     }
 
-    pub fn show_and_update(window: &Window, label: &gtk::Label, model: &PopupModel) {
-        label.set_markup(&build_markup(model));
-        let gtk_win = window.gtk_window();
-        gtk_win.show_all();
+    pub fn show_and_update(window: &Window, ui: &LinuxUi, model: &PopupModel) {
+        ui.header.set_markup(&build_markup(model));
+        ui.header.show();
+        for (i, (event_box, label)) in ui.rows.iter().enumerate() {
+            if let Some(cand) = model.candidates.get(i) {
+                let is_sel = i == model.selected;
+                label.set_markup(&row_markup(i, cand, is_sel));
+                let ctx = event_box.style_context();
+                if is_sel {
+                    ctx.add_class("tlm-row-selected");
+                } else {
+                    ctx.remove_class("tlm-row-selected");
+                }
+                event_box.show_all();
+            } else {
+                event_box.hide();
+            }
+        }
+        window.gtk_window().show();
     }
 
     pub fn hide(window: &Window) {
@@ -286,8 +436,9 @@ mod linux_ui {
 
 #[cfg(target_os = "windows")]
 mod windows_ui {
-    use super::PopupModel;
+    use super::{ClickCallback, PopupModel};
     use std::ffi::c_void;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use tao::platform::windows::WindowExtWindows;
     use tao::window::Window;
 
@@ -298,6 +449,8 @@ mod windows_ui {
     type HFONT = *mut c_void;
 
     const GWL_EXSTYLE: i32 = -20;
+    const GWLP_WNDPROC: i32 = -4;
+    const GWLP_USERDATA: i32 = -21;
     const WS_EX_TOPMOST: isize = 0x0000_0008;
     const WS_EX_TOOLWINDOW: isize = 0x0000_0080;
     const WS_EX_NOACTIVATE: isize = 0x0800_0000;
@@ -309,6 +462,18 @@ mod windows_ui {
     const DT_LEFT: u32 = 0x0000;
     const DT_VCENTER: u32 = 0x0004;
     const DT_SINGLELINE: u32 = 0x0020;
+
+    const WM_MOUSEACTIVATE: u32 = 0x0021;
+    const WM_LBUTTONDOWN: u32 = 0x0201;
+    const WM_NCDESTROY: u32 = 0x0082;
+    const MA_NOACTIVATE: isize = 3;
+
+    pub struct WinPopupState {
+        orig_wnd_proc: isize,
+        candidate_count: AtomicUsize,
+        scale_bits: AtomicU64,
+        on_click: ClickCallback,
+    }
 
     #[repr(C)]
     struct RECT {
@@ -322,6 +487,13 @@ mod windows_ui {
     extern "system" {
         fn GetWindowLongPtrW(hwnd: HWND, index: i32) -> isize;
         fn SetWindowLongPtrW(hwnd: HWND, index: i32, new_long: isize) -> isize;
+        fn CallWindowProcW(
+            prev: isize,
+            hwnd: HWND,
+            msg: u32,
+            wparam: usize,
+            lparam: isize,
+        ) -> isize;
         fn SetWindowPos(hwnd: HWND, after: HWND, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
         fn ShowWindow(hwnd: HWND, cmd: i32) -> i32;
         fn GetDC(hwnd: HWND) -> HDC;
@@ -356,21 +528,66 @@ mod windows_ui {
         fn SetTextColor(hdc: HDC, color: u32) -> u32;
     }
 
+    unsafe extern "system" fn popup_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: usize,
+        lparam: isize,
+    ) -> isize {
+        let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WinPopupState;
+        if state_ptr.is_null() {
+            return 0;
+        }
+        let orig = (*state_ptr).orig_wnd_proc;
+        match msg {
+            WM_MOUSEACTIVATE => MA_NOACTIVATE,
+            WM_LBUTTONDOWN => {
+                let phys_y = ((lparam >> 16) & 0xFFFF) as i16 as f64;
+                let sf = f64::from_bits((*state_ptr).scale_bits.load(Ordering::SeqCst)).max(1.0);
+                let logical_y = phys_y / sf;
+                let count = (*state_ptr).candidate_count.load(Ordering::SeqCst);
+                if let Some(idx) = super::row_at_local_y(logical_y, count) {
+                    ((*state_ptr).on_click)(idx);
+                }
+                0
+            }
+            WM_NCDESTROY => {
+                SetWindowLongPtrW(hwnd, GWLP_WNDPROC, orig);
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                drop(Box::from_raw(state_ptr));
+                CallWindowProcW(orig, hwnd, msg, wparam, lparam)
+            }
+            _ => CallWindowProcW(orig, hwnd, msg, wparam, lparam),
+        }
+    }
+
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    pub fn configure_non_activating(window: &Window) {
+    pub fn configure_non_activating(window: &Window, on_click: ClickCallback) -> *mut WinPopupState {
         let hwnd = window.hwnd() as HWND;
-        // SAFETY: Valid HWND from tao Window.
+        // SAFETY: Valid HWND from tao Window; state lives until WM_NCDESTROY.
         unsafe {
             let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST);
+            let orig = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
+            let state = Box::into_raw(Box::new(WinPopupState {
+                orig_wnd_proc: orig,
+                candidate_count: AtomicUsize::new(0),
+                scale_bits: AtomicU64::new(1.0f64.to_bits()),
+                on_click,
+            }));
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, state as isize);
+            SetWindowLongPtrW(hwnd, GWLP_WNDPROC, popup_wnd_proc as isize);
+            state
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn show_and_paint(
         window: &Window,
+        state: *mut WinPopupState,
         model: &PopupModel,
         x: i32,
         y: i32,
@@ -384,6 +601,10 @@ mod windows_ui {
 
         // SAFETY: Valid HWND and GDI resources released before returning.
         unsafe {
+            if !state.is_null() {
+                (*state).candidate_count.store(model.candidates.len(), Ordering::SeqCst);
+                (*state).scale_bits.store(sf.to_bits(), Ordering::SeqCst);
+            }
             SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
             let hdc = GetDC(hwnd);
             if hdc.is_null() {
@@ -483,19 +704,26 @@ mod windows_ui {
 
 #[cfg(target_os = "macos")]
 mod macos_ui {
-    use super::PopupModel;
+    use super::{ClickCallback, PopupModel, HEADER_HEIGHT, MAX_CANDIDATES, ROW_HEIGHT};
     use std::ffi::{c_char, c_void, CString};
+    use std::sync::{Mutex, Once};
     use tao::platform::macos::WindowExtMacOS;
     use tao::window::Window;
 
     type Id = *mut c_void;
     type Sel = *const c_void;
 
-    const MAX_ROWS: usize = 5;
+    struct MacClickState {
+        candidate_count: usize,
+        on_click: ClickCallback,
+    }
+
+    static MAC_CLICK_STATE: Mutex<Option<MacClickState>> = Mutex::new(None);
+    static REGISTER_VIEW_CLASS: Once = Once::new();
 
     pub struct MacPopupUi {
         header: Id,
-        rows: [(Id, Id); MAX_ROWS],
+        rows: [(Id, Id); MAX_CANDIDATES],
     }
 
     #[repr(C)]
@@ -520,6 +748,9 @@ mod macos_ui {
     #[link(name = "objc")]
     extern "C" {
         fn objc_getClass(name: *const c_char) -> Id;
+        fn objc_allocateClassPair(superclass: Id, name: *const c_char, extra_bytes: usize) -> Id;
+        fn objc_registerClassPair(cls: Id);
+        fn class_addMethod(cls: Id, name: Sel, imp: *const c_void, types: *const c_char) -> i8;
         fn sel_registerName(name: *const c_char) -> Sel;
         fn objc_msgSend();
     }
@@ -590,6 +821,17 @@ mod macos_ui {
         f(obj, s, r);
     }
 
+    unsafe fn msg_point(obj: Id, s: Sel) -> NSPoint {
+        let f: extern "C" fn(Id, Sel) -> NSPoint = std::mem::transmute(objc_msgSend as *const ());
+        f(obj, s)
+    }
+
+    unsafe fn msg_convert_point(obj: Id, s: Sel, pt: NSPoint, from_view: Id) -> NSPoint {
+        let f: extern "C" fn(Id, Sel, NSPoint, Id) -> NSPoint =
+            std::mem::transmute(objc_msgSend as *const ());
+        f(obj, s, pt, from_view)
+    }
+
     unsafe fn ns_string(s: &str) -> Id {
         let c = CString::new(s).unwrap_or_else(|_| CString::new("").unwrap());
         let f: extern "C" fn(Id, Sel, *const c_char) -> Id =
@@ -612,6 +854,66 @@ mod macos_ui {
         msg_id(ns_color(r, g, b, a), sel("CGColor"))
     }
 
+    extern "C" fn view_is_flipped(_self: Id, _cmd: Sel) -> i8 {
+        1
+    }
+
+    extern "C" fn view_accepts_first_mouse(_self: Id, _cmd: Sel, _event: Id) -> i8 {
+        1
+    }
+
+    extern "C" fn view_mouse_down(this: Id, _cmd: Sel, event: Id) {
+        unsafe {
+            let win_pt = msg_point(event, sel("locationInWindow"));
+            let local_pt =
+                msg_convert_point(this, sel("convertPoint:fromView:"), win_pt, std::ptr::null_mut());
+            let picked = {
+                let guard = MAC_CLICK_STATE.lock().ok();
+                guard.as_ref().and_then(|opt| {
+                    opt.as_ref().and_then(|st| {
+                        super::row_at_local_y(local_pt.y, st.candidate_count)
+                            .map(|idx| (idx, st.on_click.clone()))
+                    })
+                })
+            };
+            if let Some((idx, cb)) = picked {
+                cb(idx);
+            }
+        }
+    }
+
+    unsafe fn register_content_view_class() {
+        REGISTER_VIEW_CLASS.call_once(|| {
+            let super_cls = cls("NSView");
+            let name = CString::new("TlmPopupContentView").unwrap();
+            let sub_cls = objc_allocateClassPair(super_cls, name.as_ptr(), 0);
+            if !sub_cls.is_null() {
+                let bool_sig = CString::new("c@:").unwrap();
+                let first_mouse_sig = CString::new("c@:@").unwrap();
+                let mouse_down_sig = CString::new("v@:@").unwrap();
+                class_addMethod(
+                    sub_cls,
+                    sel("isFlipped"),
+                    view_is_flipped as *const c_void,
+                    bool_sig.as_ptr(),
+                );
+                class_addMethod(
+                    sub_cls,
+                    sel("acceptsFirstMouse:"),
+                    view_accepts_first_mouse as *const c_void,
+                    first_mouse_sig.as_ptr(),
+                );
+                class_addMethod(
+                    sub_cls,
+                    sel("mouseDown:"),
+                    view_mouse_down as *const c_void,
+                    mouse_down_sig.as_ptr(),
+                );
+                objc_registerClassPair(sub_cls);
+            }
+        });
+    }
+
     unsafe fn make_label(frame: NSRect, font: Id, color: Id) -> Id {
         let tf = msg_id_rect(msg_id(cls("NSTextField"), sel("alloc")), sel("initWithFrame:"), frame);
         msg_void_bool(tf, sel("setEditable:"), false);
@@ -626,20 +928,38 @@ mod macos_ui {
         tf
     }
 
-    pub fn configure_non_activating(window: &Window) -> MacPopupUi {
+    pub fn configure_non_activating(window: &Window, on_click: ClickCallback) -> MacPopupUi {
+        if let Ok(mut guard) = MAC_CLICK_STATE.lock() {
+            *guard = Some(MacClickState {
+                candidate_count: 0,
+                on_click,
+            });
+        }
         let ns_win = window.ns_window() as Id;
         unsafe {
+            register_content_view_class();
+
             // NSFloatingWindowLevel = 3
             msg_void_isize(ns_win, sel("setLevel:"), 3);
             // CanJoinAllSpaces (1 << 0) | FullScreenAuxiliary (1 << 8)
             msg_void_usize(ns_win, sel("setCollectionBehavior:"), (1 << 0) | (1 << 8));
-            msg_void_bool(ns_win, sel("setIgnoresMouseEvents:"), true);
+            msg_void_bool(ns_win, sel("setIgnoresMouseEvents:"), false);
             msg_void_bool(ns_win, sel("setOpaque:"), false);
             msg_void_id(ns_win, sel("setBackgroundColor:"), msg_id(cls("NSColor"), sel("clearColor")));
             msg_void_bool(ns_win, sel("setHasShadow:"), true);
 
+            let content_frame = NSRect {
+                origin: NSPoint { x: 0.0, y: 0.0 },
+                size: NSSize { width: 220.0, height: 170.0 },
+            };
+            let content = msg_id_rect(
+                msg_id(cls("TlmPopupContentView"), sel("alloc")),
+                sel("initWithFrame:"),
+                content_frame,
+            );
+            msg_void_id(ns_win, sel("setContentView:"), content);
+
             // Layer-backed dark rounded container matching GTK3 and Win32 (#1e293b surface, #475569 border).
-            let content = msg_id(ns_win, sel("contentView"));
             msg_void_bool(content, sel("setWantsLayer:"), true);
             let layer = msg_id(content, sel("layer"));
             if !layer.is_null() {
@@ -662,7 +982,7 @@ mod macos_ui {
             let header = make_label(zero, hdr_font, hdr_color);
             msg_void_id(content, sel("addSubview:"), header);
 
-            let mut rows = [(std::ptr::null_mut(), std::ptr::null_mut()); MAX_ROWS];
+            let mut rows = [(std::ptr::null_mut(), std::ptr::null_mut()); MAX_CANDIDATES];
             for slot in &mut rows {
                 let row_view = msg_id_rect(
                     msg_id(cls("NSView"), sel("alloc")),
@@ -690,19 +1010,25 @@ mod macos_ui {
         ui: &MacPopupUi,
         model: &PopupModel,
         w: f64,
-        h: f64,
+        _h: f64,
     ) {
+        if let Ok(mut guard) = MAC_CLICK_STATE.lock() {
+            if let Some(ref mut st) = *guard {
+                st.candidate_count = model.candidates.len();
+            }
+        }
         let ns_win = window.ns_window() as Id;
         unsafe {
+            // TlmPopupContentView is flipped (top-left origin), matching row_at_local_y directly.
             let hdr_frame = NSRect {
-                origin: NSPoint { x: 10.0, y: (h - 24.0).max(4.0) },
+                origin: NSPoint { x: 10.0, y: 5.0 },
                 size: NSSize { width: (w - 20.0).max(80.0), height: 18.0 },
             };
             msg_void_rect(ui.header, sel("setFrame:"), hdr_frame);
             msg_void_id(
                 ui.header,
                 sel("setStringValue:"),
-                ns_string(&format!("{}  (1-5 / Space / Esc)", model.roman)),
+                ns_string(&model.windows_header_text()),
             );
 
             let sel_bg = cg_color(0x25, 0x63, 0xeb, 1.0); // #2563eb
@@ -713,10 +1039,10 @@ mod macos_ui {
             for (i, &(row_view, label)) in ui.rows.iter().enumerate() {
                 if let Some(cand) = model.candidates.get(i) {
                     msg_void_bool(row_view, sel("setHidden:"), false);
-                    let row_y = (h - 28.0 - ((i + 1) as f64) * 28.0 + 2.0).max(4.0);
+                    let row_y = HEADER_HEIGHT as f64 + (i as f64) * (ROW_HEIGHT as f64);
                     let row_frame = NSRect {
                         origin: NSPoint { x: 6.0, y: row_y },
-                        size: NSSize { width: (w - 12.0).max(80.0), height: 26.0 },
+                        size: NSSize { width: (w - 12.0).max(80.0), height: (ROW_HEIGHT - 2) as f64 },
                     };
                     let lbl_frame = NSRect {
                         origin: NSPoint { x: 8.0, y: 3.0 },
@@ -786,8 +1112,10 @@ mod tests {
         let lines = m.format_lines();
         assert_eq!(lines.len(), 6);
         assert!(!lines[0].contains("Preeti"));
+        assert!(lines[0].contains("Enter"));
         assert!(lines[5].starts_with("▸ 5."));
         assert!(!m.windows_header_text().contains("Preeti"));
+        assert!(m.windows_header_text().contains("Enter"));
     }
 
     #[test]
@@ -805,6 +1133,7 @@ mod tests {
         {
             let markup = linux_ui::build_markup(&m);
             assert!(markup.contains("Preeti"), "Linux Pango header should show Preeti badge: {markup}");
+            assert!(markup.contains("Enter"), "Linux Pango header should mention Enter: {markup}");
             let uni = PopupModel::new("namaste".into(), vec!["नमस्ते".into()], 0, false);
             assert!(!linux_ui::build_markup(&uni).contains("Preeti"));
         }
@@ -824,5 +1153,36 @@ mod tests {
             (((lw as f64) * 1.5).round() as i32, ((lh as f64) * 1.5).round() as i32)
         );
         assert_eq!(m.scaled_dimensions(2.0), ((lw * 2) as i32, (lh * 2) as i32));
+    }
+
+    #[test]
+    fn popup_bounds_hit_testing_maps_rows_and_rejects_header_or_outside() {
+        let bounds = PopupBounds {
+            x: 100,
+            y: 200,
+            width: 240,
+            height: HEADER_HEIGHT + 3 * ROW_HEIGHT + BOTTOM_PADDING,
+            candidate_count: 3,
+        };
+
+        assert!(bounds.contains(100.0, 200.0));
+        assert!(bounds.contains(200.0, 250.0));
+        assert!(!bounds.contains(99.9, 250.0));
+        assert!(!bounds.contains(340.0, 250.0));
+        assert!(!bounds.contains(200.0, 199.0));
+
+        // Clicking header inside popup returns None (no candidate row)
+        assert_eq!(bounds.row_at_screen_point(150.0, 210.0), None);
+        // Candidate row 0 (y in 228..256)
+        assert_eq!(bounds.row_at_screen_point(150.0, 228.0), Some(0));
+        assert_eq!(bounds.row_at_screen_point(150.0, 255.0), Some(0));
+        // Candidate row 1 (y in 256..284)
+        assert_eq!(bounds.row_at_screen_point(150.0, 260.0), Some(1));
+        // Candidate row 2 (y in 284..312)
+        assert_eq!(bounds.row_at_screen_point(150.0, 290.0), Some(2));
+        // Bottom padding below 3rd row returns None
+        assert_eq!(bounds.row_at_screen_point(150.0, 315.0), None);
+        // Outside bounds returns None
+        assert_eq!(bounds.row_at_screen_point(50.0, 260.0), None);
     }
 }

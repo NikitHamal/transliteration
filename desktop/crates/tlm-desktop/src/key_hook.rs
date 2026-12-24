@@ -20,11 +20,11 @@ pub enum KeyDecision {
 }
 
 /// Normalized input events delivered to the listener state machine.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum InputEvent {
     KeyPress(Key),
     KeyRelease(Key),
-    ButtonPress,
+    ButtonPress(Option<(f64, f64)>),
 }
 
 /// Controls dynamic key grabbing for platforms that separate passive observation from active
@@ -113,6 +113,8 @@ mod linux_grab {
 
     // X11 keysyms for popup navigation & selection keys.
     const XK_ESCAPE: u32 = 0xff1b;
+    const XK_RETURN: u32 = 0xff0d;
+    const XK_KP_RETURN: u32 = 0xff8d;
     const XK_UP: u32 = 0xff52;
     const XK_DOWN: u32 = 0xff54;
     const XK_1: u32 = 0x0031;
@@ -212,8 +214,8 @@ mod linux_grab {
                 None
             };
 
-            let mut nav_keycodes = Vec::with_capacity(3);
-            for sym in [XK_ESCAPE, XK_UP, XK_DOWN] {
+            let mut nav_keycodes = Vec::with_capacity(5);
+            for sym in [XK_ESCAPE, XK_RETURN, XK_KP_RETURN, XK_UP, XK_DOWN] {
                 if let Some(kc) = find_keycode(sym) {
                     if !nav_keycodes.contains(&kc) {
                         nav_keycodes.push(kc);
@@ -334,11 +336,16 @@ mod linux_grab {
     where
         F: FnMut(InputEvent) -> KeyDecision + Send + 'static,
     {
+        let mut last_mouse_pos: Option<(f64, f64)> = None;
         listen(move |event| {
             let input = match event.event_type {
                 EventType::KeyPress(k) => InputEvent::KeyPress(k),
                 EventType::KeyRelease(k) => InputEvent::KeyRelease(k),
-                EventType::ButtonPress(_) => InputEvent::ButtonPress,
+                EventType::MouseMove { x, y } => {
+                    last_mouse_pos = Some((x, y));
+                    return;
+                }
+                EventType::ButtonPress(_) => InputEvent::ButtonPress(last_mouse_pos),
                 _ => return,
             };
             let _ = callback(input);
@@ -517,15 +524,30 @@ mod windows_grab {
         CallNextHookEx(null_mut(), code, w_param, l_param)
     }
 
+    #[repr(C)]
+    struct MSLLHOOKSTRUCT {
+        pt: POINT,
+        mouse_data: u32,
+        flags: u32,
+        time: u32,
+        extra_info: usize,
+    }
+
     unsafe extern "system" fn mouse_proc(code: i32, w_param: WPARAM, l_param: LPARAM) -> LRESULT {
         if code == HC_ACTION
             && matches!(w_param, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN)
         {
+            let pos = if l_param != 0 {
+                let ms = &*(l_param as *const MSLLHOOKSTRUCT);
+                Some((ms.pt.x as f64, ms.pt.y as f64))
+            } else {
+                None
+            };
             HOOK_CALLBACK.with(|cell| {
                 if let Ok(mut borrow) = cell.try_borrow_mut() {
                     if let Some(cb) = borrow.as_mut() {
                         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            cb(InputEvent::ButtonPress)
+                            cb(InputEvent::ButtonPress(pos))
                         }));
                     }
                 }
@@ -618,6 +640,13 @@ mod macos_grab {
         *mut c_void,
     ) -> CGEventRef;
 
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGPoint {
+        x: f64,
+        y: f64,
+    }
+
     #[link(name = "CoreGraphics", kind = "framework")]
     extern "C" {
         fn CGEventTapCreate(
@@ -631,6 +660,7 @@ mod macos_grab {
         fn CGEventTapEnable(tap: CFMachPortRef, enable: bool);
         fn CGEventGetIntegerValueField(event: CGEventRef, field: u32) -> i64;
         fn CGEventGetFlags(event: CGEventRef) -> CGEventFlags;
+        fn CGEventGetLocation(event: CGEventRef) -> CGPoint;
     }
 
     #[link(name = "CoreFoundation", kind = "framework")]
@@ -728,7 +758,8 @@ mod macos_grab {
                 })
             }
             K_CG_EVENT_LEFT_MOUSE_DOWN | K_CG_EVENT_RIGHT_MOUSE_DOWN | K_CG_EVENT_OTHER_MOUSE_DOWN => {
-                Some(InputEvent::ButtonPress)
+                let pt = CGEventGetLocation(cg_event);
+                Some(InputEvent::ButtonPress(Some((pt.x, pt.y))))
             }
             _ => None,
         };
