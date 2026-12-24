@@ -421,6 +421,8 @@ function setupDocsEnv() {
   register('ime-find', new MockElement('button', hooks));
   register('ime-copy', new MockElement('button', hooks));
   register('ime-dl', new MockElement('button', hooks));
+  register('ime-print', new MockElement('button', hooks));
+  register('ime-share', new MockElement('button', hooks));
   register('ime-undo', new MockElement('button', hooks));
   register('ime-redo', new MockElement('button', hooks));
   register('ime-docs', new MockElement('button', hooks));
