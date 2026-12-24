@@ -27,6 +27,9 @@ const guardSrc = fs.readFileSync(path.join(root, 'docs/js/guard.js'), 'utf8').re
 const guardClassic = `// Generated from docs/js/guard.js by scripts/build_package.mjs — do not edit directly.\n(() => {\n${guardSrc.trimEnd()}\nglobalThis.__tlmGuard = { SCHEME_RE, spanBefore, isGuardedSpan, isSchemePrefix, isWwwPrefix };\n})();\n`;
 fs.mkdirSync(path.join(ext, 'engine'), { recursive: true });
 fs.writeFileSync(path.join(ext, 'engine/guard.js'), guardClassic);
+const kbdSrc = fs.readFileSync(path.join(root, 'docs/js/keyboard-data.js'), 'utf8').replace(/^export\s+/gm, '');
+const kbdClassic = `// Generated from docs/js/keyboard-data.js by scripts/build_package.mjs — do not edit directly.\n(() => {\n${kbdSrc.trimEnd()}\nglobalThis.__tlmKeyboardData = { VKB_TABS, MATRA_STRIP, TRADITIONAL_LAYOUT, PHONETIC_LAYOUT, SYMBOLS_LAYOUT };\n})();\n`;
+fs.writeFileSync(path.join(ext, 'engine/keyboard-data.js'), kbdClassic);
 cp(path.join(root, 'docs/js/cheatsheet-data.js'), path.join(ext, 'engine/cheatsheet-data.js'));
 cp(path.join(root, 'docs/texttools.json'), path.join(ext, 'model/texttools.json'));
 const keepLite = process.argv.includes('--lite-ext');

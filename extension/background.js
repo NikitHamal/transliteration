@@ -1,6 +1,7 @@
 // Service worker: owns the offscreen document that hosts the ONNX engine, relays requests, toggles state.
 const OFFSCREEN = 'offscreen.html';
 const SUPPORTED_URLS = ['http://*/*', 'https://*/*', 'file:///*'];
+const CONTENT_SCRIPTS = ['engine/guard.js', 'engine/keyboard-data.js', 'content.js'];
 const DEFAULT_ACTION_TITLE = 'Nepali keyboard';
 const BADGE_NORMAL_COLOR = '#64748b';
 const BADGE_ERROR_COLOR = '#b3261e';
@@ -130,7 +131,7 @@ async function deliverToFrame(tabId, frameId, msg, errorMessage) {
   }
   const target = typeof frameId === 'number' ? { tabId, frameIds: [frameId] } : { tabId };
   try {
-    await chrome.scripting.executeScript({ target, files: ['content.js'] });
+    await chrome.scripting.executeScript({ target, files: [...CONTENT_SCRIPTS] });
     await sendOnce();
     return true;
   } catch {
@@ -193,7 +194,7 @@ chrome.commands.onCommand.addListener(async (c) => {
 async function injectAll() {
   const tabs = await chrome.tabs.query({ url: SUPPORTED_URLS }).catch(() => []);
   for (const t of tabs) {
-    chrome.scripting.executeScript({ target: { tabId: t.id, allFrames: true }, files: ['engine/guard.js', 'content.js'] }).catch(() => { /* restricted page (Web Store, chrome://) */ });
+    chrome.scripting.executeScript({ target: { tabId: t.id, allFrames: true }, files: [...CONTENT_SCRIPTS] }).catch(() => { /* restricted page (Web Store, chrome://) */ });
   }
 }
 

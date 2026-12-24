@@ -4,8 +4,10 @@
 //! without XWayland or global key hooks.
 
 use crate::config;
-use crate::data;
-use crate::engine::{Action, IbusEngineState, MAX_CANDIDATES};
+use crate::engine::{
+    Action, IbusEngineState, PanelProperty, SharedEngine, MAX_CANDIDATES, PROP_STATE_CHECKED,
+    PROP_STATE_UNCHECKED,
+};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -17,6 +19,7 @@ use zbus::{OwnedObjectPath, OwnedVariant, Structure, Variant};
 
 const BUS_NAME: &str = "org.freedesktop.IBus.TransliterationLM";
 const FACTORY_PATH: &str = "/org/freedesktop/IBus/Factory";
+const PROP_TYPE_TOGGLE: u32 = 1;
 
 /// Discover the IBus D-Bus socket address from `IBUS_ADDRESS` or `~/.config/ibus/bus/`.
 pub fn discover_ibus_address() -> Result<String, String> {
@@ -47,7 +50,7 @@ pub fn discover_ibus_address() -> Result<String, String> {
         }
     }
     // Prefer the most recently modified bus file (matches active Wayland/X11 display)
-    files.sort_by(|a, b| b.0.cmp(&a.0));
+    files.sort_by_key(|a| std::cmp::Reverse(a.0));
     for (_, path) in files {
         if let Ok(content) = std::fs::read_to_string(&path) {
             for line in content.lines() {
@@ -134,8 +137,97 @@ fn make_ibus_lookup_table(candidates: &[String], cursor: u32) -> OwnedVariant {
     OwnedVariant::try_from(tbl).expect("valid IBusLookupTable variant")
 }
 
+fn make_empty_prop_list() -> Variant<'static> {
+    let props: Vec<Variant<'static>> = Vec::new();
+    Variant::from(
+        Structure::builder()
+            .add_field("IBusPropList")
+            .add_field(empty_attachments())
+            .add_field(props)
+            .build()
+            .unwrap(),
+    )
+}
+
+fn make_ibus_property(prop: &PanelProperty) -> OwnedVariant {
+    let state = if prop.checked {
+        PROP_STATE_CHECKED
+    } else {
+        PROP_STATE_UNCHECKED
+    };
+    let v = Variant::from(
+        Structure::builder()
+            .add_field("IBusProperty")
+            .add_field(empty_attachments())
+            .add_field(prop.key.to_string())
+            .add_field(PROP_TYPE_TOGGLE)
+            .add_field(Variant::from(make_ibus_text(prop.label, false)))
+            .add_field(String::new())
+            .add_field(Variant::from(make_ibus_text(prop.tooltip, false)))
+            .add_field(true)
+            .add_field(true)
+            .add_field(state)
+            .add_field(make_empty_prop_list())
+            .add_field(Variant::from(make_ibus_text("", false)))
+            .build()
+            .unwrap(),
+    );
+    OwnedVariant::try_from(v).expect("valid IBusProperty variant")
+}
+
+fn make_ibus_prop_list(props: &[PanelProperty]) -> OwnedVariant {
+    let items: Vec<Variant<'static>> = props
+        .iter()
+        .map(|p| Variant::from(make_ibus_property(p)))
+        .collect();
+    let v = Variant::from(
+        Structure::builder()
+            .add_field("IBusPropList")
+            .add_field(empty_attachments())
+            .add_field(items)
+            .build()
+            .unwrap(),
+    );
+    OwnedVariant::try_from(v).expect("valid IBusPropList variant")
+}
+
+fn send_desktop_notification(title: String, body: String) {
+    if std::env::var_os("TLM_NO_NOTIFY").is_some() {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("tlm-ibus-notify".into())
+        .spawn(move || {
+            zbus::block_on(async move {
+                let Ok(conn) = zbus::Connection::session().await else {
+                    return;
+                };
+                let actions: Vec<&str> = Vec::new();
+                let hints: HashMap<&str, Variant<'_>> = HashMap::new();
+                let _ = conn
+                    .call_method(
+                        Some("org.freedesktop.Notifications"),
+                        "/org/freedesktop/Notifications",
+                        Some("org.freedesktop.Notifications"),
+                        "Notify",
+                        &(
+                            "Nepali Typing",
+                            0u32,
+                            "",
+                            title.as_str(),
+                            body.as_str(),
+                            actions,
+                            hints,
+                            5000i32,
+                        ),
+                    )
+                    .await;
+            });
+        });
+}
+
 struct IbusEngineObject {
-    state: Arc<Mutex<IbusEngineState>>,
+    state: Mutex<IbusEngineState>,
 }
 
 impl IbusEngineObject {
@@ -162,8 +254,19 @@ impl IbusEngineObject {
                 Action::HideLookupTable => {
                     let _ = Self::hide_lookup_table(emitter).await;
                 }
+                Action::Notify { title, body } => {
+                    send_desktop_notification(title, body);
+                }
             }
         }
+    }
+
+    async fn emit_register_properties(&self, emitter: &SignalEmitter<'_>) {
+        let props = {
+            let st = self.state.lock().unwrap();
+            st.panel_properties()
+        };
+        let _ = Self::register_properties(emitter, make_ibus_prop_list(&props)).await;
     }
 }
 
@@ -222,7 +325,9 @@ impl IbusEngineObject {
         self.cursor_down(emitter).await;
     }
 
-    async fn focus_in(&self) {}
+    async fn focus_in(&self, #[zbus(signal_emitter)] emitter: SignalEmitter<'_>) {
+        self.emit_register_properties(&emitter).await;
+    }
 
     async fn focus_out(&self, #[zbus(signal_emitter)] emitter: SignalEmitter<'_>) {
         let actions = {
@@ -240,7 +345,9 @@ impl IbusEngineObject {
         self.emit_actions(&emitter, actions).await;
     }
 
-    async fn enable(&self) {}
+    async fn enable(&self, #[zbus(signal_emitter)] emitter: SignalEmitter<'_>) {
+        self.emit_register_properties(&emitter).await;
+    }
 
     async fn disable(&self, #[zbus(signal_emitter)] emitter: SignalEmitter<'_>) {
         let actions = {
@@ -248,6 +355,21 @@ impl IbusEngineObject {
             st.reset()
         };
         self.emit_actions(&emitter, actions).await;
+    }
+
+    async fn property_activate(
+        &self,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
+        prop_name: &str,
+        prop_state: u32,
+    ) {
+        let updated = {
+            let st = self.state.lock().unwrap();
+            st.activate_property(prop_name, prop_state)
+        };
+        if let Some(prop) = updated {
+            let _ = Self::update_property(&emitter, make_ibus_property(&prop)).await;
+        }
     }
 
     async fn set_cursor_location(&self, _x: i32, _y: i32, _w: i32, _h: i32) {}
@@ -285,11 +407,20 @@ impl IbusEngineObject {
 
     #[zbus(signal)]
     async fn hide_lookup_table(emitter: &SignalEmitter<'_>) -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    async fn register_properties(
+        emitter: &SignalEmitter<'_>,
+        props: OwnedVariant,
+    ) -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    async fn update_property(emitter: &SignalEmitter<'_>, prop: OwnedVariant) -> zbus::Result<()>;
 }
 
 struct IbusFactory {
     next_id: AtomicU64,
-    shared_state: Arc<Mutex<IbusEngineState>>,
+    shared_engine: Arc<Mutex<SharedEngine>>,
 }
 
 #[interface(name = "org.freedesktop.IBus.Factory")]
@@ -304,7 +435,7 @@ impl IbusFactory {
         let path = OwnedObjectPath::try_from(path_str)
             .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
         let obj = IbusEngineObject {
-            state: Arc::clone(&self.shared_state),
+            state: Mutex::new(IbusEngineState::new(Arc::clone(&self.shared_engine))),
         };
         server
             .at(&path, obj)
@@ -319,21 +450,21 @@ impl IbusFactory {
 pub fn run_ibus_daemon() -> Result<(), String> {
     let addr = discover_ibus_address()?;
     let cfg = config::load();
-    let dir = data::find();
+    let dir = tlm_common::data::find();
     if dir.is_none() {
         eprintln!("tlm-ibus: warning: model data directory not found (set TLM_DATA or install to /usr/share/tlm)");
     }
 
-    let state = Arc::new(Mutex::new(IbusEngineState::new(
+    let shared_engine = Arc::new(Mutex::new(SharedEngine::new(
         dir,
+        config::config_path(),
         config::learned_path(),
-        cfg.danda,
-        cfg.idle_secs,
+        cfg,
     )));
 
     let factory = IbusFactory {
         next_id: AtomicU64::new(1),
-        shared_state: Arc::clone(&state),
+        shared_engine: Arc::clone(&shared_engine),
     };
 
     let _conn = zbus::block_on(async {
@@ -348,8 +479,34 @@ pub fn run_ibus_daemon() -> Result<(), String> {
     // Periodic idle memory reclamation loop while zbus handles D-Bus calls on its internal executor
     loop {
         std::thread::sleep(std::time::Duration::from_secs(5));
-        if let Ok(mut st) = state.lock() {
-            st.reclaim_if_idle();
+        if let Ok(mut shared) = shared_engine.lock() {
+            shared.reclaim_if_idle();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::{PROP_DANDA, PROP_PREETI};
+
+    #[test]
+    fn ibus_property_and_prop_list_variants_serialize_cleanly() {
+        let props = vec![
+            PanelProperty {
+                key: PROP_PREETI,
+                label: "Preeti Output",
+                tooltip: "Output Nepali text in Preeti encoding instead of Unicode",
+                checked: true,
+            },
+            PanelProperty {
+                key: PROP_DANDA,
+                label: "Convert '.' to Danda (।)",
+                tooltip: "Convert period to Nepali danda after Devanagari words",
+                checked: false,
+            },
+        ];
+        let _prop_variant = make_ibus_property(&props[0]);
+        let _list_variant = make_ibus_prop_list(&props);
     }
 }

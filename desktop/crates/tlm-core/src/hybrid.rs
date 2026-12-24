@@ -626,7 +626,8 @@ impl Hybrid {
         }
     }
 
-    fn gate(&self, n: &str, kind: Kind, lp: f64, mx: f64, bk: &str, rk_w: &str, strong: bool) -> f64 {
+    fn gate(&self, it: &Item, lp: f64, mx: f64, bk: &str, rk_w: &str, strong: bool) -> f64 {
+        let (n, kind) = (it.n.as_str(), it.kind);
         let p = &self.p;
         let mut g = 0.0;
         if p.gate_k != 0.0 && matches!(kind, Kind::Lex | Kind::LexNn | Kind::Comp | Kind::Comp2) {
@@ -641,7 +642,8 @@ impl Hybrid {
         g
     }
 
-    fn shield(&self, n: &str, kind: Kind, f: f64, pr: f64, lp: f64, mx: f64, sent: bool) -> f64 {
+    fn shield(&self, it: &Item, f: f64, pr: f64, lp: f64, mx: f64, sent: bool) -> f64 {
+        let (n, kind) = (it.n.as_str(), it.kind);
         let p = &self.p;
         if sent && kind != Kind::Direct && pr > 0.0 && (mx - lp) > p.sh_tau {
             let in_lex = self.lex.has(n);
@@ -831,7 +833,7 @@ impl Hybrid {
             let m = self.canon(&it.n, it.kind, w, lp);
             let f_eff = if w == "pani" && it.n == "पानी" && it.kind == Kind::Direct && it.f == 0.0 { 1.0 } else { it.f };
             let pr = self.prior(&it.n, it.kind, f_eff, lp, &rk_w, strong);
-            let mut sc = lp + self.shield(&it.n, it.kind, f_eff, pr, lp, gmx, sent) - self.gate(&it.n, it.kind, lp, gmx, &gbk, &rk_w, strong);
+            let mut sc = lp + self.shield(it, f_eff, pr, lp, gmx, sent) - self.gate(it, lp, gmx, &gbk, &rk_w, strong);
             if short_nasal && it.n.contains("ाँ") {
                 sc -= 1.2;
             }
@@ -1089,7 +1091,7 @@ mod tests {
         let fixture = include_str!("../../../../tests/chat_parity_cases.json");
         let base_keep = parse_str_array(fixture, "base_keep");
         let chat_keep = parse_str_array(fixture, "chat_keep_words");
-        assert_eq!(chat_keep.len(), 15);
+        assert_eq!(chat_keep.len(), 25);
 
         for (inp, exp) in parse_str_pairs(fixture, "rkey") {
             assert_eq!(rkey(&inp), exp, "rkey({inp:?})");
@@ -1101,7 +1103,7 @@ mod tests {
         let bk_refs: Vec<&str> = base_keep.iter().map(String::as_str).collect();
         let ck_refs: Vec<&str> = chat_keep.iter().map(String::as_str).collect();
         let meta = parse_meta(&make_stub_meta(true, &bk_refs, &ck_refs)).expect("valid meta with kc");
-        assert_eq!(meta.chat_keep.len(), 15);
+        assert_eq!(meta.chat_keep.len(), 25);
 
         for (tok, exp) in parse_str_bool_pairs(fixture, "is_word_chat_on") {
             assert_eq!(is_word_with_meta(&meta, true, &tok), exp, "chat_on is_word({tok:?})");

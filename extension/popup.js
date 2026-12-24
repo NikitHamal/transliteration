@@ -7,13 +7,35 @@ const el = (tag, cls, text) => {
   if (text != null) n.textContent = text;
   return n;
 };
+function insertIntoTry(text) {
+  const input = $('try');
+  if (!input || !text) return;
+  input.focus({ preventScroll: true });
+  let ok = false;
+  try { ok = document.execCommand('insertText', false, text); } catch { /* fallback */ }
+  if (!ok) {
+    const start = input.selectionStart ?? input.value.length;
+    const end = input.selectionEnd ?? input.value.length;
+    input.setRangeText(text, start, end, 'end');
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  }
+}
 function renderGuide() {
   const vGrid = el('div', 'g-grid');
   for (const v of VOWELS) {
-    const cell = el('div', 'g-cell');
+    const cell = el('button', 'g-cell');
+    cell.type = 'button';
+    cell.title = `Insert ${v.dev}`;
+    cell.addEventListener('mousedown', (e) => e.preventDefault());
+    cell.addEventListener('click', () => insertIntoTry(v.dev));
     const glyph = el('div', 'g-glyph');
     glyph.append(el('span', 'g-dev', v.dev));
-    if (v.matra) glyph.append(el('span', 'g-matra', v.matra));
+    if (v.matra) {
+      const m = el('span', 'g-matra', v.matra);
+      m.title = `Insert matra ${v.matra}`;
+      m.addEventListener('click', (e) => { e.stopPropagation(); insertIntoTry(v.matra); });
+      glyph.append(m);
+    }
     cell.append(glyph, el('span', 'g-rom', v.rom));
     vGrid.append(cell);
   }
@@ -21,7 +43,11 @@ function renderGuide() {
 
   const cGrid = el('div', 'g-grid');
   for (const c of CONSONANTS) {
-    const cell = el('div', 'g-cell');
+    const cell = el('button', 'g-cell');
+    cell.type = 'button';
+    cell.title = `Insert ${c.dev}`;
+    cell.addEventListener('mousedown', (e) => e.preventDefault());
+    cell.addEventListener('click', () => insertIntoTry(c.dev));
     cell.append(el('span', 'g-dev', c.dev), el('span', 'g-rom', c.rom));
     cGrid.append(cell);
   }
@@ -29,7 +55,11 @@ function renderGuide() {
 
   const sList = el('div', 'g-list');
   for (const s of SPECIALS) {
-    const row = el('div', 'g-row');
+    const row = el('button', 'g-row');
+    row.type = 'button';
+    row.title = `Insert ${s.dev}`;
+    row.addEventListener('mousedown', (e) => e.preventDefault());
+    row.addEventListener('click', () => insertIntoTry(s.dev));
     const meta = el('div', 'g-meta');
     meta.append(el('div', 'g-label', s.label), el('div', 'g-ex', s.example));
     row.append(el('span', 'g-dev', s.dev), meta, el('kbd', '', s.rom));
@@ -55,6 +85,65 @@ const getCommands = () => new Promise((res) => {
     if (p && typeof p.then === 'function') p.then((list) => res(Array.isArray(list) ? list : []), () => res([]));
   } catch { res([]); }
 });
+const isAllowedFileAccess = () => new Promise((res) => {
+  try {
+    if (!chrome.extension || !chrome.extension.isAllowedFileSchemeAccess) return res(false);
+    const p = chrome.extension.isAllowedFileSchemeAccess((ok) => res(!!ok));
+    if (p && typeof p.then === 'function') p.then((ok) => res(!!ok), () => res(false));
+  } catch { res(false); }
+});
+const RESTRICTED_SCHEMES = new Set([
+  'chrome:',
+  'edge:',
+  'brave:',
+  'about:',
+  'chrome-extension:',
+  'devtools:',
+  'view-source:',
+]);
+const BROWSER_PAGE_SCHEMES = new Set(['chrome:', 'edge:', 'brave:']);
+export function classifyTabUrl(url, { allowFileAccess = false } = {}) {
+  const unavailable = (reason, detail) => ({
+    restricted: true,
+    host: '',
+    reason,
+    title: 'Unavailable on this page',
+    detail,
+  });
+  if (!url || typeof url !== 'string') {
+    return unavailable('restricted', 'Browser blocks extensions on this page. Open any website to type.');
+  }
+  let u;
+  try {
+    u = new URL(url);
+  } catch {
+    return unavailable('restricted', 'Browser blocks extensions on this page. Open any website to type.');
+  }
+  const protocol = u.protocol.toLowerCase();
+  if (RESTRICTED_SCHEMES.has(protocol) || (protocol !== 'http:' && protocol !== 'https:' && protocol !== 'file:')) {
+    if (BROWSER_PAGE_SCHEMES.has(protocol)) {
+      return unavailable('scheme', `Browser blocks extensions on ${protocol}// pages. Open any website to type.`);
+    }
+    if (protocol === 'chrome-extension:') {
+      return unavailable('scheme', 'Browser blocks extensions on extension pages. Open any website to type.');
+    }
+    return unavailable('scheme', 'Browser blocks extensions on this page. Open any website to type.');
+  }
+  const host = u.hostname.toLowerCase();
+  if (host === 'chromewebstore.google.com' || (host === 'chrome.google.com' && /^\/webstore(?:\/|$)/i.test(u.pathname))) {
+    return unavailable('webstore', 'Browser blocks extensions on the Chrome Web Store. Open any website to type.');
+  }
+  if (/\.pdf$/i.test(u.pathname)) {
+    return unavailable('pdf', 'Browser blocks extensions in the PDF viewer. Open any website to type.');
+  }
+  if (protocol === 'file:') {
+    if (!allowFileAccess) {
+      return unavailable('file', 'Allow access to file URLs in extension settings to type on local files.');
+    }
+    return { restricted: false, host: '', reason: null, title: '', detail: '' };
+  }
+  return { restricted: false, host: u.hostname, reason: null, title: '', detail: '' };
+}
 function renderShortcut(el, shortcut) {
   el.textContent = '';
   if (!shortcut) {
@@ -71,13 +160,25 @@ function renderShortcut(el, shortcut) {
     el.appendChild(k);
   });
 }
+const WEB_WRITER_URL = 'https://nikithamal.github.io/transliteration/';
+
+export function isGoogleDocsCanvasUrl(url) {
+  if (!url || typeof url !== 'string') return false;
+  try {
+    const u = new URL(url);
+    return u.hostname === 'docs.google.com' && (u.pathname === '/document' || u.pathname.startsWith('/document/'));
+  } catch {
+    return false;
+  }
+}
+
 const LANG_COPY = {
   ne: { mark: 'न', title: 'Nepali keyboard', tryLabel: 'Try it, type “ma ghar jaanchhu”', dandaHint: 'Press “.” after a Nepali word' },
   hi: { mark: 'ह', title: 'Hinglish keyboard', tryLabel: 'Try it, type “namaste kaise ho”', dandaHint: 'Press “.” after a Hindi word' },
 };
 (async () => {
   $('ver').textContent = 'v' + chrome.runtime.getManifest().version + ' · no network · no tracking';
-  const v = await chrome.storage.local.get(['enabled', 'lang', 'danda', 'bar', 'disabledHosts', 'pref', 'enWords']);
+  const v = await chrome.storage.local.get(['enabled', 'lang', 'danda', 'bar', 'vkb', 'disabledHosts', 'pref', 'enWords']);
   const paintLearned = (p, e) => { $('learned').textContent = Object.keys(p || {}).length + ' choices · ' + Object.keys(e || {}).length + ' English words'; };
   paintLearned(v.pref, v.enWords);
   let undoSnap = null;
@@ -98,12 +199,35 @@ const LANG_COPY = {
     $('undo').hidden = true;
     $('forget').hidden = false;
   });
-  let host = '';
-  try { const [tab] = await chrome.tabs.query({ active: true, currentWindow: true }); host = new URL(tab.url).hostname; } catch { /* chrome:// pages */ }
+  let tabUrl = '';
+  try {
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    tabUrl = (tab && typeof tab.url === 'string') ? tab.url : '';
+  } catch { /* restricted or unavailable tab */ }
+  const allowFileAccess = tabUrl.toLowerCase().startsWith('file:') ? await isAllowedFileAccess() : false;
+  const pageStatus = classifyTabUrl(tabUrl, { allowFileAccess });
+  const host = pageStatus.restricted ? '' : pageStatus.host;
+  const isGoogleDocs = !pageStatus.restricted && isGoogleDocsCanvasUrl(tabUrl);
+  const canvasBanner = $('canvasBanner');
+  if (canvasBanner) canvasBanner.hidden = !isGoogleDocs;
   const off = new Set(v.disabledHosts || []);
   let lang = v.lang || 'ne';
   $('enabled').checked = v.enabled !== false; $('danda').checked = v.danda !== false; $('bar').checked = v.bar !== false;
-  $('host').textContent = host || 'this site'; $('siteoff').checked = off.has(host); $('siteoff').disabled = !host;
+  if ($('vkb')) $('vkb').checked = !!v.vkb;
+  if (pageStatus.restricted) {
+    $('siteRow').hidden = true;
+    $('siteStatusRow').hidden = false;
+    $('siteStatusTitle').textContent = pageStatus.title;
+    $('siteStatusDetail').textContent = pageStatus.detail;
+    $('siteoff').checked = false;
+    $('siteoff').disabled = true;
+  } else {
+    $('siteRow').hidden = false;
+    $('siteStatusRow').hidden = true;
+    $('host').textContent = host || 'this site';
+    $('siteoff').checked = off.has(host);
+    $('siteoff').disabled = !host;
+  }
   const paintLang = () => {
     document.querySelectorAll('#lang button').forEach((b) => b.classList.toggle('on', b.dataset.v === lang));
     const c = LANG_COPY[lang] || LANG_COPY.ne;
@@ -120,18 +244,46 @@ const LANG_COPY = {
   });
   const save = async () => {
     if (host) { $('siteoff').checked ? off.add(host) : off.delete(host); }
-    await chrome.storage.local.set({ enabled: $('enabled').checked, lang, danda: $('danda').checked, bar: $('bar').checked, disabledHosts: [...off] });
+    const vkbEl = $('vkb');
+    await chrome.storage.local.set({ enabled: $('enabled').checked, lang, danda: $('danda').checked, bar: $('bar').checked, ...(vkbEl ? { vkb: vkbEl.checked } : {}), disabledHosts: [...off] });
     chrome.action.setBadgeText({ text: $('enabled').checked ? '' : 'off' });
   };
-  for (const id of ['enabled', 'bar', 'danda', 'siteoff']) $(id).addEventListener('change', save);
+  for (const id of ['enabled', 'bar', 'vkb', 'danda', 'siteoff']) { const el = $(id); if (el) el.addEventListener('change', save); }
   document.querySelectorAll('#lang button').forEach((b) => b.addEventListener('click', () => { lang = b.dataset.v; paintLang(); save(); }));
+  let copyTimer = 0;
+  const copyBtn = $('copyTry');
+  if (copyBtn) {
+    copyBtn.addEventListener('click', async () => {
+      const text = $('try').value;
+      if (!text) return;
+      try {
+        await navigator.clipboard.writeText(text);
+        copyBtn.textContent = 'Copied';
+      } catch {
+        copyBtn.textContent = 'Failed';
+      }
+      clearTimeout(copyTimer);
+      copyTimer = setTimeout(() => { copyBtn.textContent = 'Copy'; }, 1500);
+    });
+  }
+  const openBtn = $('openWebWriter');
+  if (openBtn) {
+    openBtn.addEventListener('click', () => {
+      if (chrome.tabs && typeof chrome.tabs.create === 'function') chrome.tabs.create({ url: WEB_WRITER_URL });
+      else window.open(WEB_WRITER_URL, '_blank', 'noopener');
+    });
+  }
   setTimeout(() => $('try').focus(), 60);
 
   async function health() {   // lightweight readiness ping through service worker -> engine -> back
     $('dot').className = 'dot'; $('stat').textContent = 'Starting model…'; $('diag').classList.remove('on');
     const r = await call({ t: 'tlm:ping' });
     if (r && r.ready) {
-      $('dot').className = 'dot ok'; $('stat').textContent = 'Ready';
+      if (isGoogleDocs) {
+        $('dot').className = 'dot warn'; $('stat').textContent = 'Limited on Google Docs';
+      } else {
+        $('dot').className = 'dot ok'; $('stat').textContent = 'Ready';
+      }
     } else {
       $('dot').className = 'dot bad'; $('stat').textContent = 'Model not running';
       $('why').textContent = String((r && r.error) || 'unknown error').slice(0, 160); $('diag').classList.add('on');

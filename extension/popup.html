@@ -10,14 +10,14 @@
   :root{color-scheme:light dark;
     --primary:#185bbb;--on-primary:#fff;--primary-container:#d8e2ff;--on-primary-container:#001a42;
     --secondary-container:#dbe2f9;--on-secondary-container:#141b2c;--tertiary-container:#fcd7fb;--on-tertiary-container:#29132d;
-    --error:#ba1a1a;--error-container:#ffdad6;--on-error-container:#410002;--ok:#1b6c3a;
+    --error:#ba1a1a;--error-container:#ffdad6;--on-error-container:#410002;--ok:#1b6c3a;--warn:#b45309;--warn-container:#fef3c7;--on-warn-container:#451a03;
     --surface:#fefbff;--on-surface:#1b1b1f;--on-surface-variant:#44474f;--outline:#75777f;--outline-variant:#c4c6d0;--surface-variant:#e1e2ec;
     --sc-low:#f5f3f7;--sc:#efedf1;--sc-high:#e9e7ec;
     font:400 14px/20px Roboto,'Noto Sans Devanagari',system-ui,sans-serif;letter-spacing:.25px}
   @media (prefers-color-scheme:dark){:root{
     --primary:#aec6ff;--on-primary:#002e6a;--primary-container:#004395;--on-primary-container:#d8e2ff;
     --secondary-container:#3f4759;--on-secondary-container:#dbe2f9;--tertiary-container:#583e5b;--on-tertiary-container:#fcd7fb;
-    --error:#ffb4ab;--error-container:#93000a;--on-error-container:#ffb4ab;--ok:#7bd88f;
+    --error:#ffb4ab;--error-container:#93000a;--on-error-container:#ffb4ab;--ok:#7bd88f;--warn:#fbbf24;--warn-container:#451a03;--on-warn-container:#fde68a;
     --surface:#1b1b1f;--on-surface:#e3e2e6;--on-surface-variant:#c4c6d0;--outline:#8e9099;--outline-variant:#44474f;--surface-variant:#44474f;
     --sc-low:#1b1b1f;--sc:#1f1f23;--sc-high:#292a2d}}
   *{box-sizing:border-box}
@@ -43,9 +43,18 @@
   /* chips */
   .chip{display:inline-flex;align-items:center;gap:6px;height:28px;padding:0 12px;border-radius:8px;border:1px solid var(--outline-variant);font:500 12px/16px Roboto,sans-serif;letter-spacing:.5px;color:var(--on-surface-variant);max-width:100%}
   .chip span:last-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-  .dot{width:8px;height:8px;border-radius:50%;background:#f59e0b;flex:none;animation:p 1.1s infinite}.dot.ok{background:var(--ok);animation:none}.dot.bad{background:var(--error);animation:none}
+  .dot{width:8px;height:8px;border-radius:50%;background:#f59e0b;flex:none;animation:p 1.1s infinite}.dot.ok{background:var(--ok);animation:none}.dot.warn{background:#f59e0b;animation:none}.dot.bad{background:var(--error);animation:none}
   @keyframes p{50%{opacity:.35}}
+  /* unsupported canvas editor banner */
+  .banner{padding:10px 12px;border-radius:10px;background:var(--warn-container);color:var(--on-warn-container);font-size:12px;line-height:18px}
+  .banner b{display:block;font-weight:500;margin-bottom:2px}
+  .banner p{margin:0}
+  .banner-actions{margin-top:8px;display:flex;gap:8px}
+  .banner .btn{margin:0;height:30px;padding:0 12px;border-radius:15px;background:var(--on-warn-container);color:var(--warn-container);font-size:12px}
   /* outlined text field */
+  .try-row{display:flex;align-items:center;gap:6px}
+  .try-row .field{flex:1;min-width:0}
+  .btn.tonal.copy-btn{height:44px;min-width:58px;padding:0 12px;border-radius:8px;flex:none}
   .field{position:relative}
   .field input{width:100%;height:44px;padding:12px 12px 0;font:400 17px/24px Roboto,'Noto Sans Devanagari',sans-serif;letter-spacing:0;color:var(--on-surface);background:transparent;border:1px solid var(--outline);border-radius:4px;outline:0;caret-color:var(--primary)}
   .field input:hover{border-color:var(--on-surface)}
@@ -70,6 +79,10 @@
   .item .t{flex:1;min-width:0;font:400 16px/24px Roboto,sans-serif;letter-spacing:.5px}
   .item .t b{display:inline-block;max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;vertical-align:bottom}
   .item .t small{display:block;font:400 12px/16px Roboto,sans-serif;letter-spacing:.4px;color:var(--on-surface-variant)}
+  .item.site-status{align-items:flex-start;gap:10px;padding:10px 16px;background:var(--sc-low)}
+  .item.site-status .info-ic{width:18px;height:18px;margin-top:1px;flex:none;color:var(--on-surface-variant)}
+  .item.site-status .t{font:500 14px/20px Roboto,sans-serif;letter-spacing:.1px}
+  .item.site-status .t small{margin-top:2px}
   /* segmented button */
   .seg{display:flex;border:1px solid var(--outline);border-radius:20px;overflow:hidden;height:36px}
   .seg button{display:flex;align-items:center;gap:6px;border:0;background:transparent;color:var(--on-surface);font:500 13px/20px Roboto,sans-serif;letter-spacing:.1px;padding:0 14px;cursor:pointer;position:relative}
@@ -95,13 +108,18 @@
   .g-panel{display:none}
   .g-panel.on{display:block}
   .g-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:4px}
-  .g-cell{display:grid;place-items:center;padding:4px 2px;border-radius:8px;background:var(--surface);border:1px solid var(--outline-variant);text-align:center}
+  .g-cell{display:grid;place-items:center;padding:4px 2px;border-radius:8px;background:var(--surface);border:1px solid var(--outline-variant);text-align:center;cursor:pointer;font:inherit;color:inherit;transition:background .12s,border-color .12s}
+  .g-cell:hover{background:var(--sc-high);border-color:var(--primary)}
+  .g-cell:active{transform:scale(.96)}
   .g-glyph{display:inline-flex;align-items:baseline;justify-content:center;gap:2px}
   .g-dev{font:500 15px/1.3 'Noto Sans Devanagari',Roboto,sans-serif;color:var(--on-surface)}
-  .g-matra{font:400 11px/1.2 'Noto Sans Devanagari',Roboto,sans-serif;color:var(--on-surface-variant)}
+  .g-matra{font:400 11px/1.2 'Noto Sans Devanagari',Roboto,sans-serif;color:var(--on-surface-variant);padding:0 2px;border-radius:4px}
+  .g-matra:hover{background:var(--secondary-container);color:var(--on-secondary-container)}
   .g-rom{font:500 10px/1.2 Roboto,monospace;color:var(--primary)}
   .g-list{display:grid;gap:4px}
-  .g-row{display:grid;grid-template-columns:28px minmax(0,1fr) auto;align-items:center;gap:6px;padding:4px 6px;border-radius:8px;background:var(--surface);border:1px solid var(--outline-variant);font-size:11px;line-height:14px}
+  .g-row{display:grid;grid-template-columns:28px minmax(0,1fr) auto;align-items:center;gap:6px;padding:4px 6px;border-radius:8px;background:var(--surface);border:1px solid var(--outline-variant);font-size:11px;line-height:14px;cursor:pointer;text-align:left;width:100%;color:inherit;transition:background .12s,border-color .12s}
+  .g-row:hover{background:var(--sc-high);border-color:var(--primary)}
+  .g-row:active{transform:scale(.99)}
   .g-row .g-dev{text-align:center;font-size:15px}
   .g-meta{min-width:0}
   .g-label{font:500 11px/1.25 Roboto,sans-serif;color:var(--on-surface);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -114,11 +132,19 @@
     <label class="sw" title="Turn typing on / off"><input type="checkbox" id="enabled" role="switch"><span class="trk"></span><span class="thm">✓</span></label></div>
 
   <div><span class="chip"><span class="dot" id="dot"></span><span id="stat">Starting…</span></span></div>
+  <div class="banner" id="canvasBanner" hidden>
+    <b>Google Docs uses a canvas editor</b>
+    <p>Direct typing in the document body isn’t supported. Type in the scratchpad below and copy, or open Web Writer.</p>
+    <div class="banner-actions"><button type="button" class="btn" id="openWebWriter">Open Web Writer</button></div>
+  </div>
   <div class="diag" id="diag"><b>The model did not start.</b><div id="why"></div><button class="btn" id="retry">Restart engine</button></div>
 
   <div>
-    <div class="field"><input id="try" placeholder=" " autocomplete="off" spellcheck="false"><label for="try" id="tryLabel">Try it, type “ma ghar jaanchhu”</label></div>
-    <div class="support"><kbd>Space</kbd> converts the word. Works on every website.</div>
+    <div class="try-row">
+      <div class="field"><input id="try" placeholder=" " autocomplete="off" spellcheck="false"><label for="try" id="tryLabel">Try it, type “ma ghar jaanchhu”</label></div>
+      <button type="button" class="btn tonal copy-btn" id="copyTry">Copy</button>
+    </div>
+    <div class="support"><kbd>Space</kbd> converts the word. Works in standard web text fields.</div>
   </div>
 
   <div class="tip"><div class="ic">Esc</div><p><b>Need an English word?</b> Press <kbd>Esc</kbd> (or <kbd>0</kbd>, or tap the typed-word <kbd>Esc</kbd> chip) while typing it, the text stays exactly as typed.</p></div>
@@ -126,9 +152,14 @@
   <div class="list">
     <div class="item"><div class="t">Language</div><div class="seg" id="lang"><button data-v="ne">Nepali</button><button data-v="hi">Hinglish</button></div></div>
     <div class="item"><div class="t">Suggestions<small>Show choices under the caret</small></div><label class="sw sm"><input type="checkbox" id="bar" role="switch"><span class="trk"></span><span class="thm"></span></label></div>
+    <div class="item"><div class="t">On-screen keyboard<small>Floating Devanagari keypad on pages</small></div><label class="sw sm"><input type="checkbox" id="vkb" role="switch"><span class="trk"></span><span class="thm"></span></label></div>
     <div class="item"><div class="t">Full stop → ।<small id="dandaHint">Press “.” after a Nepali word</small></div><label class="sw sm"><input type="checkbox" id="danda" role="switch"><span class="trk"></span><span class="thm"></span></label></div>
     <div class="item"><div class="t">Learned on this device<small id="learned">0 choices · 0 English words</small></div><button class="btn tonal" id="forget">Forget</button><button class="btn tonal" id="undo" hidden>Undo</button></div>
-    <div class="item"><div class="t">Off on <b id="host">this site</b><small>Remember per website</small></div><label class="sw sm"><input type="checkbox" id="siteoff" role="switch"><span class="trk"></span><span class="thm"></span></label></div>
+    <div class="item" id="siteRow"><div class="t">Off on <b id="host">this site</b><small>Remember per website</small></div><label class="sw sm"><input type="checkbox" id="siteoff" role="switch"><span class="trk"></span><span class="thm"></span></label></div>
+    <div class="item site-status" id="siteStatusRow" role="status" hidden>
+      <svg class="info-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
+      <div class="t"><span id="siteStatusTitle">Unavailable on this page</span><small id="siteStatusDetail"></small></div>
+    </div>
   </div>
 
   <div class="keys">
@@ -155,5 +186,6 @@
 </div>
 <footer id="ver"></footer>
 <script src="engine/guard.js"></script>
+<script src="engine/keyboard-data.js"></script>
 <script src="content.js"></script>
 <script type="module" src="popup.js"></script></body></html>

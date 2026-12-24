@@ -6,6 +6,7 @@ import {
   readEntryBytes,
   zipEntries,
   convertDocx,
+  buildDocxFromText,
   isPreetiFont,
   stripHtmlTags,
   convertPreservingHtml,
@@ -115,4 +116,62 @@ test('buildHtmlDocument produces valid UTF-8 HTML5 output', () => {
 
   const doc2 = buildHtmlDocument('<p>नेपाल</p>', { dir: 'preeti2uni', preserveHtml: true });
   assert.match(doc2, /<p>नेपाल<\/p>/);
+});
+
+test('buildDocxFromText outputs a valid ZIP archive with OOXML parts and Devanagari paragraphs', async () => {
+  const text = 'नमस्ते नेपाल!\r\n\r\n  दोस्रो हरफ  \nतेस्रो हरफ';
+  const bytes = await buildDocxFromText(text);
+  assert.ok(bytes instanceof Uint8Array);
+  assert.ok(bytes.byteLength > 0);
+  // ZIP local file header magic PK\x03\x04
+  assert.equal(bytes[0], 0x50);
+  assert.equal(bytes[1], 0x4B);
+  assert.equal(bytes[2], 0x03);
+  assert.equal(bytes[3], 0x04);
+
+  const entries = unzipEntries(bytes);
+  const byName = new Map(entries.map((e) => [e.name, e]));
+  assert.ok(byName.has('[Content_Types].xml'));
+  assert.ok(byName.has('_rels/.rels'));
+  assert.ok(byName.has('word/_rels/document.xml.rels'));
+  assert.ok(byName.has('word/styles.xml'));
+  assert.ok(byName.has('word/document.xml'));
+
+  const stylesXml = dec.decode(await readEntryBytes(byName.get('word/styles.xml')));
+  assert.match(stylesXml, /Noto Sans Devanagari/);
+  assert.match(stylesXml, /ne-NP/);
+
+  const docXml = dec.decode(await readEntryBytes(byName.get('word/document.xml')));
+  assert.match(docXml, /<w:t>नमस्ते नेपाल!<\/w:t>/);
+  assert.match(docXml, /<w:p\/>/);
+  assert.match(docXml, /<w:t xml:space="preserve">  दोस्रो हरफ  <\/w:t>/);
+  assert.match(docXml, /<w:t>तेस्रो हरफ<\/w:t>/);
+});
+
+test('buildDocxFromText escapes XML special characters and strips invalid control chars', async () => {
+  const text = 'A & B <tag> "quote" \'apos\'\u0000ok';
+  const bytes = await buildDocxFromText(text);
+  const entries = unzipEntries(bytes);
+  const docEntry = entries.find((e) => e.name === 'word/document.xml');
+  const docXml = dec.decode(await readEntryBytes(docEntry));
+  assert.match(docXml, /A &amp; B &lt;tag&gt; &quot;quote&quot; &apos;apos&apos;ok/);
+  assert.doesNotMatch(docXml, /\u0000/);
+});
+
+test('buildDocxFromText falls back to uncompressed ZIP storage when CompressionStream is absent', async () => {
+  const orig = globalThis.CompressionStream;
+  globalThis.CompressionStream = undefined;
+  try {
+    const bytes = await buildDocxFromText('नेपाल');
+    const entries = unzipEntries(bytes);
+    assert.ok(entries.length >= 4);
+    for (const entry of entries) {
+      assert.equal(entry.method, 0);
+    }
+    const docEntry = entries.find((e) => e.name === 'word/document.xml');
+    const docXml = dec.decode(await readEntryBytes(docEntry));
+    assert.match(docXml, /नेपाल/);
+  } finally {
+    globalThis.CompressionStream = orig;
+  }
 });

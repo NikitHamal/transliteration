@@ -21,7 +21,6 @@
 mod autostart;
 mod caret;
 mod config;
-mod data;
 mod icons;
 mod notify;
 mod os_context;
@@ -750,7 +749,7 @@ fn worker(
         preeti,
         idle_secs,
         || Enigo::new(&Settings { linux_delay: 1, ..Settings::default() }).map_err(|e| format!("{e:?}")),
-        data::find,
+        tlm_common::data::find,
     );
 }
 
@@ -1699,6 +1698,57 @@ fn utf8_locale() {
     }
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LinuxStartupAction {
+    Proceed,
+    NotifyAndExitWayland,
+    NotifyAndDisableTyping { wayland: bool },
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn evaluate_linux_startup(
+    wayland_display: Option<&str>,
+    xdg_session_type: Option<&str>,
+    x11_display: Option<&str>,
+    ibus_active: bool,
+) -> LinuxStartupAction {
+    let is_wayland = xdg_session_type
+        .is_some_and(|s| s.eq_ignore_ascii_case("wayland"))
+        || wayland_display.is_some_and(|s| !s.trim().is_empty());
+    let has_x11 = x11_display.is_some_and(|s| !s.trim().is_empty());
+
+    if is_wayland && !has_x11 {
+        LinuxStartupAction::NotifyAndExitWayland
+    } else if ibus_active {
+        LinuxStartupAction::NotifyAndDisableTyping { wayland: false }
+    } else if is_wayland {
+        LinuxStartupAction::NotifyAndDisableTyping { wayland: true }
+    } else {
+        LinuxStartupAction::Proceed
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn is_tlm_ibus_running() -> bool {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(s) = name.to_str() else { continue };
+        if !s.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        if let Ok(comm) = std::fs::read_to_string(entry.path().join("comm")) {
+            if comm.trim() == "tlm-ibus" {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn main() {
     #[cfg(target_os = "linux")]
     utf8_locale();
@@ -1732,8 +1782,34 @@ fn main() {
         }
     };
 
+    #[cfg(target_os = "linux")]
+    let force_disable_typing = {
+        let action = evaluate_linux_startup(
+            std::env::var("WAYLAND_DISPLAY").ok().as_deref(),
+            std::env::var("XDG_SESSION_TYPE").ok().as_deref(),
+            std::env::var("DISPLAY").ok().as_deref(),
+            is_tlm_ibus_running(),
+        );
+        match action {
+            LinuxStartupAction::NotifyAndExitWayland => {
+                notify::notify_linux_use_native_input_source(true, true);
+                return;
+            }
+            LinuxStartupAction::NotifyAndDisableTyping { wayland } => {
+                notify::notify_linux_use_native_input_source(wayland, false);
+                true
+            }
+            LinuxStartupAction::Proceed => false,
+        }
+    };
+    #[cfg(not(target_os = "linux"))]
+    let force_disable_typing = false;
+
     let mut cfg = config::load();
-    let dir = data::find();
+    if force_disable_typing {
+        cfg.enabled = false;
+    }
+    let dir = tlm_common::data::find();
     let errors = Arc::new(ErrorGate::new());
     let mut initial_errors = ActiveErrors::default();
     if dir.is_none() {
@@ -2887,5 +2963,29 @@ mod tests {
         assert!(tools_mac[0].1.contains("⌃⌥F"));
         assert!(tools_mac[1].1.contains("⌃⌥U"));
         assert!(tools_mac[2].1.contains("⌃⌥P"));
+    }
+
+    #[test]
+    fn linux_startup_directs_wayland_and_ibus_sessions_to_native_input_source() {
+        assert_eq!(
+            evaluate_linux_startup(Some("wayland-0"), Some("wayland"), None, false),
+            LinuxStartupAction::NotifyAndExitWayland
+        );
+        assert_eq!(
+            evaluate_linux_startup(None, Some("wayland"), Some(""), false),
+            LinuxStartupAction::NotifyAndExitWayland
+        );
+        assert_eq!(
+            evaluate_linux_startup(Some("wayland-0"), Some("wayland"), Some(":0"), false),
+            LinuxStartupAction::NotifyAndDisableTyping { wayland: true }
+        );
+        assert_eq!(
+            evaluate_linux_startup(None, Some("x11"), Some(":0"), true),
+            LinuxStartupAction::NotifyAndDisableTyping { wayland: false }
+        );
+        assert_eq!(
+            evaluate_linux_startup(None, Some("x11"), Some(":0"), false),
+            LinuxStartupAction::Proceed
+        );
     }
 }

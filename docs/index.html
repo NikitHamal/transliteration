@@ -76,6 +76,7 @@
   <symbol id="i-up" viewBox="0 0 24 24"><path d="M6 15l6-6 6 6"/></symbol>
   <symbol id="i-sentence" viewBox="0 0 24 24"><path d="M4 12h12M4 6h16M4 18h8"/><path d="M19 17v2"/></symbol>
   <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7z"/><circle cx="12" cy="12" r="3"/></symbol>
+  <symbol id="i-print" viewBox="0 0 24 24"><path d="M6 9V4h12v5"/><path d="M6 18H4a2 2 0 01-2-2v-5a2 2 0 012-2h16a2 2 0 012 2v5a2 2 0 01-2 2h-2"/><rect x="6" y="14" width="12" height="7" rx="1"/></symbol>
 </svg>
 
 <div class="app">
@@ -127,6 +128,7 @@
             </div>
             <button class="icon-btn" id="ime-docs" type="button" data-tip="Documents" aria-label="Documents"><svg class="ic"><use href="#i-file"/></svg></button>
             <button class="icon-btn" id="ime-tools" type="button" data-tip="Tools" aria-label="Tools" aria-haspopup="menu"><svg class="ic"><use href="#i-wand"/></svg></button>
+            <button class="icon-btn tg" id="ime-vkb" type="button" data-tip="Virtual keyboard" aria-label="Toggle virtual keyboard" aria-pressed="false" aria-controls="vkb"><svg class="ic"><use href="#i-keyboard"/></svg></button>
           </div>
           <div class="findbar" id="findbar" hidden>
             <div class="fb-row">
@@ -151,11 +153,14 @@
             <textarea id="ime" lang="ne" spellcheck="false" autocomplete="off" autocapitalize="off" autocorrect="off" enterkeyhint="enter" placeholder="ma bholi school aauxu" aria-label="Editor"></textarea>
           </div>
           <div class="cands" id="cands" lang="ne" aria-live="polite"></div>
+          <div class="vkb" id="vkb" lang="ne" hidden></div>
           <div class="foot">
             <button class="count" id="ime-count" type="button" aria-label="Text statistics">0 words</button>
             <span id="ime-stat"></span>
             <span class="grow"></span>
-            <button class="btn tonal" id="ime-dl" type="button" aria-label="Download"><svg class="ic"><use href="#i-download"/></svg><span class="lb2">Save</span></button>
+            <button class="btn" id="ime-print" type="button" aria-label="Print"><svg class="ic"><use href="#i-print"/></svg><span class="lb2">Print</span></button>
+            <button class="btn" id="ime-share" type="button" aria-label="Share" aria-haspopup="listbox" aria-expanded="false"><svg class="ic"><use href="#i-share"/></svg><span class="lb2">Share</span></button>
+            <button class="btn tonal" id="ime-dl" type="button" aria-label="Download" aria-haspopup="listbox" aria-expanded="false"><svg class="ic"><use href="#i-download"/></svg><span class="lb2">Save</span></button>
             <button class="btn filled" id="ime-copy" type="button" aria-label="Copy"><svg class="ic"><use href="#i-copy"/></svg><span class="lb2">Copy</span></button>
           </div>
         </div>
@@ -178,6 +183,7 @@
               <svg class="ic"><use href="#i-file"/></svg>
               <span class="file-name" id="s-file-name"></span>
               <span class="file-meta" id="s-file-meta"></span>
+              <button class="file-restore" id="s-file-restore" type="button" hidden>Restore</button>
               <button class="icon-btn" id="s-file-clear" type="button" aria-label="Remove file"><svg class="ic"><use href="#i-x"/></svg></button>
             </div>
             <textarea id="sin" spellcheck="false" autocapitalize="off" autocorrect="off" placeholder="yo prashna ko uttar k xa? nepalma shiksha ko bikash" aria-label="Roman text"></textarea>
@@ -224,7 +230,7 @@
           <div class="bench-head">
             <div>
               <h2>TransliterationLM Model Comparison</h2>
-              <p class="bench-sub">All models run 100% locally in-browser (ONNX INT8 WASM) · Evaluated on 4,092 words + 120 long sentences + 4,075 human-ne words</p>
+              <p class="bench-sub">All models run 100% locally in your browser · Evaluated on 4,092 words + 120 long sentences + 4,075 human-ne words</p>
             </div>
           </div>
           <div class="bench-wrap">
@@ -232,7 +238,7 @@
               <thead>
                 <tr>
                   <th>Model</th>
-                  <th>ONNX Size</th>
+                  <th>Model Size</th>
                   <th>Public-Full (4,092)</th>
                   <th>Frequent (2,000)</th>
                   <th>Entities (2,000)</th>

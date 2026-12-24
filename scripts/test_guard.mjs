@@ -152,14 +152,58 @@ test('classic IIFE wrapper mirrors docs/js/guard.js and supports idempotent re-i
 
 test('extension entry points load engine/guard.js before content.js', () => {
   const manifest = JSON.parse(fs.readFileSync(path.join(ROOT, 'extension/manifest.json'), 'utf8'));
-  assert.deepEqual(manifest.content_scripts[0].js, ['engine/guard.js', 'content.js']);
+  const jsList = manifest.content_scripts[0].js;
+  const mGuardIdx = jsList.indexOf('engine/guard.js');
+  const mContentIdx = jsList.indexOf('content.js');
+  assert.ok(mGuardIdx >= 0, 'manifest must load engine/guard.js');
+  assert.ok(mContentIdx > mGuardIdx, 'manifest must load engine/guard.js before content.js');
 
   const bg = fs.readFileSync(path.join(ROOT, 'extension/background.js'), 'utf8');
-  assert.match(bg, /files:\s*\[\s*'engine\/guard\.js'\s*,\s*'content\.js'\s*\]/);
+  assert.match(bg, /CONTENT_SCRIPTS\s*=\s*\[\s*'engine\/guard\.js'\s*,\s*'engine\/keyboard-data\.js'\s*,\s*'content\.js'\s*\]/);
+  assert.doesNotMatch(bg, /files:\s*\[\s*'content\.js'\s*\]/);
 
   const popup = fs.readFileSync(path.join(ROOT, 'extension/popup.html'), 'utf8');
   const guardIdx = popup.indexOf('<script src="engine/guard.js"></script>');
   const contentIdx = popup.indexOf('<script src="content.js"></script>');
   assert.ok(guardIdx >= 0, 'popup.html must load engine/guard.js');
   assert.ok(contentIdx > guardIdx, 'popup.html must load engine/guard.js before content.js');
+});
+
+test('extension/content.js initializes without TypeError when globalThis.__tlmGuard is undefined', () => {
+  const src = fs.readFileSync(path.join(ROOT, 'extension/content.js'), 'utf8');
+  const sandbox = {
+    window: {},
+    document: {
+      hasFocus: () => false,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      documentElement: null,
+      activeElement: null,
+    },
+    location: { hostname: 'example.com' },
+    chrome: {
+      runtime: { id: 'test-ext', onMessage: { addListener: () => {} }, sendMessage: () => {} },
+      storage: { local: { get: async () => ({}) }, onChanged: { addListener: () => {} } },
+    },
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    setTimeout,
+    clearTimeout,
+    requestAnimationFrame: () => 0,
+    cancelAnimationFrame: () => {},
+    Element: class Element {},
+    HTMLTextAreaElement: class HTMLTextAreaElement {},
+    HTMLInputElement: class HTMLInputElement {},
+    Map,
+    Set,
+    RegExp,
+    Promise,
+  };
+  sandbox.window = sandbox;
+  sandbox.globalThis = sandbox;
+  assert.doesNotThrow(() => {
+    vm.runInNewContext(src, sandbox, { filename: 'extension/content.js' });
+  });
+  assert.ok(sandbox.__tlmKeyboard && typeof sandbox.__tlmKeyboard.dispose === 'function');
+  sandbox.__tlmKeyboard.dispose();
 });
