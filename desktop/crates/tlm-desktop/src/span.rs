@@ -5,74 +5,10 @@
 //! handles, hashtags, and filesystem paths in any active application.
 
 use rdev::Key;
-
-const MAX_SPAN_LEN: usize = 256;
-
-fn strip_leading_wrappers(span: &str) -> &str {
-    span.trim_start_matches(['(', '[', '{', '<', '"', '\''])
-}
-
-fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
-    s.len() >= prefix.len() && s.is_char_boundary(prefix.len()) && s[..prefix.len()].eq_ignore_ascii_case(prefix)
-}
-
-/// Returns true when `span` is a URI scheme prefix (`http`, `https`, `ftp`, `mailto`, `file`),
-/// ignoring leading opening quotes/brackets.
-pub fn is_scheme_prefix(span: &str) -> bool {
-    let s = strip_leading_wrappers(span);
-    s.eq_ignore_ascii_case("http")
-        || s.eq_ignore_ascii_case("https")
-        || s.eq_ignore_ascii_case("ftp")
-        || s.eq_ignore_ascii_case("mailto")
-        || s.eq_ignore_ascii_case("file")
-}
-
-/// Returns true when `span` is `www` (case-insensitive), ignoring leading wrappers.
-pub fn is_www_prefix(span: &str) -> bool {
-    strip_leading_wrappers(span).eq_ignore_ascii_case("www")
-}
-
-/// Returns true when `span` looks like a URL, domain, email address, `@handle`, `#hashtag`,
-/// or filesystem path that must never be transliterated or converted to danda.
-pub fn is_guarded_span(span: &str) -> bool {
-    let s = strip_leading_wrappers(span);
-    if s.is_empty() {
-        return false;
-    }
-    if s.starts_with('#')
-        || s.starts_with('@')
-        || starts_with_ignore_ascii_case(s, "https://")
-        || starts_with_ignore_ascii_case(s, "http://")
-        || starts_with_ignore_ascii_case(s, "www.")
-    {
-        return true;
-    }
-    if let Some((prefix, _)) = s.split_once(':') {
-        if is_scheme_prefix(prefix) {
-            return true;
-        }
-    }
-    if s.contains("://") || s.contains('@') || s.contains('/') || s.contains('\\') {
-        return true;
-    }
-    let bytes = s.as_bytes();
-    for i in 1..bytes.len().saturating_sub(1) {
-        if bytes[i] == b'.'
-            && bytes[i - 1].is_ascii_alphanumeric()
-            && bytes[i + 1].is_ascii_alphabetic()
-        {
-            return true;
-        }
-    }
-    false
-}
-
-/// Returns true if pressing `delim` after `span` must skip transliteration and keep ASCII.
-pub fn should_skip_delimiter(span: &str, delim: char) -> bool {
-    is_guarded_span(span)
-        || (delim == ':' && is_scheme_prefix(span))
-        || (delim == '.' && is_www_prefix(span))
-}
+#[allow(unused_imports)]
+pub use tlm_core::span::{
+    is_guarded_span, is_scheme_prefix, is_www_prefix, should_skip_delimiter, SpanBuffer,
+};
 
 /// Maps non-whitespace printable keys (US layout) to their character for span tracking.
 pub fn key_to_span_char(k: Key, shift: bool) -> Option<char> {
@@ -163,43 +99,6 @@ pub fn is_navigation_or_boundary_key(k: Key) -> bool {
             | Key::PageUp
             | Key::PageDown
     )
-}
-
-/// Tracks the contiguous non-whitespace span currently being typed.
-#[derive(Debug, Default, Clone)]
-pub struct SpanBuffer {
-    text: String,
-}
-
-impl SpanBuffer {
-    #[cfg(test)]
-    pub fn as_str(&self) -> &str {
-        &self.text
-    }
-
-    pub fn push(&mut self, c: char) {
-        if c.is_whitespace() {
-            self.text.clear();
-        } else if self.text.len() < MAX_SPAN_LEN {
-            self.text.push(c);
-        }
-    }
-
-    pub fn pop(&mut self) {
-        self.text.pop();
-    }
-
-    pub fn clear(&mut self) {
-        self.text.clear();
-    }
-
-    pub fn is_guarded(&self) -> bool {
-        is_guarded_span(&self.text)
-    }
-
-    pub fn should_skip_delimiter(&self, delim: char) -> bool {
-        should_skip_delimiter(&self.text, delim)
-    }
 }
 
 #[cfg(test)]

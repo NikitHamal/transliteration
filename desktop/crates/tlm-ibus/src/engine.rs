@@ -4,23 +4,29 @@
 //! and arrow-key selection, Escape raw-Roman fallback, previous-word context scoring,
 //! and `learned.tsv` persistence.
 
-use crate::config;
+use crate::config::{self, OutputFormat};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
+use tlm_core::span::SpanBuffer;
 use tlm_core::Engine;
 
 /// X11 / IBus keysym constants.
 pub const KEY_BACKSPACE: u32 = 0xff08;
 pub const KEY_TAB: u32 = 0xff09;
 pub const KEY_RETURN: u32 = 0xff0d;
+pub const KEY_KP_ENTER: u32 = 0xff8d;
 pub const KEY_ESCAPE: u32 = 0xff1b;
 pub const KEY_SPACE: u32 = 0x0020;
-pub const KEY_UP: u32 = 0xff52;
-pub const KEY_DOWN: u32 = 0xff54;
+pub const KEY_HOME: u32 = 0xff50;
 pub const KEY_LEFT: u32 = 0xff51;
+pub const KEY_UP: u32 = 0xff52;
 pub const KEY_RIGHT: u32 = 0xff53;
+pub const KEY_DOWN: u32 = 0xff54;
 pub const KEY_PAGE_UP: u32 = 0xff55;
 pub const KEY_PAGE_DOWN: u32 = 0xff56;
+pub const KEY_END: u32 = 0xff57;
+pub const KEY_INSERT: u32 = 0xff63;
+pub const KEY_DELETE: u32 = 0xffff;
 
 /// IBus modifier state masks.
 pub const MOD_CONTROL_MASK: u32 = 1 << 2;
@@ -28,7 +34,27 @@ pub const MOD_MOD1_MASK: u32 = 1 << 3; // Alt
 pub const MOD_SUPER_MASK: u32 = 1 << 26;
 pub const MOD_RELEASE_MASK: u32 = 1 << 30;
 
+/// IBus panel property keys and constants.
+pub const PROP_OUTPUT_FORMAT: &str = "tlm.output_format";
+pub const PROP_DANDA: &str = "tlm.danda";
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub const PROP_TYPE_TOGGLE: u32 = 1;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub const PROP_STATE_UNCHECKED: u32 = 0;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub const PROP_STATE_CHECKED: u32 = 1;
+
 pub const MAX_CANDIDATES: usize = 5;
+
+/// State of a toggleable IBus panel property.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PanelProperty {
+    pub key: String,
+    pub label: String,
+    pub symbol: String,
+    pub tooltip: String,
+    pub checked: bool,
+}
 
 /// Side effects to emit back to the IBus daemon.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,42 +64,69 @@ pub enum Action {
     HidePreedit,
     UpdateLookupTable { candidates: Vec<String>, cursor: u32 },
     HideLookupTable,
+    RegisterProperties(Vec<PanelProperty>),
+    UpdateProperty(PanelProperty),
 }
 
 pub struct IbusEngineState {
     engine: Option<Engine>,
     data_dir: Option<PathBuf>,
+    config_path: PathBuf,
     learned_path: PathBuf,
     user: Vec<(String, String)>,
     danda: bool,
+    output_format: OutputFormat,
     idle_secs: u64,
     last_used: Instant,
     preedit: String,
     candidates: Vec<String>,
     cursor: usize,
     prev_word: Option<String>,
+    span: SpanBuffer,
 }
 
 impl IbusEngineState {
-    pub fn new(data_dir: Option<PathBuf>, learned_path: PathBuf, danda: bool, idle_secs: u64) -> Self {
+    pub fn new(
+        data_dir: Option<PathBuf>,
+        config_path: PathBuf,
+        learned_path: PathBuf,
+        danda: bool,
+        output_format: OutputFormat,
+        idle_secs: u64,
+    ) -> Self {
         let user = config::load_user_from(&learned_path);
         Self {
             engine: None,
             data_dir,
+            config_path,
             learned_path,
             user,
             danda,
+            output_format,
             idle_secs,
             last_used: Instant::now(),
             preedit: String::new(),
             candidates: Vec::new(),
             cursor: 0,
             prev_word: None,
+            span: SpanBuffer::default(),
         }
     }
 
     #[cfg(test)]
     pub fn with_engine(engine: Engine, learned_path: PathBuf, danda: bool) -> Self {
+        let config_path = learned_path.with_file_name("config");
+        Self::with_engine_and_config(engine, config_path, learned_path, danda, OutputFormat::Unicode)
+    }
+
+    #[cfg(test)]
+    pub fn with_engine_and_config(
+        engine: Engine,
+        config_path: PathBuf,
+        learned_path: PathBuf,
+        danda: bool,
+        output_format: OutputFormat,
+    ) -> Self {
         let user = config::load_user_from(&learned_path);
         let mut engine = engine;
         for (r, w) in &user {
@@ -82,15 +135,18 @@ impl IbusEngineState {
         Self {
             engine: Some(engine),
             data_dir: None,
+            config_path,
             learned_path,
             user,
             danda,
+            output_format,
             idle_secs: 30,
             last_used: Instant::now(),
             preedit: String::new(),
             candidates: Vec::new(),
             cursor: 0,
             prev_word: None,
+            span: SpanBuffer::default(),
         }
     }
 
@@ -109,6 +165,81 @@ impl IbusEngineState {
         self.cursor
     }
 
+    #[cfg(test)]
+    pub fn danda(&self) -> bool {
+        self.danda
+    }
+
+    #[cfg(test)]
+    pub fn output_format(&self) -> OutputFormat {
+        self.output_format
+    }
+
+    #[cfg(test)]
+    pub fn prev_word(&self) -> Option<&str> {
+        self.prev_word.as_deref()
+    }
+
+    fn output_format_property(&self) -> PanelProperty {
+        PanelProperty {
+            key: PROP_OUTPUT_FORMAT.to_string(),
+            label: "Preeti Output".to_string(),
+            symbol: if self.output_format.is_preeti() {
+                "P".to_string()
+            } else {
+                "ने".to_string()
+            },
+            tooltip: "Switch between Unicode Devanagari and Preeti output".to_string(),
+            checked: self.output_format.is_preeti(),
+        }
+    }
+
+    fn danda_property(&self) -> PanelProperty {
+        PanelProperty {
+            key: PROP_DANDA.to_string(),
+            label: "Danda (।) on Period".to_string(),
+            symbol: "।".to_string(),
+            tooltip: "Convert period (.) to Devanagari danda (।)".to_string(),
+            checked: self.danda,
+        }
+    }
+
+    pub fn register_properties(&self) -> Vec<Action> {
+        vec![Action::RegisterProperties(vec![
+            self.output_format_property(),
+            self.danda_property(),
+        ])]
+    }
+
+    pub fn focus_in(&mut self) -> Vec<Action> {
+        self.span.clear();
+        self.register_properties()
+    }
+
+    pub fn property_activate(&mut self, prop_name: &str, _prop_state: u32) -> Vec<Action> {
+        let updated = match prop_name {
+            PROP_OUTPUT_FORMAT => {
+                self.output_format = if self.output_format.is_preeti() {
+                    OutputFormat::Unicode
+                } else {
+                    OutputFormat::Preeti
+                };
+                self.output_format_property()
+            }
+            PROP_DANDA => {
+                self.danda = !self.danda;
+                self.danda_property()
+            }
+            _ => return Vec::new(),
+        };
+
+        if let Err(err) = config::update_settings_at(&self.config_path, self.danda, self.output_format) {
+            eprintln!("tlm-ibus: failed to save config to {}: {err}", self.config_path.display());
+        }
+
+        vec![Action::UpdateProperty(updated)]
+    }
+
     /// Release model memory if idle for longer than `idle_secs` and no preedit is active.
     pub fn reclaim_if_idle(&mut self) -> bool {
         if self.engine.is_some()
@@ -120,6 +251,29 @@ impl IbusEngineState {
             return true;
         }
         false
+    }
+
+    fn format_output(&self, text: String) -> String {
+        if self.output_format.is_preeti() {
+            tlm_core::unicode_to_preeti(&text)
+        } else {
+            text
+        }
+    }
+
+    fn commit_raw(&mut self, suffix: Option<char>) -> Vec<Action> {
+        let mut raw = std::mem::take(&mut self.preedit);
+        self.candidates.clear();
+        self.cursor = 0;
+        self.prev_word = None;
+        if let Some(ch) = suffix {
+            raw.push(ch);
+        }
+        vec![
+            Action::HidePreedit,
+            Action::HideLookupTable,
+            Action::CommitText(raw),
+        ]
     }
 
     fn ensure_engine(&mut self) -> Option<&mut Engine> {
@@ -219,14 +373,18 @@ impl IbusEngineState {
             } else {
                 self.prev_word = Some(chosen);
             }
+            if mapped == '।' {
+                self.span.clear();
+            }
         } else {
             self.prev_word = Some(chosen);
         }
 
+        let committed = self.format_output(out);
         vec![
             Action::HidePreedit,
             Action::HideLookupTable,
-            Action::CommitText(out),
+            Action::CommitText(committed),
         ]
     }
 
@@ -237,65 +395,109 @@ impl IbusEngineState {
             return (false, Vec::new());
         }
 
-        // Ignore Ctrl / Alt / Super shortcuts; if preedit is active, commit raw/reset cleanly
+        // Ignore Ctrl / Alt / Super shortcuts; clear span tracking cleanly
         if (state & (MOD_CONTROL_MASK | MOD_MOD1_MASK | MOD_SUPER_MASK)) != 0 {
+            self.span.clear();
             return (false, Vec::new());
         }
 
-        // ASCII letters: append to preedit and update candidates
+        // ASCII letters: track span and append to preedit unless inside a guarded span
         if (b'a' as u32..=b'z' as u32).contains(&keyval) || (b'A' as u32..=b'Z' as u32).contains(&keyval) {
+            let ch = char::from_u32(keyval).unwrap();
+            self.span.push(ch);
+            if self.span.is_guarded() {
+                if !self.preedit.is_empty() {
+                    let actions = self.commit_raw(None);
+                    return (false, actions);
+                }
+                return (false, Vec::new());
+            }
             if self.preedit.len() < 40 {
-                self.preedit.push(char::from_u32(keyval).unwrap());
+                self.preedit.push(ch);
             }
             return (true, self.refresh_candidates());
         }
 
-        // When no preedit is active, handle standalone danda or pass through
+        // When no preedit is active, handle standalone danda, span tracking, or pass through
         if self.preedit.is_empty() {
-            if keyval == '.' as u32 && self.danda {
-                if self
-                    .prev_word
-                    .as_deref()
-                    .and_then(|w| w.chars().last())
-                    .is_some_and(|c| ('\u{0900}'..='\u{097F}').contains(&c))
-                {
-                    self.prev_word = None;
-                    return (true, vec![Action::CommitText("।".to_string())]);
+            match keyval {
+                KEY_BACKSPACE => {
+                    self.span.pop();
+                    return (false, Vec::new());
                 }
+                KEY_SPACE
+                | KEY_TAB
+                | KEY_RETURN
+                | KEY_KP_ENTER
+                | KEY_ESCAPE
+                | KEY_LEFT
+                | KEY_RIGHT
+                | KEY_UP
+                | KEY_DOWN
+                | KEY_PAGE_UP
+                | KEY_PAGE_DOWN
+                | KEY_HOME
+                | KEY_END
+                | KEY_DELETE
+                | KEY_INSERT => {
+                    self.span.clear();
+                    if matches!(keyval, KEY_RETURN | KEY_KP_ENTER | KEY_ESCAPE) {
+                        self.prev_word = None;
+                    }
+                    return (false, Vec::new());
+                }
+                0x0021..=0x007e => {
+                    let ch = char::from_u32(keyval).unwrap();
+                    if ch == '.' && self.danda && !self.span.should_skip_delimiter('.') {
+                        if self
+                            .prev_word
+                            .as_deref()
+                            .and_then(|w| w.chars().last())
+                            .is_some_and(|c| ('\u{0900}'..='\u{097F}').contains(&c))
+                        {
+                            self.prev_word = None;
+                            self.span.clear();
+                            let danda = self.format_output("।".to_string());
+                            return (true, vec![Action::CommitText(danda)]);
+                        }
+                    }
+                    self.span.push(ch);
+                    return (false, Vec::new());
+                }
+                _ => return (false, Vec::new()),
             }
-            if matches!(keyval, KEY_RETURN | KEY_ESCAPE) {
-                self.prev_word = None;
-            }
-            return (false, Vec::new());
         }
 
         // Active preedit handling:
         match keyval {
             KEY_BACKSPACE => {
                 self.preedit.pop();
+                self.span.pop();
                 (true, self.refresh_candidates())
             }
             KEY_ESCAPE => {
-                let raw = std::mem::take(&mut self.preedit);
-                self.candidates.clear();
-                self.cursor = 0;
-                self.prev_word = None;
-                (
-                    true,
-                    vec![
-                        Action::HidePreedit,
-                        Action::HideLookupTable,
-                        Action::CommitText(raw),
-                    ],
-                )
+                self.span.clear();
+                (true, self.commit_raw(None))
             }
             KEY_SPACE => {
-                let learn = self.cursor > 0;
-                (true, self.commit_index(self.cursor, Some(' '), learn))
+                let skip = self.span.should_skip_delimiter(' ');
+                self.span.clear();
+                if skip {
+                    (true, self.commit_raw(Some(' ')))
+                } else {
+                    let learn = self.cursor > 0;
+                    (true, self.commit_index(self.cursor, Some(' '), learn))
+                }
             }
-            KEY_RETURN => {
-                let learn = self.cursor > 0;
-                (true, self.commit_index(self.cursor, None, learn))
+            KEY_RETURN | KEY_KP_ENTER => {
+                let skip = self.span.is_guarded();
+                self.span.clear();
+                if skip {
+                    (true, self.commit_raw(None))
+                } else {
+                    let learn = self.cursor > 0;
+                    (true, self.commit_index(self.cursor, None, learn))
+                }
             }
             KEY_DOWN | KEY_PAGE_DOWN | KEY_TAB => {
                 if !self.candidates.is_empty() {
@@ -327,23 +529,40 @@ impl IbusEngineState {
             0x0031..=0x0035 => {
                 let idx = (keyval - 0x0031) as usize;
                 if idx < self.candidates.len() {
+                    self.span.clear();
                     (true, self.commit_index(idx, None, true))
                 } else {
                     (true, Vec::new())
                 }
             }
-            // Common punctuation commits the current candidate + punctuation
+            // Common punctuation commits the current candidate + punctuation (unless guarded)
             0x002c | 0x002e | 0x003f | 0x0021 | 0x003b | 0x003a => {
                 let ch = char::from_u32(keyval).unwrap();
-                let learn = self.cursor > 0;
-                (true, self.commit_index(self.cursor, Some(ch), learn))
+                let skip = self.span.should_skip_delimiter(ch);
+                self.span.push(ch);
+                if skip {
+                    (true, self.commit_raw(Some(ch)))
+                } else {
+                    let learn = self.cursor > 0;
+                    (true, self.commit_index(self.cursor, Some(ch), learn))
+                }
             }
             KEY_LEFT | KEY_RIGHT => {
                 // Keep preedit stable while arrowing
                 (true, Vec::new())
             }
             _ => {
-                // Any other printable key: commit current candidate and pass key through
+                // Any other printable key: track span and skip transliteration if span becomes guarded
+                if (0x0021..=0x007e).contains(&keyval) {
+                    let ch = char::from_u32(keyval).unwrap();
+                    self.span.push(ch);
+                    if self.span.is_guarded() {
+                        let actions = self.commit_raw(None);
+                        return (false, actions);
+                    }
+                } else {
+                    self.span.clear();
+                }
                 let actions = self.commit_index(self.cursor, None, self.cursor > 0);
                 (false, actions)
             }
@@ -355,6 +574,7 @@ impl IbusEngineState {
         if self.preedit.is_empty() || idx >= self.candidates.len() {
             return Vec::new();
         }
+        self.span.clear();
         self.commit_index(idx, None, true)
     }
 
@@ -368,6 +588,7 @@ impl IbusEngineState {
 
     pub fn reset(&mut self) -> Vec<Action> {
         self.prev_word = None;
+        self.span.clear();
         if self.preedit.is_empty() && self.candidates.is_empty() {
             return Vec::new();
         }
@@ -397,6 +618,29 @@ mod tests {
 
     fn temp_learned(tag: &str) -> PathBuf {
         std::env::temp_dir().join(format!("tlm-ibus-{tag}-{}.tsv", std::process::id()))
+    }
+
+    fn temp_config(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("tlm-ibus-{tag}-{}.cfg", std::process::id()))
+    }
+
+    /// Simulates typing ASCII characters through IBus: handled keys emit `CommitText` actions,
+    /// while unhandled keys are forwarded directly to the client application.
+    fn simulate_typing(st: &mut IbusEngineState, input: &str) -> String {
+        let mut out = String::new();
+        for ch in input.chars() {
+            let keyval = if ch == ' ' { KEY_SPACE } else { ch as u32 };
+            let (handled, actions) = st.process_key_event(keyval, 0);
+            for action in actions {
+                if let Action::CommitText(t) = action {
+                    out.push_str(&t);
+                }
+            }
+            if !handled {
+                out.push(ch);
+            }
+        }
+        out
     }
 
     #[test]
@@ -508,5 +752,158 @@ mod tests {
         assert_eq!(st.cursor(), 0);
 
         let _ = std::fs::remove_file(&lp);
+    }
+
+    #[test]
+    fn guarded_spans_preserve_urls_domains_emails_mentions_and_paths() {
+        let Some(engine) = load_test_engine() else {
+            return;
+        };
+        let lp = temp_learned("span");
+        let _ = std::fs::remove_file(&lp);
+        let mut st = IbusEngineState::with_engine(engine, lp.clone(), true);
+
+        for sample in [
+            "https://example.com ",
+            "www.nepal.gov.np ",
+            "user@example.com ",
+            "/usr/local/bin ",
+            "@nepal ",
+            "#namaste ",
+        ] {
+            let typed = simulate_typing(&mut st, sample);
+            assert_eq!(typed, sample, "guarded span should stay raw ASCII for {sample:?}");
+            assert!(st.preedit().is_empty());
+        }
+
+        // Normal Nepali typing still works right after guarded spans
+        let normal = simulate_typing(&mut st, "nepal. ");
+        assert_eq!(normal, "नेपाल। ");
+
+        let _ = std::fs::remove_file(&lp);
+    }
+
+    #[test]
+    fn preeti_config_converts_committed_words_and_standalone_danda() {
+        let Some(engine) = load_test_engine() else {
+            return;
+        };
+        let lp = temp_learned("preeti");
+        let cp = temp_config("preeti");
+        let _ = std::fs::remove_file(&lp);
+        let _ = std::fs::remove_file(&cp);
+
+        std::fs::write(&cp, "danda=1\noutput_format=preeti\n").unwrap();
+        let cfg = config::load_from(&cp);
+        assert_eq!(cfg.output_format, OutputFormat::Preeti);
+
+        let mut st = IbusEngineState::with_engine_and_config(
+            engine,
+            cp.clone(),
+            lp.clone(),
+            cfg.danda,
+            cfg.output_format,
+        );
+
+        // Word + space commits Preeti while keeping prev_word in Unicode Devanagari
+        let committed_word = simulate_typing(&mut st, "nepal ");
+        assert_eq!(committed_word, tlm_core::unicode_to_preeti("नेपाल "));
+        assert_eq!(st.prev_word(), Some("नेपाल"));
+
+        // Standalone period after Unicode prev_word converts danda through unicode_to_preeti
+        let (handled, actions) = st.process_key_event('.' as u32, 0);
+        assert!(handled);
+        assert_eq!(
+            actions,
+            vec![Action::CommitText(tlm_core::unicode_to_preeti("।"))]
+        );
+
+        // Word + period converts both word and danda through unicode_to_preeti
+        let committed_sentence = simulate_typing(&mut st, "namaste.");
+        assert_eq!(committed_sentence, tlm_core::unicode_to_preeti("नमस्ते।"));
+
+        // Learning still stores Unicode Devanagari in learned.tsv
+        for ch in "kam".chars() {
+            st.process_key_event(ch as u32, 0);
+        }
+        let chosen_unicode = st.candidates()[1].clone();
+        let (handled, actions) = st.process_key_event('2' as u32, 0);
+        assert!(handled);
+        assert!(actions.contains(&Action::CommitText(tlm_core::unicode_to_preeti(&chosen_unicode))));
+        let learned = config::load_user_from(&lp);
+        assert!(learned.iter().any(|(r, w)| r == "kam" && w == &chosen_unicode));
+
+        let _ = std::fs::remove_file(&lp);
+        let _ = std::fs::remove_file(&cp);
+    }
+
+    #[test]
+    fn property_activate_toggles_settings_emits_update_and_preserves_config_keys() {
+        let Some(engine) = load_test_engine() else {
+            return;
+        };
+        let lp = temp_learned("props");
+        let cp = temp_config("props");
+        let _ = std::fs::remove_file(&lp);
+        let _ = std::fs::remove_file(&cp);
+
+        std::fs::write(
+            &cp,
+            "enabled=1\ndanda=1\nidle_secs=45\noutput_format=unicode\nexcluded_apps=code,kitty\n",
+        )
+        .unwrap();
+
+        let mut st = IbusEngineState::with_engine_and_config(
+            engine,
+            cp.clone(),
+            lp.clone(),
+            true,
+            OutputFormat::Unicode,
+        );
+
+        // Register properties returns both toggle controls
+        let reg = st.register_properties();
+        assert_eq!(reg.len(), 1);
+        let Action::RegisterProperties(props) = &reg[0] else {
+            panic!("expected RegisterProperties action");
+        };
+        assert_eq!(props.len(), 2);
+        assert_eq!(props[0].key, PROP_OUTPUT_FORMAT);
+        assert!(!props[0].checked);
+        assert_eq!(props[1].key, PROP_DANDA);
+        assert!(props[1].checked);
+
+        // Toggle Preeti output on
+        let actions = st.property_activate(PROP_OUTPUT_FORMAT, PROP_STATE_CHECKED);
+        assert_eq!(st.output_format(), OutputFormat::Preeti);
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::UpdateProperty(p)] if p.key == PROP_OUTPUT_FORMAT && p.checked
+        ));
+
+        // Toggle danda off
+        let actions = st.property_activate(PROP_DANDA, PROP_STATE_UNCHECKED);
+        assert!(!st.danda());
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::UpdateProperty(p)] if p.key == PROP_DANDA && !p.checked
+        ));
+
+        // Verify config file updated danda and output_format while keeping unrelated keys
+        let raw = std::fs::read_to_string(&cp).unwrap();
+        assert!(raw.contains("enabled=1\n"));
+        assert!(raw.contains("idle_secs=45\n"));
+        assert!(raw.contains("excluded_apps=code,kitty\n"));
+        assert!(raw.contains("danda=0\n"));
+        assert!(raw.contains("output_format=preeti\n"));
+
+        // Idle memory reclamation must preserve toggled settings
+        st.last_used = Instant::now() - Duration::from_secs(60);
+        assert!(st.reclaim_if_idle());
+        assert!(!st.danda());
+        assert_eq!(st.output_format(), OutputFormat::Preeti);
+
+        let _ = std::fs::remove_file(&lp);
+        let _ = std::fs::remove_file(&cp);
     }
 }

@@ -5,7 +5,10 @@
 
 use crate::config;
 use crate::data;
-use crate::engine::{Action, IbusEngineState, MAX_CANDIDATES};
+use crate::engine::{
+    Action, IbusEngineState, PanelProperty, MAX_CANDIDATES, PROP_STATE_CHECKED,
+    PROP_STATE_UNCHECKED, PROP_TYPE_TOGGLE,
+};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -134,6 +137,52 @@ fn make_ibus_lookup_table(candidates: &[String], cursor: u32) -> OwnedVariant {
     OwnedVariant::try_from(tbl).expect("valid IBusLookupTable variant")
 }
 
+fn make_ibus_prop_list(props: &[PanelProperty]) -> OwnedVariant {
+    let items: Vec<Variant<'static>> = props
+        .iter()
+        .map(|p| Variant::from(make_ibus_property(p)))
+        .collect();
+    // IBusPropList: (sa{sv}av)
+    let list = Variant::from(
+        Structure::builder()
+            .add_field("IBusPropList")
+            .add_field(empty_attachments())
+            .add_field(items)
+            .build()
+            .unwrap(),
+    );
+    OwnedVariant::try_from(list).expect("valid IBusPropList variant")
+}
+
+fn make_ibus_property(prop: &PanelProperty) -> OwnedVariant {
+    let empty_sub_props = make_ibus_prop_list(&[]);
+    let state = if prop.checked {
+        PROP_STATE_CHECKED
+    } else {
+        PROP_STATE_UNCHECKED
+    };
+    // IBusProperty: (sa{sv}suvsvbbuvv)
+    // key, type, label, icon, tooltip, sensitive, visible, state, sub_props, symbol
+    let item = Variant::from(
+        Structure::builder()
+            .add_field("IBusProperty")
+            .add_field(empty_attachments())
+            .add_field(prop.key.clone())
+            .add_field(PROP_TYPE_TOGGLE)
+            .add_field(make_ibus_text(&prop.label, false))
+            .add_field("")
+            .add_field(make_ibus_text(&prop.tooltip, false))
+            .add_field(true)
+            .add_field(true)
+            .add_field(state)
+            .add_field(empty_sub_props)
+            .add_field(make_ibus_text(&prop.symbol, false))
+            .build()
+            .unwrap(),
+    );
+    OwnedVariant::try_from(item).expect("valid IBusProperty variant")
+}
+
 struct IbusEngineObject {
     state: Arc<Mutex<IbusEngineState>>,
 }
@@ -161,6 +210,12 @@ impl IbusEngineObject {
                 }
                 Action::HideLookupTable => {
                     let _ = Self::hide_lookup_table(emitter).await;
+                }
+                Action::RegisterProperties(props) => {
+                    let _ = Self::register_properties(emitter, make_ibus_prop_list(&props)).await;
+                }
+                Action::UpdateProperty(prop) => {
+                    let _ = Self::update_property(emitter, make_ibus_property(&prop)).await;
                 }
             }
         }
@@ -222,7 +277,13 @@ impl IbusEngineObject {
         self.cursor_down(emitter).await;
     }
 
-    async fn focus_in(&self) {}
+    async fn focus_in(&self, #[zbus(signal_emitter)] emitter: SignalEmitter<'_>) {
+        let actions = {
+            let mut st = self.state.lock().unwrap();
+            st.focus_in()
+        };
+        self.emit_actions(&emitter, actions).await;
+    }
 
     async fn focus_out(&self, #[zbus(signal_emitter)] emitter: SignalEmitter<'_>) {
         let actions = {
@@ -240,12 +301,31 @@ impl IbusEngineObject {
         self.emit_actions(&emitter, actions).await;
     }
 
-    async fn enable(&self) {}
+    async fn enable(&self, #[zbus(signal_emitter)] emitter: SignalEmitter<'_>) {
+        let actions = {
+            let st = self.state.lock().unwrap();
+            st.register_properties()
+        };
+        self.emit_actions(&emitter, actions).await;
+    }
 
     async fn disable(&self, #[zbus(signal_emitter)] emitter: SignalEmitter<'_>) {
         let actions = {
             let mut st = self.state.lock().unwrap();
             st.reset()
+        };
+        self.emit_actions(&emitter, actions).await;
+    }
+
+    async fn property_activate(
+        &self,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
+        prop_name: &str,
+        prop_state: u32,
+    ) {
+        let actions = {
+            let mut st = self.state.lock().unwrap();
+            st.property_activate(prop_name, prop_state)
         };
         self.emit_actions(&emitter, actions).await;
     }
@@ -285,6 +365,15 @@ impl IbusEngineObject {
 
     #[zbus(signal)]
     async fn hide_lookup_table(emitter: &SignalEmitter<'_>) -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    async fn register_properties(
+        emitter: &SignalEmitter<'_>,
+        prop_list: OwnedVariant,
+    ) -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    async fn update_property(emitter: &SignalEmitter<'_>, prop: OwnedVariant) -> zbus::Result<()>;
 }
 
 struct IbusFactory {
@@ -326,8 +415,10 @@ pub fn run_ibus_daemon() -> Result<(), String> {
 
     let state = Arc::new(Mutex::new(IbusEngineState::new(
         dir,
+        config::config_path(),
         config::learned_path(),
         cfg.danda,
+        cfg.output_format,
         cfg.idle_secs,
     )));
 
@@ -351,5 +442,37 @@ pub fn run_ibus_daemon() -> Result<(), String> {
         if let Ok(mut st) = state.lock() {
             st.reclaim_if_idle();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::{PROP_DANDA, PROP_OUTPUT_FORMAT};
+
+    #[test]
+    fn ibus_property_and_prop_list_match_wire_signatures() {
+        let props = vec![
+            PanelProperty {
+                key: PROP_OUTPUT_FORMAT.to_string(),
+                label: "Preeti Output".to_string(),
+                symbol: "P".to_string(),
+                tooltip: "Switch between Unicode Devanagari and Preeti output".to_string(),
+                checked: true,
+            },
+            PanelProperty {
+                key: PROP_DANDA.to_string(),
+                label: "Danda (।) on Period".to_string(),
+                symbol: "।".to_string(),
+                tooltip: "Convert period (.) to Devanagari danda (।)".to_string(),
+                checked: false,
+            },
+        ];
+
+        let prop_var = make_ibus_property(&props[0]);
+        assert_eq!(prop_var.value_signature().to_string(), "(sa{sv}suvsvbbuvv)");
+
+        let list_var = make_ibus_prop_list(&props);
+        assert_eq!(list_var.value_signature().to_string(), "(sa{sv}av)");
     }
 }
