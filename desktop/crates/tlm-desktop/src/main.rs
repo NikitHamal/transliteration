@@ -21,7 +21,6 @@
 mod autostart;
 mod caret;
 mod config;
-mod data;
 mod icons;
 mod notify;
 mod os_context;
@@ -732,7 +731,7 @@ fn worker(
         preeti,
         idle_secs,
         || Enigo::new(&Settings { linux_delay: 1, ..Settings::default() }).map_err(|e| format!("{e:?}")),
-        data::find,
+        tlm_common::data::find,
     );
 }
 
@@ -1378,7 +1377,7 @@ fn main() {
     };
 
     let mut cfg = config::load();
-    let dir = data::find();
+    let dir = tlm_common::data::find();
     let errors = Arc::new(ErrorGate::new());
     let mut initial_errors = ActiveErrors::default();
     if dir.is_none() {

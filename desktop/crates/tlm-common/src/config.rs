@@ -1,0 +1,206 @@
+//! Shared config path resolution, `key=value` line parsing, and `learned.tsv` persistence.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// Default idle timeout in seconds before model memory is reclaimed.
+pub const DEFAULT_IDLE_SECS: u64 = 30;
+/// Minimum allowed idle timeout in seconds.
+pub const MIN_IDLE_SECS: u64 = 5;
+/// Maximum allowed idle timeout in seconds.
+pub const MAX_IDLE_SECS: u64 = 3600;
+
+/// Resolves the shared `tlm` configuration directory:
+/// `$XDG_CONFIG_HOME/tlm`, `$APPDATA/tlm` (Windows), `$HOME/.config/tlm`, or `./tlm`.
+pub fn config_dir() -> PathBuf {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("APPDATA").map(PathBuf::from))
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("tlm")
+}
+
+/// Resolves the shared config file path (`<config_dir>/config`).
+pub fn config_path() -> PathBuf {
+    config_dir().join("config")
+}
+
+/// Resolves the shared learned dictionary path (`<config_dir>/learned.tsv`).
+pub fn learned_path() -> PathBuf {
+    config_dir().join("learned.tsv")
+}
+
+/// Parses a single `key=value` line, stripping any inline `#` comment and trimming whitespace.
+pub fn parse_line(line: &str) -> Option<(&str, &str)> {
+    let (k, v) = line.split_once('=')?;
+    let val = v.split('#').next().unwrap_or("").trim();
+    Some((k.trim(), val))
+}
+
+/// Iterates over all parsed `(key, value)` pairs in a config file's contents.
+pub fn parse_entries(text: &str) -> impl Iterator<Item = (&str, &str)> {
+    text.lines().filter_map(parse_line)
+}
+
+/// Parses a boolean value using the shared `1|true|on|yes` truthy set.
+pub fn parse_bool(val: &str) -> bool {
+    matches!(val, "1" | "true" | "on" | "yes")
+}
+
+/// Clamps `idle_secs` to the valid `5..=3600` range.
+pub fn clamp_idle_secs(secs: u64) -> u64 {
+    secs.clamp(MIN_IDLE_SECS, MAX_IDLE_SECS)
+}
+
+/// Parses `idle_secs`, falling back to `30` on invalid input and clamping to `5..=3600`.
+pub fn parse_idle_secs(val: &str) -> u64 {
+    clamp_idle_secs(val.parse().unwrap_or(DEFAULT_IDLE_SECS))
+}
+
+/// Loads user-picked words (`roman<TAB>devanagari` per line) from the default `learned.tsv` path.
+pub fn load_user() -> Vec<(String, String)> {
+    load_user_from(&learned_path())
+}
+
+/// Loads user-picked words (`roman<TAB>devanagari` per line) from `p`.
+pub fn load_user_from(p: &Path) -> Vec<(String, String)> {
+    let Ok(text) = fs::read_to_string(p) else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter_map(|l| l.split_once('\t'))
+        .map(|(a, b)| (a.to_string(), b.to_string()))
+        .collect()
+}
+
+/// Saves user-picked words to the default `learned.tsv` path, silently ignoring filesystem errors.
+pub fn save_user(list: &[(String, String)]) {
+    save_user_to(&learned_path(), list);
+}
+
+/// Saves user-picked words to `p`, creating parent directories as needed and silently ignoring filesystem errors.
+pub fn save_user_to(p: &Path, list: &[(String, String)]) {
+    if let Some(dir) = p.parent() {
+        let _ = fs::create_dir_all(dir);
+    }
+    let text: String = list.iter().map(|(a, b)| format!("{a}\t{b}\n")).collect();
+    let _ = fs::write(p, text);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+    use std::sync::Mutex;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct EnvRestore {
+        saved: Vec<(&'static str, Option<OsString>)>,
+    }
+
+    impl EnvRestore {
+        fn new(keys: &[&'static str]) -> Self {
+            let saved = keys.iter().map(|&k| (k, std::env::var_os(k))).collect();
+            Self { saved }
+        }
+    }
+
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            for (k, v) in &self.saved {
+                match v {
+                    Some(val) => std::env::set_var(k, val),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn config_paths_follow_env_precedence() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let _restore = EnvRestore::new(&["XDG_CONFIG_HOME", "APPDATA", "HOME"]);
+
+        std::env::set_var("XDG_CONFIG_HOME", "/tmp/xdg-cfg");
+        std::env::set_var("APPDATA", "/tmp/appdata");
+        std::env::set_var("HOME", "/tmp/home");
+        assert_eq!(config_dir(), PathBuf::from("/tmp/xdg-cfg/tlm"));
+        assert_eq!(config_path(), PathBuf::from("/tmp/xdg-cfg/tlm/config"));
+        assert_eq!(learned_path(), PathBuf::from("/tmp/xdg-cfg/tlm/learned.tsv"));
+
+        std::env::remove_var("XDG_CONFIG_HOME");
+        assert_eq!(config_dir(), PathBuf::from("/tmp/appdata/tlm"));
+
+        std::env::remove_var("APPDATA");
+        assert_eq!(config_dir(), PathBuf::from("/tmp/home/.config/tlm"));
+
+        std::env::remove_var("HOME");
+        assert_eq!(config_dir(), PathBuf::from("./tlm"));
+    }
+
+    #[test]
+    fn parse_line_strips_inline_comments_and_whitespace() {
+        assert_eq!(parse_line("enabled = 1 # start on"), Some(("enabled", "1")));
+        assert_eq!(parse_line("danda=true#no space"), Some(("danda", "true")));
+        assert_eq!(parse_line("excluded_apps= # empty"), Some(("excluded_apps", "")));
+        assert_eq!(parse_line("no equals sign"), None);
+        assert_eq!(parse_line("# comment only"), None);
+
+        let entries: Vec<_> = parse_entries("a=1 # first\n\nnoeq\nb = two # second\n").collect();
+        assert_eq!(entries, vec![("a", "1"), ("b", "two")]);
+    }
+
+    #[test]
+    fn parse_bool_matches_truthy_literals_only() {
+        for truthy in ["1", "true", "on", "yes"] {
+            assert!(parse_bool(truthy), "expected {truthy} to be true");
+        }
+        for falsy in ["0", "false", "off", "no", "", "TRUE", "Yes", "2"] {
+            assert!(!parse_bool(falsy), "expected {falsy} to be false");
+        }
+    }
+
+    #[test]
+    fn parse_idle_secs_clamps_and_defaults() {
+        assert_eq!(parse_idle_secs("0"), 5);
+        assert_eq!(parse_idle_secs("4"), 5);
+        assert_eq!(parse_idle_secs("5"), 5);
+        assert_eq!(parse_idle_secs("60"), 60);
+        assert_eq!(parse_idle_secs("3600"), 3600);
+        assert_eq!(parse_idle_secs("99999"), 3600);
+        assert_eq!(parse_idle_secs("invalid"), 30);
+        assert_eq!(parse_idle_secs(""), 30);
+        assert_eq!(parse_idle_secs("-10"), 30);
+    }
+
+    #[test]
+    fn learned_tsv_round_trip() {
+        let dir = std::env::temp_dir().join(format!("tlm-common-learned-{}", std::process::id()));
+        let file = dir.join("nested").join("learned.tsv");
+        let _ = fs::remove_dir_all(&dir);
+
+        // Missing file returns empty vec
+        assert!(load_user_from(&file).is_empty());
+
+        let items = vec![
+            ("namaste".to_string(), "नमस्ते".to_string()),
+            ("kam".to_string(), "काम".to_string()),
+        ];
+        save_user_to(&file, &items);
+        assert_eq!(load_user_from(&file), items);
+
+        // Lines without a tab are skipped
+        fs::write(&file, "good\tठीक\nmalformed_line\nanother\tअर्को\n").unwrap();
+        assert_eq!(
+            load_user_from(&file),
+            vec![
+                ("good".to_string(), "ठीक".to_string()),
+                ("another".to_string(), "अर्को".to_string()),
+            ]
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
