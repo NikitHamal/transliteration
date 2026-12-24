@@ -156,9 +156,454 @@ fn dot_i8_neon(w: &[i8], x: &[i8]) -> i32 {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn hsum4_avx2(
+    a0: std::arch::x86_64::__m256i,
+    a1: std::arch::x86_64::__m256i,
+    a2: std::arch::x86_64::__m256i,
+    a3: std::arch::x86_64::__m256i,
+) -> std::arch::x86_64::__m128i {
+    use std::arch::x86_64::*;
+    let h01 = _mm256_hadd_epi32(a0, a1);
+    let h23 = _mm256_hadd_epi32(a2, a3);
+    let h = _mm256_hadd_epi32(h01, h23);
+    _mm_add_epi32(_mm256_castsi256_si128(h), _mm256_extracti128_si256(h, 1))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
 unsafe fn mv_i8_avx2(w: &[i8], n: usize, xq: &[i8], b: &[f32], k: f32, y: &mut [f32]) {
-    for (o, row) in w.chunks_exact(n).enumerate() {
+    use std::arch::x86_64::*;
+    let n_out = y.len();
+    debug_assert_eq!(w.len(), n_out * n);
+    debug_assert_eq!(b.len(), n_out);
+    let ones = _mm256_set1_epi16(1);
+    let vk = _mm_set1_ps(k);
+    let x_ptr = xq.as_ptr();
+    let mut o = 0;
+    while o + 4 <= n_out {
+        let r0 = w.as_ptr().add(o * n);
+        let r1 = r0.add(n);
+        let r2 = r1.add(n);
+        let r3 = r2.add(n);
+        let mut acc0 = _mm256_setzero_si256();
+        let mut acc1 = _mm256_setzero_si256();
+        let mut acc2 = _mm256_setzero_si256();
+        let mut acc3 = _mm256_setzero_si256();
+        let mut i = 0;
+        while i + 32 <= n {
+            let bx = _mm256_loadu_si256(x_ptr.add(i) as *const __m256i);
+
+            let a0 = _mm256_loadu_si256(r0.add(i) as *const __m256i);
+            let p0 = _mm256_maddubs_epi16(_mm256_abs_epi8(a0), _mm256_sign_epi8(bx, a0));
+            acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(p0, ones));
+
+            let a1 = _mm256_loadu_si256(r1.add(i) as *const __m256i);
+            let p1 = _mm256_maddubs_epi16(_mm256_abs_epi8(a1), _mm256_sign_epi8(bx, a1));
+            acc1 = _mm256_add_epi32(acc1, _mm256_madd_epi16(p1, ones));
+
+            let a2 = _mm256_loadu_si256(r2.add(i) as *const __m256i);
+            let p2 = _mm256_maddubs_epi16(_mm256_abs_epi8(a2), _mm256_sign_epi8(bx, a2));
+            acc2 = _mm256_add_epi32(acc2, _mm256_madd_epi16(p2, ones));
+
+            let a3 = _mm256_loadu_si256(r3.add(i) as *const __m256i);
+            let p3 = _mm256_maddubs_epi16(_mm256_abs_epi8(a3), _mm256_sign_epi8(bx, a3));
+            acc3 = _mm256_add_epi32(acc3, _mm256_madd_epi16(p3, ones));
+
+            i += 32;
+        }
+        let mut sums = hsum4_avx2(acc0, acc1, acc2, acc3);
+        if i < n {
+            let xt = &xq[i..n];
+            let tail = _mm_setr_epi32(
+                dot_i8_scalar(&w[o * n + i..o * n + n], xt),
+                dot_i8_scalar(&w[(o + 1) * n + i..(o + 1) * n + n], xt),
+                dot_i8_scalar(&w[(o + 2) * n + i..(o + 2) * n + n], xt),
+                dot_i8_scalar(&w[(o + 3) * n + i..(o + 3) * n + n], xt),
+            );
+            sums = _mm_add_epi32(sums, tail);
+        }
+        let f = _mm_add_ps(_mm_mul_ps(_mm_cvtepi32_ps(sums), vk), _mm_loadu_ps(b.as_ptr().add(o)));
+        _mm_storeu_ps(y.as_mut_ptr().add(o), f);
+        o += 4;
+    }
+    while o < n_out {
+        let row = &w[o * n..(o + 1) * n];
         y[o] = dot_i8_avx2(row, xq) as f32 * k + b[o];
+        o += 1;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+fn mv_i8_neon(w: &[i8], n: usize, xq: &[i8], b: &[f32], k: f32, y: &mut [f32]) {
+    use std::arch::aarch64::*;
+    let n_out = y.len();
+    debug_assert_eq!(w.len(), n_out * n);
+    debug_assert_eq!(b.len(), n_out);
+    let mut o = 0;
+    // SAFETY: NEON is part of the aarch64 baseline and all loads/stores stay within the slices.
+    unsafe {
+        let vk = vdupq_n_f32(k);
+        while o + 4 <= n_out {
+            let r0 = w.as_ptr().add(o * n);
+            let r1 = r0.add(n);
+            let r2 = r1.add(n);
+            let r3 = r2.add(n);
+            let mut acc0 = vdupq_n_s32(0);
+            let mut acc1 = vdupq_n_s32(0);
+            let mut acc2 = vdupq_n_s32(0);
+            let mut acc3 = vdupq_n_s32(0);
+            let mut i = 0;
+            while i + 16 <= n {
+                let bx = vld1q_s8(xq.as_ptr().add(i));
+                let bx_lo = vget_low_s8(bx);
+                let bx_hi = vget_high_s8(bx);
+
+                let a0 = vld1q_s8(r0.add(i));
+                acc0 = vpadalq_s16(acc0, vmull_s8(vget_low_s8(a0), bx_lo));
+                acc0 = vpadalq_s16(acc0, vmull_s8(vget_high_s8(a0), bx_hi));
+
+                let a1 = vld1q_s8(r1.add(i));
+                acc1 = vpadalq_s16(acc1, vmull_s8(vget_low_s8(a1), bx_lo));
+                acc1 = vpadalq_s16(acc1, vmull_s8(vget_high_s8(a1), bx_hi));
+
+                let a2 = vld1q_s8(r2.add(i));
+                acc2 = vpadalq_s16(acc2, vmull_s8(vget_low_s8(a2), bx_lo));
+                acc2 = vpadalq_s16(acc2, vmull_s8(vget_high_s8(a2), bx_hi));
+
+                let a3 = vld1q_s8(r3.add(i));
+                acc3 = vpadalq_s16(acc3, vmull_s8(vget_low_s8(a3), bx_lo));
+                acc3 = vpadalq_s16(acc3, vmull_s8(vget_high_s8(a3), bx_hi));
+
+                i += 16;
+            }
+            let p01 = vpaddq_s32(acc0, acc1);
+            let p23 = vpaddq_s32(acc2, acc3);
+            let mut sums = vpaddq_s32(p01, p23);
+            if i < n {
+                let xt = &xq[i..n];
+                let tail = [
+                    dot_i8_scalar(&w[o * n + i..o * n + n], xt),
+                    dot_i8_scalar(&w[(o + 1) * n + i..(o + 1) * n + n], xt),
+                    dot_i8_scalar(&w[(o + 2) * n + i..(o + 2) * n + n], xt),
+                    dot_i8_scalar(&w[(o + 3) * n + i..(o + 3) * n + n], xt),
+                ];
+                sums = vaddq_s32(sums, vld1q_s32(tail.as_ptr()));
+            }
+            let f = vaddq_f32(vmulq_f32(vcvtq_f32_s32(sums), vk), vld1q_f32(b.as_ptr().add(o)));
+            vst1q_f32(y.as_mut_ptr().add(o), f);
+            o += 4;
+        }
+    }
+    while o < n_out {
+        let row = &w[o * n..(o + 1) * n];
+        y[o] = dot_i8_neon(row, xq) as f32 * k + b[o];
+        o += 1;
+    }
+}
+
+/// Output-row tile size for cache-blocked batched GEMM (32 * 768 = 24 KiB fits in L1d).
+const MM_ROW_TILE: usize = 32;
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn mm_i8_avx2(w: &[i8], n_out: usize, n: usize, qxs: &[QuantInput], b: &[f32], w_scale: f32, y: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let batch = qxs.len();
+    let ones = _mm256_set1_epi16(1);
+    let mut o0 = 0;
+    while o0 < n_out {
+        let o_end = (o0 + MM_ROW_TILE).min(n_out);
+        let mut o = o0;
+        while o + 4 <= o_end {
+            let r0 = w.as_ptr().add(o * n);
+            let r1 = r0.add(n);
+            let r2 = r1.add(n);
+            let r3 = r2.add(n);
+            let vb = _mm_loadu_ps(b.as_ptr().add(o));
+
+            let mut bi = 0;
+            while bi + 2 <= batch {
+                let x0 = qxs[bi].xq.as_ptr();
+                let x1 = qxs[bi + 1].xq.as_ptr();
+                let mut c00 = _mm256_setzero_si256();
+                let mut c01 = _mm256_setzero_si256();
+                let mut c10 = _mm256_setzero_si256();
+                let mut c11 = _mm256_setzero_si256();
+                let mut c20 = _mm256_setzero_si256();
+                let mut c21 = _mm256_setzero_si256();
+                let mut c30 = _mm256_setzero_si256();
+                let mut c31 = _mm256_setzero_si256();
+
+                let mut i = 0;
+                while i + 32 <= n {
+                    let bx0 = _mm256_loadu_si256(x0.add(i) as *const __m256i);
+                    let bx1 = _mm256_loadu_si256(x1.add(i) as *const __m256i);
+
+                    let a0 = _mm256_loadu_si256(r0.add(i) as *const __m256i);
+                    let u0 = _mm256_abs_epi8(a0);
+                    c00 = _mm256_add_epi32(c00, _mm256_madd_epi16(_mm256_maddubs_epi16(u0, _mm256_sign_epi8(bx0, a0)), ones));
+                    c01 = _mm256_add_epi32(c01, _mm256_madd_epi16(_mm256_maddubs_epi16(u0, _mm256_sign_epi8(bx1, a0)), ones));
+
+                    let a1 = _mm256_loadu_si256(r1.add(i) as *const __m256i);
+                    let u1 = _mm256_abs_epi8(a1);
+                    c10 = _mm256_add_epi32(c10, _mm256_madd_epi16(_mm256_maddubs_epi16(u1, _mm256_sign_epi8(bx0, a1)), ones));
+                    c11 = _mm256_add_epi32(c11, _mm256_madd_epi16(_mm256_maddubs_epi16(u1, _mm256_sign_epi8(bx1, a1)), ones));
+
+                    let a2 = _mm256_loadu_si256(r2.add(i) as *const __m256i);
+                    let u2 = _mm256_abs_epi8(a2);
+                    c20 = _mm256_add_epi32(c20, _mm256_madd_epi16(_mm256_maddubs_epi16(u2, _mm256_sign_epi8(bx0, a2)), ones));
+                    c21 = _mm256_add_epi32(c21, _mm256_madd_epi16(_mm256_maddubs_epi16(u2, _mm256_sign_epi8(bx1, a2)), ones));
+
+                    let a3 = _mm256_loadu_si256(r3.add(i) as *const __m256i);
+                    let u3 = _mm256_abs_epi8(a3);
+                    c30 = _mm256_add_epi32(c30, _mm256_madd_epi16(_mm256_maddubs_epi16(u3, _mm256_sign_epi8(bx0, a3)), ones));
+                    c31 = _mm256_add_epi32(c31, _mm256_madd_epi16(_mm256_maddubs_epi16(u3, _mm256_sign_epi8(bx1, a3)), ones));
+
+                    i += 32;
+                }
+                let mut s0 = hsum4_avx2(c00, c10, c20, c30);
+                let mut s1 = hsum4_avx2(c01, c11, c21, c31);
+                if i < n {
+                    let xt0 = &qxs[bi].xq[i..n];
+                    let xt1 = &qxs[bi + 1].xq[i..n];
+                    s0 = _mm_add_epi32(
+                        s0,
+                        _mm_setr_epi32(
+                            dot_i8_scalar(&w[o * n + i..o * n + n], xt0),
+                            dot_i8_scalar(&w[(o + 1) * n + i..(o + 1) * n + n], xt0),
+                            dot_i8_scalar(&w[(o + 2) * n + i..(o + 2) * n + n], xt0),
+                            dot_i8_scalar(&w[(o + 3) * n + i..(o + 3) * n + n], xt0),
+                        ),
+                    );
+                    s1 = _mm_add_epi32(
+                        s1,
+                        _mm_setr_epi32(
+                            dot_i8_scalar(&w[o * n + i..o * n + n], xt1),
+                            dot_i8_scalar(&w[(o + 1) * n + i..(o + 1) * n + n], xt1),
+                            dot_i8_scalar(&w[(o + 2) * n + i..(o + 2) * n + n], xt1),
+                            dot_i8_scalar(&w[(o + 3) * n + i..(o + 3) * n + n], xt1),
+                        ),
+                    );
+                }
+                let vk0 = _mm_set1_ps(qxs[bi].scale * w_scale);
+                let vk1 = _mm_set1_ps(qxs[bi + 1].scale * w_scale);
+                let f0 = _mm_add_ps(_mm_mul_ps(_mm_cvtepi32_ps(s0), vk0), vb);
+                let f1 = _mm_add_ps(_mm_mul_ps(_mm_cvtepi32_ps(s1), vk1), vb);
+                _mm_storeu_ps(y.as_mut_ptr().add(bi * n_out + o), f0);
+                _mm_storeu_ps(y.as_mut_ptr().add((bi + 1) * n_out + o), f1);
+                bi += 2;
+            }
+            if bi < batch {
+                let x0 = qxs[bi].xq.as_ptr();
+                let mut acc0 = _mm256_setzero_si256();
+                let mut acc1 = _mm256_setzero_si256();
+                let mut acc2 = _mm256_setzero_si256();
+                let mut acc3 = _mm256_setzero_si256();
+                let mut i = 0;
+                while i + 32 <= n {
+                    let bx = _mm256_loadu_si256(x0.add(i) as *const __m256i);
+
+                    let a0 = _mm256_loadu_si256(r0.add(i) as *const __m256i);
+                    acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_abs_epi8(a0), _mm256_sign_epi8(bx, a0)), ones));
+
+                    let a1 = _mm256_loadu_si256(r1.add(i) as *const __m256i);
+                    acc1 = _mm256_add_epi32(acc1, _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_abs_epi8(a1), _mm256_sign_epi8(bx, a1)), ones));
+
+                    let a2 = _mm256_loadu_si256(r2.add(i) as *const __m256i);
+                    acc2 = _mm256_add_epi32(acc2, _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_abs_epi8(a2), _mm256_sign_epi8(bx, a2)), ones));
+
+                    let a3 = _mm256_loadu_si256(r3.add(i) as *const __m256i);
+                    acc3 = _mm256_add_epi32(acc3, _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_abs_epi8(a3), _mm256_sign_epi8(bx, a3)), ones));
+
+                    i += 32;
+                }
+                let mut sums = hsum4_avx2(acc0, acc1, acc2, acc3);
+                if i < n {
+                    let xt = &qxs[bi].xq[i..n];
+                    sums = _mm_add_epi32(
+                        sums,
+                        _mm_setr_epi32(
+                            dot_i8_scalar(&w[o * n + i..o * n + n], xt),
+                            dot_i8_scalar(&w[(o + 1) * n + i..(o + 1) * n + n], xt),
+                            dot_i8_scalar(&w[(o + 2) * n + i..(o + 2) * n + n], xt),
+                            dot_i8_scalar(&w[(o + 3) * n + i..(o + 3) * n + n], xt),
+                        ),
+                    );
+                }
+                let vk = _mm_set1_ps(qxs[bi].scale * w_scale);
+                let f = _mm_add_ps(_mm_mul_ps(_mm_cvtepi32_ps(sums), vk), vb);
+                _mm_storeu_ps(y.as_mut_ptr().add(bi * n_out + o), f);
+            }
+            o += 4;
+        }
+        while o < o_end {
+            let row = &w[o * n..(o + 1) * n];
+            let bo = b[o];
+            for (bi, qx) in qxs.iter().enumerate() {
+                y[bi * n_out + o] = dot_i8_avx2(row, &qx.xq[..n]) as f32 * (qx.scale * w_scale) + bo;
+            }
+            o += 1;
+        }
+        o0 = o_end;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+fn mm_i8_neon(w: &[i8], n_out: usize, n: usize, qxs: &[QuantInput], b: &[f32], w_scale: f32, y: &mut [f32]) {
+    use std::arch::aarch64::*;
+    let batch = qxs.len();
+    let mut o0 = 0;
+    while o0 < n_out {
+        let o_end = (o0 + MM_ROW_TILE).min(n_out);
+        let mut o = o0;
+        // SAFETY: NEON is part of the aarch64 baseline and all loads/stores stay within the slices.
+        unsafe {
+            while o + 4 <= o_end {
+                let r0 = w.as_ptr().add(o * n);
+                let r1 = r0.add(n);
+                let r2 = r1.add(n);
+                let r3 = r2.add(n);
+                let vb = vld1q_f32(b.as_ptr().add(o));
+
+                let mut bi = 0;
+                while bi + 2 <= batch {
+                    let x0 = qxs[bi].xq.as_ptr();
+                    let x1 = qxs[bi + 1].xq.as_ptr();
+                    let mut c00 = vdupq_n_s32(0);
+                    let mut c01 = vdupq_n_s32(0);
+                    let mut c10 = vdupq_n_s32(0);
+                    let mut c11 = vdupq_n_s32(0);
+                    let mut c20 = vdupq_n_s32(0);
+                    let mut c21 = vdupq_n_s32(0);
+                    let mut c30 = vdupq_n_s32(0);
+                    let mut c31 = vdupq_n_s32(0);
+
+                    let mut i = 0;
+                    while i + 16 <= n {
+                        let bx0 = vld1q_s8(x0.add(i));
+                        let bx0_lo = vget_low_s8(bx0);
+                        let bx0_hi = vget_high_s8(bx0);
+                        let bx1 = vld1q_s8(x1.add(i));
+                        let bx1_lo = vget_low_s8(bx1);
+                        let bx1_hi = vget_high_s8(bx1);
+
+                        let a0 = vld1q_s8(r0.add(i));
+                        let a0_lo = vget_low_s8(a0);
+                        let a0_hi = vget_high_s8(a0);
+                        c00 = vpadalq_s16(c00, vmull_s8(a0_lo, bx0_lo));
+                        c00 = vpadalq_s16(c00, vmull_s8(a0_hi, bx0_hi));
+                        c01 = vpadalq_s16(c01, vmull_s8(a0_lo, bx1_lo));
+                        c01 = vpadalq_s16(c01, vmull_s8(a0_hi, bx1_hi));
+
+                        let a1 = vld1q_s8(r1.add(i));
+                        let a1_lo = vget_low_s8(a1);
+                        let a1_hi = vget_high_s8(a1);
+                        c10 = vpadalq_s16(c10, vmull_s8(a1_lo, bx0_lo));
+                        c10 = vpadalq_s16(c10, vmull_s8(a1_hi, bx0_hi));
+                        c11 = vpadalq_s16(c11, vmull_s8(a1_lo, bx1_lo));
+                        c11 = vpadalq_s16(c11, vmull_s8(a1_hi, bx1_hi));
+
+                        let a2 = vld1q_s8(r2.add(i));
+                        let a2_lo = vget_low_s8(a2);
+                        let a2_hi = vget_high_s8(a2);
+                        c20 = vpadalq_s16(c20, vmull_s8(a2_lo, bx0_lo));
+                        c20 = vpadalq_s16(c20, vmull_s8(a2_hi, bx0_hi));
+                        c21 = vpadalq_s16(c21, vmull_s8(a2_lo, bx1_lo));
+                        c21 = vpadalq_s16(c21, vmull_s8(a2_hi, bx1_hi));
+
+                        let a3 = vld1q_s8(r3.add(i));
+                        let a3_lo = vget_low_s8(a3);
+                        let a3_hi = vget_high_s8(a3);
+                        c30 = vpadalq_s16(c30, vmull_s8(a3_lo, bx0_lo));
+                        c30 = vpadalq_s16(c30, vmull_s8(a3_hi, bx0_hi));
+                        c31 = vpadalq_s16(c31, vmull_s8(a3_lo, bx1_lo));
+                        c31 = vpadalq_s16(c31, vmull_s8(a3_hi, bx1_hi));
+
+                        i += 16;
+                    }
+                    let mut s0 = vpaddq_s32(vpaddq_s32(c00, c10), vpaddq_s32(c20, c30));
+                    let mut s1 = vpaddq_s32(vpaddq_s32(c01, c11), vpaddq_s32(c21, c31));
+                    if i < n {
+                        let xt0 = &qxs[bi].xq[i..n];
+                        let xt1 = &qxs[bi + 1].xq[i..n];
+                        let t0 = [
+                            dot_i8_scalar(&w[o * n + i..o * n + n], xt0),
+                            dot_i8_scalar(&w[(o + 1) * n + i..(o + 1) * n + n], xt0),
+                            dot_i8_scalar(&w[(o + 2) * n + i..(o + 2) * n + n], xt0),
+                            dot_i8_scalar(&w[(o + 3) * n + i..(o + 3) * n + n], xt0),
+                        ];
+                        let t1 = [
+                            dot_i8_scalar(&w[o * n + i..o * n + n], xt1),
+                            dot_i8_scalar(&w[(o + 1) * n + i..(o + 1) * n + n], xt1),
+                            dot_i8_scalar(&w[(o + 2) * n + i..(o + 2) * n + n], xt1),
+                            dot_i8_scalar(&w[(o + 3) * n + i..(o + 3) * n + n], xt1),
+                        ];
+                        s0 = vaddq_s32(s0, vld1q_s32(t0.as_ptr()));
+                        s1 = vaddq_s32(s1, vld1q_s32(t1.as_ptr()));
+                    }
+                    let vk0 = vdupq_n_f32(qxs[bi].scale * w_scale);
+                    let vk1 = vdupq_n_f32(qxs[bi + 1].scale * w_scale);
+                    vst1q_f32(y.as_mut_ptr().add(bi * n_out + o), vaddq_f32(vmulq_f32(vcvtq_f32_s32(s0), vk0), vb));
+                    vst1q_f32(y.as_mut_ptr().add((bi + 1) * n_out + o), vaddq_f32(vmulq_f32(vcvtq_f32_s32(s1), vk1), vb));
+                    bi += 2;
+                }
+                if bi < batch {
+                    let x0 = qxs[bi].xq.as_ptr();
+                    let mut acc0 = vdupq_n_s32(0);
+                    let mut acc1 = vdupq_n_s32(0);
+                    let mut acc2 = vdupq_n_s32(0);
+                    let mut acc3 = vdupq_n_s32(0);
+                    let mut i = 0;
+                    while i + 16 <= n {
+                        let bx = vld1q_s8(x0.add(i));
+                        let bx_lo = vget_low_s8(bx);
+                        let bx_hi = vget_high_s8(bx);
+
+                        let a0 = vld1q_s8(r0.add(i));
+                        acc0 = vpadalq_s16(acc0, vmull_s8(vget_low_s8(a0), bx_lo));
+                        acc0 = vpadalq_s16(acc0, vmull_s8(vget_high_s8(a0), bx_hi));
+
+                        let a1 = vld1q_s8(r1.add(i));
+                        acc1 = vpadalq_s16(acc1, vmull_s8(vget_low_s8(a1), bx_lo));
+                        acc1 = vpadalq_s16(acc1, vmull_s8(vget_high_s8(a1), bx_hi));
+
+                        let a2 = vld1q_s8(r2.add(i));
+                        acc2 = vpadalq_s16(acc2, vmull_s8(vget_low_s8(a2), bx_lo));
+                        acc2 = vpadalq_s16(acc2, vmull_s8(vget_high_s8(a2), bx_hi));
+
+                        let a3 = vld1q_s8(r3.add(i));
+                        acc3 = vpadalq_s16(acc3, vmull_s8(vget_low_s8(a3), bx_lo));
+                        acc3 = vpadalq_s16(acc3, vmull_s8(vget_high_s8(a3), bx_hi));
+
+                        i += 16;
+                    }
+                    let mut sums = vpaddq_s32(vpaddq_s32(acc0, acc1), vpaddq_s32(acc2, acc3));
+                    if i < n {
+                        let xt = &qxs[bi].xq[i..n];
+                        let tail = [
+                            dot_i8_scalar(&w[o * n + i..o * n + n], xt),
+                            dot_i8_scalar(&w[(o + 1) * n + i..(o + 1) * n + n], xt),
+                            dot_i8_scalar(&w[(o + 2) * n + i..(o + 2) * n + n], xt),
+                            dot_i8_scalar(&w[(o + 3) * n + i..(o + 3) * n + n], xt),
+                        ];
+                        sums = vaddq_s32(sums, vld1q_s32(tail.as_ptr()));
+                    }
+                    let vk = vdupq_n_f32(qxs[bi].scale * w_scale);
+                    vst1q_f32(y.as_mut_ptr().add(bi * n_out + o), vaddq_f32(vmulq_f32(vcvtq_f32_s32(sums), vk), vb));
+                }
+                o += 4;
+            }
+        }
+        while o < o_end {
+            let row = &w[o * n..(o + 1) * n];
+            let bo = b[o];
+            for (bi, qx) in qxs.iter().enumerate() {
+                y[bi * n_out + o] = dot_i8_neon(row, &qx.xq[..n]) as f32 * (qx.scale * w_scale) + bo;
+            }
+            o += 1;
+        }
+        o0 = o_end;
     }
 }
 
@@ -188,19 +633,154 @@ struct QuantInput {
     scale: f32,
 }
 
-impl QuantInput {
-    #[inline]
-    fn quantize(x: &[f32]) -> Self {
-        let n = x.len();
-        debug_assert!(n <= MAX_IN);
-        let mut xq = [0i8; MAX_IN];
-        let mx = x.iter().fold(0f32, |m, v| m.max(v.abs()));
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn quantize_i8_avx2(x: &[f32], dst: &mut [i8]) -> f32 {
+    use std::arch::x86_64::*;
+    let n = x.len();
+    let sign_mask = _mm256_set1_ps(-0.0);
+    let mut vmax = _mm256_setzero_ps();
+    let mut i = 0;
+    while i + 8 <= n {
+        let v = _mm256_loadu_ps(x.as_ptr().add(i));
+        vmax = _mm256_max_ps(vmax, _mm256_andnot_ps(sign_mask, v));
+        i += 8;
+    }
+    let hi = _mm256_extractf128_ps(vmax, 1);
+    let lo = _mm256_castps256_ps128(vmax);
+    let m128 = _mm_max_ps(lo, hi);
+    let m128 = _mm_max_ps(m128, _mm_movehl_ps(m128, m128));
+    let m128 = _mm_max_ss(m128, _mm_shuffle_ps(m128, m128, 1));
+    let mut mx = _mm_cvtss_f32(m128);
+    while i < n {
+        mx = mx.max(x[i].abs());
+        i += 1;
+    }
+    let scale = if mx > 0.0 { mx / 127.0 } else { 1.0 };
+    let inv = 1.0 / scale;
+
+    let vinv = _mm256_set1_ps(inv);
+    // Largest f32 strictly less than 0.5: (s + copysign(0.49999997, s)) truncated equals s.round()
+    // for all finite s in [-127.0, 127.0].
+    let vhalf = _mm256_set1_ps(f32::from_bits(0x3eff_ffff));
+    let vmin = _mm256_set1_ps(-127.0);
+    let vmax_c = _mm256_set1_ps(127.0);
+    let perm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+
+    let mut j = 0;
+    while j + 32 <= n {
+        macro_rules! cvt8 {
+            ($off:expr) => {{
+                let v = _mm256_mul_ps(_mm256_loadu_ps(x.as_ptr().add(j + $off)), vinv);
+                let sgn = _mm256_and_ps(v, sign_mask);
+                let r = _mm256_add_ps(v, _mm256_or_ps(vhalf, sgn));
+                let c = _mm256_min_ps(_mm256_max_ps(r, vmin), vmax_c);
+                _mm256_cvttps_epi32(c)
+            }};
+        }
+        let q0 = cvt8!(0);
+        let q1 = cvt8!(8);
+        let q2 = cvt8!(16);
+        let q3 = cvt8!(24);
+        let p01 = _mm256_packs_epi32(q0, q1);
+        let p23 = _mm256_packs_epi32(q2, q3);
+        let packed = _mm256_packs_epi16(p01, p23);
+        let ordered = _mm256_permutevar8x32_epi32(packed, perm);
+        _mm256_storeu_si256(dst.as_mut_ptr().add(j) as *mut __m256i, ordered);
+        j += 32;
+    }
+    while j < n {
+        dst[j] = (x[j] * inv).round().clamp(-127.0, 127.0) as i8;
+        j += 1;
+    }
+    scale
+}
+
+#[cfg(target_arch = "aarch64")]
+fn quantize_i8_neon(x: &[f32], dst: &mut [i8]) -> f32 {
+    use std::arch::aarch64::*;
+    let n = x.len();
+    let mut i = 0;
+    // SAFETY: NEON is part of the aarch64 baseline and all loads/stores stay within the slices.
+    unsafe {
+        let mut vmax = vdupq_n_f32(0.0);
+        while i + 4 <= n {
+            let v = vabsq_f32(vld1q_f32(x.as_ptr().add(i)));
+            vmax = vmaxq_f32(vmax, v);
+            i += 4;
+        }
+        let mut mx = vmaxvq_f32(vmax);
+        while i < n {
+            mx = mx.max(x[i].abs());
+            i += 1;
+        }
         let scale = if mx > 0.0 { mx / 127.0 } else { 1.0 };
         let inv = 1.0 / scale;
-        for (q, v) in xq[..n].iter_mut().zip(x) {
-            *q = (v * inv).round().clamp(-127.0, 127.0) as i8;
+        let vinv = vdupq_n_f32(inv);
+        let vmin = vdupq_n_f32(-127.0);
+        let vmax_c = vdupq_n_f32(127.0);
+        let mut j = 0;
+        while j + 16 <= n {
+            let q0 = vcvtaq_s32_f32(vminq_f32(vmaxq_f32(vmulq_f32(vld1q_f32(x.as_ptr().add(j)), vinv), vmin), vmax_c));
+            let q1 = vcvtaq_s32_f32(vminq_f32(vmaxq_f32(vmulq_f32(vld1q_f32(x.as_ptr().add(j + 4)), vinv), vmin), vmax_c));
+            let q2 = vcvtaq_s32_f32(vminq_f32(vmaxq_f32(vmulq_f32(vld1q_f32(x.as_ptr().add(j + 8)), vinv), vmin), vmax_c));
+            let q3 = vcvtaq_s32_f32(vminq_f32(vmaxq_f32(vmulq_f32(vld1q_f32(x.as_ptr().add(j + 12)), vinv), vmin), vmax_c));
+            let p01 = vcombine_s16(vqmovn_s32(q0), vqmovn_s32(q1));
+            let p23 = vcombine_s16(vqmovn_s32(q2), vqmovn_s32(q3));
+            let packed = vcombine_s8(vqmovn_s16(p01), vqmovn_s16(p23));
+            vst1q_s8(dst.as_mut_ptr().add(j), packed);
+            j += 16;
         }
-        Self { xq, len: n, scale }
+        while j < n {
+            dst[j] = (x[j] * inv).round().clamp(-127.0, 127.0) as i8;
+            j += 1;
+        }
+        scale
+    }
+}
+
+impl QuantInput {
+    #[inline]
+    fn empty() -> Self {
+        Self { xq: [0i8; MAX_IN], len: 0, scale: 1.0 }
+    }
+
+    #[inline]
+    fn quantize_into(&mut self, x: &[f32]) {
+        let n = x.len();
+        debug_assert!(n <= MAX_IN);
+        self.len = n;
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::is_x86_feature_detected!("avx2") {
+                // SAFETY: the CPU supports AVX2.
+                self.scale = unsafe { quantize_i8_avx2(x, &mut self.xq[..n]) };
+                return;
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            self.scale = quantize_i8_neon(x, &mut self.xq[..n]);
+            return;
+        }
+        #[allow(unreachable_code)]
+        {
+            let mx = x.iter().fold(0f32, |m, v| m.max(v.abs()));
+            let scale = if mx > 0.0 { mx / 127.0 } else { 1.0 };
+            let inv = 1.0 / scale;
+            for (q, v) in self.xq[..n].iter_mut().zip(x) {
+                *q = (v * inv).round().clamp(-127.0, 127.0) as i8;
+            }
+            self.scale = scale;
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn quantize(x: &[f32]) -> Self {
+        let mut q = Self::empty();
+        q.quantize_into(x);
+        q
     }
 }
 
@@ -226,9 +806,7 @@ impl Lin {
         }
         #[cfg(target_arch = "aarch64")]
         {
-            for (o, row) in w.chunks_exact(n).enumerate() {
-                y[o] = dot_i8_neon(row, xq) as f32 * k + self.b[o];
-            }
+            mv_i8_neon(w, n, xq, &self.b, k, y);
             return;
         }
         #[allow(unreachable_code)]
@@ -237,6 +815,58 @@ impl Lin {
         }
     }
 
+    #[inline]
+    fn mm_quant(&self, qxs: &[QuantInput], y: &mut [f32]) {
+        let batch = qxs.len();
+        if batch == 0 {
+            return;
+        }
+        if batch == 1 {
+            self.mv_quant(&qxs[0], &mut y[..self.n_out]);
+            return;
+        }
+        let n = self.n_in;
+        let n_out = self.n_out;
+        debug_assert!(y.len() >= batch * n_out);
+        for qx in qxs {
+            debug_assert_eq!(qx.len, n);
+        }
+        let bytes = &self.data[self.off..self.off + n_out * n];
+        // SAFETY: u8 and i8 have identical layout.
+        let w: &[i8] = unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const i8, bytes.len()) };
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::is_x86_feature_detected!("avx2") {
+                // SAFETY: the CPU supports AVX2.
+                unsafe {
+                    mm_i8_avx2(w, n_out, n, qxs, &self.b, self.scale, y);
+                }
+                return;
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            mm_i8_neon(w, n_out, n, qxs, &self.b, self.scale, y);
+            return;
+        }
+        #[allow(unreachable_code)]
+        {
+            let mut o0 = 0;
+            while o0 < n_out {
+                let o_end = (o0 + MM_ROW_TILE).min(n_out);
+                for o in o0..o_end {
+                    let row = &w[o * n..(o + 1) * n];
+                    let bo = self.b[o];
+                    for (bi, qx) in qxs.iter().enumerate() {
+                        y[bi * n_out + o] = dot_i8_scalar(row, &qx.xq[..n]) as f32 * (qx.scale * self.scale) + bo;
+                    }
+                }
+                o0 = o_end;
+            }
+        }
+    }
+
+    #[cfg(test)]
     #[inline]
     fn mv(&self, x: &[f32], y: &mut [f32]) {
         let qx = QuantInput::quantize(&x[..self.n_in]);
@@ -374,6 +1004,35 @@ pub struct Scratch {
     tmp: Vec<f32>,
     ff: Vec<f32>,
     sc: Vec<f32>,
+    qx: QuantInput,
+}
+
+struct BatchScratch {
+    x: Vec<f32>,
+    y: Vec<f32>,
+    q: Vec<f32>,
+    k_tmp: Vec<f32>,
+    v_tmp: Vec<f32>,
+    a: Vec<f32>,
+    ff: Vec<f32>,
+    sc: Vec<f32>,
+    qbuf: Vec<QuantInput>,
+}
+
+impl BatchScratch {
+    fn new(max_batch: usize, d: usize, ff_dim: usize) -> Self {
+        Self {
+            x: vec![0.0; max_batch * d],
+            y: vec![0.0; max_batch * d],
+            q: vec![0.0; max_batch * d],
+            k_tmp: vec![0.0; max_batch * d],
+            v_tmp: vec![0.0; max_batch * d],
+            a: vec![0.0; max_batch * d],
+            ff: vec![0.0; max_batch * ff_dim],
+            sc: vec![0.0; 128],
+            qbuf: (0..max_batch).map(|_| QuantInput::empty()).collect(),
+        }
+    }
 }
 
 pub struct Seq2Seq {
@@ -454,7 +1113,16 @@ impl Seq2Seq {
 
     pub fn scratch(&self) -> Scratch {
         let d = self.d;
-        Scratch { x: vec![0.0; d], y: vec![0.0; d], q: vec![0.0; d], a: vec![0.0; d], tmp: vec![0.0; d], ff: vec![0.0; self.ff_dim], sc: vec![0.0; 128] }
+        Scratch {
+            x: vec![0.0; d],
+            y: vec![0.0; d],
+            q: vec![0.0; d],
+            a: vec![0.0; d],
+            tmp: vec![0.0; d],
+            ff: vec![0.0; self.ff_dim],
+            sc: vec![0.0; 128],
+            qx: QuantInput::empty(),
+        }
     }
 
     pub fn new_dec(&self) -> Dec {
@@ -508,51 +1176,56 @@ impl Seq2Seq {
         }
         let mut y = vec![0f32; s * d];
         let (mut q, mut k, mut v, mut a) = (vec![0f32; s * d], vec![0f32; s * d], vec![0f32; s * d], vec![0f32; s * d]);
-        let mut tmp = vec![0f32; d];
-        let mut ff = vec![0f32; self.ff_dim];
+        let mut ff = vec![0f32; s * self.ff_dim];
         let mut sc = vec![0f32; s.max(1)];
+        let mut qbuf: Vec<QuantInput> = (0..s).map(|_| QuantInput::empty()).collect();
         for l in &self.enc {
-            for i in 0..s {
+            for (i, qi) in qbuf.iter_mut().enumerate().take(s) {
                 let r = i * d..(i + 1) * d;
                 l.n1.apply(&x[r.clone()], &mut y[r.clone()]);
-                let qy = QuantInput::quantize(&y[r.clone()]);
-                l.q.mv_quant(&qy, &mut q[r.clone()]);
-                l.k.mv_quant(&qy, &mut k[r.clone()]);
-                l.v.mv_quant(&qy, &mut v[r.clone()]);
+                qi.quantize_into(&y[r]);
             }
-            for i in 0..s {
+            l.q.mm_quant(&qbuf, &mut q);
+            l.k.mm_quant(&qbuf, &mut k);
+            l.v.mm_quant(&qbuf, &mut v);
+
+            for (i, qi) in qbuf.iter_mut().enumerate().take(s) {
                 let r = i * d..(i + 1) * d;
                 self.attend(&q[r.clone()], &k, &v, s, &mut a[r.clone()], &mut sc);
-                l.o.mv(&a[r.clone()], &mut tmp);
-                for j in 0..d {
-                    x[i * d + j] += tmp[j];
-                }
+                qi.quantize_into(&a[r]);
             }
-            for i in 0..s {
+            l.o.mm_quant(&qbuf, &mut y);
+            for i in 0..s * d {
+                x[i] += y[i];
+            }
+
+            for (i, qi) in qbuf.iter_mut().enumerate().take(s) {
                 let r = i * d..(i + 1) * d;
                 l.n2.apply(&x[r.clone()], &mut y[r.clone()]);
-                l.fa.mv(&y[r.clone()], &mut ff);
-                gelu_in_place(&self.gelu, &mut ff);
-                l.fb.mv(&ff, &mut tmp);
-                for j in 0..d {
-                    x[i * d + j] += tmp[j];
-                }
+                qi.quantize_into(&y[r]);
+            }
+            l.fa.mm_quant(&qbuf, &mut ff);
+            gelu_in_place(&self.gelu, &mut ff);
+            for (i, qi) in qbuf.iter_mut().enumerate().take(s) {
+                let rf = i * self.ff_dim..(i + 1) * self.ff_dim;
+                qi.quantize_into(&ff[rf]);
+            }
+            l.fb.mm_quant(&qbuf, &mut y);
+            for i in 0..s * d {
+                x[i] += y[i];
             }
         }
         let mut mem = vec![0f32; s * d];
-        for i in 0..s {
+        for (i, qi) in qbuf.iter_mut().enumerate().take(s) {
             let r = i * d..(i + 1) * d;
-            self.ne.apply(&x[r.clone()], &mut mem[r]);
+            self.ne.apply(&x[r.clone()], &mut mem[r.clone()]);
+            qi.quantize_into(&mem[r]);
         }
         let mut ck = vec![vec![0f32; s * d]; self.dec.len()];
         let mut cv = vec![vec![0f32; s * d]; self.dec.len()];
-        for i in 0..s {
-            let r = i * d..(i + 1) * d;
-            let qm = QuantInput::quantize(&mem[r.clone()]);
-            for (li, l) in self.dec.iter().enumerate() {
-                l.ck.mv_quant(&qm, &mut ck[li][r.clone()]);
-                l.cv.mv_quant(&qm, &mut cv[li][r.clone()]);
-            }
+        for (li, l) in self.dec.iter().enumerate() {
+            l.ck.mm_quant(&qbuf, &mut ck[li]);
+            l.cv.mm_quant(&qbuf, &mut cv[li]);
         }
         Enc { ids: src.to_vec(), ck, cv }
     }
@@ -567,32 +1240,38 @@ impl Seq2Seq {
         let s = e.ids.len();
         for (li, l) in self.dec.iter().enumerate() {
             l.n1.apply(&r.x, &mut r.y);
-            let qy = QuantInput::quantize(&r.y);
-            l.sq.mv_quant(&qy, &mut r.q);
-            l.sk.mv_quant(&qy, &mut st.k[li][pos * d..(pos + 1) * d]);
-            l.sv.mv_quant(&qy, &mut st.v[li][pos * d..(pos + 1) * d]);
+            r.qx.quantize_into(&r.y);
+            l.sq.mv_quant(&r.qx, &mut r.q);
+            l.sk.mv_quant(&r.qx, &mut st.k[li][pos * d..(pos + 1) * d]);
+            l.sv.mv_quant(&r.qx, &mut st.v[li][pos * d..(pos + 1) * d]);
             self.attend(&r.q, &st.k[li], &st.v[li], pos + 1, &mut r.a, &mut r.sc);
-            l.so.mv(&r.a, &mut r.tmp);
+            r.qx.quantize_into(&r.a);
+            l.so.mv_quant(&r.qx, &mut r.tmp);
             for j in 0..d {
                 r.x[j] += r.tmp[j];
             }
             l.n2.apply(&r.x, &mut r.y);
-            l.cq.mv(&r.y, &mut r.q);
+            r.qx.quantize_into(&r.y);
+            l.cq.mv_quant(&r.qx, &mut r.q);
             self.attend(&r.q, &e.ck[li], &e.cv[li], s, &mut r.a, &mut r.sc);
-            l.co.mv(&r.a, &mut r.tmp);
+            r.qx.quantize_into(&r.a);
+            l.co.mv_quant(&r.qx, &mut r.tmp);
             for j in 0..d {
                 r.x[j] += r.tmp[j];
             }
             l.n3.apply(&r.x, &mut r.y);
-            l.fa.mv(&r.y, &mut r.ff);
+            r.qx.quantize_into(&r.y);
+            l.fa.mv_quant(&r.qx, &mut r.ff);
             gelu_in_place(&self.gelu, &mut r.ff);
-            l.fb.mv(&r.ff, &mut r.tmp);
+            r.qx.quantize_into(&r.ff);
+            l.fb.mv_quant(&r.qx, &mut r.tmp);
             for j in 0..d {
                 r.x[j] += r.tmp[j];
             }
         }
         self.nd.apply(&r.x, &mut r.y);
-        self.out.mv(&r.y, out);
+        r.qx.quantize_into(&r.y);
+        self.out.mv_quant(&r.qx, out);
         let mx = out[..self.n_tgt].iter().cloned().fold(f32::MIN, f32::max);
         let z: f32 = out[..self.n_tgt].iter().map(|v| (v - mx).exp()).sum();
         let lz = mx + z.ln();
@@ -634,14 +1313,120 @@ impl Seq2Seq {
         res
     }
 
+    /// Advances `active.len()` beam hypotheses together at position `pos`, writing log-probabilities
+    /// for each active hypothesis into contiguous rows of `outs` (stride `self.out.n_out`).
+    #[allow(clippy::too_many_arguments)]
+    fn step_batch(
+        &self,
+        e: &Enc,
+        states: &mut [Dec],
+        active: &[usize],
+        tokens: &[usize],
+        pos: usize,
+        r: &mut BatchScratch,
+        outs: &mut [f32],
+    ) {
+        let batch = active.len();
+        if batch == 0 {
+            return;
+        }
+        let d = self.d;
+        let ff_dim = self.ff_dim;
+        let sqrt_d = (d as f32).sqrt();
+        let s = e.ids.len();
+        let out_stride = self.out.n_out;
+        let bd = batch * d;
+        for (bi, &tok) in tokens.iter().enumerate().take(batch) {
+            let base = bi * d;
+            for j in 0..d {
+                r.x[base + j] = self.te[tok * d + j] * sqrt_d + self.tp[pos * d + j];
+            }
+        }
+        let kv_range = pos * d..(pos + 1) * d;
+        for (li, l) in self.dec.iter().enumerate() {
+            for bi in 0..batch {
+                let sl = bi * d..(bi + 1) * d;
+                l.n1.apply(&r.x[sl.clone()], &mut r.y[sl.clone()]);
+                r.qbuf[bi].quantize_into(&r.y[sl]);
+            }
+            l.sq.mm_quant(&r.qbuf[..batch], &mut r.q[..bd]);
+            l.sk.mm_quant(&r.qbuf[..batch], &mut r.k_tmp[..bd]);
+            l.sv.mm_quant(&r.qbuf[..batch], &mut r.v_tmp[..bd]);
+
+            for (bi, &b) in active.iter().enumerate() {
+                let sl = bi * d..(bi + 1) * d;
+                states[b].k[li][kv_range.clone()].copy_from_slice(&r.k_tmp[sl.clone()]);
+                states[b].v[li][kv_range.clone()].copy_from_slice(&r.v_tmp[sl.clone()]);
+                self.attend(&r.q[sl.clone()], &states[b].k[li], &states[b].v[li], pos + 1, &mut r.a[sl.clone()], &mut r.sc);
+                r.qbuf[bi].quantize_into(&r.a[sl]);
+            }
+            l.so.mm_quant(&r.qbuf[..batch], &mut r.y[..bd]);
+            for i in 0..bd {
+                r.x[i] += r.y[i];
+            }
+
+            for bi in 0..batch {
+                let sl = bi * d..(bi + 1) * d;
+                l.n2.apply(&r.x[sl.clone()], &mut r.y[sl.clone()]);
+                r.qbuf[bi].quantize_into(&r.y[sl]);
+            }
+            l.cq.mm_quant(&r.qbuf[..batch], &mut r.q[..bd]);
+
+            for bi in 0..batch {
+                let sl = bi * d..(bi + 1) * d;
+                self.attend(&r.q[sl.clone()], &e.ck[li], &e.cv[li], s, &mut r.a[sl.clone()], &mut r.sc);
+                r.qbuf[bi].quantize_into(&r.a[sl]);
+            }
+            l.co.mm_quant(&r.qbuf[..batch], &mut r.y[..bd]);
+            for i in 0..bd {
+                r.x[i] += r.y[i];
+            }
+
+            for bi in 0..batch {
+                let sl = bi * d..(bi + 1) * d;
+                l.n3.apply(&r.x[sl.clone()], &mut r.y[sl.clone()]);
+                r.qbuf[bi].quantize_into(&r.y[sl]);
+            }
+            let bff = batch * ff_dim;
+            l.fa.mm_quant(&r.qbuf[..batch], &mut r.ff[..bff]);
+            gelu_in_place(&self.gelu, &mut r.ff[..bff]);
+
+            for bi in 0..batch {
+                let sl = bi * ff_dim..(bi + 1) * ff_dim;
+                r.qbuf[bi].quantize_into(&r.ff[sl]);
+            }
+            l.fb.mm_quant(&r.qbuf[..batch], &mut r.y[..bd]);
+            for i in 0..bd {
+                r.x[i] += r.y[i];
+            }
+        }
+
+        for bi in 0..batch {
+            let sl = bi * d..(bi + 1) * d;
+            self.nd.apply(&r.x[sl.clone()], &mut r.y[sl.clone()]);
+            r.qbuf[bi].quantize_into(&r.y[sl]);
+        }
+        self.out.mm_quant(&r.qbuf[..batch], &mut outs[..batch * out_stride]);
+        for bi in 0..batch {
+            let out = &mut outs[bi * out_stride..bi * out_stride + self.n_tgt];
+            let mx = out.iter().cloned().fold(f32::MIN, f32::max);
+            let z: f32 = out.iter().map(|v| (v - mx).exp()).sum();
+            let lz = mx + z.ln();
+            for v in out.iter_mut() {
+                *v -= lz;
+            }
+        }
+    }
+
     /// Beam search. Returns `(token ids without BOS/EOS, log-prob)` best first.
     pub fn beam(&self, e: &Enc, k: usize) -> Vec<(Vec<usize>, f32)> {
         if k == 0 {
             return Vec::new();
         }
         let v = self.n_tgt;
+        let out_stride = self.out.n_out;
         let max_steps = 34.min(self.max_pos - 1);
-        let mut r = self.scratch();
+        let mut r = BatchScratch::new(k, self.d, self.ff_dim);
         let mut cur: Vec<Dec> = (0..k).map(|_| self.new_dec()).collect();
         let mut nxt: Vec<Dec> = (0..k).map(|_| self.new_dec()).collect();
         let mut ys: Vec<Vec<usize>> = (0..k)
@@ -656,7 +1441,9 @@ impl Seq2Seq {
         let mut nsc: Vec<f32> = vec![-1e9; k];
         let mut fin = vec![false; k];
         let mut nfin = vec![false; k];
-        let mut lp = vec![0f32; self.n_tgt.max(self.out.n_out)];
+        let mut lps = vec![0f32; k * out_stride.max(v)];
+        let mut active: Vec<usize> = Vec::with_capacity(k);
+        let mut tokens: Vec<usize> = Vec::with_capacity(k);
         let mut cand: Vec<(f32, usize, usize)> = Vec::with_capacity(k * v);
         let cmp = |a: &(f32, usize, usize), b: &(f32, usize, usize)| {
             b.0.partial_cmp(&a.0)
@@ -668,6 +1455,8 @@ impl Seq2Seq {
             let pos = l - 1;
             let prefix_len = (pos + 1) * self.d;
             cand.clear();
+            active.clear();
+            tokens.clear();
             for b in 0..k {
                 if fin[b] {
                     cand.push((sc[b], b, 0));
@@ -676,9 +1465,16 @@ impl Seq2Seq {
                 if sc[b] < -5e8 {
                     continue;
                 }
-                self.step(e, &mut cur[b], ys[b][pos], pos, &mut r, &mut lp);
-                for (t, &lp_t) in lp.iter().enumerate().take(v).skip(2) {
-                    cand.push((sc[b] + lp_t, b, t));
+                active.push(b);
+                tokens.push(ys[b][pos]);
+            }
+            if !active.is_empty() {
+                self.step_batch(e, &mut cur, &active, &tokens, pos, &mut r, &mut lps);
+                for (bi, &b) in active.iter().enumerate() {
+                    let lp = &lps[bi * out_stride..bi * out_stride + v];
+                    for (t, &lp_t) in lp.iter().enumerate().take(v).skip(2) {
+                        cand.push((sc[b] + lp_t, b, t));
+                    }
                 }
             }
             if cand.is_empty() {
@@ -914,6 +1710,178 @@ mod tests {
         for ((t1, s1), (t2, s2)) in got.iter().zip(&got2) {
             assert_eq!(t1, t2);
             assert_eq!(s1.to_bits(), s2.to_bits());
+        }
+    }
+
+    #[test]
+    fn mv_and_mm_quant_match_scalar_reference() {
+        let mut rng = Rng(0x1234_5678);
+        let dims = [7usize, 32, 48, 79, 256, 768];
+        let batches = [1usize, 2, 5, 16];
+        for &n_out in &dims {
+            for &n_in in &dims {
+                // Keep test runtime fast while covering all combinations of aligned/unaligned dims.
+                if n_out == 768 && n_in == 768 {
+                    continue;
+                }
+                let mut raw: Vec<u8> = (0..n_out * n_in).map(|_| rng.next_u8()).collect();
+                // Force edge-case weight -128i8 (0x80) into the first row to verify no saturation.
+                if !raw.is_empty() {
+                    raw[0] = 0x80;
+                }
+                let b: Vec<f32> = (0..n_out).map(|_| rng.next_f32(1.5)).collect();
+                let lin = Lin { data: Arc::new(raw), off: 0, scale: 0.025, n_out, n_in, b };
+                let w: &[i8] = unsafe { std::slice::from_raw_parts(lin.data.as_ptr() as *const i8, lin.data.len()) };
+
+                for &batch in &batches {
+                    let qxs: Vec<QuantInput> = (0..batch)
+                        .map(|bi| {
+                            if bi == 0 && batch > 1 {
+                                QuantInput::quantize(&vec![0.0f32; n_in])
+                            } else {
+                                let x: Vec<f32> = (0..n_in).map(|_| rng.next_f32(2.0)).collect();
+                                QuantInput::quantize(&x)
+                            }
+                        })
+                        .collect();
+
+                    let mut y_mm = vec![0.0f32; batch * n_out];
+                    lin.mm_quant(&qxs, &mut y_mm);
+
+                    let mut y_mv = vec![0.0f32; n_out];
+                    for (bi, qx) in qxs.iter().enumerate() {
+                        lin.mv_quant(qx, &mut y_mv);
+                        let k = qx.scale * lin.scale;
+                        for o in 0..n_out {
+                            let expected = dot_i8_scalar(&w[o * n_in..(o + 1) * n_in], &qx.xq[..n_in]) as f32 * k + lin.b[o];
+                            assert_eq!(
+                                y_mv[o].to_bits(),
+                                expected.to_bits(),
+                                "mv_quant mismatch: n_out={n_out} n_in={n_in} bi={bi} o={o}: got={} expected={expected}",
+                                y_mv[o]
+                            );
+                            assert_eq!(
+                                y_mm[bi * n_out + o].to_bits(),
+                                expected.to_bits(),
+                                "mm_quant mismatch: n_out={n_out} n_in={n_in} batch={batch} bi={bi} o={o}: got={} expected={expected}",
+                                y_mm[bi * n_out + o]
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn quantize_matches_scalar() {
+        let mut rng = Rng(0xDEAD_BEEF);
+        for n in [7usize, 31, 32, 33, 48, 79, 256, 768] {
+            let mut x: Vec<f32> = (0..n).map(|_| rng.next_f32(3.0)).collect();
+            if n >= 8 {
+                // Inject exact halfway and boundary values relative to max=127.0.
+                x[0] = 127.0;
+                x[1] = -127.0;
+                x[2] = 0.5;
+                x[3] = -0.5;
+                x[4] = 1.5;
+                x[5] = -1.5;
+                x[6] = 64.5;
+                x[7] = 0.0;
+            }
+            let mx = x.iter().fold(0f32, |m, v| m.max(v.abs()));
+            let scale = if mx > 0.0 { mx / 127.0 } else { 1.0 };
+            let inv = 1.0 / scale;
+            let expected: Vec<i8> = x.iter().map(|&v| (v * inv).round().clamp(-127.0, 127.0) as i8).collect();
+            let q = QuantInput::quantize(&x);
+            assert_eq!(q.len, n);
+            assert_eq!(q.scale.to_bits(), scale.to_bits(), "n={n}");
+            assert_eq!(&q.xq[..n], expected.as_slice(), "n={n}");
+        }
+    }
+
+    #[test]
+    fn step_batch_matches_single_step() {
+        let d = 32usize;
+        let heads = 4usize;
+        let n_tgt = 11usize;
+        let max_pos = 10usize;
+        let ff_dim = 48usize;
+        let mut rng = Rng(2026);
+
+        let enc_l = EncL {
+            n1: rng.mk_norm(d),
+            q: rng.mk_lin(d, d, 0.01),
+            k: rng.mk_lin(d, d, 0.01),
+            v: rng.mk_lin(d, d, 0.01),
+            o: rng.mk_lin(d, d, 0.01),
+            n2: rng.mk_norm(d),
+            fa: rng.mk_lin(ff_dim, d, 0.01),
+            fb: rng.mk_lin(d, ff_dim, 0.01),
+        };
+        let dec = (0..2)
+            .map(|_| DecL {
+                n1: rng.mk_norm(d),
+                sq: rng.mk_lin(d, d, 0.01),
+                sk: rng.mk_lin(d, d, 0.01),
+                sv: rng.mk_lin(d, d, 0.01),
+                so: rng.mk_lin(d, d, 0.01),
+                n2: rng.mk_norm(d),
+                cq: rng.mk_lin(d, d, 0.01),
+                ck: rng.mk_lin(d, d, 0.01),
+                cv: rng.mk_lin(d, d, 0.01),
+                co: rng.mk_lin(d, d, 0.01),
+                n3: rng.mk_norm(d),
+                fa: rng.mk_lin(ff_dim, d, 0.01),
+                fb: rng.mk_lin(d, ff_dim, 0.01),
+            })
+            .collect();
+
+        let model = Seq2Seq {
+            d,
+            heads,
+            n_tgt,
+            se: (0..12 * d).map(|_| rng.next_f32(0.2)).collect(),
+            sp: (0..max_pos * d).map(|_| rng.next_f32(0.1)).collect(),
+            te: (0..n_tgt * d).map(|_| rng.next_f32(0.2)).collect(),
+            tp: (0..max_pos * d).map(|_| rng.next_f32(0.1)).collect(),
+            ne: rng.mk_norm(d),
+            nd: rng.mk_norm(d),
+            out: rng.mk_lin(n_tgt, d, 0.02),
+            enc: vec![enc_l],
+            dec,
+            max_pos,
+            ff_dim,
+            gelu: gelu_table(),
+        };
+
+        let enc = model.encode(&[1, 4, 7, 2]);
+        let k = 5;
+        let mut single_states: Vec<Dec> = (0..k).map(|_| model.new_dec()).collect();
+        let mut batch_states: Vec<Dec> = (0..k).map(|_| model.new_dec()).collect();
+        let mut single_scratch = model.scratch();
+        let mut batch_scratch = BatchScratch::new(k, d, ff_dim);
+        let mut single_lp = vec![0.0f32; n_tgt];
+        let mut batch_lps = vec![0.0f32; k * n_tgt];
+
+        let steps = [
+            (vec![0, 1, 2, 3, 4], vec![1, 1, 1, 1, 1]),
+            (vec![0, 2, 4], vec![3, 5, 7]),
+            (vec![0, 1, 2, 3, 4], vec![4, 6, 8, 9, 10]),
+        ];
+        for (pos, (active, tokens)) in steps.iter().enumerate() {
+            model.step_batch(&enc, &mut batch_states, active, tokens, pos, &mut batch_scratch, &mut batch_lps);
+            for (bi, (&b, &tok)) in active.iter().zip(tokens).enumerate() {
+                model.step(&enc, &mut single_states[b], tok, pos, &mut single_scratch, &mut single_lp);
+                for t in 0..n_tgt {
+                    assert!(
+                        (batch_lps[bi * n_tgt + t] - single_lp[t]).abs() < 1e-6,
+                        "pos={pos} b={b} t={t}: batch={} single={}",
+                        batch_lps[bi * n_tgt + t],
+                        single_lp[t]
+                    );
+                }
+            }
         }
     }
 }
