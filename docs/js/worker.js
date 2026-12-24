@@ -1,6 +1,6 @@
 import { Transliterator } from '../tlm.js';
 import { createTextToolsFrom } from '../texttools.js';
-import { fetchModelAsset, loadModelProfile, openCache } from './model-loader.js';
+import { fetchModelAsset, loadModelProfile, openCache, resetGgufUnavailable } from './model-loader.js';
 
 export { openCache };
 
@@ -87,6 +87,7 @@ const scheduler = createJobQueue({
   postMessage: (msg) => self.postMessage(msg),
   runJob: async (job) => {
     if (job.op === 'init') {
+      if (job.resetFallback) resetGgufUnavailable();
       const t0 = performance.now();
       const myGen = ++loadGen;
       const T = await loadProfile(job.baseUrl, job.profile, myGen);
