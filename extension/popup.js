@@ -55,6 +55,65 @@ const getCommands = () => new Promise((res) => {
     if (p && typeof p.then === 'function') p.then((list) => res(Array.isArray(list) ? list : []), () => res([]));
   } catch { res([]); }
 });
+const isAllowedFileAccess = () => new Promise((res) => {
+  try {
+    if (!chrome.extension || !chrome.extension.isAllowedFileSchemeAccess) return res(false);
+    const p = chrome.extension.isAllowedFileSchemeAccess((ok) => res(!!ok));
+    if (p && typeof p.then === 'function') p.then((ok) => res(!!ok), () => res(false));
+  } catch { res(false); }
+});
+const RESTRICTED_SCHEMES = new Set([
+  'chrome:',
+  'edge:',
+  'brave:',
+  'about:',
+  'chrome-extension:',
+  'devtools:',
+  'view-source:',
+]);
+const BROWSER_PAGE_SCHEMES = new Set(['chrome:', 'edge:', 'brave:']);
+export function classifyTabUrl(url, { allowFileAccess = false } = {}) {
+  const unavailable = (reason, detail) => ({
+    restricted: true,
+    host: '',
+    reason,
+    title: 'Unavailable on this page',
+    detail,
+  });
+  if (!url || typeof url !== 'string') {
+    return unavailable('restricted', 'Browser blocks extensions on this page. Open any website to type.');
+  }
+  let u;
+  try {
+    u = new URL(url);
+  } catch {
+    return unavailable('restricted', 'Browser blocks extensions on this page. Open any website to type.');
+  }
+  const protocol = u.protocol.toLowerCase();
+  if (RESTRICTED_SCHEMES.has(protocol) || (protocol !== 'http:' && protocol !== 'https:' && protocol !== 'file:')) {
+    if (BROWSER_PAGE_SCHEMES.has(protocol)) {
+      return unavailable('scheme', `Browser blocks extensions on ${protocol}// pages. Open any website to type.`);
+    }
+    if (protocol === 'chrome-extension:') {
+      return unavailable('scheme', 'Browser blocks extensions on extension pages. Open any website to type.');
+    }
+    return unavailable('scheme', 'Browser blocks extensions on this page. Open any website to type.');
+  }
+  const host = u.hostname.toLowerCase();
+  if (host === 'chromewebstore.google.com' || (host === 'chrome.google.com' && /^\/webstore(?:\/|$)/i.test(u.pathname))) {
+    return unavailable('webstore', 'Browser blocks extensions on the Chrome Web Store. Open any website to type.');
+  }
+  if (/\.pdf$/i.test(u.pathname)) {
+    return unavailable('pdf', 'Browser blocks extensions in the PDF viewer. Open any website to type.');
+  }
+  if (protocol === 'file:') {
+    if (!allowFileAccess) {
+      return unavailable('file', 'Allow access to file URLs in extension settings to type on local files.');
+    }
+    return { restricted: false, host: '', reason: null, title: '', detail: '' };
+  }
+  return { restricted: false, host: u.hostname, reason: null, title: '', detail: '' };
+}
 function renderShortcut(el, shortcut) {
   el.textContent = '';
   if (!shortcut) {
@@ -98,12 +157,31 @@ const LANG_COPY = {
     $('undo').hidden = true;
     $('forget').hidden = false;
   });
-  let host = '';
-  try { const [tab] = await chrome.tabs.query({ active: true, currentWindow: true }); host = new URL(tab.url).hostname; } catch { /* chrome:// pages */ }
+  let tabUrl = '';
+  try {
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    tabUrl = (tab && typeof tab.url === 'string') ? tab.url : '';
+  } catch { /* restricted or unavailable tab */ }
+  const allowFileAccess = tabUrl.toLowerCase().startsWith('file:') ? await isAllowedFileAccess() : false;
+  const pageStatus = classifyTabUrl(tabUrl, { allowFileAccess });
+  const host = pageStatus.restricted ? '' : pageStatus.host;
   const off = new Set(v.disabledHosts || []);
   let lang = v.lang || 'ne';
   $('enabled').checked = v.enabled !== false; $('danda').checked = v.danda !== false; $('bar').checked = v.bar !== false;
-  $('host').textContent = host || 'this site'; $('siteoff').checked = off.has(host); $('siteoff').disabled = !host;
+  if (pageStatus.restricted) {
+    $('siteRow').hidden = true;
+    $('siteStatusRow').hidden = false;
+    $('siteStatusTitle').textContent = pageStatus.title;
+    $('siteStatusDetail').textContent = pageStatus.detail;
+    $('siteoff').checked = false;
+    $('siteoff').disabled = true;
+  } else {
+    $('siteRow').hidden = false;
+    $('siteStatusRow').hidden = true;
+    $('host').textContent = host || 'this site';
+    $('siteoff').checked = off.has(host);
+    $('siteoff').disabled = !host;
+  }
   const paintLang = () => {
     document.querySelectorAll('#lang button').forEach((b) => b.classList.toggle('on', b.dataset.v === lang));
     const c = LANG_COPY[lang] || LANG_COPY.ne;
