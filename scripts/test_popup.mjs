@@ -108,7 +108,7 @@ async function runPopupHarness({ tabUrl = 'https://example.com/page', allowFileA
 
   const transformed = popupSource
     .replace(/^import\s+\{[^}]+\}\s+from\s+['"][^'"]+['"];\s*/m, '')
-    .replace(/\bexport\s+function\s+classifyTabUrl\b/, 'function classifyTabUrl')
+    .replace(/\bexport\s+function\s+/g, 'function ')
     + '\nglobalThis.__classifyTabUrl = classifyTabUrl;\n';
 
   const sandbox = {
@@ -272,7 +272,7 @@ test('popup on https:// website shows site toggle and saves disabledHosts accura
 });
 
 test('popup.html copy, width constraint, and manifest permissions remain compliant', () => {
-  assert.match(popupHtml, /Works on most websites\./);
+  assert.match(popupHtml, /Works in standard web text fields\./);
   assert.doesNotMatch(popupHtml, /Works on every website\./);
   assert.match(popupHtml, /body\{[^}]*width:316px/);
 
