@@ -3,7 +3,7 @@ name: Extension and package
 on:
   push:
     branches: [main]
-    paths: ['extension/**', 'packages/**', 'docs/tlm.js', 'docs/js/guard.js', 'docs/js/cheatsheet-data.js', 'scripts/build_*.mjs', '.github/workflows/extension.yml']
+    paths: ['extension/**', 'packages/**', 'docs/tlm.js', 'docs/js/guard.js', 'docs/js/cheatsheet-data.js', 'docs/js/keyboard-data.js', 'scripts/build_*.mjs', '.github/workflows/extension.yml']
     tags: ['v*']
   workflow_dispatch:
 

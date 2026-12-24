@@ -7,13 +7,35 @@ const el = (tag, cls, text) => {
   if (text != null) n.textContent = text;
   return n;
 };
+function insertIntoTry(text) {
+  const input = $('try');
+  if (!input || !text) return;
+  input.focus({ preventScroll: true });
+  let ok = false;
+  try { ok = document.execCommand('insertText', false, text); } catch { /* fallback */ }
+  if (!ok) {
+    const start = input.selectionStart ?? input.value.length;
+    const end = input.selectionEnd ?? input.value.length;
+    input.setRangeText(text, start, end, 'end');
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  }
+}
 function renderGuide() {
   const vGrid = el('div', 'g-grid');
   for (const v of VOWELS) {
-    const cell = el('div', 'g-cell');
+    const cell = el('button', 'g-cell');
+    cell.type = 'button';
+    cell.title = `Insert ${v.dev}`;
+    cell.addEventListener('mousedown', (e) => e.preventDefault());
+    cell.addEventListener('click', () => insertIntoTry(v.dev));
     const glyph = el('div', 'g-glyph');
     glyph.append(el('span', 'g-dev', v.dev));
-    if (v.matra) glyph.append(el('span', 'g-matra', v.matra));
+    if (v.matra) {
+      const m = el('span', 'g-matra', v.matra);
+      m.title = `Insert matra ${v.matra}`;
+      m.addEventListener('click', (e) => { e.stopPropagation(); insertIntoTry(v.matra); });
+      glyph.append(m);
+    }
     cell.append(glyph, el('span', 'g-rom', v.rom));
     vGrid.append(cell);
   }
@@ -21,7 +43,11 @@ function renderGuide() {
 
   const cGrid = el('div', 'g-grid');
   for (const c of CONSONANTS) {
-    const cell = el('div', 'g-cell');
+    const cell = el('button', 'g-cell');
+    cell.type = 'button';
+    cell.title = `Insert ${c.dev}`;
+    cell.addEventListener('mousedown', (e) => e.preventDefault());
+    cell.addEventListener('click', () => insertIntoTry(c.dev));
     cell.append(el('span', 'g-dev', c.dev), el('span', 'g-rom', c.rom));
     cGrid.append(cell);
   }
@@ -29,7 +55,11 @@ function renderGuide() {
 
   const sList = el('div', 'g-list');
   for (const s of SPECIALS) {
-    const row = el('div', 'g-row');
+    const row = el('button', 'g-row');
+    row.type = 'button';
+    row.title = `Insert ${s.dev}`;
+    row.addEventListener('mousedown', (e) => e.preventDefault());
+    row.addEventListener('click', () => insertIntoTry(s.dev));
     const meta = el('div', 'g-meta');
     meta.append(el('div', 'g-label', s.label), el('div', 'g-ex', s.example));
     row.append(el('span', 'g-dev', s.dev), meta, el('kbd', '', s.rom));
@@ -148,7 +178,7 @@ const LANG_COPY = {
 };
 (async () => {
   $('ver').textContent = 'v' + chrome.runtime.getManifest().version + ' · no network · no tracking';
-  const v = await chrome.storage.local.get(['enabled', 'lang', 'danda', 'bar', 'disabledHosts', 'pref', 'enWords']);
+  const v = await chrome.storage.local.get(['enabled', 'lang', 'danda', 'bar', 'vkb', 'disabledHosts', 'pref', 'enWords']);
   const paintLearned = (p, e) => { $('learned').textContent = Object.keys(p || {}).length + ' choices · ' + Object.keys(e || {}).length + ' English words'; };
   paintLearned(v.pref, v.enWords);
   let undoSnap = null;
@@ -183,6 +213,7 @@ const LANG_COPY = {
   const off = new Set(v.disabledHosts || []);
   let lang = v.lang || 'ne';
   $('enabled').checked = v.enabled !== false; $('danda').checked = v.danda !== false; $('bar').checked = v.bar !== false;
+  if ($('vkb')) $('vkb').checked = !!v.vkb;
   if (pageStatus.restricted) {
     $('siteRow').hidden = true;
     $('siteStatusRow').hidden = false;
@@ -213,10 +244,11 @@ const LANG_COPY = {
   });
   const save = async () => {
     if (host) { $('siteoff').checked ? off.add(host) : off.delete(host); }
-    await chrome.storage.local.set({ enabled: $('enabled').checked, lang, danda: $('danda').checked, bar: $('bar').checked, disabledHosts: [...off] });
+    const vkbEl = $('vkb');
+    await chrome.storage.local.set({ enabled: $('enabled').checked, lang, danda: $('danda').checked, bar: $('bar').checked, ...(vkbEl ? { vkb: vkbEl.checked } : {}), disabledHosts: [...off] });
     chrome.action.setBadgeText({ text: $('enabled').checked ? '' : 'off' });
   };
-  for (const id of ['enabled', 'bar', 'danda', 'siteoff']) $(id).addEventListener('change', save);
+  for (const id of ['enabled', 'bar', 'vkb', 'danda', 'siteoff']) { const el = $(id); if (el) el.addEventListener('change', save); }
   document.querySelectorAll('#lang button').forEach((b) => b.addEventListener('click', () => { lang = b.dataset.v; paintLang(); save(); }));
   let copyTimer = 0;
   const copyBtn = $('copyTry');
