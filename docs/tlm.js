@@ -18,7 +18,7 @@ export function altRoman(w) {
   if (NEPALI_NUM_SUF_RE.test(a)) return NEPALI_NUM_WORDS[a[0]] + a.slice(1);
   if (a.includes('6') && /[a-z]/.test(a)) a = a.replace(/6(?=[aeiou])/g, 'chh');
   if (a.length >= 4) {
-    a = a.replace(/^ye(?=[a-z]{2})/, 'ya').replace(/^te(?=[sht])/, 'tya').replaceAll('v', 'bh').replace(/irakhe/, 'irahe').replaceAll('eo', 'yo');
+    a = a.replace(/^ye(?=[a-z]{2})/, 'ya').replace(/^te(?=[sht])/, 'tya').replace(/vh?/g, 'bh').replace(/irakhe/, 'irahe').replaceAll('eo', 'yo');
   }
   if (a.length >= 3) {
     a = a.replace(ALT_EY_RE, '$1e');
