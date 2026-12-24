@@ -10,7 +10,7 @@
 
 use crate::lex::Lex;
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 const RULES: &str = include_str!("../texttools.json");
 
@@ -384,7 +384,7 @@ impl FreqSource {
 
 pub struct TextTools {
     freq: FreqSource,
-    best: HashMap<String, String>,
+    best: OnceLock<HashMap<String, String>>,
     pron2: Vec<(String, String)>,
     pron2_special: HashMap<String, String>,
     pron3: Vec<(String, String)>,
@@ -459,8 +459,8 @@ impl TextTools {
         let r = parse_json(rules)?;
         let (f, x, s) = (r.get("formal"), r.get("fix"), r.get("summary"));
         let set = |j: &J| j.strs().into_iter().collect::<HashSet<String>>();
-        let mut t = TextTools {
-            best: HashMap::new(),
+        Ok(TextTools {
+            best: OnceLock::new(),
             pron2: f.get("pron2").pairs(),
             pron2_special: f.get("pron2_special").map(),
             pron3: f.get("pron3").pairs(),
@@ -495,33 +495,36 @@ impl TextTools {
             sum_max: s.get("max_sentences").n() as usize,
             lead_bonus: s.get("lead_bonus").n(),
             freq,
-        };
-        // fixkey -> most frequent spelling; only words that can win a snap or out-rank a halanta candidate matter
-        let floor = t.snap_min_tgt.min(t.halanta_min);
-        let best = match &t.freq {
-            FreqSource::Map(freq) => {
-                let mut rows: Vec<(&String, u32)> = freq.iter().filter(|(_, &c)| c >= floor).map(|(w, &c)| (w, c)).collect();
-                rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
-                let mut best = HashMap::with_capacity(rows.len());
-                for (w, _) in rows {
-                    best.entry(fixkey(w)).or_insert_with(|| w.clone());
-                }
-                best
-            }
-            FreqSource::Lex(lex) => {
-                // Lex is already sorted by descending frequency, then ascending word.
-                let mut best = HashMap::with_capacity(lex.len() / 5);
-                for (w, c) in lex.iter() {
-                    if c < floor {
-                        break;
+        })
+    }
+
+    fn best_index(&self) -> &HashMap<String, String> {
+        self.best.get_or_init(|| {
+            // fixkey -> most frequent spelling; only words that can win a snap or out-rank a halanta candidate matter
+            let floor = self.snap_min_tgt.min(self.halanta_min);
+            match &self.freq {
+                FreqSource::Map(freq) => {
+                    let mut rows: Vec<(&String, u32)> = freq.iter().filter(|(_, &c)| c >= floor).map(|(w, &c)| (w, c)).collect();
+                    rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+                    let mut best = HashMap::with_capacity(rows.len());
+                    for (w, _) in rows {
+                        best.entry(fixkey(w)).or_insert_with(|| w.clone());
                     }
-                    best.entry(fixkey(w)).or_insert_with(|| w.to_string());
+                    best
                 }
-                best
+                FreqSource::Lex(lex) => {
+                    // Lex is already sorted by descending frequency, then ascending word.
+                    let mut best = HashMap::with_capacity(lex.len() / 5);
+                    for (w, c) in lex.iter() {
+                        if c < floor {
+                            break;
+                        }
+                        best.entry(fixkey(w)).or_insert_with(|| w.to_string());
+                    }
+                    best
+                }
             }
-        };
-        t.best = best;
-        Ok(t)
+        })
     }
 
     fn f(&self, w: &str) -> u32 {
@@ -671,7 +674,7 @@ impl TextTools {
         }
         let fw = self.f(&w);
         if fw < self.snap_protect && clen(&w) >= 4 {
-            let t = self.best.get(&fixkey(&w));
+            let t = self.best_index().get(&fixkey(&w));
             let h = format!("{w}्");   // a dropped halanta: पढ्छन -> पढ्छन्
             let fh = self.f(&h);
             let ft = t.map_or(0, |t| self.f(t));
@@ -794,5 +797,74 @@ impl TextTools {
         let mut keep: Vec<usize> = order.into_iter().take(n).collect();
         keep.sort();
         keep.iter().map(|&k| parts[k].as_str()).collect::<Vec<_>>().join(" ")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE_LEX: &str = "नेपालि\t2\nनेपाली\t500\nपढ्छन\t5\nपढ्छन्\t500\nजान\t500\nजानु\t500\n";
+
+    #[test]
+    fn texttools_is_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<TextTools>();
+    }
+
+    #[test]
+    fn formal_and_summary_skip_best_index_initialization() {
+        let from_map = TextTools::new(SAMPLE_LEX).unwrap();
+        let from_lex = TextTools::from_lex(Arc::new(Lex::parse(SAMPLE_LEX))).unwrap();
+
+        for tools in [&from_map, &from_lex] {
+            assert!(tools.best.get().is_none(), "best index should start uninitialized");
+
+            assert_eq!(tools.formal("तिमी कहाँ जान्छौ?"), "तपाईं कहाँ जानुहुन्छ?");
+            assert!(tools.best.get().is_none(), "formal must not initialize best index");
+
+            let text = "नेपाल सुन्दर देश हो। नेपाल हिमाली देश हो। यहाँ धेरै हिमाल छन्।";
+            let _ = tools.summary(text);
+            assert!(tools.best.get().is_none(), "summary must not initialize best index");
+        }
+    }
+
+    #[test]
+    fn fix_initializes_best_index_lazily_once_and_matches_across_sources() {
+        let from_map = TextTools::new(SAMPLE_LEX).unwrap();
+        let from_lex = TextTools::from_lex(Arc::new(Lex::parse(SAMPLE_LEX))).unwrap();
+
+        for tools in [&from_map, &from_lex] {
+            assert!(tools.best.get().is_none());
+
+            // Phonetic snap triggers lazy initialization
+            assert_eq!(tools.fix("नेपालि"), "नेपाली");
+            let first_ptr = tools.best.get().expect("best index should be initialized after snap") as *const _;
+
+            // Subsequent fix calls reuse the exact same cached map
+            assert_eq!(tools.fix("पढ्छन"), "पढ्छन्");
+            let second_ptr = tools.best.get().expect("best index should remain initialized") as *const _;
+            assert_eq!(first_ptr, second_ptr);
+        }
+    }
+
+    #[test]
+    fn concurrent_fix_initializes_best_index_safely() {
+        let tools = Arc::new(TextTools::from_lex(Arc::new(Lex::parse(SAMPLE_LEX))).unwrap());
+        assert!(tools.best.get().is_none());
+
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let t = Arc::clone(&tools);
+                std::thread::spawn(move || {
+                    assert_eq!(t.fix("नेपालि"), "नेपाली");
+                    assert_eq!(t.fix("पढ्छन"), "पढ्छन्");
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert!(tools.best.get().is_some());
     }
 }
