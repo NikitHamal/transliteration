@@ -1,7 +1,7 @@
 //! Writing tools for Devanagari text that is already typed:
 //!
 //! * `fix`     spelling (hrasva/dirgha, ब/व, dropped halanta, हरु), postpositions and honorific verbs written apart,
-//!             danda and punctuation spacing
+//!   danda and punctuation spacing
 //! * `formal`  तिमी/तँ and ऊ/उनी speech raised to the तपाईं/उहाँ register, verbs conjugated to match
 //! * `summary` extractive summary that keeps the sentences carrying the paragraph's main words
 //!
