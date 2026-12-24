@@ -50,7 +50,7 @@ pub fn discover_ibus_address() -> Result<String, String> {
         }
     }
     // Prefer the most recently modified bus file (matches active Wayland/X11 display)
-    files.sort_by(|a, b| b.0.cmp(&a.0));
+    files.sort_by_key(|a| std::cmp::Reverse(a.0));
     for (_, path) in files {
         if let Ok(content) = std::fs::read_to_string(&path) {
             for line in content.lines() {

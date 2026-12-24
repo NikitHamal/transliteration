@@ -448,18 +448,19 @@ impl IbusEngineState {
                 }
                 0x0021..=0x007e => {
                     let ch = char::from_u32(keyval).unwrap();
-                    if ch == '.' && self.danda && !self.span.should_skip_delimiter('.') {
-                        if self
+                    if ch == '.'
+                        && self.danda
+                        && !self.span.should_skip_delimiter('.')
+                        && self
                             .prev_word
                             .as_deref()
                             .and_then(|w| w.chars().last())
                             .is_some_and(|c| ('\u{0900}'..='\u{097F}').contains(&c))
-                        {
-                            self.prev_word = None;
-                            self.span.clear();
-                            let danda = self.format_output("।".to_string());
-                            return (true, vec![Action::CommitText(danda)]);
-                        }
+                    {
+                        self.prev_word = None;
+                        self.span.clear();
+                        let danda = self.format_output("।".to_string());
+                        return (true, vec![Action::CommitText(danda)]);
                     }
                     self.span.push(ch);
                     return (false, Vec::new());

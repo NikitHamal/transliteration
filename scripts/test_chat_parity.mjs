@@ -44,7 +44,7 @@ test('TOKEN_RE matches shared chat parity fixture', () => {
 test('Transliterator enables chatKeep by default and supports runtime toggle', () => {
   const T = makeEngine();
   assert.equal(T.chatKeep, true);
-  assert.equal(FIXTURE.chat_keep_words.length, 15);
+  assert.equal(FIXTURE.chat_keep_words.length, 25);
   for (const [tok, expected] of FIXTURE.is_word_chat_on) {
     assert.equal(T.isWord(tok), expected, `chatKeep=true isWord(${JSON.stringify(tok)})`);
   }

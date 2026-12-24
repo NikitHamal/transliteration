@@ -103,7 +103,7 @@ impl CompactLM {
                 }
             }
         }
-        suf.sort_by(|a, b| b.0.chars().count().cmp(&a.0.chars().count()));
+        suf.sort_by_key(|a| std::cmp::Reverse(a.0.chars().count()));
         Self { n_total, n_bi, discount, suf, u, b }
     }
 
