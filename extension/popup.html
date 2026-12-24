@@ -108,13 +108,18 @@
   .g-panel{display:none}
   .g-panel.on{display:block}
   .g-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:4px}
-  .g-cell{display:grid;place-items:center;padding:4px 2px;border-radius:8px;background:var(--surface);border:1px solid var(--outline-variant);text-align:center}
+  .g-cell{display:grid;place-items:center;padding:4px 2px;border-radius:8px;background:var(--surface);border:1px solid var(--outline-variant);text-align:center;cursor:pointer;font:inherit;color:inherit;transition:background .12s,border-color .12s}
+  .g-cell:hover{background:var(--sc-high);border-color:var(--primary)}
+  .g-cell:active{transform:scale(.96)}
   .g-glyph{display:inline-flex;align-items:baseline;justify-content:center;gap:2px}
   .g-dev{font:500 15px/1.3 'Noto Sans Devanagari',Roboto,sans-serif;color:var(--on-surface)}
-  .g-matra{font:400 11px/1.2 'Noto Sans Devanagari',Roboto,sans-serif;color:var(--on-surface-variant)}
+  .g-matra{font:400 11px/1.2 'Noto Sans Devanagari',Roboto,sans-serif;color:var(--on-surface-variant);padding:0 2px;border-radius:4px}
+  .g-matra:hover{background:var(--secondary-container);color:var(--on-secondary-container)}
   .g-rom{font:500 10px/1.2 Roboto,monospace;color:var(--primary)}
   .g-list{display:grid;gap:4px}
-  .g-row{display:grid;grid-template-columns:28px minmax(0,1fr) auto;align-items:center;gap:6px;padding:4px 6px;border-radius:8px;background:var(--surface);border:1px solid var(--outline-variant);font-size:11px;line-height:14px}
+  .g-row{display:grid;grid-template-columns:28px minmax(0,1fr) auto;align-items:center;gap:6px;padding:4px 6px;border-radius:8px;background:var(--surface);border:1px solid var(--outline-variant);font-size:11px;line-height:14px;cursor:pointer;text-align:left;width:100%;color:inherit;transition:background .12s,border-color .12s}
+  .g-row:hover{background:var(--sc-high);border-color:var(--primary)}
+  .g-row:active{transform:scale(.99)}
   .g-row .g-dev{text-align:center;font-size:15px}
   .g-meta{min-width:0}
   .g-label{font:500 11px/1.25 Roboto,sans-serif;color:var(--on-surface);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -147,6 +152,7 @@
   <div class="list">
     <div class="item"><div class="t">Language</div><div class="seg" id="lang"><button data-v="ne">Nepali</button><button data-v="hi">Hinglish</button></div></div>
     <div class="item"><div class="t">Suggestions<small>Show choices under the caret</small></div><label class="sw sm"><input type="checkbox" id="bar" role="switch"><span class="trk"></span><span class="thm"></span></label></div>
+    <div class="item"><div class="t">On-screen keyboard<small>Floating Devanagari keypad on pages</small></div><label class="sw sm"><input type="checkbox" id="vkb" role="switch"><span class="trk"></span><span class="thm"></span></label></div>
     <div class="item"><div class="t">Full stop → ।<small id="dandaHint">Press “.” after a Nepali word</small></div><label class="sw sm"><input type="checkbox" id="danda" role="switch"><span class="trk"></span><span class="thm"></span></label></div>
     <div class="item"><div class="t">Learned on this device<small id="learned">0 choices · 0 English words</small></div><button class="btn tonal" id="forget">Forget</button><button class="btn tonal" id="undo" hidden>Undo</button></div>
     <div class="item" id="siteRow"><div class="t">Off on <b id="host">this site</b><small>Remember per website</small></div><label class="sw sm"><input type="checkbox" id="siteoff" role="switch"><span class="trk"></span><span class="thm"></span></label></div>
@@ -180,5 +186,6 @@
 </div>
 <footer id="ver"></footer>
 <script src="engine/guard.js"></script>
+<script src="engine/keyboard-data.js"></script>
 <script src="content.js"></script>
 <script type="module" src="popup.js"></script></body></html>

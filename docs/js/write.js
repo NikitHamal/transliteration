@@ -7,6 +7,7 @@ import * as X from './tools.js';
 import { preetiToUnicode, unicodeToPreeti } from './preeti.js';
 import { buildDocxFromText, DOCX_MIME } from './docx.js';
 import { spanBefore, isGuardedSpan, isSchemePrefix, isWwwPrefix } from './guard.js';
+import { mountVirtualKeyboard } from './keyboard.js';
 
 const JOIN = new Set(JOIN_DEFAULT);
 const DEVA = /[\u0900-\u097F]/;
@@ -632,6 +633,59 @@ function openStats() {
 }
 
 /* ---------- toolbar ---------- */
+const vkbHost = $('vkb'), vkbBtn = $('ime-vkb');
+let vkbApi = null;
+function flushPendingForVkb() {
+  const t = getTok();
+  if (!t) return;
+  if (cands.length && candsFor === t.tok) { commit(sel, ''); return; }
+  cands = []; candsFor = ''; sel = 0; seq++; paint(null);
+}
+function insertVkbChar(ch) {
+  flushPendingForVkb();
+  replace(ta.selectionStart, ta.selectionEnd, ch);
+}
+function insertVkbSpace() {
+  const t = getTok();
+  if (t && cands.length && candsFor === t.tok && commit(sel, ' ')) { refresh(); return; }
+  cands = []; candsFor = ''; sel = 0; seq++; paint(null);
+  replace(ta.selectionStart, ta.selectionEnd, ' ');
+}
+function insertVkbEnter() {
+  const t = getTok();
+  if (t && cands.length && candsFor === t.tok && commit(sel, '\n')) { refresh(); return; }
+  cands = []; candsFor = ''; sel = 0; seq++; paint(null);
+  replace(ta.selectionStart, ta.selectionEnd, '\n');
+}
+function vkbBackspace() {
+  const a = ta.selectionStart, b = ta.selectionEnd;
+  if (a !== b) { replace(a, b, ''); return; }
+  if (revert()) return;
+  if (a > 0) {
+    const chars = [...ta.value.slice(0, a)];
+    const delLen = chars.length ? chars[chars.length - 1].length : 1;
+    replace(a - delLen, a, '');
+  }
+}
+export function toggleVkb(force) {
+  if (!vkbHost) return false;
+  const open = typeof force === 'boolean' ? force : vkbHost.hidden;
+  if (open && !vkbApi) {
+    vkbApi = mountVirtualKeyboard(vkbHost, {
+      onChar: insertVkbChar,
+      onBackspace: vkbBackspace,
+      onSpace: insertVkbSpace,
+      onEnter: insertVkbEnter,
+      onClose: () => toggleVkb(false),
+    });
+  }
+  vkbHost.hidden = !open;
+  if (vkbBtn) vkbBtn.setAttribute('aria-pressed', String(open));
+  if (editor) editor.classList.toggle('vkb-open', open);
+  return open;
+}
+if (vkbBtn) vkbBtn.onclick = () => toggleVkb();
+
 $('ime-copy').onclick = copyDoc;
 const dlBtn = $('ime-dl');
 dlBtn.onclick = () => {
@@ -648,9 +702,9 @@ dlBtn.onclick = () => {
     },
   });
 };
-$('ime-print').onclick = printDoc;
+if ($('ime-print')) $('ime-print').onclick = printDoc;
 const shareBtn = $('ime-share');
-shareBtn.onclick = () => {
+if (shareBtn) shareBtn.onclick = () => {
   if (!selOrAll().trim()) { toast('Nothing to share'); return; }
   if (shareBtn.getAttribute('aria-expanded') === 'true') return closeMenu();
   const items = [];
@@ -689,6 +743,7 @@ C('share-email', 'Share via Email', 'share', shareEmail);
 C('clear', 'Clear editor', 'trash', clearDoc);
 C('larger', 'Larger text', 'plus', () => bump(2)); C('smaller', 'Smaller text', 'minus', () => bump(-2));
 C('typing', 'Toggle Nepali / English typing', 'keyboard', () => typing.set(S.typing === 'ne' ? 'en' : 'ne', true), [MOD, 'Space']);
+C('vkb', 'Toggle virtual keyboard', 'keyboard', () => { document.dispatchEvent(new CustomEvent('tlm:view', { detail: 'write' })); toggleVkb(); });
 C('find', 'Find and replace', 'find', () => { document.dispatchEvent(new CustomEvent('tlm:view', { detail: 'write' })); openFind(); }, [MOD, 'F']);
 C('docs', 'Documents', 'file', openDocs); C('newdoc', 'New document', 'plus', newDoc); C('stats', 'Statistics', 'chart', openStats);
 C('undo', 'Undo', 'undo', undo); C('redo', 'Redo', 'redo', redo);

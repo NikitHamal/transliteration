@@ -28,6 +28,7 @@
       ],
       "js": [
         "engine/guard.js",
+        "engine/keyboard-data.js",
         "content.js"
       ],
       "all_frames": true,

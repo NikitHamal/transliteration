@@ -1,7 +1,7 @@
 // Service worker: owns the offscreen document that hosts the ONNX engine, relays requests, toggles state.
 const OFFSCREEN = 'offscreen.html';
 const SUPPORTED_URLS = ['http://*/*', 'https://*/*', 'file:///*'];
-const CONTENT_SCRIPTS = ['engine/guard.js', 'content.js'];
+const CONTENT_SCRIPTS = ['engine/guard.js', 'engine/keyboard-data.js', 'content.js'];
 const DEFAULT_ACTION_TITLE = 'Nepali keyboard';
 const BADGE_NORMAL_COLOR = '#64748b';
 const BADGE_ERROR_COLOR = '#b3261e';
