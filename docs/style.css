@@ -696,3 +696,15 @@ kbd { font-size: 10.5px; padding: 3px 5px; border-radius: 6px; }
   .recovery-host.in-card { margin: 4px 8px 6px; }
   .cands.notice { padding: 2px 14px 6px; }
 }
+
+@media print {
+  html, body { background: #fff !important; color: #000 !important; }
+  .rail, .top, .tools, .findbar, .recovery-host, .cands, .foot, #layer, #hit, #ime { display: none !important; }
+  .app { display: block !important; min-height: 0 !important; padding: 0 !important; }
+  .stage { max-width: none !important; margin: 0 !important; padding: 0 !important; }
+  .card, .editor { border: 0 !important; box-shadow: none !important; background: transparent !important; border-radius: 0 !important; }
+  #v-write.on .field { display: block !important; padding: 0 !important; }
+  #v-write.on .mirror { display: block !important; color: #000 !important; font: 400 12pt/1.75 var(--font-dev) !important; white-space: pre-wrap !important; overflow-wrap: break-word !important; }
+  #v-write.on .mirror mark { background: transparent !important; color: inherit !important; }
+}
+

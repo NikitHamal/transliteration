@@ -2,9 +2,10 @@
 import { JOIN_DEFAULT } from '../tlm.js';
 import { core, whenReady, onStatus, registerCommand, $, MOD } from './core.js';
 import { S, set, prefs, library, onChange } from './store.js';
-import { h, icon, seg, toast, copyText, download, openContext, openDialog, closeDialog, mountRecoveryBanner } from './ui.js';
+import { h, icon, seg, toast, copyText, download, openMenu, closeMenu, openContext, openDialog, closeDialog, mountRecoveryBanner } from './ui.js';
 import * as X from './tools.js';
 import { preetiToUnicode, unicodeToPreeti } from './preeti.js';
+import { buildDocxFromText, DOCX_MIME } from './docx.js';
 import { spanBefore, isGuardedSpan, isSchemePrefix, isWwwPrefix } from './guard.js';
 
 const JOIN = new Set(JOIN_DEFAULT);
@@ -276,7 +277,29 @@ const sync = () => { ta.dispatchEvent(new Event('input')); };
 const undo = () => { ta.focus({ preventScroll: true }); document.execCommand('undo'); };
 const redo = () => { ta.focus({ preventScroll: true }); document.execCommand('redo'); };
 export async function copyDoc() { if (!ta.value) return; toast((await copyText(ta.value)) ? 'Copied' : 'Copy failed'); }
-export function downloadDoc() { if (!ta.value) return; download(`nepali-${stamp()}.txt`, ta.value); toast('Downloaded'); }
+export function downloadDoc() {
+  if (!ta.value.trim()) { toast('Nothing to save'); return; }
+  download(`nepali-${stamp()}.txt`, ta.value);
+  toast('Downloaded .txt');
+}
+export async function downloadDocx() {
+  if (!ta.value.trim()) { toast('Nothing to save'); return; }
+  try {
+    const bytes = await buildDocxFromText(ta.value);
+    const blob = new Blob([bytes], { type: DOCX_MIME });
+    download(`nepali-${stamp()}.docx`, blob, DOCX_MIME);
+    toast('Downloaded .docx');
+  } catch (e) {
+    console.error(e);
+    toast('Could not export .docx');
+  }
+}
+export function printDoc() {
+  if (!ta.value.trim()) { toast('Nothing to print'); return; }
+  invalidateMirror();
+  paintMirror(null);
+  window.print();
+}
 export function clearDoc() {
   const prev = ta.value; if (!prev) return;
   ta.value = ''; sync(); ta.focus();
@@ -323,9 +346,41 @@ async function exportRoman(kind) {
   const t = X.romanize(selOrAll()); if (!t.trim()) return;
   if (kind === 'copy') toast((await copyText(t)) ? 'Copied' : 'Copy failed'); else { download(`roman-${stamp()}.txt`, t); toast('Downloaded'); }
 }
-async function shareDoc() {
-  const t = selOrAll(); if (!t.trim()) return;
+const MAX_SHARE_URL_LEN = 2000;
+function buildShareUrl(prefix, text) {
+  const full = prefix + encodeURIComponent(text);
+  if (full.length <= MAX_SHARE_URL_LEN) return { url: full, truncated: false };
+  const chars = [...text];
+  let lo = 0, hi = chars.length;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    const candidate = prefix + encodeURIComponent(chars.slice(0, mid).join('').trimEnd() + '…');
+    if (candidate.length <= MAX_SHARE_URL_LEN) lo = mid;
+    else hi = mid - 1;
+  }
+  const snippet = chars.slice(0, lo).join('').trimEnd();
+  return {
+    url: prefix + encodeURIComponent(snippet ? snippet + '…' : '…'),
+    truncated: true,
+  };
+}
+async function shareWeb() {
+  const t = selOrAll(); if (!t.trim()) { toast('Nothing to share'); return; }
+  if (typeof navigator.share !== 'function') return;
   try { await navigator.share({ text: t }); } catch { /* cancelled */ }
+}
+function shareWhatsApp() {
+  const t = selOrAll(); if (!t.trim()) { toast('Nothing to share'); return; }
+  const { url, truncated } = buildShareUrl('https://wa.me/?text=', t);
+  if (truncated) toast('Text truncated for WhatsApp link — copy or download .docx for full text', { ms: 5000 });
+  window.open(url, '_blank', 'noopener,noreferrer');
+}
+function shareEmail() {
+  const t = selOrAll(); if (!t.trim()) { toast('Nothing to share'); return; }
+  const { url, truncated } = buildShareUrl('mailto:?body=', t);
+  if (truncated) toast('Text truncated for email link — copy or download .docx for full text', { ms: 5000 });
+  const a = h('a', { href: url });
+  document.body.append(a); a.click(); a.remove();
 }
 
 /* ---------- find and replace ---------- */
@@ -457,9 +512,15 @@ const txItems = {
   export: () => [
     { icon: 'copy', label: 'Copy', run: copyDoc },
     { icon: 'roman', label: 'Copy as Roman', run: () => exportRoman('copy') },
-    { icon: 'download', label: 'Download text', run: downloadDoc },
+    { sep: true },
+    { icon: 'file', label: 'Download Word (.docx)', run: downloadDocx },
+    { icon: 'download', label: 'Download text (.txt)', run: downloadDoc },
     { icon: 'download', label: 'Download as Roman', run: () => exportRoman('dl') },
-    navigator.share ? { icon: 'share', label: 'Share', run: shareDoc } : null,
+    { sep: true },
+    { icon: 'print', label: 'Print', run: printDoc },
+    typeof navigator.share === 'function' ? { icon: 'share', label: 'Share…', run: shareWeb } : null,
+    { icon: 'send', label: 'Share on WhatsApp', run: shareWhatsApp },
+    { icon: 'share', label: 'Share via Email', run: shareEmail },
   ].filter(Boolean),
 };
 const toolsItems = () => [
@@ -571,14 +632,61 @@ function openStats() {
 }
 
 /* ---------- toolbar ---------- */
-$('ime-copy').onclick = copyDoc; $('ime-dl').onclick = downloadDoc;
+$('ime-copy').onclick = copyDoc;
+const dlBtn = $('ime-dl');
+dlBtn.onclick = () => {
+  if (!ta.value.trim()) { toast('Nothing to save'); return; }
+  if (dlBtn.getAttribute('aria-expanded') === 'true') return closeMenu();
+  openMenu(dlBtn, [
+    { value: 'docx', label: 'Word (.docx)', icon: 'file' },
+    { value: 'txt', label: 'Plain text (.txt)', icon: 'download' },
+  ], {
+    align: 'end',
+    onPick: (fmt) => {
+      if (fmt === 'docx') downloadDocx();
+      else downloadDoc();
+    },
+  });
+};
+$('ime-print').onclick = printDoc;
+const shareBtn = $('ime-share');
+shareBtn.onclick = () => {
+  if (!selOrAll().trim()) { toast('Nothing to share'); return; }
+  if (shareBtn.getAttribute('aria-expanded') === 'true') return closeMenu();
+  const items = [];
+  if (typeof navigator.share === 'function') {
+    items.push({ value: 'web', label: 'Share…', icon: 'share' }, { sep: true });
+  }
+  items.push(
+    { value: 'whatsapp', label: 'WhatsApp', icon: 'send' },
+    { value: 'email', label: 'Email', icon: 'share' },
+  );
+  openMenu(shareBtn, items, {
+    align: 'end',
+    onPick: (kind) => {
+      if (kind === 'web') shareWeb();
+      else if (kind === 'whatsapp') shareWhatsApp();
+      else if (kind === 'email') shareEmail();
+    },
+  });
+};
+window.addEventListener('beforeprint', () => {
+  if (ta.value) { invalidateMirror(); paintMirror(null); }
+});
 $('ime-undo').onclick = undo; $('ime-redo').onclick = redo;
 $('ime-docs').onclick = openDocs; $('ime-count').onclick = openStats;
 $('ime-tools').onclick = (e) => { const r = e.currentTarget.getBoundingClientRect(); openContext({ x: r.right - 244, y: r.bottom + 4, anchor: e.currentTarget, items: toolsItems() }); };
 for (const b of document.querySelectorAll('.tools .icon-btn')) b.addEventListener('mousedown', (e) => e.preventDefault());
 
 const C = (id, label, ic, run, kbd) => registerCommand({ id, label, icon: ic, run, kbd });
-C('copy', 'Copy text', 'copy', copyDoc); C('download', 'Download text', 'download', downloadDoc); C('clear', 'Clear editor', 'trash', clearDoc);
+C('copy', 'Copy text', 'copy', copyDoc);
+C('download-docx', 'Download Word (.docx)', 'file', downloadDocx);
+C('download', 'Download text (.txt)', 'download', downloadDoc);
+C('print', 'Print document', 'print', printDoc);
+if (typeof navigator.share === 'function') C('share', 'Share document', 'share', shareWeb);
+C('share-whatsapp', 'Share on WhatsApp', 'send', shareWhatsApp);
+C('share-email', 'Share via Email', 'share', shareEmail);
+C('clear', 'Clear editor', 'trash', clearDoc);
 C('larger', 'Larger text', 'plus', () => bump(2)); C('smaller', 'Smaller text', 'minus', () => bump(-2));
 C('typing', 'Toggle Nepali / English typing', 'keyboard', () => typing.set(S.typing === 'ne' ? 'en' : 'ne', true), [MOD, 'Space']);
 C('find', 'Find and replace', 'find', () => { document.dispatchEvent(new CustomEvent('tlm:view', { detail: 'write' })); openFind(); }, [MOD, 'F']);
