@@ -21,6 +21,8 @@
 mod autostart;
 mod caret;
 mod config;
+mod hotkey_editor;
+mod hotkeys;
 mod icons;
 mod notify;
 mod os_context;
@@ -28,6 +30,11 @@ mod popup;
 mod span;
 
 use enigo::{Direction, Enigo, Key as EKey, Keyboard, Settings};
+use hotkey_editor::{EditorCommand, EditorOutcome, ShortcutEditorState, ShortcutEditorWindow};
+use hotkeys::{
+    format_optional_chord, HotkeyAction, HotkeyChord, HotkeyModifiers, HotkeyPreset, Hotkeys,
+    ModifierTracker,
+};
 use icons::TrayState;
 use muda::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu};
 use notify::ErrorGate;
@@ -39,13 +46,14 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
-use tao::event::{Event, StartCause};
+use tao::event::{ElementState, Event, MouseButton, StartCause, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
 use tlm_core::{Engine, Lex, TextTools};
 use tray_icon::{TrayIcon, TrayIconBuilder};
 
 static INJECTING: AtomicBool = AtomicBool::new(false);
-/// Ctrl or Alt still physically down (the tools wait for them so the synthetic copy is a plain Ctrl+C).
+/// Any modifier (Shift, Ctrl, Alt, or Meta) still physically down
+/// (the tools wait for them so the synthetic copy is a plain Ctrl+C / Cmd+C).
 static MODS_DOWN: AtomicBool = AtomicBool::new(false);
 static QUITTING: AtomicBool = AtomicBool::new(false);
 /// True while the worker has an active `Engine` loaded in memory.
@@ -161,6 +169,11 @@ enum AppEvent {
     ClearDataError,
     ShowPopup(PopupModel),
     HidePopup,
+    EditorCommand(EditorCommand),
+    RecorderKeyCaptured {
+        mods: HotkeyModifiers,
+        key: Key,
+    },
 }
 
 /// Shared state for the active live candidate popup.
@@ -913,34 +926,60 @@ fn worker_with_deps<I, FInit, FFind>(
     }
 }
 
-fn format_shortcut_for(key: &str, is_macos: bool) -> String {
-    if is_macos {
-        format!("⌃⌥{key}")
-    } else {
-        format!("Ctrl+Alt+{key}")
-    }
+fn format_shortcut_for(chord: Option<HotkeyChord>, is_macos: bool) -> String {
+    format_optional_chord(chord, is_macos)
 }
 
-fn format_shortcut(key: &str) -> String {
-    format_shortcut_for(key, cfg!(target_os = "macos"))
+fn toggle_menu_label_for(hotkeys: &Hotkeys, is_macos: bool) -> String {
+    format!("Nepali Typing ({})", format_shortcut_for(hotkeys.toggle, is_macos))
 }
 
-fn shortcut_menu_labels(is_macos: bool) -> [String; 8] {
+fn shortcut_menu_labels(hotkeys: &Hotkeys, is_macos: bool) -> [String; 8] {
     [
-        format!("{}  —  Toggle Nepali typing", format_shortcut_for("Space", is_macos)),
+        format!(
+            "{}  —  {}",
+            format_shortcut_for(hotkeys.toggle, is_macos),
+            HotkeyAction::Toggle.label()
+        ),
         "1-5 / Arrows    —  Pick candidate from popup".to_string(),
         "Space / Esc     —  Commit candidate / Keep Roman".to_string(),
-        format!("{}      —  Next candidate", format_shortcut_for("J", is_macos)),
-        format!("{}      —  Undo last word", format_shortcut_for("Z", is_macos)),
-        format!("{}      —  Fix spelling & spacing", format_shortcut_for("F", is_macos)),
-        format!("{}      —  Preeti → Unicode (selection)", format_shortcut_for("U", is_macos)),
-        format!("{}      —  Unicode → Preeti (selection)", format_shortcut_for("P", is_macos)),
+        format!(
+            "{}      —  {}",
+            format_shortcut_for(hotkeys.cycle, is_macos),
+            HotkeyAction::Cycle.label()
+        ),
+        format!(
+            "{}      —  {}",
+            format_shortcut_for(hotkeys.revert, is_macos),
+            HotkeyAction::Revert.label()
+        ),
+        format!(
+            "{}      —  {}",
+            format_shortcut_for(hotkeys.fix, is_macos),
+            HotkeyAction::Fix.label()
+        ),
+        format!(
+            "{}      —  {}",
+            format_shortcut_for(hotkeys.preeti2uni, is_macos),
+            HotkeyAction::Preeti2Uni.label()
+        ),
+        format!(
+            "{}      —  {}",
+            format_shortcut_for(hotkeys.uni2preeti, is_macos),
+            HotkeyAction::Uni2Preeti.label()
+        ),
     ]
 }
 
-fn help_text() -> String {
+fn help_text_for(hotkeys: &Hotkeys, is_macos: bool) -> String {
+    let toggle = format_shortcut_for(hotkeys.toggle, is_macos);
+    let cycle = format_shortcut_for(hotkeys.cycle, is_macos);
+    let revert = format_shortcut_for(hotkeys.revert, is_macos);
+    let fix = format_shortcut_for(hotkeys.fix, is_macos);
+    let preeti2uni = format_shortcut_for(hotkeys.preeti2uni, is_macos);
+    let uni2preeti = format_shortcut_for(hotkeys.uni2preeti, is_macos);
     format!(
-        "tlm-desktop {}\nType roman Nepali anywhere with inline candidate suggestions.\n\n  1-5 / Arrows    pick a candidate from the popup\n  Space / Esc     commit selected candidate / keep raw Roman text\n  Ctrl+Alt+Space  turn on or off\n  Ctrl+Alt+J      next candidate for the last word\n  Ctrl+Alt+Z      undo the last conversion\n\n  On selected Nepali text:\n  Ctrl+Alt+F      fix spelling and spacing\n  Ctrl+Alt+U      convert Preeti to Unicode\n  Ctrl+Alt+P      convert Unicode to Preeti\n\n  --install       start at login\n  --uninstall     do not start at login\n\nConfig: {}",
+        "tlm-desktop {}\nType roman Nepali anywhere with inline candidate suggestions.\n\n  1-5 / Arrows      pick a candidate from the popup\n  Space / Esc       commit selected candidate / keep raw Roman text\n  {toggle:<16}  turn on or off\n  {cycle:<16}  next candidate for the last word\n  {revert:<16}  undo the last conversion\n\n  On selected Nepali text:\n  {fix:<16}  fix spelling and spacing\n  {preeti2uni:<16}  convert Preeti to Unicode\n  {uni2preeti:<16}  convert Unicode to Preeti\n\n  --install         start at login\n  --uninstall       do not start at login\n\nConfig: {}",
         env!("CARGO_PKG_VERSION"),
         config::path().display()
     )
@@ -966,19 +1005,19 @@ fn paused_reason_for_focus(
     }
 }
 
-fn text_tool_menu_items(is_macos: bool) -> [(&'static str, String); 3] {
+fn text_tool_menu_items(hotkeys: &Hotkeys, is_macos: bool) -> [(&'static str, String); 3] {
     [
         (
             "fix",
-            format!("Fix Spelling & Spacing ({})", format_shortcut_for("F", is_macos)),
+            format!("Fix Spelling & Spacing ({})", format_shortcut_for(hotkeys.fix, is_macos)),
         ),
         (
             "preeti2uni",
-            format!("Preeti → Unicode ({})", format_shortcut_for("U", is_macos)),
+            format!("Preeti → Unicode ({})", format_shortcut_for(hotkeys.preeti2uni, is_macos)),
         ),
         (
             "uni2preeti",
-            format!("Unicode → Preeti ({})", format_shortcut_for("P", is_macos)),
+            format!("Unicode → Preeti ({})", format_shortcut_for(hotkeys.uni2preeti, is_macos)),
         ),
     ]
 }
@@ -1167,6 +1206,10 @@ struct TrayMenuHandles {
     autostart_item: CheckMenuItem,
     idle_items: Vec<(u64, CheckMenuItem)>,
     text_tool_items: Vec<(&'static str, MenuId)>,
+    shortcut_items: [MenuItem; 8],
+    preset_items: Vec<(HotkeyPreset, CheckMenuItem)>,
+    reset_hotkeys_item: MenuItem,
+    customize_hotkeys_item: MenuItem,
     quit_id: MenuId,
 }
 
@@ -1248,7 +1291,8 @@ fn build_tray_menu(
     let accessibility_item =
         MenuItem::new("Open Accessibility Settings", errors.has_permission_error(), None);
 
-    let toggle_label = format!("Nepali Typing ({})", format_shortcut("Space"));
+    let is_macos = cfg!(target_os = "macos");
+    let toggle_label = toggle_menu_label_for(&cfg.hotkeys, is_macos);
     let toggle_item = CheckMenuItem::new(toggle_label, true, cfg.enabled, None);
     let current_excluded = current_app_id.is_some_and(|id| cfg.is_app_excluded(id));
     let (pause_label, pause_enabled, pause_checked) =
@@ -1271,7 +1315,7 @@ fn build_tray_menu(
 
     let text_tools_submenu = Submenu::new("Text Tools", true);
     let mut text_tool_items = Vec::with_capacity(3);
-    for (idx, (tool_key, label)) in text_tool_menu_items(cfg!(target_os = "macos"))
+    for (idx, (tool_key, label)) in text_tool_menu_items(&cfg.hotkeys, is_macos)
         .into_iter()
         .enumerate()
     {
@@ -1283,14 +1327,38 @@ fn build_tray_menu(
         let _ = text_tools_submenu.append(&item);
     }
 
-    let labels = shortcut_menu_labels(cfg!(target_os = "macos"));
+    let labels = shortcut_menu_labels(&cfg.hotkeys, is_macos);
+    let shortcut_items = std::array::from_fn(|i| MenuItem::new(&labels[i], false, None));
+    let mut preset_items = Vec::with_capacity(HotkeyPreset::BUILTIN.len());
+    for preset in HotkeyPreset::BUILTIN {
+        let label = format!("Preset: {}", preset.display_name(is_macos));
+        let item = CheckMenuItem::new(label, true, cfg.hotkey_preset == preset, None);
+        preset_items.push((preset, item));
+    }
+    let reset_hotkeys_item = MenuItem::new("Reset Shortcuts to Defaults", true, None);
+    let customize_hotkeys_item = MenuItem::new("Customize Shortcuts...", true, None);
+
     let shortcuts_submenu = Submenu::new("Shortcuts", true);
     let _ = shortcuts_submenu.append_items(&[
-        &MenuItem::new(&labels[0], false, None),
-        &MenuItem::new(&labels[1], false, None),
-        &MenuItem::new(&labels[2], false, None),
-        &MenuItem::new(&labels[3], false, None),
-        &MenuItem::new(&labels[4], false, None),
+        &shortcut_items[0],
+        &shortcut_items[1],
+        &shortcut_items[2],
+        &shortcut_items[3],
+        &shortcut_items[4],
+        &PredefinedMenuItem::separator(),
+        &shortcut_items[5],
+        &PredefinedMenuItem::separator(),
+        &shortcut_items[6],
+        &shortcut_items[7],
+        &PredefinedMenuItem::separator(),
+    ]);
+    for (_, item) in &preset_items {
+        let _ = shortcuts_submenu.append(item);
+    }
+    let _ = shortcuts_submenu.append_items(&[
+        &reset_hotkeys_item,
+        &PredefinedMenuItem::separator(),
+        &customize_hotkeys_item,
     ]);
 
     let quit_item = MenuItem::new("Quit", true, None);
@@ -1335,6 +1403,10 @@ fn build_tray_menu(
         autostart_item,
         idle_items,
         text_tool_items,
+        shortcut_items,
+        preset_items,
+        reset_hotkeys_item,
+        customize_hotkeys_item,
         quit_id,
     };
     handles.rebuild_paused_apps_submenu(paused_entries);
@@ -1346,9 +1418,10 @@ fn tray_state_and_tooltip_for(
     preeti: bool,
     paused_reason: Option<&str>,
     error_reason: Option<&str>,
+    hotkeys: &Hotkeys,
     is_macos: bool,
 ) -> (TrayState, String) {
-    let toggle = format_shortcut_for("Space", is_macos);
+    let toggle = format_shortcut_for(hotkeys.toggle, is_macos);
     if let Some(reason) = error_reason {
         (TrayState::Error, format!("Nepali Typing — Error: {reason}"))
     } else if !enabled {
@@ -1372,12 +1445,14 @@ fn tray_state_and_tooltip(
     preeti: bool,
     paused_reason: Option<&str>,
     error_reason: Option<&str>,
+    hotkeys: &Hotkeys,
 ) -> (TrayState, String) {
     tray_state_and_tooltip_for(
         enabled,
         preeti,
         paused_reason,
         error_reason,
+        hotkeys,
         cfg!(target_os = "macos"),
     )
 }
@@ -1389,17 +1464,28 @@ fn update_tray_ui(
     preeti: bool,
     paused_reason: Option<&str>,
     errors: &ActiveErrors,
+    hotkeys: &Hotkeys,
+    hotkey_preset: HotkeyPreset,
 ) {
     let error_reason = errors.summary();
+    let is_macos = cfg!(target_os = "macos");
     if let Some(h) = handles {
         h.status_item
             .set_text(tray_status_label(enabled, preeti, paused_reason, error_reason));
         h.retry_item.set_enabled(errors.has_any());
         #[cfg(target_os = "macos")]
         h.accessibility_item.set_enabled(errors.has_permission_error());
+        h.toggle_item.set_text(toggle_menu_label_for(hotkeys, is_macos));
+        let labels = shortcut_menu_labels(hotkeys, is_macos);
+        for (item, label) in h.shortcut_items.iter().zip(labels.iter()) {
+            item.set_text(label);
+        }
+        for (preset, item) in &h.preset_items {
+            item.set_checked(*preset == hotkey_preset);
+        }
     }
     let Some(tray) = tray else { return };
-    let (state, tooltip) = tray_state_and_tooltip(enabled, preeti, paused_reason, error_reason);
+    let (state, tooltip) = tray_state_and_tooltip(enabled, preeti, paused_reason, error_reason, hotkeys);
     if let Ok(icon) = icons::build(state) {
         let _ = tray.set_icon(Some(icon));
     }
@@ -1447,12 +1533,45 @@ fn spawn_focus_watcher(
         });
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HotkeyDispatch {
+    None,
+    Toggle,
+    Cycle,
+    Revert,
+    Tool(&'static str),
+}
+
+fn dispatch_hotkey(
+    hotkeys: &Hotkeys,
+    mods: HotkeyModifiers,
+    key: Key,
+    enabled: bool,
+    paused: bool,
+    fresh: bool,
+) -> HotkeyDispatch {
+    let Some(action) = hotkeys.match_action(mods, key) else {
+        return HotkeyDispatch::None;
+    };
+    match action {
+        HotkeyAction::Toggle => HotkeyDispatch::Toggle,
+        HotkeyAction::Cycle if enabled && !paused && fresh => HotkeyDispatch::Cycle,
+        HotkeyAction::Revert if enabled && !paused && fresh => HotkeyDispatch::Revert,
+        HotkeyAction::Fix | HotkeyAction::Preeti2Uni | HotkeyAction::Uni2Preeti if !paused => {
+            HotkeyDispatch::Tool(action.tool_name().unwrap())
+        }
+        _ => HotkeyDispatch::None,
+    }
+}
+
 fn spawn_listener(
     tx: Sender<Job>,
     enabled: Arc<AtomicBool>,
     preeti: Arc<AtomicBool>,
     reset_buf: Arc<AtomicBool>,
     excluded_apps: Arc<RwLock<Vec<String>>>,
+    hotkeys: Arc<RwLock<Hotkeys>>,
+    recording_hotkeys: Arc<AtomicBool>,
     live: Arc<Mutex<LiveState>>,
     errors: Arc<ErrorGate>,
     proxy: EventLoopProxy<AppEvent>,
@@ -1462,7 +1581,7 @@ fn spawn_listener(
         return;
     }
     let _ = std::thread::Builder::new().name("tlm-listener".into()).spawn(move || {
-        let (mut shift, mut ctrl, mut alt, mut meta) = (false, false, false, false);
+        let mut mod_tracker = ModifierTracker::default();
         let mut guard = InputGuard::default();
         let mut focus_cache = os_context::FocusCache::new();
 
@@ -1496,21 +1615,27 @@ fn spawn_listener(
                         });
                     }
                 }
-                EventType::KeyRelease(k) => match k {
-                    Key::ShiftLeft | Key::ShiftRight => shift = false,
-                    Key::ControlLeft | Key::ControlRight => { ctrl = false; MODS_DOWN.store(alt, Ordering::SeqCst); }
-                    Key::Alt | Key::AltGr => { alt = false; MODS_DOWN.store(ctrl, Ordering::SeqCst); }
-                    Key::MetaLeft | Key::MetaRight => meta = false,
-                    _ => {}
-                },
-                EventType::KeyPress(k) => {
-                    match k {
-                        Key::ShiftLeft | Key::ShiftRight => return shift = true,
-                        Key::ControlLeft | Key::ControlRight => { MODS_DOWN.store(true, Ordering::SeqCst); return ctrl = true; }
-                        Key::Alt | Key::AltGr => { MODS_DOWN.store(true, Ordering::SeqCst); return alt = true; }
-                        Key::MetaLeft | Key::MetaRight => return meta = true,
-                        _ => {}
+                EventType::KeyRelease(k) => {
+                    if mod_tracker.on_release(k) {
+                        MODS_DOWN.store(mod_tracker.any(), Ordering::SeqCst);
                     }
+                }
+                EventType::KeyPress(k) => {
+                    if mod_tracker.on_press(k) {
+                        MODS_DOWN.store(mod_tracker.any(), Ordering::SeqCst);
+                        return;
+                    }
+                    let mods = mod_tracker.modifiers();
+                    let (shift, ctrl, alt, meta) = (mods.shift, mods.ctrl, mods.alt, mods.meta);
+
+                    if recording_hotkeys.load(Ordering::Acquire) {
+                        guard.reset_buffers();
+                        live.lock().unwrap().clear();
+                        let _ = cb_proxy.send_event(AppEvent::HidePopup);
+                        let _ = cb_proxy.send_event(AppEvent::RecorderKeyCaptured { mods, key: k });
+                        return;
+                    }
+
                     if ctrl || alt || meta || matches!(k, Key::Tab | Key::Return | Key::KpReturn) {
                         focus_cache.invalidate();
                     }
@@ -1546,36 +1671,48 @@ fn spawn_listener(
                             }
                         }
                     }
-                    if ctrl && alt {
-                        match k {
-                            Key::Space => {
-                                let next = !enabled.load(Ordering::SeqCst);
-                                enabled.store(next, Ordering::SeqCst);
-                                guard.reset_buffers();
-                                live.lock().unwrap().clear();
-                                let _ = cb_proxy.send_event(AppEvent::HidePopup);
-                                let _ = cb_proxy.send_event(AppEvent::ToggleChanged(next));
+                    if mods.has_non_shift() {
+                        let matched_action = {
+                            let hk = hotkeys.read().unwrap_or_else(|e| e.into_inner());
+                            let is_enabled = enabled.load(Ordering::SeqCst);
+                            let action = hk.match_action(mods, k);
+                            let dispatch = dispatch_hotkey(
+                                &hk,
+                                mods,
+                                k,
+                                is_enabled,
+                                paused_reason.is_some(),
+                                guard.fresh,
+                            );
+                            (action, dispatch)
+                        };
+                        if let (Some(_), dispatch) = matched_action {
+                            match dispatch {
+                                HotkeyDispatch::Toggle => {
+                                    let next = !enabled.load(Ordering::SeqCst);
+                                    enabled.store(next, Ordering::SeqCst);
+                                    guard.reset_buffers();
+                                    live.lock().unwrap().clear();
+                                    let _ = cb_proxy.send_event(AppEvent::HidePopup);
+                                    let _ = cb_proxy.send_event(AppEvent::ToggleChanged(next));
+                                }
+                                HotkeyDispatch::Cycle => {
+                                    let _ = tx.send(Job::Cycle);
+                                }
+                                HotkeyDispatch::Revert => {
+                                    let _ = tx.send(Job::Revert);
+                                    guard.fresh = false;
+                                }
+                                HotkeyDispatch::Tool(tool) => {
+                                    guard.reset_buffers();
+                                    live.lock().unwrap().clear();
+                                    let _ = cb_proxy.send_event(AppEvent::HidePopup);
+                                    let _ = tx.send(Job::Tool(tool));
+                                }
+                                HotkeyDispatch::None => {}
                             }
-                            Key::KeyJ if enabled.load(Ordering::SeqCst) && paused_reason.is_none() && guard.fresh => {
-                                let _ = tx.send(Job::Cycle);
-                            }
-                            Key::KeyZ if enabled.load(Ordering::SeqCst) && paused_reason.is_none() && guard.fresh => {
-                                let _ = tx.send(Job::Revert);
-                                guard.fresh = false;
-                            }
-                            Key::KeyF | Key::KeyU | Key::KeyP if paused_reason.is_none() => {
-                                guard.reset_buffers();
-                                live.lock().unwrap().clear();
-                                let _ = cb_proxy.send_event(AppEvent::HidePopup);
-                                let _ = tx.send(Job::Tool(match k {
-                                    Key::KeyF => "fix",
-                                    Key::KeyU => "preeti2uni",
-                                    _ => "uni2preeti",
-                                }));
-                            }
-                            _ => {}
+                            return;
                         }
-                        return;
                     }
                     if !enabled.load(Ordering::SeqCst) || paused_reason.is_some() {
                         return;
@@ -1754,7 +1891,8 @@ fn main() {
     utf8_locale();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        println!("{}", help_text());
+        let cfg = config::load();
+        println!("{}", help_text_for(&cfg.hotkeys, cfg!(target_os = "macos")));
         return;
     }
     if args.iter().any(|a| a == "--version") {
@@ -1836,6 +1974,8 @@ fn main() {
     let idle_secs_flag = Arc::new(AtomicU64::new(cfg.idle_secs));
     let reset_buf = Arc::new(AtomicBool::new(false));
     let excluded_apps = Arc::new(RwLock::new(cfg.excluded_apps.clone()));
+    let hotkeys_shared = Arc::new(RwLock::new(cfg.hotkeys.clone()));
+    let recording_hotkeys = Arc::new(AtomicBool::new(false));
     let listener_running = Arc::new(AtomicBool::new(false));
     let live_state = Arc::new(Mutex::new(LiveState::default()));
 
@@ -1860,6 +2000,8 @@ fn main() {
         preeti_flag.clone(),
         reset_buf.clone(),
         excluded_apps.clone(),
+        hotkeys_shared.clone(),
+        recording_hotkeys.clone(),
         live_state.clone(),
         errors.clone(),
         proxy.clone(),
@@ -1871,6 +2013,12 @@ fn main() {
     let mut tray_icon: Option<TrayIcon> = None;
     let mut handles: Option<TrayMenuHandles> = None;
     let mut candidate_popup: Option<CandidatePopup> = None;
+    let mut shortcut_editor: Option<ShortcutEditorWindow> = None;
+    let mut editor_state = ShortcutEditorState::new(
+        cfg.hotkeys.clone(),
+        cfg.hotkey_preset,
+        cfg!(target_os = "macos"),
+    );
     let mut active_errors = initial_errors;
     let mut current_app_id: Option<String> = None;
     let mut current_display_name: Option<String> = None;
@@ -1921,6 +2069,7 @@ fn main() {
                     cfg.output_format.is_preeti(),
                     paused_reason.as_deref(),
                     active_errors.summary(),
+                    &cfg.hotkeys,
                 );
                 let mut builder = TrayIconBuilder::new()
                     .with_menu(Box::new(built.menu.clone()))
@@ -1936,7 +2085,54 @@ fn main() {
                     Ok(p) => candidate_popup = Some(p),
                     Err(e) => eprintln!("tlm-desktop: cannot create candidate popup: {e}"),
                 }
+                let editor_proxy = proxy.clone();
+                match ShortcutEditorWindow::new(target, recording_hotkeys.clone(), move |cmd| {
+                    let _ = editor_proxy.send_event(AppEvent::EditorCommand(cmd));
+                }) {
+                    Ok(ed) => shortcut_editor = Some(ed),
+                    Err(e) => eprintln!("tlm-desktop: cannot create shortcut editor: {e}"),
+                }
                 handles = Some(built);
+            }
+            Event::WindowEvent { window_id, event: win_event, .. } => {
+                let is_editor = shortcut_editor
+                    .as_ref()
+                    .is_some_and(|ed| ed.window_id() == window_id);
+                if is_editor {
+                    match win_event {
+                        WindowEvent::CloseRequested => {
+                            editor_state.cancel_recording();
+                            recording_hotkeys.store(false, Ordering::Release);
+                            if let Some(ref mut ed) = shortcut_editor {
+                                ed.hide();
+                            }
+                        }
+                        WindowEvent::CursorMoved { position, .. } => {
+                            if let Some(ref mut ed) = shortcut_editor {
+                                ed.on_cursor_moved(position.x, position.y);
+                            }
+                        }
+                        WindowEvent::MouseInput {
+                            state: ElementState::Released,
+                            button: MouseButton::Left,
+                            ..
+                        } => {
+                            if let Some(cmd) =
+                                shortcut_editor.as_ref().and_then(|ed| ed.on_mouse_click())
+                            {
+                                let _ = proxy.send_event(AppEvent::EditorCommand(cmd));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Event::RedrawRequested(window_id) => {
+                if let Some(ref mut ed) = shortcut_editor {
+                    if ed.window_id() == window_id && ed.is_visible() {
+                        ed.refresh(&editor_state);
+                    }
+                }
             }
             Event::UserEvent(app_event) => match app_event {
                 AppEvent::ShowPopup(model) => {
@@ -1947,6 +2143,97 @@ fn main() {
                 AppEvent::HidePopup => {
                     if let Some(ref mut p) = candidate_popup {
                         p.hide();
+                    }
+                }
+                AppEvent::EditorCommand(cmd) => {
+                    let mut changed = false;
+                    match cmd {
+                        EditorCommand::StartRecord(action) => {
+                            editor_state.start_recording(action);
+                            recording_hotkeys.store(true, Ordering::Release);
+                        }
+                        EditorCommand::ClearAction(action) => {
+                            editor_state.clear_action(action);
+                            recording_hotkeys.store(false, Ordering::Release);
+                            changed = true;
+                        }
+                        EditorCommand::SelectPreset(preset) => {
+                            editor_state.apply_preset(preset);
+                            recording_hotkeys.store(false, Ordering::Release);
+                            changed = true;
+                        }
+                        EditorCommand::ResetDefaults => {
+                            editor_state.reset_defaults();
+                            recording_hotkeys.store(false, Ordering::Release);
+                            changed = true;
+                        }
+                        EditorCommand::Close => {
+                            editor_state.cancel_recording();
+                            recording_hotkeys.store(false, Ordering::Release);
+                            if let Some(ref mut ed) = shortcut_editor {
+                                ed.hide();
+                            }
+                        }
+                    }
+                    if changed {
+                        cfg.hotkeys = editor_state.hotkeys.clone();
+                        cfg.hotkey_preset = editor_state.preset;
+                        if let Ok(mut hk) = hotkeys_shared.write() {
+                            *hk = cfg.hotkeys.clone();
+                        }
+                        let _ = config::save(&cfg);
+                        update_tray_ui(
+                            tray_icon.as_ref(),
+                            handles.as_ref(),
+                            enabled_flag.load(Ordering::SeqCst),
+                            preeti_flag.load(Ordering::SeqCst),
+                            paused_reason.as_deref(),
+                            &active_errors,
+                            &cfg.hotkeys,
+                            cfg.hotkey_preset,
+                        );
+                    }
+                    if let Some(ref mut ed) = shortcut_editor {
+                        if ed.is_visible() {
+                            ed.refresh(&editor_state);
+                        }
+                    }
+                }
+                AppEvent::RecorderKeyCaptured { mods, key } => {
+                    match editor_state.handle_captured_key(mods, key) {
+                        EditorOutcome::Updated => {
+                            recording_hotkeys.store(false, Ordering::Release);
+                            cfg.hotkeys = editor_state.hotkeys.clone();
+                            cfg.hotkey_preset = editor_state.preset;
+                            if let Ok(mut hk) = hotkeys_shared.write() {
+                                *hk = cfg.hotkeys.clone();
+                            }
+                            let _ = config::save(&cfg);
+                            update_tray_ui(
+                                tray_icon.as_ref(),
+                                handles.as_ref(),
+                                enabled_flag.load(Ordering::SeqCst),
+                                preeti_flag.load(Ordering::SeqCst),
+                                paused_reason.as_deref(),
+                                &active_errors,
+                                &cfg.hotkeys,
+                                cfg.hotkey_preset,
+                            );
+                        }
+                        EditorOutcome::Cancelled => {
+                            recording_hotkeys.store(false, Ordering::Release);
+                        }
+                        EditorOutcome::ValidationError(_) => {
+                            // Keep recording active so the user can press a valid chord immediately.
+                        }
+                        EditorOutcome::Ignored => {
+                            recording_hotkeys.store(false, Ordering::Release);
+                        }
+                    }
+                    if let Some(ref mut ed) = shortcut_editor {
+                        if ed.is_visible() {
+                            ed.refresh(&editor_state);
+                        }
                     }
                 }
                 AppEvent::ToggleChanged(is_on) => {
@@ -1967,6 +2254,8 @@ fn main() {
                         preeti_flag.load(Ordering::SeqCst),
                         paused_reason.as_deref(),
                         &active_errors,
+                        &cfg.hotkeys,
+                        cfg.hotkey_preset,
                     );
                 }
                 AppEvent::FocusChanged {
@@ -2008,6 +2297,8 @@ fn main() {
                         preeti_flag.load(Ordering::SeqCst),
                         paused_reason.as_deref(),
                         &active_errors,
+                        &cfg.hotkeys,
+                        cfg.hotkey_preset,
                     );
                 }
                 AppEvent::ErrorState(kind) => {
@@ -2019,6 +2310,8 @@ fn main() {
                         preeti_flag.load(Ordering::SeqCst),
                         paused_reason.as_deref(),
                         &active_errors,
+                        &cfg.hotkeys,
+                        cfg.hotkey_preset,
                     );
                 }
                 AppEvent::ClearError(kind) => {
@@ -2030,6 +2323,8 @@ fn main() {
                         preeti_flag.load(Ordering::SeqCst),
                         paused_reason.as_deref(),
                         &active_errors,
+                        &cfg.hotkeys,
+                        cfg.hotkey_preset,
                     );
                 }
                 AppEvent::ClearDataError => {
@@ -2041,6 +2336,8 @@ fn main() {
                         preeti_flag.load(Ordering::SeqCst),
                         paused_reason.as_deref(),
                         &active_errors,
+                        &cfg.hotkeys,
+                        cfg.hotkey_preset,
                     );
                 }
                 AppEvent::Menu(ev) => {
@@ -2067,6 +2364,8 @@ fn main() {
                                 preeti_flag.load(Ordering::SeqCst),
                                 paused_reason.as_deref(),
                                 &active_errors,
+                                &cfg.hotkeys,
+                                cfg.hotkey_preset,
                             );
                             if let Some(ref tx) = job_tx {
                                 spawn_listener(
@@ -2075,6 +2374,8 @@ fn main() {
                                     preeti_flag.clone(),
                                     reset_buf.clone(),
                                     excluded_apps.clone(),
+                                    hotkeys_shared.clone(),
+                                    recording_hotkeys.clone(),
                                     live_state.clone(),
                                     errors.clone(),
                                     proxy.clone(),
@@ -2101,6 +2402,8 @@ fn main() {
                             preeti_flag.load(Ordering::SeqCst),
                             paused_reason.as_deref(),
                             &active_errors,
+                            &cfg.hotkeys,
+                            cfg.hotkey_preset,
                         );
                     } else if ev.id == *h.pause_app_item.id() {
                         let target = if let Some(ref id) = current_app_id {
@@ -2152,6 +2455,8 @@ fn main() {
                                 preeti_flag.load(Ordering::SeqCst),
                                 paused_reason.as_deref(),
                                 &active_errors,
+                                &cfg.hotkeys,
+                                cfg.hotkey_preset,
                             );
                         } else {
                             h.sync_pause_app_item(None, None, false);
@@ -2196,6 +2501,8 @@ fn main() {
                             preeti_flag.load(Ordering::SeqCst),
                             paused_reason.as_deref(),
                             &active_errors,
+                            &cfg.hotkeys,
+                            cfg.hotkey_preset,
                         );
                     } else if ev.id == h.open_config_id {
                         open_config_file(&cfg);
@@ -2247,6 +2554,8 @@ fn main() {
                             preeti_flag.load(Ordering::SeqCst),
                             paused_reason.as_deref(),
                             &active_errors,
+                            &cfg.hotkeys,
+                            cfg.hotkey_preset,
                         );
                     } else if ev.id == *h.preeti_item.id() {
                         let next = h.preeti_item.is_checked();
@@ -2264,6 +2573,8 @@ fn main() {
                             next,
                             paused_reason.as_deref(),
                             &active_errors,
+                            &cfg.hotkeys,
+                            cfg.hotkey_preset,
                         );
                         if let Some(model) = live_state.lock().unwrap().current_popup(next) {
                             if let Some(ref mut p) = candidate_popup {
@@ -2293,8 +2604,66 @@ fn main() {
                         if let Some(ref tx) = job_tx {
                             let _ = tx.send(Job::Tool(tool));
                         }
+                    } else if ev.id == *h.customize_hotkeys_item.id() {
+                        editor_state.sync(cfg.hotkeys.clone(), cfg.hotkey_preset);
+                        recording_hotkeys.store(false, Ordering::Release);
+                        if let Some(ref mut ed) = shortcut_editor {
+                            ed.show(&editor_state);
+                        }
+                    } else if ev.id == *h.reset_hotkeys_item.id() {
+                        let default_preset = HotkeyPreset::platform_default();
+                        cfg.hotkey_preset = default_preset;
+                        cfg.hotkeys = Hotkeys::from_preset(default_preset);
+                        if let Ok(mut hk) = hotkeys_shared.write() {
+                            *hk = cfg.hotkeys.clone();
+                        }
+                        let _ = config::save(&cfg);
+                        recording_hotkeys.store(false, Ordering::Release);
+                        editor_state.sync(cfg.hotkeys.clone(), cfg.hotkey_preset);
+                        if let Some(ref mut ed) = shortcut_editor {
+                            if ed.is_visible() {
+                                ed.refresh(&editor_state);
+                            }
+                        }
+                        update_tray_ui(
+                            tray_icon.as_ref(),
+                            handles.as_ref(),
+                            enabled_flag.load(Ordering::SeqCst),
+                            preeti_flag.load(Ordering::SeqCst),
+                            paused_reason.as_deref(),
+                            &active_errors,
+                            &cfg.hotkeys,
+                            cfg.hotkey_preset,
+                        );
+                    } else if let Some(&(preset, _)) =
+                        h.preset_items.iter().find(|(_, item)| ev.id == *item.id())
+                    {
+                        cfg.hotkey_preset = preset;
+                        cfg.hotkeys = Hotkeys::from_preset(preset);
+                        if let Ok(mut hk) = hotkeys_shared.write() {
+                            *hk = cfg.hotkeys.clone();
+                        }
+                        let _ = config::save(&cfg);
+                        recording_hotkeys.store(false, Ordering::Release);
+                        editor_state.sync(cfg.hotkeys.clone(), cfg.hotkey_preset);
+                        if let Some(ref mut ed) = shortcut_editor {
+                            if ed.is_visible() {
+                                ed.refresh(&editor_state);
+                            }
+                        }
+                        update_tray_ui(
+                            tray_icon.as_ref(),
+                            handles.as_ref(),
+                            enabled_flag.load(Ordering::SeqCst),
+                            preeti_flag.load(Ordering::SeqCst),
+                            paused_reason.as_deref(),
+                            &active_errors,
+                            &cfg.hotkeys,
+                            cfg.hotkey_preset,
+                        );
                     } else if ev.id == h.quit_id {
                         QUITTING.store(true, Ordering::SeqCst);
+                        recording_hotkeys.store(false, Ordering::Release);
                         if let Some(tx) = job_tx.take() {
                             let _ = tx.send(Job::Quit);
                         }
@@ -2302,6 +2671,7 @@ fn main() {
                             let _ = wh.join();
                         }
                         tcp_lock.take();
+                        shortcut_editor.take();
                         candidate_popup.take();
                         tray_icon.take();
                         *control_flow = ControlFlow::Exit;
@@ -2333,29 +2703,31 @@ mod tests {
 
     #[test]
     fn tray_state_and_tooltip_reflects_mode_and_error() {
-        let (st, tip) = tray_state_and_tooltip(true, false, None, None);
+        let hk = Hotkeys::from_preset(HotkeyPreset::CtrlAlt);
+        let (st, tip) = tray_state_and_tooltip(true, false, None, None, &hk);
         assert_eq!(st, TrayState::On);
         assert!(tip.contains("ON"));
         assert!(!tip.contains("Preeti"));
 
-        let (st, tip) = tray_state_and_tooltip(true, true, None, None);
+        let (st, tip) = tray_state_and_tooltip(true, true, None, None, &hk);
         assert_eq!(st, TrayState::OnPreeti);
         assert!(tip.contains("ON (Preeti)"));
 
-        let (st, tip) = tray_state_and_tooltip(false, false, None, None);
+        let (st, tip) = tray_state_and_tooltip(false, false, None, None, &hk);
         assert_eq!(st, TrayState::Off);
         assert!(tip.contains("OFF"));
 
-        let (st, tip) = tray_state_and_tooltip(true, false, Some("Password field"), None);
+        let (st, tip) = tray_state_and_tooltip(true, false, Some("Password field"), None, &hk);
         assert_eq!(st, TrayState::Paused);
         assert!(tip.contains("Paused"));
         assert!(tip.contains("Password field"));
 
-        let (st, tip) = tray_state_and_tooltip(true, true, Some("Paused in Terminal"), None);
+        let (st, tip) = tray_state_and_tooltip(true, true, Some("Paused in Terminal"), None, &hk);
         assert_eq!(st, TrayState::Paused);
         assert_eq!(tip, "Nepali Typing — Paused in Terminal");
 
-        let (st, tip) = tray_state_and_tooltip(true, true, None, Some("Model files not found"));
+        let (st, tip) =
+            tray_state_and_tooltip(true, true, None, Some("Model files not found"), &hk);
         assert_eq!(st, TrayState::Error);
         assert!(tip.contains("Error"));
         assert!(tip.contains("Model files not found"));
@@ -2648,21 +3020,22 @@ mod tests {
 
     #[test]
     fn platform_shortcut_formatting_and_status_labels() {
-        assert_eq!(format_shortcut_for("Space", true), "⌃⌥Space");
-        assert_eq!(format_shortcut_for("J", true), "⌃⌥J");
-        assert_eq!(format_shortcut_for("Z", true), "⌃⌥Z");
-        assert_eq!(format_shortcut_for("F", true), "⌃⌥F");
-        assert_eq!(format_shortcut_for("U", true), "⌃⌥U");
-        assert_eq!(format_shortcut_for("P", true), "⌃⌥P");
+        let classic = Hotkeys::from_preset(HotkeyPreset::CtrlAlt);
+        assert_eq!(format_shortcut_for(classic.toggle, true), "⌃⌥Space");
+        assert_eq!(format_shortcut_for(classic.cycle, true), "⌃⌥J");
+        assert_eq!(format_shortcut_for(classic.revert, true), "⌃⌥Z");
+        assert_eq!(format_shortcut_for(classic.fix, true), "⌃⌥F");
+        assert_eq!(format_shortcut_for(classic.preeti2uni, true), "⌃⌥U");
+        assert_eq!(format_shortcut_for(classic.uni2preeti, true), "⌃⌥P");
 
-        assert_eq!(format_shortcut_for("Space", false), "Ctrl+Alt+Space");
-        assert_eq!(format_shortcut_for("J", false), "Ctrl+Alt+J");
-        assert_eq!(format_shortcut_for("Z", false), "Ctrl+Alt+Z");
-        assert_eq!(format_shortcut_for("F", false), "Ctrl+Alt+F");
-        assert_eq!(format_shortcut_for("U", false), "Ctrl+Alt+U");
-        assert_eq!(format_shortcut_for("P", false), "Ctrl+Alt+P");
+        assert_eq!(format_shortcut_for(classic.toggle, false), "Ctrl+Alt+Space");
+        assert_eq!(format_shortcut_for(classic.cycle, false), "Ctrl+Alt+J");
+        assert_eq!(format_shortcut_for(classic.revert, false), "Ctrl+Alt+Z");
+        assert_eq!(format_shortcut_for(classic.fix, false), "Ctrl+Alt+F");
+        assert_eq!(format_shortcut_for(classic.preeti2uni, false), "Ctrl+Alt+U");
+        assert_eq!(format_shortcut_for(classic.uni2preeti, false), "Ctrl+Alt+P");
 
-        let mac_labels = shortcut_menu_labels(true);
+        let mac_labels = shortcut_menu_labels(&classic, true);
         assert!(mac_labels[0].starts_with("⌃⌥Space"));
         assert!(mac_labels[1].starts_with("1-5 / Arrows"));
         assert!(mac_labels[2].starts_with("Space / Esc"));
@@ -2672,26 +3045,42 @@ mod tests {
         assert!(mac_labels[6].starts_with("⌃⌥U"));
         assert!(mac_labels[7].starts_with("⌃⌥P"));
 
-        let other_labels = shortcut_menu_labels(false);
+        let other_labels = shortcut_menu_labels(&classic, false);
         assert!(other_labels[0].starts_with("Ctrl+Alt+Space"));
         assert!(other_labels[5].starts_with("Ctrl+Alt+F"));
         assert!(other_labels[7].starts_with("Ctrl+Alt+P"));
 
-        let (st_mac, tip_mac) = tray_state_and_tooltip_for(true, false, None, None, true);
+        let (st_mac, tip_mac) = tray_state_and_tooltip_for(true, false, None, None, &classic, true);
         assert_eq!(st_mac, TrayState::On);
         assert!(tip_mac.contains("⌃⌥Space"));
         assert!(!tip_mac.contains("TransliterationLM"));
 
         let (st_mac_preeti, tip_mac_preeti) =
-            tray_state_and_tooltip_for(true, true, None, None, true);
+            tray_state_and_tooltip_for(true, true, None, None, &classic, true);
         assert_eq!(st_mac_preeti, TrayState::OnPreeti);
         assert!(tip_mac_preeti.contains("ON (Preeti)"));
         assert!(tip_mac_preeti.contains("⌃⌥Space"));
 
-        let (st_lin, tip_lin) = tray_state_and_tooltip_for(false, false, None, None, false);
+        let (st_lin, tip_lin) = tray_state_and_tooltip_for(false, false, None, None, &classic, false);
         assert_eq!(st_lin, TrayState::Off);
         assert!(tip_lin.contains("Ctrl+Alt+Space"));
         assert!(!tip_lin.contains("TransliterationLM"));
+
+        // Dynamic updates with AltGr-safe Ctrl+Shift preset and custom Meta+Shift chord
+        let mut altgr = Hotkeys::from_preset(HotkeyPreset::CtrlShift);
+        let altgr_labels = shortcut_menu_labels(&altgr, false);
+        assert!(altgr_labels[0].starts_with("Ctrl+Shift+Space"));
+        assert!(altgr_labels[5].starts_with("Ctrl+Shift+F"));
+        let (_, tip_altgr) = tray_state_and_tooltip_for(true, false, None, None, &altgr, false);
+        assert!(tip_altgr.contains("Ctrl+Shift+Space"));
+        assert_eq!(toggle_menu_label_for(&altgr, false), "Nepali Typing (Ctrl+Shift+Space)");
+
+        altgr
+            .set(HotkeyAction::Toggle, Some(HotkeyChord::parse("Super+Shift+K").unwrap()))
+            .unwrap();
+        let (_, tip_meta_mac) = tray_state_and_tooltip_for(true, false, None, None, &altgr, true);
+        assert!(tip_meta_mac.contains("⇧⌘K"));
+        assert_eq!(toggle_menu_label_for(&altgr, false), "Nepali Typing (Shift+Super+K)");
 
         assert_eq!(tray_status_label(true, false, None, None), "Status: Nepali typing is ON");
         assert_eq!(
@@ -2855,19 +3244,89 @@ mod tests {
 
     #[test]
     fn deprecated_formal_and_summarize_shortcuts_are_removed() {
-        let help = help_text();
+        let classic = Hotkeys::from_preset(HotkeyPreset::CtrlAlt);
+        let help = help_text_for(&classic, false);
         assert!(help.contains("Ctrl+Alt+F"));
         assert!(!help.contains("Ctrl+Alt+H"));
         assert!(!help.contains("Ctrl+Alt+S "));
         assert!(!help.to_lowercase().contains("summarize"));
         assert!(!help.to_lowercase().contains("formal"));
 
-        let labels = shortcut_menu_labels(false).join("\n");
+        let labels = shortcut_menu_labels(&classic, false).join("\n");
         assert!(labels.contains("Ctrl+Alt+F"));
         assert!(!labels.contains("Ctrl+Alt+H"));
         assert!(!labels.contains("Ctrl+Alt+S "));
         assert!(!labels.to_lowercase().contains("summarize"));
         assert!(!labels.to_lowercase().contains("formal"));
+
+        // Help text reflects rebound shortcuts immediately
+        let altgr = Hotkeys::from_preset(HotkeyPreset::CtrlShift);
+        let altgr_help = help_text_for(&altgr, false);
+        assert!(altgr_help.contains("Ctrl+Shift+Space"));
+        assert!(altgr_help.contains("Ctrl+Shift+F"));
+        assert!(!altgr_help.contains("Ctrl+Alt+F"));
+    }
+
+    #[test]
+    fn listener_dispatch_matches_custom_shift_and_meta_bindings_and_ignores_old_chords() {
+        let mut hk = Hotkeys::from_preset(HotkeyPreset::CtrlShift);
+        hk.set(
+            HotkeyAction::Fix,
+            Some(HotkeyChord::parse("Super+Shift+F").unwrap()),
+        )
+        .unwrap();
+        hk.set(HotkeyAction::Uni2Preeti, None).unwrap();
+
+        // Old Ctrl+Alt chords no longer trigger anything
+        assert_eq!(
+            dispatch_hotkey(&hk, HotkeyModifiers::CTRL_ALT, Key::Space, true, false, true),
+            HotkeyDispatch::None
+        );
+        assert_eq!(
+            dispatch_hotkey(&hk, HotkeyModifiers::CTRL_ALT, Key::KeyF, true, false, true),
+            HotkeyDispatch::None
+        );
+
+        // Ctrl+Shift preset triggers toggle, cycle, revert, preeti2uni
+        assert_eq!(
+            dispatch_hotkey(&hk, HotkeyModifiers::CTRL_SHIFT, Key::Space, true, false, false),
+            HotkeyDispatch::Toggle
+        );
+        assert_eq!(
+            dispatch_hotkey(&hk, HotkeyModifiers::CTRL_SHIFT, Key::KeyJ, true, false, true),
+            HotkeyDispatch::Cycle
+        );
+        assert_eq!(
+            dispatch_hotkey(&hk, HotkeyModifiers::CTRL_SHIFT, Key::KeyZ, true, false, true),
+            HotkeyDispatch::Revert
+        );
+        assert_eq!(
+            dispatch_hotkey(&hk, HotkeyModifiers::CTRL_SHIFT, Key::KeyU, true, false, false),
+            HotkeyDispatch::Tool("preeti2uni")
+        );
+
+        // Custom Meta+Shift chord triggers fix
+        let meta_shift = HotkeyModifiers { meta: true, shift: true, ctrl: false, alt: false };
+        assert_eq!(
+            dispatch_hotkey(&hk, meta_shift, Key::KeyF, true, false, false),
+            HotkeyDispatch::Tool("fix")
+        );
+
+        // Disabled action does not trigger
+        assert_eq!(
+            dispatch_hotkey(&hk, HotkeyModifiers::CTRL_SHIFT, Key::KeyP, true, false, false),
+            HotkeyDispatch::None
+        );
+
+        // Paused context blocks tools and cycle/revert, while toggle still works
+        assert_eq!(
+            dispatch_hotkey(&hk, meta_shift, Key::KeyF, true, true, true),
+            HotkeyDispatch::None
+        );
+        assert_eq!(
+            dispatch_hotkey(&hk, HotkeyModifiers::CTRL_SHIFT, Key::Space, true, true, false),
+            HotkeyDispatch::Toggle
+        );
     }
 
     #[test]
@@ -2975,7 +3434,8 @@ mod tests {
     #[test]
     fn idle_submenu_uses_plain_copy_and_text_tools_map_to_worker_jobs() {
         assert_eq!(IDLE_SUBMENU_TITLE, "Save Memory After");
-        let tools_lin = text_tool_menu_items(false);
+        let classic = Hotkeys::from_preset(HotkeyPreset::CtrlAlt);
+        let tools_lin = text_tool_menu_items(&classic, false);
         assert_eq!(tools_lin[0].0, "fix");
         assert!(tools_lin[0].1.contains("Ctrl+Alt+F"));
         assert_eq!(tools_lin[1].0, "preeti2uni");
@@ -2983,7 +3443,7 @@ mod tests {
         assert_eq!(tools_lin[2].0, "uni2preeti");
         assert!(tools_lin[2].1.contains("Ctrl+Alt+P"));
 
-        let tools_mac = text_tool_menu_items(true);
+        let tools_mac = text_tool_menu_items(&classic, true);
         assert!(tools_mac[0].1.contains("⌃⌥F"));
         assert!(tools_mac[1].1.contains("⌃⌥U"));
         assert!(tools_mac[2].1.contains("⌃⌥P"));
