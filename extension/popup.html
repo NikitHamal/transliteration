@@ -79,6 +79,10 @@
   .item .t{flex:1;min-width:0;font:400 16px/24px Roboto,sans-serif;letter-spacing:.5px}
   .item .t b{display:inline-block;max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;vertical-align:bottom}
   .item .t small{display:block;font:400 12px/16px Roboto,sans-serif;letter-spacing:.4px;color:var(--on-surface-variant)}
+  .item.site-status{align-items:flex-start;gap:10px;padding:10px 16px;background:var(--sc-low)}
+  .item.site-status .info-ic{width:18px;height:18px;margin-top:1px;flex:none;color:var(--on-surface-variant)}
+  .item.site-status .t{font:500 14px/20px Roboto,sans-serif;letter-spacing:.1px}
+  .item.site-status .t small{margin-top:2px}
   /* segmented button */
   .seg{display:flex;border:1px solid var(--outline);border-radius:20px;overflow:hidden;height:36px}
   .seg button{display:flex;align-items:center;gap:6px;border:0;background:transparent;color:var(--on-surface);font:500 13px/20px Roboto,sans-serif;letter-spacing:.1px;padding:0 14px;cursor:pointer;position:relative}
@@ -145,7 +149,11 @@
     <div class="item"><div class="t">Suggestions<small>Show choices under the caret</small></div><label class="sw sm"><input type="checkbox" id="bar" role="switch"><span class="trk"></span><span class="thm"></span></label></div>
     <div class="item"><div class="t">Full stop → ।<small id="dandaHint">Press “.” after a Nepali word</small></div><label class="sw sm"><input type="checkbox" id="danda" role="switch"><span class="trk"></span><span class="thm"></span></label></div>
     <div class="item"><div class="t">Learned on this device<small id="learned">0 choices · 0 English words</small></div><button class="btn tonal" id="forget">Forget</button><button class="btn tonal" id="undo" hidden>Undo</button></div>
-    <div class="item"><div class="t">Off on <b id="host">this site</b><small>Remember per website</small></div><label class="sw sm"><input type="checkbox" id="siteoff" role="switch"><span class="trk"></span><span class="thm"></span></label></div>
+    <div class="item" id="siteRow"><div class="t">Off on <b id="host">this site</b><small>Remember per website</small></div><label class="sw sm"><input type="checkbox" id="siteoff" role="switch"><span class="trk"></span><span class="thm"></span></label></div>
+    <div class="item site-status" id="siteStatusRow" role="status" hidden>
+      <svg class="info-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
+      <div class="t"><span id="siteStatusTitle">Unavailable on this page</span><small id="siteStatusDetail"></small></div>
+    </div>
   </div>
 
   <div class="keys">

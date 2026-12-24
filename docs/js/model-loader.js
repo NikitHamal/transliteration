@@ -10,10 +10,11 @@ const DEFAULT_THROTTLE_BYTES = 64 * 1024;
 let ortPromise = null;
 let cachePromise = null;
 
-export function taggedError(code, message, detail) {
+export function taggedError(code, message, detail, meta) {
   const err = new Error(message);
   err.code = code;
   if (detail) err.detail = detail;
+  if (meta && typeof meta === 'object') Object.assign(err, meta);
   return err;
 }
 
@@ -37,6 +38,45 @@ export async function getOrt() {
 
 let ggufPromise = null;
 const ggufUnavailable = new Set();
+
+export function resetGgufUnavailable() {
+  ggufUnavailable.clear();
+}
+
+function isMissingGgufAssetError(err) {
+  if (!err || typeof err !== 'object') return false;
+  const status = err.status;
+  const asset = typeof err.asset === 'string' ? err.asset : '';
+  return (status === 404 || status === 410) && asset.endsWith('.gguf');
+}
+
+function isNetworkOrTransientError(err) {
+  if (isOffline()) return true;
+  if (!err) return false;
+  if (err.code === 'offline' || err.networkError) return true;
+  if (typeof err.status === 'number' && err.status >= 500) return true;
+  const raw = String((err && err.message) || err);
+  return /failed to fetch|networkerror|network error|load failed|err_internet_disconnected|fetch failed|econnrefused|enotfound|etimedout|timeout|timed out|dynamically imported module|http\s+5\d\d/i.test(raw);
+}
+
+function isGgufRuntimeIncompatibleError(err) {
+  if (!err || isNetworkOrTransientError(err)) return false;
+  if (
+    typeof WebAssembly !== 'undefined' && (
+      err instanceof WebAssembly.CompileError
+      || err instanceof WebAssembly.LinkError
+      || err instanceof WebAssembly.RuntimeError
+    )
+  ) {
+    return true;
+  }
+  const code = err.code;
+  if (code === 'wasm' || code === 'unsupported' || code === 'incompatible') return true;
+  const name = String(err.name || '');
+  if (name === 'CompileError' || name === 'LinkError' || name === 'RuntimeError') return true;
+  const raw = String((err && err.message) || err);
+  return /webassembly|wasm|simd|unsupported|not supported|incompatible|magic word|invalid opcode|compile/i.test(raw);
+}
 
 export async function getGguf() {
   if (!ggufPromise) {
@@ -108,10 +148,20 @@ export async function fetchModelAsset(name, {
     r = await fetchImpl(url);
   } catch (e) {
     const raw = String((e && e.message) || e);
-    throw taggedError(isOffline() ? 'offline' : 'http', `Network error ${name}: ${raw}`, `GET ${url} failed: ${raw}`);
+    throw taggedError(
+      isOffline() ? 'offline' : 'http',
+      `Network error ${name}: ${raw}`,
+      `GET ${url} failed: ${raw}`,
+      { asset: name, status: null, networkError: true },
+    );
   }
   if (!r.ok) {
-    throw taggedError('http', `HTTP ${r.status} ${name}`, `GET ${url} returned HTTP ${r.status}`);
+    throw taggedError(
+      'http',
+      `HTTP ${r.status} ${name}`,
+      `GET ${url} returned HTTP ${r.status}`,
+      { asset: name, status: r.status },
+    );
   }
 
   let cachePutPromise = null;
@@ -179,7 +229,6 @@ export async function fetchModelAsset(name, {
 export async function loadModelProfile({
   profile,
   Transliterator,
-  UniTLM,
   isCanceled = () => false,
   onProgress,
   getOrtFn = getOrt,
@@ -228,13 +277,28 @@ export async function loadModelProfile({
     });
   };
 
+  let progressPhase = 0;
+  const resetProgress = (total) => {
+    progressPhase++;
+    progress.fromNetwork = 0;
+    progress.done = 0;
+    progress.total = total;
+    progress.bytesLoaded = 0;
+    progress.knownBytesTotal = 0;
+    progress.unknownBytesLoaded = 0;
+    progress.lastEmitAt = -Infinity;
+    progress.lastEmitBytes = 0;
+  };
+
   const fetchTracked = (name) => {
+    const phase = progressPhase;
     let hasKnownLength = false;
     return fetchModelAsset(name, {
       baseUrl,
       cachePromise: sharedCachePromise,
       fetchImpl,
       onNetworkStart: (contentLength) => {
+        if (phase !== progressPhase) return;
         progress.fromNetwork++;
         if (contentLength > 0) {
           hasKnownLength = true;
@@ -243,6 +307,7 @@ export async function loadModelProfile({
         emitProgress('Downloading', false);
       },
       onChunk: (byteLength) => {
+        if (phase !== progressPhase) return;
         progress.bytesLoaded += byteLength;
         if (!hasKnownLength) {
           progress.unknownBytesLoaded += byteLength;
@@ -255,7 +320,6 @@ export async function loadModelProfile({
   emitProgress('Loading', true);
 
   const singleSub = profile === 'v7_ultra_tiny' ? 'v7_ultra_tiny' : 'v8_compact';
-  const wantCtx = true;
   let subCfgObj = null;
 
   // Try GGUF v3 WASM SIMD128 first (skips 11.28 MB ORT Web download); fall back cleanly to ONNX if unavailable.
@@ -264,74 +328,47 @@ export async function loadModelProfile({
   let cfgRaw = null;
   const mem = new Map();
 
-  const ggufKey = `${baseUrl}|${singleSub || 'root'}`;
+  const ggufKey = `${baseUrl}|${singleSub}`;
   if (preferGguf && getGgufFn && !ggufUnavailable.has(ggufKey)) {
-    try {
-      const [g, c] = await Promise.all([getGgufFn(), fetchTracked('config.json')]);
-      gguf = g;
-      cfgRaw = c;
-    } catch {
-      gguf = null;
+    const [ggufRes, cfgRes] = await Promise.allSettled([
+      getGgufFn(),
+      fetchTracked('config.json'),
+    ]);
+    if (cfgRes.status === 'rejected') {
+      throw cfgRes.reason;
     }
-  }
-  if (!cfgRaw) {
+    cfgRaw = cfgRes.value;
+    if (ggufRes.status === 'fulfilled') {
+      gguf = ggufRes.value;
+    } else if (isGgufRuntimeIncompatibleError(ggufRes.reason)) {
+      ggufUnavailable.add(ggufKey);
+      gguf = null;
+      ort = await getOrtFn();
+    } else {
+      throw ggufRes.reason;
+    }
+  } else {
     [ort, cfgRaw] = await Promise.all([getOrtFn(), fetchTracked('config.json')]);
   }
   if (isCanceled()) return null;
   const baseCfg = JSON.parse(cfgRaw);
   mem.set('config.json', cfgRaw);
 
-  if (gguf && !singleSub && baseCfg.arch === 'unitlm_v2') {
-    gguf = null;
-    if (!ort) ort = await getOrtFn();
-  }
-
   const buildFileList = (useGguf) => {
     const files = new Set(['lex_ne.tsv', 'lex_hi.tsv', 'direct_ne.tsv']);
-    if (singleSub) {
-      if (useGguf) {
-        files.add(`${singleSub}/model.q8_0.gguf`);
-      } else {
-        files.add(`${singleSub}/encoder.int8.onnx`);
-        files.add(`${singleSub}/decoder.int8.onnx`);
-      }
-      files.add(`${singleSub}/vocab.json`);
-      files.add(`${singleSub}/config.json`);
-      if (wantCtx && baseCfg.ctx) {
-        files.add(useGguf ? 'ctx.q8_0.gguf' : 'ctx.int8.onnx');
-        files.add('ctx_vocab.txt');
-      }
-      if (wantCtx && baseCfg.lm_file) files.add(baseCfg.lm_file);
-    } else if (baseCfg.arch === 'unitlm_v2') {
-      files.clear();
-      files.add('encoder.int8.onnx');
-      files.add('decoder.int8.onnx');
-      files.add('vocab.json');
+    if (useGguf) {
+      files.add(`${singleSub}/model.q8_0.gguf`);
     } else {
-      if (useGguf) {
-        files.add('model.q8_0.gguf');
-      } else {
-        files.add('encoder.int8.onnx');
-        files.add('decoder.int8.onnx');
-      }
-      files.add('vocab.json');
-      for (const sub of baseCfg.ensemble || []) {
-        if (useGguf) {
-          files.add(`${sub}/model.q8_0.gguf`);
-        } else {
-          files.add(`${sub}/encoder.int8.onnx`);
-          files.add(`${sub}/decoder.int8.onnx`);
-        }
-        files.add(`${sub}/vocab.json`);
-        files.add(`${sub}/config.json`);
-      }
-      if (baseCfg.ctx) {
-        files.add(useGguf ? 'ctx.q8_0.gguf' : 'ctx.int8.onnx');
-        files.add('ctx_vocab.txt');
-      }
-      if (baseCfg.lm_file) files.add(baseCfg.lm_file);
-      if (baseCfg.rerank) files.add('rerank.json');
+      files.add(`${singleSub}/encoder.int8.onnx`);
+      files.add(`${singleSub}/decoder.int8.onnx`);
     }
+    files.add(`${singleSub}/vocab.json`);
+    files.add(`${singleSub}/config.json`);
+    if (baseCfg.ctx) {
+      files.add(useGguf ? 'ctx.q8_0.gguf' : 'ctx.int8.onnx');
+      files.add('ctx_vocab.txt');
+    }
+    if (baseCfg.lm_file) files.add(baseCfg.lm_file);
     return [...files];
   };
 
@@ -349,15 +386,14 @@ export async function loadModelProfile({
       emitProgress(progress.fromNetwork ? 'Downloading' : 'Loading', true);
     }));
   } catch (e) {
-    if (!gguf) throw e;
-    // GGUF asset unavailable (e.g., 404 on mirror/offline cache): fall back seamlessly to ONNX
+    if (!gguf || !isMissingGgufAssetError(e)) throw e;
+    // GGUF asset missing (HTTP 404 or 410): fall back cleanly to ONNX
     ggufUnavailable.add(ggufKey);
     gguf = null;
     if (!ort) ort = await getOrtFn();
     if (isCanceled()) return null;
     fileList = buildFileList(false);
-    progress.done = 0;
-    progress.total = fileList.length;
+    resetProgress(fileList.length);
     emitProgress(progress.fromNetwork ? 'Downloading' : 'Loading', true);
     await Promise.all(fileList.map(async (name) => {
       if (mem.has(name)) { progress.done++; return; }
@@ -371,24 +407,26 @@ export async function loadModelProfile({
 
   emitProgress('Starting', true);
   const memLoader = async (name) => {
-    if (singleSub) {
-      if (name === 'model.q8_0.gguf' || name === 'encoder.int8.onnx' || name === 'decoder.int8.onnx' || name === 'vocab.json') {
-        return mem.get(`${singleSub}/${name}`);
+    if (name === 'model.q8_0.gguf' || name === 'encoder.int8.onnx' || name === 'decoder.int8.onnx' || name === 'vocab.json') {
+      return mem.get(`${singleSub}/${name}`);
+    }
+    if (name === 'config.json') {
+      subCfgObj = subCfgObj || JSON.parse(mem.get(`${singleSub}/config.json`));
+      const merged = { ...baseCfg, ...subCfgObj };
+      if (Array.isArray(baseCfg.keep)) {
+        merged.keep = baseCfg.keep;
       }
-      if (name === 'config.json') {
-        subCfgObj = subCfgObj || JSON.parse(mem.get(`${singleSub}/config.json`));
-        const merged = { ...baseCfg, ...subCfgObj };
-        delete merged.ensemble;
-        delete merged.rerank;
-        if (!wantCtx) {
-          delete merged.lm_file;
-          merged.ctx = false;
-        } else {
-          merged.ctx = !!baseCfg.ctx;
-          if (baseCfg.lm_file) merged.lm_file = baseCfg.lm_file;
-        }
-        return JSON.stringify(merged);
+      if (baseCfg.keep_tiers && typeof baseCfg.keep_tiers === 'object') {
+        merged.keep_tiers = {
+          ...(subCfgObj.keep_tiers && typeof subCfgObj.keep_tiers === 'object' ? subCfgObj.keep_tiers : {}),
+          ...baseCfg.keep_tiers,
+        };
       }
+      delete merged.ensemble;
+      delete merged.rerank;
+      merged.ctx = !!baseCfg.ctx;
+      if (baseCfg.lm_file) merged.lm_file = baseCfg.lm_file;
+      return JSON.stringify(merged);
     }
     if (mem.has(name)) return mem.get(name);
     return fetchModelAsset(name, { baseUrl, cachePromise: sharedCachePromise, fetchImpl });
@@ -396,11 +434,7 @@ export async function loadModelProfile({
 
   let T;
   try {
-    if (!singleSub && baseCfg.arch === 'unitlm_v2') {
-      T = await UniTLM.create({ ort, base: './model', loader: memLoader });
-    } else {
-      T = await Transliterator.create({ ort, gguf, base: './model', loader: memLoader, useCtx: wantCtx });
-    }
+    T = await Transliterator.create({ ort, gguf, base: './model', loader: memLoader, useCtx: true });
   } catch (e) {
     if (e && e.code) throw e;
     const raw = String((e && e.message) || e);

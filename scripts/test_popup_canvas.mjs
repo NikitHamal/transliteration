@@ -173,11 +173,13 @@ function createPopupHarness({ tabUrl, tabsResult, pingResponse = { ready: true }
   for (const id of [
     'mark', 'title', 'enabled', 'dot', 'stat', 'canvasBanner', 'openWebWriter',
     'diag', 'why', 'retry', 'tryLabel', 'copyTry', 'learned', 'forget', 'undo',
+    'siteRow', 'siteStatusRow', 'siteStatusTitle', 'siteStatusDetail',
     'host', 'siteoff', 'danda', 'bar', 'dandaHint', 'toggleKey', 'ver',
     'g-vowels', 'g-consonants', 'g-specials',
   ]) make(id, id === 'enabled' || id === 'danda' || id === 'bar' || id === 'siteoff' ? 'input' : 'div');
   make('try', 'input');
   elements.get('canvasBanner').hidden = true;
+  elements.get('siteStatusRow').hidden = true;
   elements.get('copyTry').textContent = 'Copy';
 
   const langButtons = ['ne', 'hi'].map((v) => {
@@ -262,7 +264,7 @@ function createPopupHarness({ tabUrl, tabsResult, pingResponse = { ready: true }
 
   const runnable = popupJs
     .replace(/^import\s+\{[^}]+\}\s+from\s+'\.\/engine\/cheatsheet-data\.js';\s*/m, '')
-    .replace(/\bexport\s+function\s+isGoogleDocsCanvasUrl\b/, 'function isGoogleDocsCanvasUrl')
+    .replace(/\bexport\s+function\s+/g, 'function ')
     + '\nglobalThis.__isGoogleDocsCanvasUrl = isGoogleDocsCanvasUrl;\n';
 
   vm.runInNewContext(runnable, sandbox, { filename: 'extension/popup.js' });
@@ -470,7 +472,8 @@ test('popup handles restricted browser pages (chrome:// and missing tab.url) wit
   assert.equal(h2.elements.get('dot').className, 'dot ok');
   assert.equal(h2.elements.get('stat').textContent, 'Ready');
   assert.equal(h2.elements.get('canvasBanner').hidden, true);
-  assert.equal(h2.elements.get('host').textContent, 'this site');
+  assert.equal(h2.elements.get('siteRow').hidden, true);
+  assert.equal(h2.elements.get('siteStatusRow').hidden, false);
 });
 
 test('popup Copy button copies #try value with brief Copied feedback and Open Web Writer opens live URL', async () => {

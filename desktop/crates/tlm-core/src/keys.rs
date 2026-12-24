@@ -315,7 +315,22 @@ pub fn alt_roman(w: &str) -> String {
         } else if a.starts_with("te") && matches!(b.get(2), Some(b's' | b'h' | b't')) {
             a = format!("tya{}", &a[2..]);
         }
-        a = a.replace('v', "bh");
+        if a.contains('v') {
+            let bs = a.as_bytes();
+            let mut out = String::with_capacity(a.len() + 2);
+            let mut i = 0;
+            while i < bs.len() {
+                if bs[i] == b'v' {
+                    out.push_str("bh");
+                    i += if bs.get(i + 1) == Some(&b'h') { 2 } else { 1 };
+                } else {
+                    let ch = a[i..].chars().next().unwrap();
+                    out.push(ch);
+                    i += ch.len_utf8();
+                }
+            }
+            a = out;
+        }
         if let Some(p) = a.find("irakhe") {
             a.replace_range(p..p + 6, "irahe");
         }

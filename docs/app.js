@@ -1,14 +1,14 @@
 // Boot: model loading, navigation, theme, language, command palette, settings, dictionary and shortcuts sheets.
-import { Transliterator, UniTLM } from './tlm.js';
+import { Transliterator } from './tlm.js';
 import { core, setLoading, setModel, setError, setEngineActions, registerCommand, $, MOD } from './js/core.js';
 import { S, set, prefs, onChange } from './js/store.js';
 import { h, icon, select, seg, tabs, switchRow, openDialog, closeDialog, closeMenu, toast } from './js/ui.js';
-import { DEFAULT_ENGINE, QUALITY_PRESETS, LEGACY_MODELS, getModel, resolveEngine, supportsContext, getEngineStatusTip, getEngineToastLabel } from './js/models.js';
+import { DEFAULT_ENGINE, QUALITY_PRESETS, getModel, resolveEngine, supportsContext, getEngineStatusTip, getEngineToastLabel } from './js/models.js';
 import { morphLoader } from './js/shapes.js';
 import { renderCheatsheet } from './js/cheatsheet.js';
 import * as write from './js/write.js';
 import * as convert from './js/convert.js';
-import { loadModelProfile } from './js/model-loader.js';
+import { loadModelProfile, resetGgufUnavailable } from './js/model-loader.js';
 
 window.__tlm = core;
 
@@ -52,14 +52,14 @@ function classifyLoadError(e, engine = S.engine || DEFAULT_ENGINE) {
       cause: 'Could not download model files while online.',
     },
     cdn: {
-      pill: 'Runtime unavailable',
-      title: 'Runtime failed to load',
-      cause: 'Could not load the ONNX web runtime from the CDN.',
+      pill: 'Engine unavailable',
+      title: 'Typing engine could not load',
+      cause: 'Could not load the typing engine. Check your connection and try again.',
     },
     wasm: {
       pill: 'Engine error',
-      title: 'Engine failed to start',
-      cause: 'WebAssembly initialization failed for this model.',
+      title: 'Typing engine failed to start',
+      cause: 'This browser could not start the typing engine. Try reloading or switching models.',
     },
   }[category];
 
@@ -156,14 +156,17 @@ function setStatus(state, msg, tip) {
   status.setAttribute('data-tip', tip || (state === 'error' ? 'Retry loading model' : state === 'ready' ? 'Ready' : 'Loading model'));
 }
 
-async function loadModel(engine = S.engine || DEFAULT_ENGINE) {
+async function loadModel(engine = S.engine || DEFAULT_ENGINE, { resetFallback = false } = {}) {
+  if (resetFallback) resetGgufUnavailable();
   engine = resolveEngine(engine);
   const myLoad = ++loadSeq;
   setLoading(engine);
   setStatus('loading', 'Loading');
   try {
     if (typeof Worker !== 'undefined') {
-      const info = await callWorker({ op: 'init', baseUrl: document.baseURI, profile: engine, channel: 'init' });
+      const initMsg = { op: 'init', baseUrl: document.baseURI, profile: engine, channel: 'init' };
+      if (resetFallback) initMsg.resetFallback = true;
+      const info = await callWorker(initMsg);
       if (!info || myLoad !== loadSeq) return;
       const T = makeWorkerProxy(engine);
       setModel(T, info.loadMs || 0, engine);
@@ -175,7 +178,6 @@ async function loadModel(engine = S.engine || DEFAULT_ENGINE) {
     const T = await loadModelProfile({
       profile: engine,
       Transliterator,
-      UniTLM,
       isCanceled: () => myLoad !== loadSeq,
       onProgress: (m) => {
         if (myLoad === loadSeq && status.dataset.state === 'loading') {
@@ -195,8 +197,8 @@ async function loadModel(engine = S.engine || DEFAULT_ENGINE) {
     setStatus('error', info.pill);
   }
 }
-status.onclick = () => { if (status.dataset.state === 'error') loadModel(); else openSettings(); };
-setEngineActions({ retry: () => loadModel(), openSettings });
+status.onclick = () => { if (status.dataset.state === 'error') loadModel(undefined, { resetFallback: true }); else openSettings(); };
+setEngineActions({ retry: () => loadModel(undefined, { resetFallback: true }), openSettings });
 
 /* ---------- views ---------- */
 const VIEWS = ['write', 'convert'];
@@ -277,7 +279,6 @@ function openSettings() {
   seg(themeSeg, [{ value: 'light', label: 'Light', icon: 'sun' }, { value: 'dark', label: 'Dark', icon: 'moon' }], isDark() ? 'dark' : 'light', (v) => setTheme(v === 'dark'));
   const curEng = resolveEngine(S.engine);
   const qualHost = h('div', { class: 'seg', 'aria-label': 'Typing quality' });
-  const legacyHost = h('div');
 
   const joinSw = switchRow('Join vibhakti', S.autojoin, (v) => set({ autojoin: v }), {
     subtitle: 'Attach postpositions like ram ko → रामको',
@@ -294,17 +295,14 @@ function openSettings() {
 
   const advSub = h('span', { class: 'set-disclosure-sub' }, 'Model diagnostics & benchmarks');
 
-  let qualSeg = null, legacySel = null;
+  let qualSeg = null;
   const syncEngineUi = (eng) => {
     const resolved = resolveEngine(eng);
     const model = getModel(resolved);
-    const isLegacy = LEGACY_MODELS.some((m) => m.id === resolved);
     qualSeg?.set(resolved);
-    legacySel?.set(isLegacy ? resolved : null);
     const canCtx = supportsContext(resolved);
     ctxSw.setDisabled(!canCtx, model?.contextDisabledNote || 'Not supported by this model');
     ctxSw.setChecked(canCtx ? S.ctx : false);
-    advSub.textContent = isLegacy && model ? `Using ${model.shortLabel} · Benchmarks` : 'Model diagnostics & benchmarks';
   };
 
   const pickEng = (v) => {
@@ -322,14 +320,6 @@ function openSettings() {
     curEng,
     pickEng,
   );
-  legacySel = select(legacyHost, {
-    ic: 'code',
-    label: 'Legacy model',
-    value: LEGACY_MODELS.some((m) => m.id === curEng) ? curEng : null,
-    placeholder: 'Select legacy',
-    items: LEGACY_MODELS.map((m) => ({ value: m.id, label: m.label, icon: m.icon })),
-    onChange: pickEng,
-  });
 
   const fsVal = h('span', { class: 'fs-val', 'aria-live': 'polite' }, `${S.fs}px`);
   const fsDn = h('button', { class: 'btn sm', type: 'button', 'aria-label': 'Smaller text', onclick: () => stepFs(-2) }, 'A-');
@@ -341,7 +331,6 @@ function openSettings() {
   const actRow = (ic, label, run) => h('button', { class: 'set-act', type: 'button', onclick: run }, icon(ic), h('span', {}, label), icon('chev', 'ic go'));
 
   const advPanel = h('div', { class: 'set-disclosure-body', id: 'adv-panel', hidden: true },
-    ...(LEGACY_MODELS.length ? [h('div', { class: 'set-row' }, h('span', {}, 'Legacy model'), legacyHost)] : []),
     h('div', { class: 'sheet-act' },
       h('span', {}, 'Model diagnostics'),
       h('button', { class: 'btn tonal sm', id: 'open-diagnostics', type: 'button', onclick: () => { closeDialog(); go('check'); } }, 'Open benchmarks')));

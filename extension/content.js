@@ -69,7 +69,12 @@
   const SKIP_TYPES = new Set(['password', 'email', 'url', 'number', 'tel', 'date', 'time', 'color', 'range', 'file', 'checkbox', 'radio', 'hidden']);
   const CODE_ED = '.monaco-editor,.cm-editor,.CodeMirror,.ace_editor,.jp-CodeCell,[data-language]';
   const DELIMS = new Set([' ', 'Enter', ',', '.', '!', '?', ';', ':', ')', '(', '"', '-']);
-  const { spanBefore, isGuardedSpan, isSchemePrefix, isWwwPrefix } = globalThis.__tlmGuard;
+  const {
+    spanBefore = () => '',
+    isGuardedSpan = () => false,
+    isSchemePrefix = () => false,
+    isWwwPrefix = () => false,
+  } = globalThis.__tlmGuard || {};
 
   const st = { el: null, word: '', cands: [], sel: 0, seq: 0, skip: '', converted: false, loading: false, pending: null, last: null };
   const cache = new Map();           // `${lang}|${word}` -> cands
