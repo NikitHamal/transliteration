@@ -165,7 +165,7 @@ impl Default for Config {
         Self {
             enabled: true,
             danda: true,
-            idle_secs: 30,
+            idle_secs: tlm_common::config::DEFAULT_IDLE_SECS,
             output_format: OutputFormat::Unicode,
             excluded_apps: default_excluded_apps(),
         }
@@ -205,12 +205,7 @@ pub fn is_app_in_list(list: &[String], app_id: &str) -> bool {
 }
 
 pub fn path() -> PathBuf {
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("APPDATA").map(PathBuf::from))
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-        .unwrap_or_else(|| PathBuf::from("."));
-    base.join("tlm").join("config")
+    tlm_common::config::config_path()
 }
 
 /// Plain `key=value` lines. Missing file means defaults.
@@ -221,18 +216,14 @@ pub fn load() -> Config {
 pub fn load_from(p: &Path) -> Config {
     let mut c = Config::default();
     if let Ok(text) = fs::read_to_string(p) {
-        for line in text.lines() {
-            if let Some((k, v)) = line.split_once('=') {
-                let val = v.split('#').next().unwrap_or("").trim();
-                let on = matches!(val, "1" | "true" | "on" | "yes");
-                match k.trim() {
-                    "enabled" => c.enabled = on,
-                    "danda" => c.danda = on,
-                    "idle_secs" => c.idle_secs = val.parse().unwrap_or(30).clamp(5, 3600),
-                    "output_format" => c.output_format = OutputFormat::from_str(val),
-                    "excluded_apps" => c.excluded_apps = parse_excluded_apps(val),
-                    _ => {}
-                }
+        for (key, val) in tlm_common::config::parse_entries(&text) {
+            match key {
+                "enabled" => c.enabled = tlm_common::config::parse_bool(val),
+                "danda" => c.danda = tlm_common::config::parse_bool(val),
+                "idle_secs" => c.idle_secs = tlm_common::config::parse_idle_secs(val),
+                "output_format" => c.output_format = OutputFormat::from_str(val),
+                "excluded_apps" => c.excluded_apps = parse_excluded_apps(val),
+                _ => {}
             }
         }
     }
@@ -259,30 +250,20 @@ pub fn save_to(p: &Path, cfg: &Config) -> io::Result<()> {
         "enabled={}\ndanda={}\nidle_secs={}\noutput_format={}\nexcluded_apps={}\n",
         if cfg.enabled { 1 } else { 0 },
         if cfg.danda { 1 } else { 0 },
-        cfg.idle_secs.clamp(5, 3600),
+        tlm_common::config::clamp_idle_secs(cfg.idle_secs),
         cfg.output_format.as_str(),
         excluded,
     );
     fs::write(p, text)
 }
 
-fn user_path() -> PathBuf {
-    path().with_file_name("learned.tsv")
-}
-
 /// Words the user picked by hand: `roman<TAB>devanagari` per line.
 pub fn load_user() -> Vec<(String, String)> {
-    let Ok(text) = fs::read_to_string(user_path()) else { return Vec::new() };
-    text.lines().filter_map(|l| l.split_once('\t')).map(|(a, b)| (a.to_string(), b.to_string())).collect()
+    tlm_common::config::load_user()
 }
 
 pub fn save_user(list: &[(String, String)]) {
-    let p = user_path();
-    if let Some(dir) = p.parent() {
-        let _ = fs::create_dir_all(dir);
-    }
-    let text: String = list.iter().map(|(a, b)| format!("{a}\t{b}\n")).collect();
-    let _ = fs::write(p, text);
+    tlm_common::config::save_user(list);
 }
 
 #[cfg(test)]
