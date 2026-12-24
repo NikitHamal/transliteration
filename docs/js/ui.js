@@ -199,6 +199,18 @@ export function seg(host, items, value, onChange) {
         b.setAttribute('aria-checked', String(j === i));
         b.setAttribute('tabindex', j === focusIdx ? '0' : '-1');
       });
+      if (i >= 0 && host.scrollWidth > host.clientWidth) {
+        const b = btns[i];
+        const pad = 12;
+        const left = b.offsetLeft - pad;
+        const right = b.offsetLeft + b.offsetWidth + pad;
+        const behavior = matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth';
+        if (left < host.scrollLeft) {
+          host.scrollTo({ left: Math.max(0, left), behavior });
+        } else if (right > host.scrollLeft + host.clientWidth) {
+          host.scrollTo({ left: right - host.clientWidth, behavior });
+        }
+      }
       if (emit) onChange?.(v);
     },
   };
