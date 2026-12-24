@@ -201,7 +201,6 @@ test('loadModelProfile streams throttled byte progress and resets per-load state
   const t1 = await loadModelProfile({
     profile: 'v8_compact',
     Transliterator: fakeTransliterator,
-    UniTLM: fakeTransliterator,
     getOrtFn: async () => ({ env: { wasm: {} } }),
     fetchImpl,
     cacheStorage: storage,
@@ -226,7 +225,6 @@ test('loadModelProfile streams throttled byte progress and resets per-load state
   const t2 = await loadModelProfile({
     profile: 'v8_compact',
     Transliterator: fakeTransliterator,
-    UniTLM: fakeTransliterator,
     getOrtFn: async () => ({ env: { wasm: {} } }),
     fetchImpl,
     cacheStorage: storage,
@@ -261,7 +259,6 @@ test('loadModelProfile reports bytesTotal: 0 when Content-Length is omitted on a
   await loadModelProfile({
     profile: 'v7_ultra_tiny',
     Transliterator: { create: async () => ({ ok: true }) },
-    UniTLM: { create: async () => ({ ok: true }) },
     getOrtFn: async () => ({ env: { wasm: {} } }),
     cacheStorage: storage,
     fetchImpl: async (url) => {
@@ -297,7 +294,6 @@ test('loadModelProfile preserves byte progress when ONNX files have Content-Leng
   await loadModelProfile({
     profile: 'v7_ultra_tiny',
     Transliterator: { create: async () => ({ ok: true }) },
-    UniTLM: { create: async () => ({ ok: true }) },
     getOrtFn: async () => ({ env: { wasm: {} } }),
     cacheStorage: storage,
     throttleMs: 0,
