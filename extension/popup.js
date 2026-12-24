@@ -130,6 +130,18 @@ function renderShortcut(el, shortcut) {
     el.appendChild(k);
   });
 }
+const WEB_WRITER_URL = 'https://nikithamal.github.io/transliteration/';
+
+export function isGoogleDocsCanvasUrl(url) {
+  if (!url || typeof url !== 'string') return false;
+  try {
+    const u = new URL(url);
+    return u.hostname === 'docs.google.com' && (u.pathname === '/document' || u.pathname.startsWith('/document/'));
+  } catch {
+    return false;
+  }
+}
+
 const LANG_COPY = {
   ne: { mark: 'न', title: 'Nepali keyboard', tryLabel: 'Try it, type “ma ghar jaanchhu”', dandaHint: 'Press “.” after a Nepali word' },
   hi: { mark: 'ह', title: 'Hinglish keyboard', tryLabel: 'Try it, type “namaste kaise ho”', dandaHint: 'Press “.” after a Hindi word' },
@@ -165,6 +177,9 @@ const LANG_COPY = {
   const allowFileAccess = tabUrl.toLowerCase().startsWith('file:') ? await isAllowedFileAccess() : false;
   const pageStatus = classifyTabUrl(tabUrl, { allowFileAccess });
   const host = pageStatus.restricted ? '' : pageStatus.host;
+  const isGoogleDocs = !pageStatus.restricted && isGoogleDocsCanvasUrl(tabUrl);
+  const canvasBanner = $('canvasBanner');
+  if (canvasBanner) canvasBanner.hidden = !isGoogleDocs;
   const off = new Set(v.disabledHosts || []);
   let lang = v.lang || 'ne';
   $('enabled').checked = v.enabled !== false; $('danda').checked = v.danda !== false; $('bar').checked = v.bar !== false;
@@ -203,13 +218,40 @@ const LANG_COPY = {
   };
   for (const id of ['enabled', 'bar', 'danda', 'siteoff']) $(id).addEventListener('change', save);
   document.querySelectorAll('#lang button').forEach((b) => b.addEventListener('click', () => { lang = b.dataset.v; paintLang(); save(); }));
+  let copyTimer = 0;
+  const copyBtn = $('copyTry');
+  if (copyBtn) {
+    copyBtn.addEventListener('click', async () => {
+      const text = $('try').value;
+      if (!text) return;
+      try {
+        await navigator.clipboard.writeText(text);
+        copyBtn.textContent = 'Copied';
+      } catch {
+        copyBtn.textContent = 'Failed';
+      }
+      clearTimeout(copyTimer);
+      copyTimer = setTimeout(() => { copyBtn.textContent = 'Copy'; }, 1500);
+    });
+  }
+  const openBtn = $('openWebWriter');
+  if (openBtn) {
+    openBtn.addEventListener('click', () => {
+      if (chrome.tabs && typeof chrome.tabs.create === 'function') chrome.tabs.create({ url: WEB_WRITER_URL });
+      else window.open(WEB_WRITER_URL, '_blank', 'noopener');
+    });
+  }
   setTimeout(() => $('try').focus(), 60);
 
   async function health() {   // lightweight readiness ping through service worker -> engine -> back
     $('dot').className = 'dot'; $('stat').textContent = 'Starting model…'; $('diag').classList.remove('on');
     const r = await call({ t: 'tlm:ping' });
     if (r && r.ready) {
-      $('dot').className = 'dot ok'; $('stat').textContent = 'Ready';
+      if (isGoogleDocs) {
+        $('dot').className = 'dot warn'; $('stat').textContent = 'Limited on Google Docs';
+      } else {
+        $('dot').className = 'dot ok'; $('stat').textContent = 'Ready';
+      }
     } else {
       $('dot').className = 'dot bad'; $('stat').textContent = 'Model not running';
       $('why').textContent = String((r && r.error) || 'unknown error').slice(0, 160); $('diag').classList.add('on');
