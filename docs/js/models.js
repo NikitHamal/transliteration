@@ -11,7 +11,6 @@ export const MODEL_CATALOG = [
     icon: 'spark',
     tier: 'Best accuracy',
     selectable: true,
-    legacy: false,
     supportsContext: true,
     size: '6.60 MB',
     publicFull: '70.45% / 89.95%',
@@ -29,7 +28,6 @@ export const MODEL_CATALOG = [
     icon: 'zap',
     tier: 'Fast & light',
     selectable: true,
-    legacy: false,
     supportsContext: true,
     size: '3.30 MB',
     publicFull: '68.50% / 87.85%',
@@ -42,9 +40,7 @@ export const MODEL_CATALOG = [
 
 const BY_ID = new Map(MODEL_CATALOG.map((m) => [m.id, m]));
 
-export const SELECTABLE_MODELS = MODEL_CATALOG.filter((m) => m.selectable);
-export const QUALITY_PRESETS = SELECTABLE_MODELS.filter((m) => !m.legacy);
-export const LEGACY_MODELS = SELECTABLE_MODELS.filter((m) => m.legacy);
+export const QUALITY_PRESETS = MODEL_CATALOG.filter((m) => m.selectable);
 
 export function getModel(id) {
   return BY_ID.get(id) || null;
