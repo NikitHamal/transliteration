@@ -445,7 +445,7 @@ test('context menu click injects engine/guard.js and content.js into target fram
   assert.deepEqual(sendCalls[0], { api: 'tabs.sendMessage', tabId: 12, msg: { t: 'content:textTool', tool: 'fix' }, opts: { frameId: 5 } });
   assert.deepEqual(sendCalls[1], { api: 'tabs.sendMessage', tabId: 12, msg: { t: 'content:textTool', tool: 'fix' }, opts: { frameId: 5 } });
   assert.equal(injectCalls.length, 1);
-  assert.deepEqual(injectCalls[0].spec, { target: { tabId: 12, frameIds: [5] }, files: ['engine/guard.js', 'content.js'] });
+  assert.deepEqual(injectCalls[0].spec, { target: { tabId: 12, frameIds: [5] }, files: ['engine/guard.js', 'engine/keyboard-data.js', 'content.js'] });
   assert.equal(h.getBadge().badgeText, '', 'successful retry must not flash error badge');
   assert.equal(h.getScheduledTimers().length, 0);
 });
@@ -534,7 +534,7 @@ test('bg:toast relays iframe toast requests to top frame (frameId 0) with inject
   assert.deepEqual(res2, { ok: true });
   assert.deepEqual(
     h2.calls.filter((c) => c.api === 'scripting.executeScript')[0].spec,
-    { target: { tabId: 55, frameIds: [0] }, files: ['engine/guard.js', 'content.js'] },
+    { target: { tabId: 55, frameIds: [0] }, files: ['engine/guard.js', 'engine/keyboard-data.js', 'content.js'] },
   );
 
   // Top frame uninjectable -> flashes error badge with message
@@ -561,6 +561,6 @@ test('injectAll injects engine/guard.js and content.js into all frames of open s
 
   const injectCalls = h.calls.filter((c) => c.api === 'scripting.executeScript');
   assert.equal(injectCalls.length, 2);
-  assert.deepEqual(injectCalls[0].spec, { target: { tabId: 101, allFrames: true }, files: ['engine/guard.js', 'content.js'] });
-  assert.deepEqual(injectCalls[1].spec, { target: { tabId: 202, allFrames: true }, files: ['engine/guard.js', 'content.js'] });
+  assert.deepEqual(injectCalls[0].spec, { target: { tabId: 101, allFrames: true }, files: ['engine/guard.js', 'engine/keyboard-data.js', 'content.js'] });
+  assert.deepEqual(injectCalls[1].spec, { target: { tabId: 202, allFrames: true }, files: ['engine/guard.js', 'engine/keyboard-data.js', 'content.js'] });
 });

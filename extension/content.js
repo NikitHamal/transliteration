@@ -12,13 +12,15 @@
     dispose: () => {
       offs.forEach((f) => f());
       if (scrollRaf) { cancelAnimationFrame(scrollRaf); scrollRaf = 0; }
-      try { host && host.remove(); toastHost && toastHost.remove(); mirrorDiv && mirrorDiv.remove(); } catch { /* gone */ }
+      endVkbDrag();
+      try { host && host.remove(); toastHost && toastHost.remove(); vkbHost && vkbHost.remove(); mirrorDiv && mirrorDiv.remove(); } catch { /* gone */ }
+      vkbHost = vkbRoot = vkbPanel = lastEditable = null;
       mirrorDiv = mirrorSpan = mirrorText = mirrorEl = null;
       window.__tlmKeyboard = null;
     },
   };
 
-  const S = { enabled: true, lang: 'ne', danda: true, bar: true, off: [], pref: {}, en: {} };   // pref: on-device learned picks, en: words the user keeps in English
+  const S = { enabled: true, lang: 'ne', danda: true, bar: true, vkb: false, off: [], pref: {}, en: {} };   // pref: on-device learned picks, en: words the user keeps in English
   const THEME_CSS = ':host{--p:#185bbb;--onp:#fff;--pc:#d8e2ff;--sc:#dbe2f9;--onsc:#141b2c;--s:#f5f3f7;--s2:#e9e7ec;--on:#1b1b1f;--onv:#44474f;--ol:#75777f;--olv:#c4c6d0;--inv:#303034;--oninv:#f2f0f4}@media (prefers-color-scheme:dark){:host{--p:#aec6ff;--onp:#002e6a;--pc:#004395;--sc:#3f4759;--onsc:#dbe2f9;--s:#1f1f23;--s2:#292a2d;--on:#e3e2e6;--onv:#c4c6d0;--ol:#8e9099;--olv:#44474f;--inv:#e3e2e6;--oninv:#303034}}';
   let toastHost = null, toastTimer = 0;
   function toast(msg, bad, ms) {
@@ -39,11 +41,12 @@
     ? (S.enabled ? 'हिन्दी ON' : 'Hinglish typing OFF')
     : (S.enabled ? 'नेपाली ON' : 'Nepali typing OFF');
   let first = true;
-  const load = () => chrome.storage.local.get(['enabled', 'lang', 'danda', 'bar', 'disabledHosts', 'pref', 'enWords']).then((v) => {
+  const load = () => chrome.storage.local.get(['enabled', 'lang', 'danda', 'bar', 'vkb', 'disabledHosts', 'pref', 'enWords']).then((v) => {
     const was = S.enabled;
-    S.enabled = v.enabled !== false; S.lang = v.lang || 'ne'; S.danda = v.danda !== false; S.bar = v.bar !== false; S.off = v.disabledHosts || []; S.pref = v.pref || {}; S.en = v.enWords || {};
+    S.enabled = v.enabled !== false; S.lang = v.lang || 'ne'; S.danda = v.danda !== false; S.bar = v.bar !== false; S.vkb = !!v.vkb; S.off = v.disabledHosts || []; S.pref = v.pref || {}; S.en = v.enWords || {};
     if (!first && was !== S.enabled && document.hasFocus()) toast(toggleMsg());
     first = false; if (!active()) { st.last = null; clear(); }
+    syncVkb();
   }).catch(() => {});
   load(); chrome.storage.onChanged.addListener(load);
   let errShown = false;
@@ -75,6 +78,7 @@
     isSchemePrefix = () => false,
     isWwwPrefix = () => false,
   } = globalThis.__tlmGuard || {};
+  const VKB_DATA = globalThis.__tlmKeyboardData || null;
 
   const st = { el: null, word: '', cands: [], sel: 0, seq: 0, skip: '', converted: false, loading: false, pending: null, last: null };
   const cache = new Map();           // `${lang}|${word}` -> cands
@@ -332,6 +336,258 @@
   function hideBar() { if (scrollRaf) { cancelAnimationFrame(scrollRaf); scrollRaf = 0; } if (barEl) barEl.style.display = 'none'; }
   const barOpen = () => !!(barEl && barEl.style.display === 'flex');
 
+  // ---------------------------------------------------------------- floating virtual keyboard (closed shadow root)
+  let vkbHost = null, vkbRoot = null, vkbPanel = null, lastEditable = null;
+  let vkbTab = 'traditional', vkbShift = false, vkbPos = null, vkbDragOff = null;
+  const vkbSupported = () => window === window.top && location.protocol !== 'chrome-extension:' && !!VKB_DATA;
+  function endVkbDrag() {
+    if (vkbDragOff) { vkbDragOff(); vkbDragOff = null; }
+  }
+  function clampVkbPos(left, top) {
+    if (!vkbPanel) return { x: left, y: top };
+    const w = vkbPanel.offsetWidth || 440, h = vkbPanel.offsetHeight || 220;
+    const maxX = Math.max(8, innerWidth - w - 8);
+    const maxY = Math.max(8, innerHeight - h - 8);
+    return { x: Math.max(8, Math.min(left, maxX)), y: Math.max(8, Math.min(top, maxY)) };
+  }
+  function applyVkbPos() {
+    if (!vkbPanel || !vkbPos) return;
+    vkbPos = clampVkbPos(vkbPos.x, vkbPos.y);
+    vkbPanel.style.left = vkbPos.x + 'px';
+    vkbPanel.style.top = vkbPos.y + 'px';
+    vkbPanel.style.right = 'auto';
+    vkbPanel.style.bottom = 'auto';
+  }
+  function vkbTarget() {
+    const activeEl = editableOf(deepActiveElement());
+    if (activeEl) return activeEl;
+    if (lastEditable && lastEditable.isConnected && editableOf(lastEditable)) return lastEditable;
+    return null;
+  }
+  function vkbInsertText(ch) {
+    if (siteOff() || busy) return;
+    const el = vkbTarget();
+    if (!el) return;
+    if (deepActiveElement() !== el && el.focus) el.focus({ preventScroll: true });
+    const hasPending = !!(st.word && st.el === el && st.cands.length);
+    if (hasPending) {
+      if (isVal(el)) { commitSync(el, '', false); replaceSync(el, 0, ch); return; }
+      busy = true;
+      commitAsync(el, '').then(() => (el.isConnected ? replaceAsync(el, 0, ch) : null)).finally(() => { busy = false; });
+      return;
+    }
+    st.last = null; clear();
+    if (isVal(el)) { replaceSync(el, 0, ch); return; }
+    busy = true;
+    replaceAsync(el, 0, ch).finally(() => { busy = false; });
+  }
+  function vkbSpace() {
+    if (siteOff() || busy) return;
+    const el = vkbTarget();
+    if (!el) return;
+    if (deepActiveElement() !== el && el.focus) el.focus({ preventScroll: true });
+    if (st.word && st.el === el && st.cands.length) {
+      if (isVal(el)) { commitSync(el, ' ', true); return; }
+      busy = true; commitAsync(el, ' ').finally(() => { busy = false; }); return;
+    }
+    st.last = null; clear();
+    if (isVal(el)) { replaceSync(el, 0, ' '); return; }
+    busy = true; replaceAsync(el, 0, ' ').finally(() => { busy = false; });
+  }
+  function vkbEnter() {
+    if (siteOff() || busy) return;
+    const el = vkbTarget();
+    if (!el) return;
+    if (deepActiveElement() !== el && el.focus) el.focus({ preventScroll: true });
+    if (st.word && st.el === el && st.cands.length) {
+      if (isVal(el)) { commitSync(el, '', false); pressEnter(el); return; }
+      busy = true; commitAsync(el, '').then(() => (el.isConnected ? pressEnter(el) : null)).finally(() => { busy = false; }); return;
+    }
+    st.last = null; clear(); pressEnter(el);
+  }
+  function vkbBackspace() {
+    if (siteOff() || busy) return;
+    const el = vkbTarget();
+    if (!el) return;
+    if (deepActiveElement() !== el && el.focus) el.focus({ preventScroll: true });
+    if (canRevert(el)) { revert(el); return; }
+    st.last = null; clear();
+    if (isVal(el)) {
+      const a = el.selectionStart, b = el.selectionEnd;
+      if (a !== b) { replaceSync(el, 0, ''); return; }
+      if (a > 0) {
+        const chars = [...el.value.slice(0, a)];
+        const delLen = chars.length ? chars[chars.length - 1].length : 1;
+        replaceSync(el, delLen, '');
+      }
+      return;
+    }
+    const sel = selectionFor(el);
+    if (sel && !sel.isCollapsed) {
+      busy = true; replaceAsync(el, 0, '').finally(() => { busy = false; });
+      return;
+    }
+    const p = caretPos(el);
+    if (p && p.offset > 0) {
+      const chars = [...p.node.data.slice(0, p.offset)];
+      const delLen = chars.length ? chars[chars.length - 1].length : 1;
+      busy = true; replaceAsync(el, delLen, '').finally(() => { busy = false; });
+    } else {
+      try { document.execCommand('delete'); } catch { /* ignore */ }
+    }
+  }
+  function ensureVkb() {
+    if (vkbHost || !vkbSupported()) return;
+    vkbHost = document.createElement('div');
+    vkbHost.style.cssText = 'all:initial;position:fixed;z-index:2147483647;left:0;top:0;pointer-events:none';
+    vkbRoot = vkbHost.attachShadow({ mode: 'closed' });
+    vkbRoot.innerHTML = `<style>
+      ${THEME_CSS}
+      *{box-sizing:border-box}
+      .vkb{pointer-events:auto;position:fixed;right:16px;bottom:16px;width:456px;max-width:calc(100vw - 16px);border-radius:14px;padding:8px 10px 10px;display:none;flex-direction:column;gap:6px;user-select:none;
+        background:var(--s);color:var(--on);border:1px solid var(--olv);box-shadow:0 8px 28px rgba(0,0,0,.22),0 2px 6px rgba(0,0,0,.12);
+        font:400 13px/1 Roboto,'Noto Sans Devanagari',system-ui,sans-serif;-webkit-font-smoothing:antialiased}
+      .vkb.show{display:flex}
+      .hdr{display:flex;align-items:center;gap:6px;cursor:grab;padding-bottom:2px}
+      .hdr.drag{cursor:grabbing}
+      .grip{font:600 12px/1 'Noto Sans Devanagari',Roboto,sans-serif;color:var(--onv);padding:0 4px;white-space:nowrap}
+      .tabs{display:inline-flex;gap:2px;padding:2px;border-radius:8px;background:var(--s2);overflow-x:auto;scrollbar-width:none;flex:1;min-width:0}
+      .tabs::-webkit-scrollbar{display:none}
+      .tab{border:0;background:transparent;color:var(--onv);font:500 11px/1 Roboto,system-ui,sans-serif;height:24px;padding:0 8px;border-radius:6px;cursor:pointer;white-space:nowrap}
+      .tab.on{background:var(--pc);color:var(--on);font-weight:600}
+      .x{border:0;background:transparent;color:var(--onv);width:24px;height:24px;border-radius:6px;font:500 16px/1 Roboto,sans-serif;cursor:pointer;display:grid;place-items:center;flex:none}
+      .x:hover{background:var(--s2);color:var(--on)}
+      .matras{display:grid;grid-template-columns:repeat(13,minmax(0,1fr));gap:3px}
+      .m{border:1px solid var(--olv);background:var(--s2);color:var(--on);height:26px;min-width:0;border-radius:6px;font:500 13px/1 'Noto Sans Devanagari',sans-serif;cursor:pointer;display:grid;place-items:center;padding:0}
+      .m:hover{border-color:var(--p)}
+      .rows{display:flex;flex-direction:column;gap:4px}
+      .row{display:grid;grid-template-columns:repeat(var(--cols,9),minmax(0,1fr));gap:4px}
+      .row.narrow{padding:0 18px}
+      .k{position:relative;border:1px solid var(--olv);background:var(--s2);color:var(--on);height:32px;min-width:0;border-radius:7px;cursor:pointer;display:flex;align-items:center;justify-content:center;padding:0}
+      .k:hover{border-color:var(--p)}
+      .k:active,.m:active,.a:active{transform:translateY(1px)}
+      .d{font:500 14px/1 'Noto Sans Devanagari',sans-serif}
+      .h{position:absolute;top:2px;right:3px;font:400 8px/1 Roboto,sans-serif;color:var(--onv);opacity:.75;pointer-events:none}
+      .acts{display:flex;gap:4px;padding-top:2px}
+      .a{border:1px solid var(--olv);background:var(--s2);color:var(--on);height:28px;padding:0 10px;border-radius:7px;font:500 11px/1 Roboto,system-ui,sans-serif;cursor:pointer;white-space:nowrap}
+      .a:hover{border-color:var(--p)}
+      .a.on,.a.ent{background:var(--sc);color:var(--onsc);border-color:var(--p);font-weight:600}
+      .a.sp{flex:1;color:var(--onv)}
+      [hidden]{display:none!important}
+    </style>
+    <div class="vkb" role="region" aria-label="Devanagari virtual keyboard">
+      <div class="hdr"><span class="grip">⋮⋮ नेपाली</span><div class="tabs" role="tablist"></div><button type="button" class="x" aria-label="Close virtual keyboard" title="Close">×</button></div>
+      <div class="matras"></div>
+      <div class="rows"></div>
+      <div class="acts">
+        <button type="button" class="a sh" data-act="shift" aria-pressed="false">Shift</button>
+        <button type="button" class="a sp" data-act="space">Space</button>
+        <button type="button" class="a" data-act="bksp">Backspace</button>
+        <button type="button" class="a ent" data-act="enter">Enter</button>
+      </div>
+    </div>`;
+    vkbPanel = vkbRoot.querySelector('.vkb');
+    const hdr = vkbRoot.querySelector('.hdr');
+    const tabsEl = vkbRoot.querySelector('.tabs');
+    const matrasEl = vkbRoot.querySelector('.matras');
+    const closeBtn = vkbRoot.querySelector('.x');
+
+    for (const t of VKB_DATA.VKB_TABS) {
+      const b = document.createElement('button');
+      b.type = 'button'; b.className = 'tab'; b.dataset.tab = t.id; b.textContent = t.label;
+      tabsEl.appendChild(b);
+    }
+    for (const m of VKB_DATA.MATRA_STRIP) {
+      const b = document.createElement('button');
+      b.type = 'button'; b.className = 'm'; b.dataset.dev = m.dev; b.title = m.label; b.textContent = m.dev;
+      matrasEl.appendChild(b);
+    }
+
+    vkbPanel.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      if (hdr.contains(e.target) && !e.target.closest('button')) {
+        const r = vkbPanel.getBoundingClientRect();
+        const startX = e.clientX, startY = e.clientY, origL = r.left, origT = r.top;
+        hdr.classList.add('drag');
+        const onMove = (ev) => {
+          vkbPos = clampVkbPos(origL + (ev.clientX - startX), origT + (ev.clientY - startY));
+          applyVkbPos();
+        };
+        const onUp = () => { hdr.classList.remove('drag'); endVkbDrag(); };
+        addEventListener('mousemove', onMove, true);
+        addEventListener('mouseup', onUp, true);
+        vkbDragOff = () => { removeEventListener('mousemove', onMove, true); removeEventListener('mouseup', onUp, true); };
+      }
+    });
+
+    vkbPanel.addEventListener('click', (e) => {
+      const btn = e.target.closest('button');
+      if (!btn) return;
+      if (btn === closeBtn) {
+        S.vkb = false; syncVkb();
+        try { chrome.storage.local.set({ vkb: false }); } catch { /* orphaned */ }
+        return;
+      }
+      if (btn.dataset.tab) { vkbTab = btn.dataset.tab; renderVkb(); return; }
+      if (btn.dataset.dev) { vkbInsertText(btn.dataset.dev); return; }
+      const act = btn.dataset.act;
+      if (act === 'shift') { vkbShift = !vkbShift; renderVkb(); }
+      else if (act === 'space') vkbSpace();
+      else if (act === 'bksp') vkbBackspace();
+      else if (act === 'enter') vkbEnter();
+    });
+
+    (document.documentElement || document).appendChild(vkbHost);
+    renderVkb();
+  }
+  function renderVkb() {
+    if (!vkbRoot || !VKB_DATA) return;
+    const isTrad = vkbTab === 'traditional';
+    vkbRoot.querySelectorAll('.tab').forEach((b) => {
+      const on = b.dataset.tab === vkbTab;
+      b.classList.toggle('on', on);
+      b.setAttribute('aria-selected', String(on));
+    });
+    vkbRoot.querySelector('.matras').hidden = vkbTab === 'symbols';
+    const sh = vkbRoot.querySelector('.sh');
+    sh.hidden = !isTrad;
+    sh.classList.toggle('on', isTrad && vkbShift);
+    sh.setAttribute('aria-pressed', String(isTrad && vkbShift));
+
+    const rows = isTrad
+      ? (vkbShift ? VKB_DATA.TRADITIONAL_LAYOUT.shift : VKB_DATA.TRADITIONAL_LAYOUT.base)
+      : (vkbTab === 'phonetic' ? VKB_DATA.PHONETIC_LAYOUT : VKB_DATA.SYMBOLS_LAYOUT);
+    const rowsEl = vkbRoot.querySelector('.rows');
+    rowsEl.textContent = '';
+    for (const row of rows) {
+      const rEl = document.createElement('div');
+      rEl.className = 'row' + (isTrad && row.length === 7 ? ' narrow' : '');
+      rEl.style.setProperty('--cols', String(row.length));
+      for (const k of row) {
+        const b = document.createElement('button');
+        b.type = 'button'; b.className = 'k'; b.dataset.dev = k.dev;
+        if (k.hint) b.title = `${k.dev} (${k.hint})`;
+        const d = document.createElement('span'); d.className = 'd'; d.textContent = k.dev;
+        b.appendChild(d);
+        if (k.hint) { const h = document.createElement('span'); h.className = 'h'; h.textContent = k.hint; b.appendChild(h); }
+        rEl.appendChild(b);
+      }
+      rowsEl.appendChild(rEl);
+    }
+    if (vkbPos) applyVkbPos();
+  }
+  function syncVkb() {
+    if (!vkbSupported()) return;
+    const show = !!(S.vkb && !siteOff());
+    if (show) {
+      ensureVkb();
+      if (vkbPanel) { vkbPanel.classList.add('show'); if (vkbPos) applyVkbPos(); }
+    } else if (vkbPanel) {
+      vkbPanel.classList.remove('show');
+      endVkbDrag();
+    }
+  }
+
   // ---------------------------------------------------------------- core logic
   let busy = false; const kq = [];                  // keys typed while an async commit is in flight are replayed in order
   let barClick = false, barClickT = 0;
@@ -536,9 +792,13 @@
     else st.last = null;
     if (st.word) { const el = editableOf(composedTarget(e)); if (el) refresh(el); else clear(); }
   }, true);
-  on('focusin', (e) => { if (st.last && editableOf(composedTarget(e)) !== st.last.el) st.last = null; }, true);
+  on('focusin', (e) => {
+    const ed = editableOf(composedTarget(e));
+    if (ed) lastEditable = ed;
+    if (st.last && ed !== st.last.el) st.last = null;
+  }, true);
   on('blur', () => { invalidateMirrorStyle(); mirrorEl = null; mirrorWidth = -1; lastInputEl = null; lastInputPrefix = null; if (!busy) { st.last = null; clear(); } }, true);
-  on('resize', () => { invalidateMirrorStyle(); if (st.word && barOpen()) schedulePosition(); }, true);
+  on('resize', () => { invalidateMirrorStyle(); if (st.word && barOpen()) schedulePosition(); if (vkbPos && vkbPanel && vkbPanel.classList.contains('show')) applyVkbPos(); }, true);
   on('scroll', () => { if (st.word && barOpen()) schedulePosition(); }, true);
 
   // ---------------------------------------------------------------- relayed toasts + context menu actions

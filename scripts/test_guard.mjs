@@ -152,10 +152,14 @@ test('classic IIFE wrapper mirrors docs/js/guard.js and supports idempotent re-i
 
 test('extension entry points load engine/guard.js before content.js', () => {
   const manifest = JSON.parse(fs.readFileSync(path.join(ROOT, 'extension/manifest.json'), 'utf8'));
-  assert.deepEqual(manifest.content_scripts[0].js, ['engine/guard.js', 'content.js']);
+  const jsList = manifest.content_scripts[0].js;
+  const mGuardIdx = jsList.indexOf('engine/guard.js');
+  const mContentIdx = jsList.indexOf('content.js');
+  assert.ok(mGuardIdx >= 0, 'manifest must load engine/guard.js');
+  assert.ok(mContentIdx > mGuardIdx, 'manifest must load engine/guard.js before content.js');
 
   const bg = fs.readFileSync(path.join(ROOT, 'extension/background.js'), 'utf8');
-  assert.match(bg, /CONTENT_SCRIPTS\s*=\s*\[\s*'engine\/guard\.js'\s*,\s*'content\.js'\s*\]/);
+  assert.match(bg, /CONTENT_SCRIPTS\s*=\s*\[\s*'engine\/guard\.js'\s*,\s*'engine\/keyboard-data\.js'\s*,\s*'content\.js'\s*\]/);
   assert.doesNotMatch(bg, /files:\s*\[\s*'content\.js'\s*\]/);
 
   const popup = fs.readFileSync(path.join(ROOT, 'extension/popup.html'), 'utf8');
