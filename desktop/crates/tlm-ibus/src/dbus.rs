@@ -4,7 +4,6 @@
 //! without XWayland or global key hooks.
 
 use crate::config;
-use crate::data;
 use crate::engine::{Action, IbusEngineState, MAX_CANDIDATES};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -319,7 +318,7 @@ impl IbusFactory {
 pub fn run_ibus_daemon() -> Result<(), String> {
     let addr = discover_ibus_address()?;
     let cfg = config::load();
-    let dir = data::find();
+    let dir = tlm_common::data::find();
     if dir.is_none() {
         eprintln!("tlm-ibus: warning: model data directory not found (set TLM_DATA or install to /usr/share/tlm)");
     }
