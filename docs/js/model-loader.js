@@ -339,6 +339,15 @@ export async function loadModelProfile({
     if (name === 'config.json') {
       subCfgObj = subCfgObj || JSON.parse(mem.get(`${singleSub}/config.json`));
       const merged = { ...baseCfg, ...subCfgObj };
+      if (Array.isArray(baseCfg.keep)) {
+        merged.keep = baseCfg.keep;
+      }
+      if (baseCfg.keep_tiers && typeof baseCfg.keep_tiers === 'object') {
+        merged.keep_tiers = {
+          ...(subCfgObj.keep_tiers && typeof subCfgObj.keep_tiers === 'object' ? subCfgObj.keep_tiers : {}),
+          ...baseCfg.keep_tiers,
+        };
+      }
       delete merged.ensemble;
       delete merged.rerank;
       merged.ctx = !!baseCfg.ctx;
