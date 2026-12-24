@@ -5,6 +5,7 @@
 //! beam search or a teacher forced score cost one single-token step per character.
 
 use std::collections::HashMap;
+use std::mem::MaybeUninit;
 use std::sync::Arc;
 
 struct Raw {
@@ -182,24 +183,191 @@ fn dot_i8(w: &[i8], x: &[i8]) -> i32 {
 
 const MAX_IN: usize = 1024;
 
+#[cfg(any(test, not(target_arch = "aarch64")))]
+fn quantize_scalar(x: &[f32], dst: &mut [MaybeUninit<i8>]) -> f32 {
+    let n = x.len();
+    assert!(dst.len() >= n);
+    let mx = x.iter().fold(0f32, |m, v| m.max(v.abs()));
+    if mx <= 0.0 || mx.is_nan() {
+        for q in &mut dst[..n] {
+            q.write(0);
+        }
+        return 1.0;
+    }
+    let scale = mx / 127.0;
+    let inv = 1.0 / scale;
+    for (q, &v) in dst[..n].iter_mut().zip(x) {
+        q.write((v * inv).clamp(-127.0, 127.0).round_ties_even() as i8);
+    }
+    scale
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn quantize_avx2(x: &[f32], dst: &mut [MaybeUninit<i8>]) -> f32 {
+    use std::arch::x86_64::*;
+    let n = x.len();
+    assert!(dst.len() >= n);
+
+    let abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fff_ffffu32 as i32));
+    let mut vmax = _mm256_setzero_ps();
+    let mut i = 0;
+    while i + 8 <= n {
+        // SAFETY: `i + 8 <= n == x.len()`, so the 8-float load is within `x`.
+        let v = _mm256_loadu_ps(x.as_ptr().add(i));
+        vmax = _mm256_max_ps(vmax, _mm256_and_ps(v, abs_mask));
+        i += 8;
+    }
+    let lo = _mm256_castps256_ps128(vmax);
+    let hi = _mm256_extractf128_ps(vmax, 1);
+    let m = _mm_max_ps(lo, hi);
+    let m = _mm_max_ps(m, _mm_movehl_ps(m, m));
+    let m = _mm_max_ss(m, _mm_shuffle_ps(m, m, 0b01_01_01_01));
+    let mut mx = _mm_cvtss_f32(m);
+    while i < n {
+        mx = mx.max(x[i].abs());
+        i += 1;
+    }
+
+    if mx <= 0.0 || mx.is_nan() {
+        // SAFETY: `dst.len() >= n`, so writing `n` zero bytes initializes `dst[..n]` to `0i8`.
+        std::ptr::write_bytes(dst.as_mut_ptr(), 0, n);
+        return 1.0;
+    }
+
+    let scale = mx / 127.0;
+    let inv = 1.0 / scale;
+    let vinv = _mm256_set1_ps(inv);
+    let vmin = _mm256_set1_ps(-127.0);
+    let vmax_c = _mm256_set1_ps(127.0);
+    // Restores sequential order after in-lane `_mm256_packs_epi32` + `_mm256_packs_epi16`.
+    let perm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+
+    let mut i = 0;
+    while i + 32 <= n {
+        // SAFETY: `i + 32 <= n <= x.len()` and `dst.len() >= n`, so all four 8-float loads
+        // and the 32-byte store stay within bounds.
+        let v0 = _mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(_mm256_loadu_ps(x.as_ptr().add(i)), vinv), vmin), vmax_c);
+        let v1 = _mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(_mm256_loadu_ps(x.as_ptr().add(i + 8)), vinv), vmin), vmax_c);
+        let v2 = _mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(_mm256_loadu_ps(x.as_ptr().add(i + 16)), vinv), vmin), vmax_c);
+        let v3 = _mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(_mm256_loadu_ps(x.as_ptr().add(i + 24)), vinv), vmin), vmax_c);
+
+        let q0 = _mm256_cvtps_epi32(v0);
+        let q1 = _mm256_cvtps_epi32(v1);
+        let q2 = _mm256_cvtps_epi32(v2);
+        let q3 = _mm256_cvtps_epi32(v3);
+
+        let p01 = _mm256_packs_epi32(q0, q1);
+        let p23 = _mm256_packs_epi32(q2, q3);
+        let packed = _mm256_permutevar8x32_epi32(_mm256_packs_epi16(p01, p23), perm);
+        _mm256_storeu_si256(dst.as_mut_ptr().add(i) as *mut __m256i, packed);
+        i += 32;
+    }
+    while i < n {
+        dst[i].write((x[i] * inv).clamp(-127.0, 127.0).round_ties_even() as i8);
+        i += 1;
+    }
+    scale
+}
+
+#[cfg(target_arch = "aarch64")]
+fn quantize_neon(x: &[f32], dst: &mut [MaybeUninit<i8>]) -> f32 {
+    use std::arch::aarch64::*;
+    let n = x.len();
+    assert!(dst.len() >= n);
+
+    // SAFETY: NEON is part of the aarch64 baseline; every load stays within `x[..n]`
+    // and every store/write stays within `dst[..n]`.
+    unsafe {
+        let mut vmax = vdupq_n_f32(0.0);
+        let mut i = 0;
+        while i + 4 <= n {
+            let v = vld1q_f32(x.as_ptr().add(i));
+            vmax = vmaxq_f32(vmax, vabsq_f32(v));
+            i += 4;
+        }
+        let mut mx = vmaxvq_f32(vmax);
+        while i < n {
+            mx = mx.max(x[i].abs());
+            i += 1;
+        }
+
+        if mx <= 0.0 || mx.is_nan() {
+            std::ptr::write_bytes(dst.as_mut_ptr(), 0, n);
+            return 1.0;
+        }
+
+        let scale = mx / 127.0;
+        let inv = 1.0 / scale;
+        let vinv = vdupq_n_f32(inv);
+        let vmin = vdupq_n_f32(-127.0);
+        let vmax_c = vdupq_n_f32(127.0);
+
+        let mut i = 0;
+        while i + 16 <= n {
+            let v0 = vminq_f32(vmaxq_f32(vmulq_f32(vld1q_f32(x.as_ptr().add(i)), vinv), vmin), vmax_c);
+            let v1 = vminq_f32(vmaxq_f32(vmulq_f32(vld1q_f32(x.as_ptr().add(i + 4)), vinv), vmin), vmax_c);
+            let v2 = vminq_f32(vmaxq_f32(vmulq_f32(vld1q_f32(x.as_ptr().add(i + 8)), vinv), vmin), vmax_c);
+            let v3 = vminq_f32(vmaxq_f32(vmulq_f32(vld1q_f32(x.as_ptr().add(i + 12)), vinv), vmin), vmax_c);
+
+            let q0 = vcvtnq_s32_f32(v0);
+            let q1 = vcvtnq_s32_f32(v1);
+            let q2 = vcvtnq_s32_f32(v2);
+            let q3 = vcvtnq_s32_f32(v3);
+
+            let p01 = vcombine_s16(vqmovn_s32(q0), vqmovn_s32(q1));
+            let p23 = vcombine_s16(vqmovn_s32(q2), vqmovn_s32(q3));
+            let packed = vcombine_s8(vqmovn_s16(p01), vqmovn_s16(p23));
+            vst1q_s8(dst.as_mut_ptr().add(i) as *mut i8, packed);
+            i += 16;
+        }
+        while i < n {
+            dst[i].write((x[i] * inv).clamp(-127.0, 127.0).round_ties_even() as i8);
+            i += 1;
+        }
+        scale
+    }
+}
+
 struct QuantInput {
-    xq: [i8; MAX_IN],
+    xq: [MaybeUninit<i8>; MAX_IN],
     len: usize,
     scale: f32,
 }
 
 impl QuantInput {
     #[inline]
+    fn as_slice(&self) -> &[i8] {
+        // SAFETY: `QuantInput::quantize` enforces `self.len <= MAX_IN` and initializes
+        // every element in `0..self.len`. `MaybeUninit<i8>` has the same layout as `i8`.
+        unsafe { std::slice::from_raw_parts(self.xq.as_ptr() as *const i8, self.len) }
+    }
+
+    #[inline]
     fn quantize(x: &[f32]) -> Self {
         let n = x.len();
-        debug_assert!(n <= MAX_IN);
-        let mut xq = [0i8; MAX_IN];
-        let mx = x.iter().fold(0f32, |m, v| m.max(v.abs()));
-        let scale = if mx > 0.0 { mx / 127.0 } else { 1.0 };
-        let inv = 1.0 / scale;
-        for (q, v) in xq[..n].iter_mut().zip(x) {
-            *q = (v * inv).round().clamp(-127.0, 127.0) as i8;
-        }
+        assert!(n <= MAX_IN);
+        let mut xq = [MaybeUninit::<i8>::uninit(); MAX_IN];
+        let scale = {
+            #[cfg(target_arch = "x86_64")]
+            {
+                if std::is_x86_feature_detected!("avx2") {
+                    // SAFETY: `assert!(n <= MAX_IN)` ensures `xq[..n]` is in bounds and has
+                    // length `n == x.len()`, and runtime feature detection confirmed AVX2.
+                    unsafe { quantize_avx2(x, &mut xq[..n]) }
+                } else {
+                    quantize_scalar(x, &mut xq[..n])
+                }
+            }
+            #[cfg(target_arch = "aarch64")]
+            {
+                quantize_neon(x, &mut xq[..n])
+            }
+            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+            {
+                quantize_scalar(x, &mut xq[..n])
+            }
+        };
         Self { xq, len: n, scale }
     }
 }
@@ -212,7 +380,7 @@ impl Lin {
         let bytes = &self.data[self.off..self.off + self.n_out * n];
         // SAFETY: u8 and i8 have identical layout.
         let w: &[i8] = unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const i8, bytes.len()) };
-        let xq = &qx.xq[..n];
+        let xq = &qx.as_slice()[..n];
         let k = qx.scale * self.scale;
         #[cfg(target_arch = "x86_64")]
         {
@@ -783,6 +951,44 @@ mod tests {
                 g: (0..d).map(|_| 1.0 + self.next_f32(0.05)).collect(),
                 b: (0..d).map(|_| self.next_f32(0.05)).collect(),
             }
+        }
+    }
+
+    #[test]
+    fn simd_quantize_matches_scalar() {
+        let mut rng = Rng(246813579);
+        let lengths = [0usize, 1, 7, 15, 16, 31, 32, 48, 256, 768];
+        let tie_pattern = [0.5f32, -0.5, 1.5, -1.5, 2.5, -2.5, 126.5, -126.5, 0.0, -0.0, 127.0, -127.0];
+
+        let check_case = |label: &str, x: &[f32]| {
+            let mut ref_buf = [MaybeUninit::<i8>::uninit(); MAX_IN];
+            let ref_scale = quantize_scalar(x, &mut ref_buf[..x.len()]);
+            // SAFETY: `quantize_scalar` initialized all `x.len()` elements of `ref_buf[..x.len()]`.
+            let ref_slice: &[i8] = unsafe { std::slice::from_raw_parts(ref_buf.as_ptr() as *const i8, x.len()) };
+
+            let got = QuantInput::quantize(x);
+            assert_eq!(got.scale.to_bits(), ref_scale.to_bits(), "{label}: scale mismatch");
+            assert_eq!(got.as_slice(), ref_slice, "{label}: quantized bytes mismatch");
+        };
+
+        for &n in &lengths {
+            let random_x: Vec<f32> = (0..n).map(|_| rng.next_f32(5.0)).collect();
+            check_case(&format!("random n={n}"), &random_x);
+
+            let zeros = vec![0.0f32; n];
+            let qz = QuantInput::quantize(&zeros);
+            assert_eq!(qz.scale.to_bits(), 1.0f32.to_bits(), "zeros n={n}: scale must be 1.0");
+            assert!(qz.as_slice().iter().all(|&b| b == 0), "zeros n={n}: all bytes must be 0");
+            check_case(&format!("zeros n={n}"), &zeros);
+
+            let neg_zeros = vec![-0.0f32; n];
+            check_case(&format!("neg_zeros n={n}"), &neg_zeros);
+
+            let mut ties: Vec<f32> = (0..n).map(|i| tie_pattern[i % tie_pattern.len()]).collect();
+            if n > 0 {
+                ties[0] = 127.0;
+            }
+            check_case(&format!("ties n={n}"), &ties);
         }
     }
 
