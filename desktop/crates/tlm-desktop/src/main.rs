@@ -24,6 +24,7 @@ mod config;
 mod hotkey_editor;
 mod hotkeys;
 mod icons;
+mod key_hook;
 mod notify;
 mod os_context;
 mod popup;
@@ -36,10 +37,11 @@ use hotkeys::{
     ModifierTracker,
 };
 use icons::TrayState;
+use key_hook::{GrabController, InputEvent, KeyDecision};
 use muda::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu};
 use notify::ErrorGate;
 use popup::{CandidatePopup, PopupModel};
-use rdev::{listen, EventType, Key};
+use rdev::Key;
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1564,6 +1566,318 @@ fn dispatch_hotkey(
     }
 }
 
+struct ListenerState<F = fn(&mut os_context::PlatformState) -> os_context::FocusContext> {
+    mod_tracker: ModifierTracker,
+    guard: InputGuard,
+    focus_cache: os_context::FocusCache<F>,
+    suppressed_keys: Vec<Key>,
+}
+
+impl ListenerState {
+    fn new() -> Self {
+        Self {
+            mod_tracker: ModifierTracker::default(),
+            guard: InputGuard::default(),
+            focus_cache: os_context::FocusCache::new(),
+            suppressed_keys: Vec::with_capacity(4),
+        }
+    }
+}
+
+impl<F> ListenerState<F>
+where
+    F: FnMut(&mut os_context::PlatformState) -> os_context::FocusContext,
+{
+    fn mark_suppressed(&mut self, k: Key) {
+        if !self.suppressed_keys.contains(&k) {
+            self.suppressed_keys.push(k);
+        }
+    }
+
+    fn take_suppressed(&mut self, k: Key) -> bool {
+        if let Some(pos) = self.suppressed_keys.iter().position(|&x| x == k) {
+            self.suppressed_keys.swap_remove(pos);
+            true
+        } else {
+            false
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_event(
+        &mut self,
+        event: InputEvent,
+        tx: &Sender<Job>,
+        enabled: &AtomicBool,
+        preeti: &AtomicBool,
+        reset_buf: &AtomicBool,
+        excluded_apps: &RwLock<Vec<String>>,
+        hotkeys: &RwLock<Hotkeys>,
+        recording_hotkeys: &AtomicBool,
+        live: &Mutex<LiveState>,
+        grab: &GrabController,
+        send_ui: &mut impl FnMut(AppEvent),
+    ) -> KeyDecision {
+        if QUITTING.load(Ordering::SeqCst) || INJECTING.load(Ordering::SeqCst) {
+            return KeyDecision::Pass;
+        }
+        if reset_buf.swap(false, Ordering::SeqCst) {
+            self.guard.reset_buffers();
+            self.focus_cache.invalidate();
+            live.lock().unwrap().clear();
+            grab.release_all();
+            send_ui(AppEvent::HidePopup);
+        }
+        match event {
+            InputEvent::ButtonPress => {
+                self.focus_cache.invalidate();
+                self.guard.reset_buffers();
+                live.lock().unwrap().clear();
+                grab.release_all();
+                send_ui(AppEvent::HidePopup);
+                let focus = self.focus_cache.get();
+                let (paused_reason, focus_changed) = {
+                    let list = excluded_apps.read().unwrap_or_else(|e| e.into_inner());
+                    self.guard.update_focus(&focus, &list)
+                };
+                if focus_changed {
+                    send_ui(AppEvent::FocusChanged {
+                        app_id: focus.app_id.clone(),
+                        display_name: focus.app_display_name(),
+                        paused_reason,
+                    });
+                }
+                KeyDecision::Pass
+            }
+            InputEvent::KeyRelease(k) => {
+                if self.mod_tracker.on_release(k) {
+                    MODS_DOWN.store(self.mod_tracker.any(), Ordering::SeqCst);
+                }
+                if self.take_suppressed(k) {
+                    KeyDecision::Suppress
+                } else {
+                    KeyDecision::Pass
+                }
+            }
+            InputEvent::KeyPress(k) => {
+                if self.mod_tracker.on_press(k) {
+                    MODS_DOWN.store(self.mod_tracker.any(), Ordering::SeqCst);
+                    return KeyDecision::Pass;
+                }
+                let mods = self.mod_tracker.modifiers();
+                let (shift, ctrl, alt, meta) = (mods.shift, mods.ctrl, mods.alt, mods.meta);
+
+                if recording_hotkeys.load(Ordering::Acquire) {
+                    self.guard.reset_buffers();
+                    live.lock().unwrap().clear();
+                    grab.release_all();
+                    send_ui(AppEvent::HidePopup);
+                    send_ui(AppEvent::RecorderKeyCaptured { mods, key: k });
+                    return KeyDecision::Pass;
+                }
+
+                if ctrl || alt || meta || matches!(k, Key::Tab | Key::Return | Key::KpReturn) {
+                    self.focus_cache.invalidate();
+                }
+                let focus = self.focus_cache.get();
+                let (paused_reason, focus_changed) = {
+                    let list = excluded_apps.read().unwrap_or_else(|e| e.into_inner());
+                    self.guard.update_focus(&focus, &list)
+                };
+                if focus_changed {
+                    live.lock().unwrap().clear();
+                    grab.release_all();
+                    send_ui(AppEvent::HidePopup);
+                    send_ui(AppEvent::FocusChanged {
+                        app_id: focus.app_id.clone(),
+                        display_name: focus.app_display_name(),
+                        paused_reason: paused_reason.clone(),
+                    });
+                }
+                if let Some(t) = &self.guard.pending {
+                    let mut t = t.lock().unwrap();
+                    if !t.started {
+                        if paused_reason.is_some() || ctrl || alt || meta {
+                            t.abort = true;
+                        } else if let Some(c) = letter(k, shift) {
+                            t.extra.push(c);
+                        } else if let Some(d) = delimiter(k, shift) {
+                            t.extra.push(d);
+                        } else if k == Key::Backspace {
+                            if t.extra.pop().is_none() {
+                                t.abort = true;
+                            }
+                        } else {
+                            t.abort = true;
+                        }
+                    }
+                }
+                if mods.has_non_shift() {
+                    let matched_action = {
+                        let hk = hotkeys.read().unwrap_or_else(|e| e.into_inner());
+                        let is_enabled = enabled.load(Ordering::SeqCst);
+                        let action = hk.match_action(mods, k);
+                        let dispatch = dispatch_hotkey(
+                            &hk,
+                            mods,
+                            k,
+                            is_enabled,
+                            paused_reason.is_some(),
+                            self.guard.fresh,
+                        );
+                        (action, dispatch)
+                    };
+                    if let (Some(_), dispatch) = matched_action {
+                        match dispatch {
+                            HotkeyDispatch::Toggle => {
+                                let next = !enabled.load(Ordering::SeqCst);
+                                enabled.store(next, Ordering::SeqCst);
+                                self.guard.reset_buffers();
+                                live.lock().unwrap().clear();
+                                grab.release_all();
+                                send_ui(AppEvent::HidePopup);
+                                send_ui(AppEvent::ToggleChanged(next));
+                            }
+                            HotkeyDispatch::Cycle => {
+                                let _ = tx.send(Job::Cycle);
+                            }
+                            HotkeyDispatch::Revert => {
+                                let _ = tx.send(Job::Revert);
+                                self.guard.fresh = false;
+                            }
+                            HotkeyDispatch::Tool(tool) => {
+                                self.guard.reset_buffers();
+                                live.lock().unwrap().clear();
+                                grab.release_all();
+                                send_ui(AppEvent::HidePopup);
+                                let _ = tx.send(Job::Tool(tool));
+                            }
+                            HotkeyDispatch::None => {}
+                        }
+                        return KeyDecision::Pass;
+                    }
+                }
+                if !enabled.load(Ordering::SeqCst) || paused_reason.is_some() {
+                    return KeyDecision::Pass;
+                }
+                if !ctrl
+                    && !alt
+                    && !meta
+                    && !self.guard.buf.is_empty()
+                    && !self.guard.span.is_guarded()
+                {
+                    if k == Key::Escape {
+                        let had_candidates = {
+                            let mut st = live.lock().unwrap();
+                            let had = !st.candidates.is_empty();
+                            if had {
+                                st.clear();
+                            }
+                            had
+                        };
+                        if had_candidates {
+                            self.guard.reset_buffers();
+                            grab.release_all();
+                            send_ui(AppEvent::HidePopup);
+                            self.mark_suppressed(k);
+                            return KeyDecision::Suppress;
+                        }
+                    }
+                    if k == Key::DownArrow {
+                        let use_preeti = preeti.load(Ordering::SeqCst);
+                        if let Some(model) = live.lock().unwrap().move_selection(1, use_preeti) {
+                            send_ui(AppEvent::ShowPopup(model));
+                            self.mark_suppressed(k);
+                            return KeyDecision::Suppress;
+                        }
+                    }
+                    if k == Key::UpArrow {
+                        let use_preeti = preeti.load(Ordering::SeqCst);
+                        if let Some(model) = live.lock().unwrap().move_selection(-1, use_preeti) {
+                            send_ui(AppEvent::ShowPopup(model));
+                            self.mark_suppressed(k);
+                            return KeyDecision::Suppress;
+                        }
+                    }
+                    if let Some(idx) = candidate_digit(k, shift) {
+                        let can_pick = {
+                            let mut st = live.lock().unwrap();
+                            if idx < st.candidates.len() {
+                                st.clear();
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if can_pick {
+                            let roman = std::mem::take(&mut self.guard.buf);
+                            self.guard.span.clear();
+                            self.guard.fresh = true;
+                            grab.release_all();
+                            send_ui(AppEvent::HidePopup);
+                            let _ = tx.send(Job::CommitPick { roman, idx, extra_erase: 0 });
+                            self.mark_suppressed(k);
+                            return KeyDecision::Suppress;
+                        }
+                    }
+                }
+                match self.guard.handle_key_press(k, shift, ctrl, alt, meta) {
+                    KeyAction::Warm => {
+                        if should_queue_warm(&ENGINE_LOADED, &WARM_PENDING) {
+                            let _ = tx.send(Job::Warm);
+                        }
+                        if !self.guard.buf.is_empty() && !self.guard.span.is_guarded() {
+                            let seq = {
+                                let mut st = live.lock().unwrap();
+                                st.seq = st.seq.wrapping_add(1);
+                                st.seq
+                            };
+                            let _ = tx.send(Job::Preview { roman: self.guard.buf.clone(), seq });
+                        }
+                    }
+                    KeyAction::Convert { roman, delimiter, typed } => {
+                        let selected = {
+                            let mut st = live.lock().unwrap();
+                            let s = st.selected;
+                            st.clear();
+                            s
+                        };
+                        grab.release_all();
+                        send_ui(AppEvent::HidePopup);
+                        let _ = tx.send(Job::Convert { roman, delimiter, selected, typed });
+                    }
+                    KeyAction::None => {
+                        if !self.guard.buf.is_empty()
+                            && !self.guard.span.is_guarded()
+                            && (letter(k, shift).is_some() || k == Key::Backspace)
+                        {
+                            let seq = {
+                                let mut st = live.lock().unwrap();
+                                st.seq = st.seq.wrapping_add(1);
+                                st.seq
+                            };
+                            let _ = tx.send(Job::Preview { roman: self.guard.buf.clone(), seq });
+                        } else {
+                            let had_live = {
+                                let mut st = live.lock().unwrap();
+                                let had = !st.roman.is_empty() || !st.candidates.is_empty();
+                                st.clear();
+                                had
+                            };
+                            if had_live {
+                                grab.release_all();
+                                send_ui(AppEvent::HidePopup);
+                            }
+                        }
+                    }
+                }
+                KeyDecision::Pass
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn spawn_listener(
     tx: Sender<Job>,
     enabled: Arc<AtomicBool>,
@@ -1573,6 +1887,7 @@ fn spawn_listener(
     hotkeys: Arc<RwLock<Hotkeys>>,
     recording_hotkeys: Arc<AtomicBool>,
     live: Arc<Mutex<LiveState>>,
+    grab: GrabController,
     errors: Arc<ErrorGate>,
     proxy: EventLoopProxy<AppEvent>,
     running: Arc<AtomicBool>,
@@ -1581,235 +1896,31 @@ fn spawn_listener(
         return;
     }
     let _ = std::thread::Builder::new().name("tlm-listener".into()).spawn(move || {
-        let mut mod_tracker = ModifierTracker::default();
-        let mut guard = InputGuard::default();
-        let mut focus_cache = os_context::FocusCache::new();
-
+        let mut listener_state = ListenerState::new();
         let cb_proxy = proxy.clone();
-        let result = listen(move |event| {
-            if QUITTING.load(Ordering::SeqCst) || INJECTING.load(Ordering::SeqCst) {
-                return;
-            }
-            if reset_buf.swap(false, Ordering::SeqCst) {
-                guard.reset_buffers();
-                focus_cache.invalidate();
-                live.lock().unwrap().clear();
-                let _ = cb_proxy.send_event(AppEvent::HidePopup);
-            }
-            match event.event_type {
-                EventType::ButtonPress(_) => {
-                    focus_cache.invalidate();
-                    guard.reset_buffers();
-                    live.lock().unwrap().clear();
-                    let _ = cb_proxy.send_event(AppEvent::HidePopup);
-                    let focus = focus_cache.get();
-                    let (paused_reason, focus_changed) = {
-                        let list = excluded_apps.read().unwrap_or_else(|e| e.into_inner());
-                        guard.update_focus(&focus, &list)
-                    };
-                    if focus_changed {
-                        let _ = cb_proxy.send_event(AppEvent::FocusChanged {
-                            app_id: focus.app_id.clone(),
-                            display_name: focus.app_display_name(),
-                            paused_reason,
-                        });
-                    }
-                }
-                EventType::KeyRelease(k) => {
-                    if mod_tracker.on_release(k) {
-                        MODS_DOWN.store(mod_tracker.any(), Ordering::SeqCst);
-                    }
-                }
-                EventType::KeyPress(k) => {
-                    if mod_tracker.on_press(k) {
-                        MODS_DOWN.store(mod_tracker.any(), Ordering::SeqCst);
-                        return;
-                    }
-                    let mods = mod_tracker.modifiers();
-                    let (shift, ctrl, alt, meta) = (mods.shift, mods.ctrl, mods.alt, mods.meta);
-
-                    if recording_hotkeys.load(Ordering::Acquire) {
-                        guard.reset_buffers();
-                        live.lock().unwrap().clear();
-                        let _ = cb_proxy.send_event(AppEvent::HidePopup);
-                        let _ = cb_proxy.send_event(AppEvent::RecorderKeyCaptured { mods, key: k });
-                        return;
-                    }
-
-                    if ctrl || alt || meta || matches!(k, Key::Tab | Key::Return | Key::KpReturn) {
-                        focus_cache.invalidate();
-                    }
-                    let focus = focus_cache.get();
-                    let (paused_reason, focus_changed) = {
-                        let list = excluded_apps.read().unwrap_or_else(|e| e.into_inner());
-                        guard.update_focus(&focus, &list)
-                    };
-                    if focus_changed {
-                        live.lock().unwrap().clear();
-                        let _ = cb_proxy.send_event(AppEvent::HidePopup);
-                        let _ = cb_proxy.send_event(AppEvent::FocusChanged {
-                            app_id: focus.app_id.clone(),
-                            display_name: focus.app_display_name(),
-                            paused_reason: paused_reason.clone(),
-                        });
-                    }
-                    if let Some(t) = &guard.pending {
-                        let mut t = t.lock().unwrap();
-                        if !t.started {
-                            if paused_reason.is_some() || ctrl || alt || meta {
-                                t.abort = true;
-                            } else if let Some(c) = letter(k, shift) {
-                                t.extra.push(c);
-                            } else if let Some(d) = delimiter(k, shift) {
-                                t.extra.push(d);
-                            } else if k == Key::Backspace {
-                                if t.extra.pop().is_none() {
-                                    t.abort = true;
-                                }
-                            } else {
-                                t.abort = true;
-                            }
-                        }
-                    }
-                    if mods.has_non_shift() {
-                        let matched_action = {
-                            let hk = hotkeys.read().unwrap_or_else(|e| e.into_inner());
-                            let is_enabled = enabled.load(Ordering::SeqCst);
-                            let action = hk.match_action(mods, k);
-                            let dispatch = dispatch_hotkey(
-                                &hk,
-                                mods,
-                                k,
-                                is_enabled,
-                                paused_reason.is_some(),
-                                guard.fresh,
-                            );
-                            (action, dispatch)
-                        };
-                        if let (Some(_), dispatch) = matched_action {
-                            match dispatch {
-                                HotkeyDispatch::Toggle => {
-                                    let next = !enabled.load(Ordering::SeqCst);
-                                    enabled.store(next, Ordering::SeqCst);
-                                    guard.reset_buffers();
-                                    live.lock().unwrap().clear();
-                                    let _ = cb_proxy.send_event(AppEvent::HidePopup);
-                                    let _ = cb_proxy.send_event(AppEvent::ToggleChanged(next));
-                                }
-                                HotkeyDispatch::Cycle => {
-                                    let _ = tx.send(Job::Cycle);
-                                }
-                                HotkeyDispatch::Revert => {
-                                    let _ = tx.send(Job::Revert);
-                                    guard.fresh = false;
-                                }
-                                HotkeyDispatch::Tool(tool) => {
-                                    guard.reset_buffers();
-                                    live.lock().unwrap().clear();
-                                    let _ = cb_proxy.send_event(AppEvent::HidePopup);
-                                    let _ = tx.send(Job::Tool(tool));
-                                }
-                                HotkeyDispatch::None => {}
-                            }
-                            return;
-                        }
-                    }
-                    if !enabled.load(Ordering::SeqCst) || paused_reason.is_some() {
-                        return;
-                    }
-                    if !ctrl && !alt && !meta && !guard.buf.is_empty() && !guard.span.is_guarded() {
-                        if k == Key::Escape {
-                            guard.reset_buffers();
-                            live.lock().unwrap().clear();
-                            let _ = cb_proxy.send_event(AppEvent::HidePopup);
-                            return;
-                        }
-                        if k == Key::DownArrow {
-                            let use_preeti = preeti.load(Ordering::SeqCst);
-                            if let Some(model) = live.lock().unwrap().move_selection(1, use_preeti) {
-                                let _ = cb_proxy.send_event(AppEvent::ShowPopup(model));
-                            }
-                            return;
-                        }
-                        if k == Key::UpArrow {
-                            let use_preeti = preeti.load(Ordering::SeqCst);
-                            if let Some(model) = live.lock().unwrap().move_selection(-1, use_preeti) {
-                                let _ = cb_proxy.send_event(AppEvent::ShowPopup(model));
-                            }
-                            return;
-                        }
-                        if let Some(idx) = candidate_digit(k, shift) {
-                            let can_pick = {
-                                let st = live.lock().unwrap();
-                                idx < st.candidates.len()
-                            };
-                            if can_pick {
-                                let roman = std::mem::take(&mut guard.buf);
-                                guard.span.clear();
-                                guard.fresh = true;
-                                live.lock().unwrap().clear();
-                                let _ = cb_proxy.send_event(AppEvent::HidePopup);
-                                let _ = tx.send(Job::CommitPick { roman, idx, extra_erase: 1 });
-                                return;
-                            }
-                        }
-                    }
-                    match guard.handle_key_press(k, shift, ctrl, alt, meta) {
-                        KeyAction::Warm => {
-                            if should_queue_warm(&ENGINE_LOADED, &WARM_PENDING) {
-                                let _ = tx.send(Job::Warm);
-                            }
-                            if !guard.buf.is_empty() && !guard.span.is_guarded() {
-                                let seq = {
-                                    let mut st = live.lock().unwrap();
-                                    st.seq = st.seq.wrapping_add(1);
-                                    st.seq
-                                };
-                                let _ = tx.send(Job::Preview { roman: guard.buf.clone(), seq });
-                            }
-                        }
-                        KeyAction::Convert { roman, delimiter, typed } => {
-                            let selected = {
-                                let mut st = live.lock().unwrap();
-                                let s = st.selected;
-                                st.clear();
-                                s
-                            };
-                            let _ = cb_proxy.send_event(AppEvent::HidePopup);
-                            let _ = tx.send(Job::Convert { roman, delimiter, selected, typed });
-                        }
-                        KeyAction::None => {
-                            if !guard.buf.is_empty()
-                                && !guard.span.is_guarded()
-                                && (letter(k, shift).is_some() || k == Key::Backspace)
-                            {
-                                let seq = {
-                                    let mut st = live.lock().unwrap();
-                                    st.seq = st.seq.wrapping_add(1);
-                                    st.seq
-                                };
-                                let _ = tx.send(Job::Preview { roman: guard.buf.clone(), seq });
-                            } else {
-                                let had_live = {
-                                    let mut st = live.lock().unwrap();
-                                    let had = !st.roman.is_empty() || !st.candidates.is_empty();
-                                    st.clear();
-                                    had
-                                };
-                                if had_live {
-                                    let _ = cb_proxy.send_event(AppEvent::HidePopup);
-                                }
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
+        let cb_grab = grab.clone();
+        let result = key_hook::run_grabber(move |event| {
+            listener_state.handle_event(
+                event,
+                &tx,
+                &enabled,
+                &preeti,
+                &reset_buf,
+                &excluded_apps,
+                &hotkeys,
+                &recording_hotkeys,
+                &live,
+                &cb_grab,
+                &mut |ev| {
+                    let _ = cb_proxy.send_event(ev);
+                },
+            )
         });
+        grab.release_all();
         running.store(false, Ordering::SeqCst);
         if let Err(e) = result {
             if !QUITTING.load(Ordering::SeqCst) {
-                errors.notify_listener(&format!("{e:?}"));
+                errors.notify_listener(&e);
                 let _ = proxy.send_event(AppEvent::ErrorState(ErrorKind::Listener));
             }
         }
@@ -1978,6 +2089,7 @@ fn main() {
     let recording_hotkeys = Arc::new(AtomicBool::new(false));
     let listener_running = Arc::new(AtomicBool::new(false));
     let live_state = Arc::new(Mutex::new(LiveState::default()));
+    let grab_controller = GrabController::new();
 
     let state = WorkerState::new(config::load_user(), dir, errors.clone(), Some(proxy.clone()));
     let (tx, rx) = channel::<Job>();
@@ -1993,7 +2105,7 @@ fn main() {
             .expect("spawn worker thread"),
     );
 
-    // Move rdev::listen to a dedicated listener thread so the main thread runs the native UI event loop.
+    // Run the active conditional key grabber on a dedicated thread so the main thread runs the native UI event loop.
     spawn_listener(
         tx.clone(),
         enabled_flag.clone(),
@@ -2003,6 +2115,7 @@ fn main() {
         hotkeys_shared.clone(),
         recording_hotkeys.clone(),
         live_state.clone(),
+        grab_controller.clone(),
         errors.clone(),
         proxy.clone(),
         listener_running.clone(),
@@ -2136,11 +2249,13 @@ fn main() {
             }
             Event::UserEvent(app_event) => match app_event {
                 AppEvent::ShowPopup(model) => {
+                    grab_controller.set_active_candidates(model.candidates.len());
                     if let Some(ref mut p) = candidate_popup {
                         p.show(&model);
                     }
                 }
                 AppEvent::HidePopup => {
+                    grab_controller.release_all();
                     if let Some(ref mut p) = candidate_popup {
                         p.hide();
                     }
@@ -2240,6 +2355,7 @@ fn main() {
                     cfg.enabled = is_on;
                     let _ = config::save(&cfg);
                     if !is_on {
+                        grab_controller.release_all();
                         if let Some(ref mut p) = candidate_popup {
                             p.hide();
                         }
@@ -2377,6 +2493,7 @@ fn main() {
                                     hotkeys_shared.clone(),
                                     recording_hotkeys.clone(),
                                     live_state.clone(),
+                                    grab_controller.clone(),
                                     errors.clone(),
                                     proxy.clone(),
                                     listener_running.clone(),
@@ -2664,6 +2781,7 @@ fn main() {
                     } else if ev.id == h.quit_id {
                         QUITTING.store(true, Ordering::SeqCst);
                         recording_hotkeys.store(false, Ordering::Release);
+                        grab_controller.release_all();
                         if let Some(tx) = job_tx.take() {
                             let _ = tx.send(Job::Quit);
                         }
@@ -3447,5 +3565,142 @@ mod tests {
         assert!(tools_mac[0].1.contains("⌃⌥F"));
         assert!(tools_mac[1].1.contains("⌃⌥U"));
         assert!(tools_mac[2].1.contains("⌃⌥P"));
+    }
+
+    #[test]
+    fn active_key_grabber_suppresses_only_visible_popup_keys_and_uses_zero_extra_erase() {
+        QUITTING.store(false, Ordering::SeqCst);
+        INJECTING.store(false, Ordering::SeqCst);
+
+        let (tx, rx) = channel::<Job>();
+        let enabled = AtomicBool::new(true);
+        let preeti = AtomicBool::new(false);
+        let reset_buf = AtomicBool::new(false);
+        let excluded = RwLock::new(config::default_excluded_apps());
+        let hotkeys = RwLock::new(Hotkeys::from_preset(HotkeyPreset::CtrlAlt));
+        let recording = AtomicBool::new(false);
+        let live = Mutex::new(LiveState::default());
+        let grab = GrabController::new();
+        let mut ui_events = Vec::new();
+
+        let focus_state = Arc::new(Mutex::new(os_context::FocusContext {
+            app_id: Some("slack".into()),
+            display_name: Some("Slack".into()),
+            is_password_field: false,
+        }));
+        let focus_clone = focus_state.clone();
+        let mut listener = ListenerState {
+            mod_tracker: ModifierTracker::default(),
+            guard: InputGuard::default(),
+            focus_cache: os_context::FocusCache::with_query(Duration::from_millis(0), move |_| {
+                focus_clone.lock().unwrap().clone()
+            }),
+            suppressed_keys: Vec::new(),
+        };
+
+        macro_rules! feed {
+            ($ev:expr) => {
+                listener.handle_event(
+                    $ev,
+                    &tx,
+                    &enabled,
+                    &preeti,
+                    &reset_buf,
+                    &excluded,
+                    &hotkeys,
+                    &recording,
+                    &live,
+                    &grab,
+                    &mut |ev| ui_events.push(ev),
+                )
+            };
+        }
+
+        // 1. Before any word is typed, arrows/Escape/digits pass through to the OS.
+        for k in [Key::DownArrow, Key::UpArrow, Key::Escape, Key::Num1] {
+            let dec = feed!(InputEvent::KeyPress(k));
+            assert_eq!(dec, KeyDecision::Pass, "expected Pass when buffer empty for {k:?}");
+        }
+
+        // 2. Type "kam" — letters always pass through.
+        for k in [Key::KeyK, Key::KeyA, Key::KeyM] {
+            assert_eq!(feed!(InputEvent::KeyPress(k)), KeyDecision::Pass);
+        }
+        assert_eq!(listener.guard.buf, "kam");
+
+        // 3. Before candidates are populated (popup not visible), DownArrow passes through.
+        assert_eq!(feed!(InputEvent::KeyPress(Key::DownArrow)), KeyDecision::Pass);
+
+        // Retype "kam" and populate 3 visible candidates in LiveState.
+        for k in [Key::KeyK, Key::KeyA, Key::KeyM] {
+            let _ = feed!(InputEvent::KeyPress(k));
+        }
+        {
+            let mut st = live.lock().unwrap();
+            st.roman = "kam".into();
+            st.candidates = vec!["काम".into(), "कम".into(), "कम्".into()];
+            st.selected = 0;
+        }
+
+        // 4. DownArrow and UpArrow are suppressed (both press and release) and move selection.
+        assert_eq!(feed!(InputEvent::KeyPress(Key::DownArrow)), KeyDecision::Suppress);
+        assert_eq!(feed!(InputEvent::KeyRelease(Key::DownArrow)), KeyDecision::Suppress);
+        assert_eq!(live.lock().unwrap().selected, 1);
+
+        assert_eq!(feed!(InputEvent::KeyPress(Key::UpArrow)), KeyDecision::Suppress);
+        assert_eq!(live.lock().unwrap().selected, 0);
+
+        // 5. Out-of-range digit '5' (only 3 candidates) is NOT suppressed.
+        assert_eq!(feed!(InputEvent::KeyPress(Key::Num5)), KeyDecision::Pass);
+
+        // 6. Retype "kam", populate 3 candidates, and press '2' -> suppressed + CommitPick extra_erase == 0.
+        for k in [Key::KeyK, Key::KeyA, Key::KeyM] {
+            let _ = feed!(InputEvent::KeyPress(k));
+        }
+        {
+            let mut st = live.lock().unwrap();
+            st.roman = "kam".into();
+            st.candidates = vec!["काम".into(), "कम".into(), "कम्".into()];
+            st.selected = 0;
+        }
+        while rx.try_recv().is_ok() {}
+        assert_eq!(feed!(InputEvent::KeyPress(Key::Num2)), KeyDecision::Suppress);
+        match rx.try_recv().expect("expected CommitPick job") {
+            Job::CommitPick { roman, idx, extra_erase } => {
+                assert_eq!(roman, "kam");
+                assert_eq!(idx, 1);
+                assert_eq!(extra_erase, 0);
+            }
+            _ => panic!("expected Job::CommitPick"),
+        }
+
+        // 7. Escape while popup is visible is suppressed and clears the buffer.
+        for k in [Key::KeyN, Key::KeyE, Key::KeyP] {
+            let _ = feed!(InputEvent::KeyPress(k));
+        }
+        {
+            let mut st = live.lock().unwrap();
+            st.roman = "nep".into();
+            st.candidates = vec!["नेप".into()];
+            st.selected = 0;
+        }
+        assert_eq!(feed!(InputEvent::KeyPress(Key::Escape)), KeyDecision::Suppress);
+        assert!(listener.guard.buf.is_empty());
+        assert!(live.lock().unwrap().candidates.is_empty());
+
+        // 8. When disabled or in a password field, Escape and arrows pass through.
+        for k in [Key::KeyN, Key::KeyE] {
+            let _ = feed!(InputEvent::KeyPress(k));
+        }
+        {
+            let mut st = live.lock().unwrap();
+            st.roman = "ne".into();
+            st.candidates = vec!["ने".into()];
+        }
+        enabled.store(false, Ordering::SeqCst);
+        assert_eq!(feed!(InputEvent::KeyPress(Key::Escape)), KeyDecision::Pass);
+        enabled.store(true, Ordering::SeqCst);
+        focus_state.lock().unwrap().is_password_field = true;
+        assert_eq!(feed!(InputEvent::KeyPress(Key::DownArrow)), KeyDecision::Pass);
     }
 }
