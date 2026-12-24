@@ -587,6 +587,105 @@ export async function convertDocx(buffer, direction = 'preeti2uni', opts = {}) {
   };
 }
 
+function escapeXml(text) {
+  return String(text)
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+/**
+ * Build a minimal valid .docx archive from plain text.
+ * @param {string} text
+ * @param {{ font?: string }} [opts]
+ * @returns {Promise<Uint8Array>}
+ */
+export async function buildDocxFromText(text, { font = 'Noto Sans Devanagari' } = {}) {
+  const safeFont = escapeXml(font || 'Noto Sans Devanagari');
+  const lines = String(text ?? '').replace(/\r\n?/g, '\n').split('\n');
+
+  const paragraphs = lines.map((line) => {
+    if (!line) return '    <w:p/>';
+    const escaped = escapeXml(line);
+    const spaceAttr = /^\s|\s$| {2}/.test(line) ? ' xml:space="preserve"' : '';
+    return `    <w:p><w:r><w:rPr><w:rFonts w:ascii="${safeFont}" w:hAnsi="${safeFont}" w:cs="${safeFont}" w:eastAsia="${safeFont}"/></w:rPr><w:t${spaceAttr}>${escaped}</w:t></w:r></w:p>`;
+  }).join('\n');
+
+  const contentTypesXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+  <Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>
+</Types>
+`;
+
+  const relsXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>
+`;
+
+  const docRelsXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+</Relationships>
+`;
+
+  const stylesXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:styles xmlns:w="${W_NS}">
+  <w:docDefaults>
+    <w:rPrDefault>
+      <w:rPr>
+        <w:rFonts w:ascii="${safeFont}" w:hAnsi="${safeFont}" w:cs="${safeFont}" w:eastAsia="${safeFont}"/>
+        <w:sz w:val="24"/>
+        <w:szCs w:val="24"/>
+        <w:lang w:val="ne-NP" w:bidi="ne-NP"/>
+      </w:rPr>
+    </w:rPrDefault>
+    <w:pPrDefault>
+      <w:pPr>
+        <w:spacing w:after="120" w:line="276" w:lineRule="auto"/>
+      </w:pPr>
+    </w:pPrDefault>
+  </w:docDefaults>
+  <w:style w:type="paragraph" w:default="1" w:styleId="Normal">
+    <w:name w:val="Normal"/>
+    <w:rPr>
+      <w:rFonts w:ascii="${safeFont}" w:hAnsi="${safeFont}" w:cs="${safeFont}" w:eastAsia="${safeFont}"/>
+    </w:rPr>
+  </w:style>
+</w:styles>
+`;
+
+  const documentXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="${W_NS}">
+  <w:body>
+${paragraphs}
+    <w:sectPr/>
+  </w:body>
+</w:document>
+`;
+
+  const entry = (name, xml) => ({
+    name,
+    modified: true,
+    uncompressed: enc.encode(xml),
+    flags: 0,
+  });
+
+  return zipEntries([
+    entry('[Content_Types].xml', contentTypesXml),
+    entry('_rels/.rels', relsXml),
+    entry('word/_rels/document.xml.rels', docRelsXml),
+    entry('word/styles.xml', stylesXml),
+    entry('word/document.xml', documentXml),
+  ]);
+}
+
 /* ---------- HTML stripping & export helpers ---------- */
 
 // Matches real HTML tags (e.g. <p>, </div>, <br/>, <a href="...">) without matching Preeti '?' ('<')
