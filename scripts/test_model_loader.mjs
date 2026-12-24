@@ -7,6 +7,7 @@ import {
   fetchModelAsset,
   loadModelProfile,
   openCache,
+  resetGgufUnavailable,
 } from '../docs/js/model-loader.js';
 import { openCache as workerOpenCache } from '../docs/js/worker.js';
 
@@ -200,6 +201,7 @@ test('loadModelProfile streams throttled byte progress and resets per-load state
   const coldEvents = [];
   const t1 = await loadModelProfile({
     profile: 'v8_compact',
+    preferGguf: false,
     Transliterator: fakeTransliterator,
     UniTLM: fakeTransliterator,
     getOrtFn: async () => ({ env: { wasm: {} } }),
@@ -225,6 +227,7 @@ test('loadModelProfile streams throttled byte progress and resets per-load state
   const cachedEvents = [];
   const t2 = await loadModelProfile({
     profile: 'v8_compact',
+    preferGguf: false,
     Transliterator: fakeTransliterator,
     UniTLM: fakeTransliterator,
     getOrtFn: async () => ({ env: { wasm: {} } }),
@@ -260,6 +263,7 @@ test('loadModelProfile reports bytesTotal: 0 when Content-Length is omitted on a
   const events = [];
   await loadModelProfile({
     profile: 'v7_ultra_tiny',
+    preferGguf: false,
     Transliterator: { create: async () => ({ ok: true }) },
     UniTLM: { create: async () => ({ ok: true }) },
     getOrtFn: async () => ({ env: { wasm: {} } }),
@@ -296,6 +300,7 @@ test('loadModelProfile preserves byte progress when ONNX files have Content-Leng
   const events = [];
   await loadModelProfile({
     profile: 'v7_ultra_tiny',
+    preferGguf: false,
     Transliterator: { create: async () => ({ ok: true }) },
     UniTLM: { create: async () => ({ ok: true }) },
     getOrtFn: async () => ({ env: { wasm: {} } }),
@@ -327,4 +332,287 @@ test('sw.js removes stale /model/ bypass and precaches model-loader.js; app.js n
   assert.match(swSrc, /'js\/model-loader\.js'/);
   assert.equal(appSrc.includes("base: './model'"), false, 'app.js no-worker fallback must not request ./model');
   assert.match(appSrc, /loadModelProfile\(/);
+});
+
+test('fetchModelAsset attaches asset and HTTP status metadata on network and HTTP errors', async () => {
+  const storage = createMockCacheStorage([]);
+
+  await assert.rejects(
+    () => fetchModelAsset('v8_compact/model.q8_0.gguf', {
+      cacheStorage: storage,
+      fetchImpl: async () => new Response('Not Found', { status: 404 }),
+    }),
+    (err) => {
+      assert.equal(err.code, 'http');
+      assert.equal(err.status, 404);
+      assert.equal(err.asset, 'v8_compact/model.q8_0.gguf');
+      return true;
+    },
+  );
+
+  await assert.rejects(
+    () => fetchModelAsset('ctx.q8_0.gguf', {
+      cacheStorage: storage,
+      fetchImpl: async () => { throw new TypeError('Failed to fetch'); },
+    }),
+    (err) => {
+      assert.equal(err.asset, 'ctx.q8_0.gguf');
+      assert.equal(err.status, null);
+      assert.equal(err.networkError, true);
+      return true;
+    },
+  );
+});
+
+test('offline, network, and transient 5xx GGUF errors rethrow without blacklisting GGUF or calling getOrtFn', async () => {
+  resetGgufUnavailable();
+  const baseUrl = 'https://example.test/transient/';
+  const ggufPayload = new Uint8Array(64 * 1024).fill(1);
+
+  const baseAssets = new Map([
+    ['config.json', new TextEncoder().encode(JSON.stringify({ ctx: false }))],
+    ['lex_ne.tsv', new TextEncoder().encode('a\tअ\n')],
+    ['lex_hi.tsv', new TextEncoder().encode('a\tअ\n')],
+    ['direct_ne.tsv', new TextEncoder().encode('a\tअ\n')],
+    ['v8_compact/config.json', new TextEncoder().encode(JSON.stringify({ arch: 'seq2seq' }))],
+    ['v8_compact/vocab.json', new TextEncoder().encode('{}')],
+    ['v8_compact/model.q8_0.gguf', ggufPayload],
+  ]);
+
+  let ortCalls = 0;
+  let ggufCalls = 0;
+  let failureMode = 'network';
+
+  const fetchImpl = async (url) => {
+    const name = url.slice(baseUrl.length);
+    if (name === 'v8_compact/model.q8_0.gguf') {
+      if (failureMode === 'network') throw new TypeError('Failed to fetch');
+      if (failureMode === '503') return new Response('Service Unavailable', { status: 503 });
+      if (failureMode === '502') return new Response('Bad Gateway', { status: 502 });
+    }
+    const bytes = baseAssets.get(name);
+    if (!bytes) return new Response('Not Found', { status: 404 });
+    return createChunkedResponse([bytes], { headers: { 'content-length': String(bytes.byteLength) } });
+  };
+
+  const runLoad = () => loadModelProfile({
+    profile: 'v8_compact',
+    baseUrl,
+    cacheStorage: createMockCacheStorage([]),
+    getGgufFn: async () => { ggufCalls++; return { runtime: 'gguf' }; },
+    getOrtFn: async () => { ortCalls++; return { runtime: 'ort' }; },
+    Transliterator: { create: async ({ gguf, ort }) => ({ backend: gguf ? 'gguf' : (ort ? 'onnx' : 'none') }) },
+    UniTLM: { create: async () => ({ backend: 'unitlm' }) },
+    fetchImpl,
+  });
+
+  // 1. Network error during GGUF fetch
+  await assert.rejects(runLoad, (err) => err.asset === 'v8_compact/model.q8_0.gguf' && err.networkError === true);
+  assert.equal(ortCalls, 0, 'network error must not call getOrtFn');
+
+  // 2. Transient HTTP 503 during GGUF fetch
+  failureMode = '503';
+  await assert.rejects(runLoad, (err) => err.status === 503 && err.asset === 'v8_compact/model.q8_0.gguf');
+  assert.equal(ortCalls, 0, 'HTTP 503 must not call getOrtFn');
+
+  // 3. Transient HTTP 502 during GGUF fetch
+  failureMode = '502';
+  await assert.rejects(runLoad, (err) => err.status === 502 && err.asset === 'v8_compact/model.q8_0.gguf');
+  assert.equal(ortCalls, 0, 'HTTP 502 must not call getOrtFn');
+
+  // 4. Reconnect and retry: must still use GGUF and never call getOrtFn
+  failureMode = 'ok';
+  const res = await runLoad();
+  assert.deepEqual(res, { backend: 'gguf' });
+  assert.equal(ortCalls, 0, 'reconnected retry must stay on GGUF without calling getOrtFn');
+  assert.equal(ggufCalls, 4);
+});
+
+test('HTTP 404 and 410 on .gguf assets fall back to ONNX, reset progress byte counters, and can be cleared by resetGgufUnavailable', async () => {
+  for (const missingStatus of [404, 410]) {
+    resetGgufUnavailable();
+    const baseUrl = `https://example.test/missing-${missingStatus}/`;
+    const storage = createMockCacheStorage([]);
+    const lexBytes = new Uint8Array(200 * 1024).fill(1);
+    const encBytes = new Uint8Array(120 * 1024).fill(2);
+    const decBytes = new Uint8Array(80 * 1024).fill(3);
+
+    const assets = new Map([
+      ['config.json', new TextEncoder().encode(JSON.stringify({ ctx: false }))],
+      ['lex_ne.tsv', lexBytes],
+      ['lex_hi.tsv', new TextEncoder().encode('a\tअ\n')],
+      ['direct_ne.tsv', new TextEncoder().encode('a\tअ\n')],
+      ['v8_compact/config.json', new TextEncoder().encode(JSON.stringify({ arch: 'seq2seq' }))],
+      ['v8_compact/vocab.json', new TextEncoder().encode('{}')],
+      ['v8_compact/encoder.int8.onnx', encBytes],
+      ['v8_compact/decoder.int8.onnx', decBytes],
+    ]);
+
+    let ortCalls = 0;
+    let ggufCalls = 0;
+    let ggufAvailable = false;
+    const events = [];
+
+    const fetchImpl = async (url) => {
+      const name = url.slice(baseUrl.length);
+      if (name.endsWith('.gguf')) {
+        if (!ggufAvailable) {
+          // Delay slightly so sibling assets (e.g. lex_ne.tsv) download and dirty progress counters first.
+          await new Promise((r) => setTimeout(r, 25));
+          return new Response('Gone/Not Found', { status: missingStatus });
+        }
+        const ggufBytes = new Uint8Array(50 * 1024).fill(4);
+        return createChunkedResponse([ggufBytes], { headers: { 'content-length': String(ggufBytes.byteLength) } });
+      }
+      const bytes = assets.get(name);
+      if (!bytes) return new Response('Not Found', { status: 404 });
+      return createChunkedResponse([bytes], { headers: { 'content-length': String(bytes.byteLength) } });
+    };
+
+    const res1 = await loadModelProfile({
+      profile: 'v8_compact',
+      baseUrl,
+      cacheStorage: storage,
+      throttleMs: 0,
+      throttleBytes: 1,
+      getGgufFn: async () => { ggufCalls++; return { runtime: 'gguf' }; },
+      getOrtFn: async () => { ortCalls++; return { runtime: 'ort' }; },
+      Transliterator: { create: async ({ gguf, ort }) => ({ backend: gguf ? 'gguf' : (ort ? 'onnx' : 'none') }) },
+      UniTLM: { create: async () => ({ backend: 'unitlm' }) },
+      fetchImpl,
+      onProgress: (ev) => events.push(ev),
+    });
+
+    assert.deepEqual(res1, { backend: 'onnx' });
+    assert.equal(ortCalls, 1);
+    assert.equal(ggufCalls, 1);
+
+    // Verify byte counters were reset before ONNX fallback download started
+    const resetIdx = events.findIndex((ev, idx) => idx > 0 && ev.stage === 'Loading' && ev.done === 0 && ev.bytesLoaded === 0 && ev.bytesTotal === 0);
+    assert.ok(resetIdx > 0, `expected progress reset event on ONNX fallback (${missingStatus}), got: ${JSON.stringify(events)}`);
+
+    const postResetDl = events.slice(resetIdx + 1).filter((ev) => ev.stage === 'Downloading');
+    assert.ok(postResetDl.length > 0, 'expected Downloading events during ONNX fallback');
+    const finalOnnxDl = postResetDl[postResetDl.length - 1];
+    assert.equal(
+      finalOnnxDl.bytesTotal,
+      encBytes.byteLength + decBytes.byteLength,
+      'ONNX fallback bytesTotal must not include pre-fallback GGUF/lex bytes',
+    );
+    assert.equal(
+      finalOnnxDl.bytesLoaded,
+      encBytes.byteLength + decBytes.byteLength,
+      'ONNX fallback bytesLoaded must match ONNX files downloaded after reset',
+    );
+
+    // Without resetGgufUnavailable(), session blacklist skips GGUF even if GGUF becomes available
+    ggufAvailable = true;
+    const res2 = await loadModelProfile({
+      profile: 'v8_compact',
+      baseUrl,
+      cacheStorage: createMockCacheStorage([]),
+      getGgufFn: async () => { ggufCalls++; return { runtime: 'gguf' }; },
+      getOrtFn: async () => { ortCalls++; return { runtime: 'ort' }; },
+      Transliterator: { create: async ({ gguf, ort }) => ({ backend: gguf ? 'gguf' : (ort ? 'onnx' : 'none') }) },
+      UniTLM: { create: async () => ({ backend: 'unitlm' }) },
+      fetchImpl,
+    });
+    assert.deepEqual(res2, { backend: 'onnx' });
+    assert.equal(ggufCalls, 1, 'ggufUnavailable should skip getGgufFn until reset');
+
+    // After resetGgufUnavailable() (e.g. clicking Retry), GGUF is attempted again and succeeds
+    resetGgufUnavailable();
+    const res3 = await loadModelProfile({
+      profile: 'v8_compact',
+      baseUrl,
+      cacheStorage: createMockCacheStorage([]),
+      getGgufFn: async () => { ggufCalls++; return { runtime: 'gguf' }; },
+      getOrtFn: async () => { ortCalls++; return { runtime: 'ort' }; },
+      Transliterator: { create: async ({ gguf, ort }) => ({ backend: gguf ? 'gguf' : (ort ? 'onnx' : 'none') }) },
+      UniTLM: { create: async () => ({ backend: 'unitlm' }) },
+      fetchImpl,
+    });
+    assert.deepEqual(res3, { backend: 'gguf' });
+    assert.equal(ggufCalls, 2);
+  }
+});
+
+test('getGgufFn runtime incompatibility falls back to ONNX while network errors rethrow without calling getOrtFn', async () => {
+  resetGgufUnavailable();
+  const baseUrl = 'https://example.test/runtime-check/';
+  const assets = new Map([
+    ['config.json', new TextEncoder().encode(JSON.stringify({ ctx: false }))],
+    ['lex_ne.tsv', new TextEncoder().encode('a\tअ\n')],
+    ['lex_hi.tsv', new TextEncoder().encode('a\tअ\n')],
+    ['direct_ne.tsv', new TextEncoder().encode('a\tअ\n')],
+    ['v8_compact/config.json', new TextEncoder().encode(JSON.stringify({ arch: 'seq2seq' }))],
+    ['v8_compact/vocab.json', new TextEncoder().encode('{}')],
+    ['v8_compact/encoder.int8.onnx', new Uint8Array([1, 2, 3])],
+    ['v8_compact/decoder.int8.onnx', new Uint8Array([4, 5, 6])],
+  ]);
+
+  const fetchImpl = async (url) => {
+    const name = url.slice(baseUrl.length);
+    const bytes = assets.get(name);
+    if (!bytes) return new Response('Not Found', { status: 404 });
+    return createChunkedResponse([bytes], { headers: { 'content-length': String(bytes.byteLength) } });
+  };
+
+  let ortCalls = 0;
+
+  // 1. Network error inside getGgufFn must rethrow without calling getOrtFn
+  await assert.rejects(
+    () => loadModelProfile({
+      profile: 'v8_compact',
+      baseUrl,
+      cacheStorage: createMockCacheStorage([]),
+      getGgufFn: async () => { throw new TypeError('Failed to fetch dynamically imported module'); },
+      getOrtFn: async () => { ortCalls++; return { runtime: 'ort' }; },
+      Transliterator: { create: async () => ({ backend: 'onnx' }) },
+      UniTLM: { create: async () => ({ backend: 'unitlm' }) },
+      fetchImpl,
+    }),
+    /Failed to fetch/,
+  );
+  assert.equal(ortCalls, 0);
+
+  // 2. Runtime incompatibility (WebAssembly.CompileError) falls back to ONNX
+  const res = await loadModelProfile({
+    profile: 'v8_compact',
+    baseUrl,
+    cacheStorage: createMockCacheStorage([]),
+    getGgufFn: async () => { throw new WebAssembly.CompileError('SIMD128 invalid opcode 0xfd'); },
+    getOrtFn: async () => { ortCalls++; return { runtime: 'ort' }; },
+    Transliterator: { create: async ({ gguf, ort }) => ({ backend: gguf ? 'gguf' : (ort ? 'onnx' : 'none') }) },
+    UniTLM: { create: async () => ({ backend: 'unitlm' }) },
+    fetchImpl,
+  });
+  assert.deepEqual(res, { backend: 'onnx' });
+  assert.equal(ortCalls, 1);
+  resetGgufUnavailable();
+});
+
+test('app.js Retry resets fallback state, error copy avoids ONNX/WebAssembly jargon, and Check view uses Model Size', async () => {
+  const [appSrc, workerSrc, htmlSrc] = await Promise.all([
+    readFile(new URL('../docs/app.js', import.meta.url), 'utf8'),
+    readFile(new URL('../docs/js/worker.js', import.meta.url), 'utf8'),
+    readFile(new URL('../docs/index.html', import.meta.url), 'utf8'),
+  ]);
+
+  assert.match(appSrc, /resetGgufUnavailable/);
+  assert.match(appSrc, /retry:\s*\(\)\s*=>\s*loadModel\(undefined,\s*\{\s*resetFallback:\s*true\s*\}\)/);
+  assert.match(workerSrc, /if\s*\(job\.resetFallback\)\s*resetGgufUnavailable\(\)/);
+
+  const copyMatch = appSrc.match(/const copy = \{([\s\S]*?)\}\[category\];/);
+  assert.ok(copyMatch, 'classifyLoadError copy block should exist');
+  const copyStrings = [...copyMatch[1].matchAll(/(?:pill|title|cause):\s*'([^']*)'/g)].map((m) => m[1]);
+  assert.equal(copyStrings.length, 12, 'expected pill/title/cause for all 4 error categories');
+  for (const text of copyStrings) {
+    assert.equal(/ONNX|CDN|WebAssembly|WASM/i.test(text), false, `user-facing error copy must not expose jargon: ${text}`);
+  }
+
+  assert.equal(htmlSrc.includes('ONNX INT8 WASM'), false, 'Check view subtitle must not mention ONNX INT8 WASM');
+  assert.equal(htmlSrc.includes('<th>ONNX Size</th>'), false, 'Check view table must not label column ONNX Size');
+  assert.match(htmlSrc, /<th>Model Size<\/th>/);
+  assert.match(htmlSrc, /All models run 100% locally in your browser/);
 });

@@ -8,7 +8,7 @@ import { morphLoader } from './js/shapes.js';
 import { renderCheatsheet } from './js/cheatsheet.js';
 import * as write from './js/write.js';
 import * as convert from './js/convert.js';
-import { loadModelProfile } from './js/model-loader.js';
+import { loadModelProfile, resetGgufUnavailable } from './js/model-loader.js';
 
 window.__tlm = core;
 
@@ -52,14 +52,14 @@ function classifyLoadError(e, engine = S.engine || DEFAULT_ENGINE) {
       cause: 'Could not download model files while online.',
     },
     cdn: {
-      pill: 'Runtime unavailable',
-      title: 'Runtime failed to load',
-      cause: 'Could not load the ONNX web runtime from the CDN.',
+      pill: 'Engine unavailable',
+      title: 'Typing engine could not load',
+      cause: 'Could not load the typing engine. Check your connection and try again.',
     },
     wasm: {
       pill: 'Engine error',
-      title: 'Engine failed to start',
-      cause: 'WebAssembly initialization failed for this model.',
+      title: 'Typing engine failed to start',
+      cause: 'This browser could not start the typing engine. Try reloading or switching models.',
     },
   }[category];
 
@@ -156,14 +156,17 @@ function setStatus(state, msg, tip) {
   status.setAttribute('data-tip', tip || (state === 'error' ? 'Retry loading model' : state === 'ready' ? 'Ready' : 'Loading model'));
 }
 
-async function loadModel(engine = S.engine || DEFAULT_ENGINE) {
+async function loadModel(engine = S.engine || DEFAULT_ENGINE, { resetFallback = false } = {}) {
+  if (resetFallback) resetGgufUnavailable();
   engine = resolveEngine(engine);
   const myLoad = ++loadSeq;
   setLoading(engine);
   setStatus('loading', 'Loading');
   try {
     if (typeof Worker !== 'undefined') {
-      const info = await callWorker({ op: 'init', baseUrl: document.baseURI, profile: engine, channel: 'init' });
+      const initMsg = { op: 'init', baseUrl: document.baseURI, profile: engine, channel: 'init' };
+      if (resetFallback) initMsg.resetFallback = true;
+      const info = await callWorker(initMsg);
       if (!info || myLoad !== loadSeq) return;
       const T = makeWorkerProxy(engine);
       setModel(T, info.loadMs || 0, engine);
@@ -195,8 +198,8 @@ async function loadModel(engine = S.engine || DEFAULT_ENGINE) {
     setStatus('error', info.pill);
   }
 }
-status.onclick = () => { if (status.dataset.state === 'error') loadModel(); else openSettings(); };
-setEngineActions({ retry: () => loadModel(), openSettings });
+status.onclick = () => { if (status.dataset.state === 'error') loadModel(undefined, { resetFallback: true }); else openSettings(); };
+setEngineActions({ retry: () => loadModel(undefined, { resetFallback: true }), openSettings });
 
 /* ---------- views ---------- */
 const VIEWS = ['write', 'convert'];
