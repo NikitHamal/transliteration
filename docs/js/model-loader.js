@@ -229,7 +229,6 @@ export async function fetchModelAsset(name, {
 export async function loadModelProfile({
   profile,
   Transliterator,
-  UniTLM,
   isCanceled = () => false,
   onProgress,
   getOrtFn = getOrt,
@@ -321,7 +320,6 @@ export async function loadModelProfile({
   emitProgress('Loading', true);
 
   const singleSub = profile === 'v7_ultra_tiny' ? 'v7_ultra_tiny' : 'v8_compact';
-  const wantCtx = true;
   let subCfgObj = null;
 
   // Try GGUF v3 WASM SIMD128 first (skips 11.28 MB ORT Web download); fall back cleanly to ONNX if unavailable.
@@ -330,7 +328,7 @@ export async function loadModelProfile({
   let cfgRaw = null;
   const mem = new Map();
 
-  const ggufKey = `${baseUrl}|${singleSub || 'root'}`;
+  const ggufKey = `${baseUrl}|${singleSub}`;
   if (preferGguf && getGgufFn && !ggufUnavailable.has(ggufKey)) {
     const [ggufRes, cfgRes] = await Promise.allSettled([
       getGgufFn(),
@@ -356,57 +354,21 @@ export async function loadModelProfile({
   const baseCfg = JSON.parse(cfgRaw);
   mem.set('config.json', cfgRaw);
 
-  if (gguf && !singleSub && baseCfg.arch === 'unitlm_v2') {
-    gguf = null;
-    if (!ort) ort = await getOrtFn();
-  }
-
   const buildFileList = (useGguf) => {
     const files = new Set(['lex_ne.tsv', 'lex_hi.tsv', 'direct_ne.tsv']);
-    if (singleSub) {
-      if (useGguf) {
-        files.add(`${singleSub}/model.q8_0.gguf`);
-      } else {
-        files.add(`${singleSub}/encoder.int8.onnx`);
-        files.add(`${singleSub}/decoder.int8.onnx`);
-      }
-      files.add(`${singleSub}/vocab.json`);
-      files.add(`${singleSub}/config.json`);
-      if (wantCtx && baseCfg.ctx) {
-        files.add(useGguf ? 'ctx.q8_0.gguf' : 'ctx.int8.onnx');
-        files.add('ctx_vocab.txt');
-      }
-      if (wantCtx && baseCfg.lm_file) files.add(baseCfg.lm_file);
-    } else if (baseCfg.arch === 'unitlm_v2') {
-      files.clear();
-      files.add('encoder.int8.onnx');
-      files.add('decoder.int8.onnx');
-      files.add('vocab.json');
+    if (useGguf) {
+      files.add(`${singleSub}/model.q8_0.gguf`);
     } else {
-      if (useGguf) {
-        files.add('model.q8_0.gguf');
-      } else {
-        files.add('encoder.int8.onnx');
-        files.add('decoder.int8.onnx');
-      }
-      files.add('vocab.json');
-      for (const sub of baseCfg.ensemble || []) {
-        if (useGguf) {
-          files.add(`${sub}/model.q8_0.gguf`);
-        } else {
-          files.add(`${sub}/encoder.int8.onnx`);
-          files.add(`${sub}/decoder.int8.onnx`);
-        }
-        files.add(`${sub}/vocab.json`);
-        files.add(`${sub}/config.json`);
-      }
-      if (baseCfg.ctx) {
-        files.add(useGguf ? 'ctx.q8_0.gguf' : 'ctx.int8.onnx');
-        files.add('ctx_vocab.txt');
-      }
-      if (baseCfg.lm_file) files.add(baseCfg.lm_file);
-      if (baseCfg.rerank) files.add('rerank.json');
+      files.add(`${singleSub}/encoder.int8.onnx`);
+      files.add(`${singleSub}/decoder.int8.onnx`);
     }
+    files.add(`${singleSub}/vocab.json`);
+    files.add(`${singleSub}/config.json`);
+    if (baseCfg.ctx) {
+      files.add(useGguf ? 'ctx.q8_0.gguf' : 'ctx.int8.onnx');
+      files.add('ctx_vocab.txt');
+    }
+    if (baseCfg.lm_file) files.add(baseCfg.lm_file);
     return [...files];
   };
 
@@ -445,24 +407,26 @@ export async function loadModelProfile({
 
   emitProgress('Starting', true);
   const memLoader = async (name) => {
-    if (singleSub) {
-      if (name === 'model.q8_0.gguf' || name === 'encoder.int8.onnx' || name === 'decoder.int8.onnx' || name === 'vocab.json') {
-        return mem.get(`${singleSub}/${name}`);
+    if (name === 'model.q8_0.gguf' || name === 'encoder.int8.onnx' || name === 'decoder.int8.onnx' || name === 'vocab.json') {
+      return mem.get(`${singleSub}/${name}`);
+    }
+    if (name === 'config.json') {
+      subCfgObj = subCfgObj || JSON.parse(mem.get(`${singleSub}/config.json`));
+      const merged = { ...baseCfg, ...subCfgObj };
+      if (Array.isArray(baseCfg.keep)) {
+        merged.keep = baseCfg.keep;
       }
-      if (name === 'config.json') {
-        subCfgObj = subCfgObj || JSON.parse(mem.get(`${singleSub}/config.json`));
-        const merged = { ...baseCfg, ...subCfgObj };
-        delete merged.ensemble;
-        delete merged.rerank;
-        if (!wantCtx) {
-          delete merged.lm_file;
-          merged.ctx = false;
-        } else {
-          merged.ctx = !!baseCfg.ctx;
-          if (baseCfg.lm_file) merged.lm_file = baseCfg.lm_file;
-        }
-        return JSON.stringify(merged);
+      if (baseCfg.keep_tiers && typeof baseCfg.keep_tiers === 'object') {
+        merged.keep_tiers = {
+          ...(subCfgObj.keep_tiers && typeof subCfgObj.keep_tiers === 'object' ? subCfgObj.keep_tiers : {}),
+          ...baseCfg.keep_tiers,
+        };
       }
+      delete merged.ensemble;
+      delete merged.rerank;
+      merged.ctx = !!baseCfg.ctx;
+      if (baseCfg.lm_file) merged.lm_file = baseCfg.lm_file;
+      return JSON.stringify(merged);
     }
     if (mem.has(name)) return mem.get(name);
     return fetchModelAsset(name, { baseUrl, cachePromise: sharedCachePromise, fetchImpl });
@@ -470,11 +434,7 @@ export async function loadModelProfile({
 
   let T;
   try {
-    if (!singleSub && baseCfg.arch === 'unitlm_v2') {
-      T = await UniTLM.create({ ort, base: './model', loader: memLoader });
-    } else {
-      T = await Transliterator.create({ ort, gguf, base: './model', loader: memLoader, useCtx: wantCtx });
-    }
+    T = await Transliterator.create({ ort, gguf, base: './model', loader: memLoader, useCtx: true });
   } catch (e) {
     if (e && e.code) throw e;
     const raw = String((e && e.message) || e);

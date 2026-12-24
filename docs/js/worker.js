@@ -1,4 +1,4 @@
-import { Transliterator, UniTLM } from '../tlm.js';
+import { Transliterator } from '../tlm.js';
 import { createTextToolsFrom } from '../texttools.js';
 import { fetchModelAsset, loadModelProfile, openCache, resetGgufUnavailable } from './model-loader.js';
 
@@ -14,7 +14,6 @@ async function loadProfile(baseUrl, profile, gen) {
   return loadModelProfile({
     profile,
     Transliterator,
-    UniTLM,
     isCanceled: () => gen !== loadGen,
     onProgress: (progress) => {
       if (gen === loadGen) {

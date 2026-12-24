@@ -265,7 +265,7 @@ fn erf(x: f32) -> f32 {
     let s = if x < 0.0 { -1.0 } else { 1.0 };
     let a = x.abs();
     let t = 1.0 / (1.0 + 0.3275911 * a);
-    let y = 1.0 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * (-a * a).exp();
+    let y = 1.0 - (((((1.061_405_4 * t - 1.453_152_1) * t) + 1.421_413_8) * t - 0.284_496_72) * t + 0.254_829_6) * t * (-a * a).exp();
     s * y
 }
 
@@ -311,39 +311,6 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
         t += a[i] * b[i];
     }
     t
-}
-
-/// Single query multi head attention over `n` cached keys/values.
-fn attend(q: &[f32], k: &[f32], v: &[f32], n: usize, out: &mut [f32], heads: usize, d: usize, sc: &mut [f32]) {
-    let dk = d / heads;
-    let scale = 1.0 / (dk as f32).sqrt();
-    for h in 0..heads {
-        let ho = h * dk;
-        let qh = &q[ho..ho + dk];
-        let mut mx = f32::MIN;
-        for j in 0..n {
-            let s = dot(qh, &k[j * d + ho..j * d + ho + dk]) * scale;
-            sc[j] = s;
-            if s > mx {
-                mx = s;
-            }
-        }
-        let mut z = 0.0;
-        for s in sc.iter_mut().take(n) {
-            *s = (*s - mx).exp();
-            z += *s;
-        }
-        let inv = 1.0 / z;
-        let o = &mut out[ho..ho + dk];
-        o.fill(0.0);
-        for j in 0..n {
-            let p = sc[j] * inv;
-            let vv = &v[j * d + ho..j * d + ho + dk];
-            for i in 0..dk {
-                o[i] += p * vv[i];
-            }
-        }
-    }
 }
 
 struct EncL {
@@ -495,6 +462,40 @@ impl Seq2Seq {
         Dec { k: vec![vec![0.0; n]; self.dec.len()], v: vec![vec![0.0; n]; self.dec.len()] }
     }
 
+    /// Single query multi head attention over `n` cached keys/values.
+    fn attend(&self, q: &[f32], k: &[f32], v: &[f32], n: usize, out: &mut [f32], sc: &mut [f32]) {
+        let (heads, d) = (self.heads, self.d);
+        let dk = d / heads;
+        let scale = 1.0 / (dk as f32).sqrt();
+        for h in 0..heads {
+            let ho = h * dk;
+            let qh = &q[ho..ho + dk];
+            let mut mx = f32::MIN;
+            for j in 0..n {
+                let s = dot(qh, &k[j * d + ho..j * d + ho + dk]) * scale;
+                sc[j] = s;
+                if s > mx {
+                    mx = s;
+                }
+            }
+            let mut z = 0.0;
+            for s in sc.iter_mut().take(n) {
+                *s = (*s - mx).exp();
+                z += *s;
+            }
+            let inv = 1.0 / z;
+            let o = &mut out[ho..ho + dk];
+            o.fill(0.0);
+            for j in 0..n {
+                let p = sc[j] * inv;
+                let vv = &v[j * d + ho..j * d + ho + dk];
+                for i in 0..dk {
+                    o[i] += p * vv[i];
+                }
+            }
+        }
+    }
+
     pub fn encode(&self, src: &[usize]) -> Enc {
         let d = self.d;
         let s = src.len();
@@ -521,7 +522,7 @@ impl Seq2Seq {
             }
             for i in 0..s {
                 let r = i * d..(i + 1) * d;
-                attend(&q[r.clone()], &k, &v, s, &mut a[r.clone()], self.heads, d, &mut sc);
+                self.attend(&q[r.clone()], &k, &v, s, &mut a[r.clone()], &mut sc);
                 l.o.mv(&a[r.clone()], &mut tmp);
                 for j in 0..d {
                     x[i * d + j] += tmp[j];
@@ -570,14 +571,14 @@ impl Seq2Seq {
             l.sq.mv_quant(&qy, &mut r.q);
             l.sk.mv_quant(&qy, &mut st.k[li][pos * d..(pos + 1) * d]);
             l.sv.mv_quant(&qy, &mut st.v[li][pos * d..(pos + 1) * d]);
-            attend(&r.q, &st.k[li], &st.v[li], pos + 1, &mut r.a, self.heads, d, &mut r.sc);
+            self.attend(&r.q, &st.k[li], &st.v[li], pos + 1, &mut r.a, &mut r.sc);
             l.so.mv(&r.a, &mut r.tmp);
             for j in 0..d {
                 r.x[j] += r.tmp[j];
             }
             l.n2.apply(&r.x, &mut r.y);
             l.cq.mv(&r.y, &mut r.q);
-            attend(&r.q, &e.ck[li], &e.cv[li], s, &mut r.a, self.heads, d, &mut r.sc);
+            self.attend(&r.q, &e.ck[li], &e.cv[li], s, &mut r.a, &mut r.sc);
             l.co.mv(&r.a, &mut r.tmp);
             for j in 0..d {
                 r.x[j] += r.tmp[j];
@@ -676,8 +677,8 @@ impl Seq2Seq {
                     continue;
                 }
                 self.step(e, &mut cur[b], ys[b][pos], pos, &mut r, &mut lp);
-                for t in 2..v {
-                    cand.push((sc[b] + lp[t], b, t));
+                for (t, &lp_t) in lp.iter().enumerate().take(v).skip(2) {
+                    cand.push((sc[b] + lp_t, b, t));
                 }
             }
             if cand.is_empty() {

@@ -203,7 +203,6 @@ test('loadModelProfile streams throttled byte progress and resets per-load state
     profile: 'v8_compact',
     preferGguf: false,
     Transliterator: fakeTransliterator,
-    UniTLM: fakeTransliterator,
     getOrtFn: async () => ({ env: { wasm: {} } }),
     fetchImpl,
     cacheStorage: storage,
@@ -229,7 +228,6 @@ test('loadModelProfile streams throttled byte progress and resets per-load state
     profile: 'v8_compact',
     preferGguf: false,
     Transliterator: fakeTransliterator,
-    UniTLM: fakeTransliterator,
     getOrtFn: async () => ({ env: { wasm: {} } }),
     fetchImpl,
     cacheStorage: storage,
@@ -265,7 +263,6 @@ test('loadModelProfile reports bytesTotal: 0 when Content-Length is omitted on a
     profile: 'v7_ultra_tiny',
     preferGguf: false,
     Transliterator: { create: async () => ({ ok: true }) },
-    UniTLM: { create: async () => ({ ok: true }) },
     getOrtFn: async () => ({ env: { wasm: {} } }),
     cacheStorage: storage,
     fetchImpl: async (url) => {
@@ -302,7 +299,6 @@ test('loadModelProfile preserves byte progress when ONNX files have Content-Leng
     profile: 'v7_ultra_tiny',
     preferGguf: false,
     Transliterator: { create: async () => ({ ok: true }) },
-    UniTLM: { create: async () => ({ ok: true }) },
     getOrtFn: async () => ({ env: { wasm: {} } }),
     cacheStorage: storage,
     throttleMs: 0,
@@ -332,6 +328,126 @@ test('sw.js removes stale /model/ bypass and precaches model-loader.js; app.js n
   assert.match(swSrc, /'js\/model-loader\.js'/);
   assert.equal(appSrc.includes("base: './model'"), false, 'app.js no-worker fallback must not request ./model');
   assert.match(appSrc, /loadModelProfile\(/);
+});
+
+test('loadModelProfile preserves root keep and keep_tiers.chat over stale sub-model config', async () => {
+  const storage = createMockCacheStorage([]);
+  const payload = new Uint8Array([1, 2, 3, 4]);
+
+  const rootKeep = ['api', "can't", "don't", 'worldlink'];
+  const rootChat = ['bro', 'cant', 'dont', 'bruh', 'khalti'];
+  const staleSubKeep = ['api'];
+  const staleSubChat = ['bro'];
+
+  const assets = new Map([
+    [
+      'config.json',
+      new TextEncoder().encode(JSON.stringify({
+        ctx: false,
+        keep: rootKeep,
+        keep_tiers: { chat: rootChat },
+        hybrid: { snap_min: 30 },
+      })),
+    ],
+    ['lex_ne.tsv', new TextEncoder().encode('a\tअ\n')],
+    ['lex_hi.tsv', new TextEncoder().encode('a\tअ\n')],
+    ['direct_ne.tsv', new TextEncoder().encode('a\tअ\n')],
+    [
+      'v8_compact/config.json',
+      new TextEncoder().encode(JSON.stringify({
+        arch: 'seq2seq',
+        keep: staleSubKeep,
+        keep_tiers: { chat: staleSubChat, custom: ['subonly'] },
+        hybrid: { snap_min: 15 },
+      })),
+    ],
+    ['v8_compact/vocab.json', new TextEncoder().encode('{}')],
+    ['v8_compact/encoder.int8.onnx', payload],
+    ['v8_compact/decoder.int8.onnx', payload],
+  ]);
+
+  let mergedCfg = null;
+  await loadModelProfile({
+    profile: 'v8_compact',
+    preferGguf: false,
+    Transliterator: {
+      async create({ loader }) {
+        mergedCfg = JSON.parse(await loader('config.json'));
+        return { ok: true };
+      },
+    },
+    getOrtFn: async () => ({ env: { wasm: {} } }),
+    cacheStorage: storage,
+    fetchImpl: async (url) => {
+      const name = url.slice(MODEL_BASE_URL.length);
+      const bytes = assets.get(name);
+      assert.ok(bytes, `Unexpected asset requested: ${url}`);
+      return createChunkedResponse([bytes], { headers: {} });
+    },
+  });
+
+  assert.ok(mergedCfg, 'expected merged config.json to be loaded');
+  assert.deepEqual(mergedCfg.keep, rootKeep);
+  assert.deepEqual(mergedCfg.keep_tiers.chat, rootChat);
+  assert.deepEqual(mergedCfg.keep_tiers.custom, ['subonly']);
+  assert.equal(mergedCfg.arch, 'seq2seq');
+  assert.deepEqual(mergedCfg.hybrid, { snap_min: 15 });
+  for (const tok of ["can't", "don't"]) {
+    assert.ok(mergedCfg.keep.includes(tok), `expected root keep token ${tok}`);
+  }
+  for (const tok of ['cant', 'dont', 'bruh']) {
+    assert.ok(mergedCfg.keep_tiers.chat.includes(tok), `expected root keep_tiers.chat token ${tok}`);
+  }
+});
+
+test('loadModelProfile falls back to sub-model keep and keep_tiers when root config omits them', async () => {
+  const storage = createMockCacheStorage([]);
+  const payload = new Uint8Array([1, 2, 3, 4]);
+
+  const subKeep = ['api', 'preeti'];
+  const subChat = ['bro', 'lol'];
+
+  const assets = new Map([
+    ['config.json', new TextEncoder().encode(JSON.stringify({ ctx: false }))],
+    ['lex_ne.tsv', new TextEncoder().encode('a\tअ\n')],
+    ['lex_hi.tsv', new TextEncoder().encode('a\tअ\n')],
+    ['direct_ne.tsv', new TextEncoder().encode('a\tअ\n')],
+    [
+      'v7_ultra_tiny/config.json',
+      new TextEncoder().encode(JSON.stringify({
+        arch: 'seq2seq',
+        keep: subKeep,
+        keep_tiers: { chat: subChat },
+      })),
+    ],
+    ['v7_ultra_tiny/vocab.json', new TextEncoder().encode('{}')],
+    ['v7_ultra_tiny/encoder.int8.onnx', payload],
+    ['v7_ultra_tiny/decoder.int8.onnx', payload],
+  ]);
+
+  let mergedCfg = null;
+  await loadModelProfile({
+    profile: 'v7_ultra_tiny',
+    preferGguf: false,
+    Transliterator: {
+      async create({ loader }) {
+        mergedCfg = JSON.parse(await loader('config.json'));
+        return { ok: true };
+      },
+    },
+    getOrtFn: async () => ({ env: { wasm: {} } }),
+    cacheStorage: storage,
+    fetchImpl: async (url) => {
+      const name = url.slice(MODEL_BASE_URL.length);
+      const bytes = assets.get(name);
+      assert.ok(bytes, `Unexpected asset requested: ${url}`);
+      return createChunkedResponse([bytes], { headers: {} });
+    },
+  });
+
+  assert.ok(mergedCfg, 'expected merged config.json to be loaded');
+  assert.deepEqual(mergedCfg.keep, subKeep);
+  assert.deepEqual(mergedCfg.keep_tiers, { chat: subChat });
 });
 
 test('fetchModelAsset attaches asset and HTTP status metadata on network and HTTP errors', async () => {
@@ -402,7 +518,6 @@ test('offline, network, and transient 5xx GGUF errors rethrow without blacklisti
     getGgufFn: async () => { ggufCalls++; return { runtime: 'gguf' }; },
     getOrtFn: async () => { ortCalls++; return { runtime: 'ort' }; },
     Transliterator: { create: async ({ gguf, ort }) => ({ backend: gguf ? 'gguf' : (ort ? 'onnx' : 'none') }) },
-    UniTLM: { create: async () => ({ backend: 'unitlm' }) },
     fetchImpl,
   });
 
@@ -478,7 +593,6 @@ test('HTTP 404 and 410 on .gguf assets fall back to ONNX, reset progress byte co
       getGgufFn: async () => { ggufCalls++; return { runtime: 'gguf' }; },
       getOrtFn: async () => { ortCalls++; return { runtime: 'ort' }; },
       Transliterator: { create: async ({ gguf, ort }) => ({ backend: gguf ? 'gguf' : (ort ? 'onnx' : 'none') }) },
-      UniTLM: { create: async () => ({ backend: 'unitlm' }) },
       fetchImpl,
       onProgress: (ev) => events.push(ev),
     });
@@ -514,7 +628,6 @@ test('HTTP 404 and 410 on .gguf assets fall back to ONNX, reset progress byte co
       getGgufFn: async () => { ggufCalls++; return { runtime: 'gguf' }; },
       getOrtFn: async () => { ortCalls++; return { runtime: 'ort' }; },
       Transliterator: { create: async ({ gguf, ort }) => ({ backend: gguf ? 'gguf' : (ort ? 'onnx' : 'none') }) },
-      UniTLM: { create: async () => ({ backend: 'unitlm' }) },
       fetchImpl,
     });
     assert.deepEqual(res2, { backend: 'onnx' });
@@ -529,7 +642,6 @@ test('HTTP 404 and 410 on .gguf assets fall back to ONNX, reset progress byte co
       getGgufFn: async () => { ggufCalls++; return { runtime: 'gguf' }; },
       getOrtFn: async () => { ortCalls++; return { runtime: 'ort' }; },
       Transliterator: { create: async ({ gguf, ort }) => ({ backend: gguf ? 'gguf' : (ort ? 'onnx' : 'none') }) },
-      UniTLM: { create: async () => ({ backend: 'unitlm' }) },
       fetchImpl,
     });
     assert.deepEqual(res3, { backend: 'gguf' });
@@ -569,7 +681,6 @@ test('getGgufFn runtime incompatibility falls back to ONNX while network errors 
       getGgufFn: async () => { throw new TypeError('Failed to fetch dynamically imported module'); },
       getOrtFn: async () => { ortCalls++; return { runtime: 'ort' }; },
       Transliterator: { create: async () => ({ backend: 'onnx' }) },
-      UniTLM: { create: async () => ({ backend: 'unitlm' }) },
       fetchImpl,
     }),
     /Failed to fetch/,
@@ -584,7 +695,6 @@ test('getGgufFn runtime incompatibility falls back to ONNX while network errors 
     getGgufFn: async () => { throw new WebAssembly.CompileError('SIMD128 invalid opcode 0xfd'); },
     getOrtFn: async () => { ortCalls++; return { runtime: 'ort' }; },
     Transliterator: { create: async ({ gguf, ort }) => ({ backend: gguf ? 'gguf' : (ort ? 'onnx' : 'none') }) },
-    UniTLM: { create: async () => ({ backend: 'unitlm' }) },
     fetchImpl,
   });
   assert.deepEqual(res, { backend: 'onnx' });
