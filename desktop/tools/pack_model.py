@@ -19,11 +19,14 @@ import pack_tlm  # noqa: E402
 
 
 def _load_config_and_weights_dir(src):
-    cfg = json.load(open(os.path.join(src, "config.json"), encoding="utf-8"))
+    src_abs = os.path.abspath(src)
+    with open(os.path.join(src_abs, "config.json"), encoding="utf-8") as f:
+        cfg = json.load(f)
     weights_dir = src
-    if "base_model" in cfg and not os.path.isfile(os.path.join(src, "encoder.int8.onnx")):
-        base_dir = os.path.join(os.path.dirname(os.path.abspath(src)), cfg["base_model"])
-        base_cfg = json.load(open(os.path.join(base_dir, "config.json"), encoding="utf-8"))
+    if "base_model" in cfg and not os.path.isfile(os.path.join(src_abs, "encoder.int8.onnx")):
+        base_dir = os.path.join(os.path.dirname(src_abs), cfg["base_model"])
+        with open(os.path.join(base_dir, "config.json"), encoding="utf-8") as f:
+            base_cfg = json.load(f)
         merged_hybrid = dict(base_cfg.get("hybrid", {}))
         merged_hybrid.update(cfg.get("hybrid", {}))
         merged = dict(base_cfg)
@@ -31,6 +34,16 @@ def _load_config_and_weights_dir(src):
         merged["hybrid"] = merged_hybrid
         cfg = merged
         weights_dir = base_dir
+    parent_cfg_path = os.path.join(os.path.dirname(src_abs), "config.json")
+    if os.path.isfile(parent_cfg_path):
+        with open(parent_cfg_path, encoding="utf-8") as f:
+            parent_cfg = json.load(f)
+        if isinstance(parent_cfg.get("keep"), list):
+            cfg["keep"] = parent_cfg["keep"]
+        if isinstance(parent_cfg.get("keep_tiers"), dict):
+            merged_tiers = dict(cfg.get("keep_tiers") or {})
+            merged_tiers.update(parent_cfg["keep_tiers"])
+            cfg["keep_tiers"] = merged_tiers
     return cfg, weights_dir
 
 
