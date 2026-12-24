@@ -138,6 +138,160 @@ pub fn default_excluded_apps() -> Vec<String> {
     DEFAULT_EXCLUDED_APPS.iter().map(|s| (*s).to_string()).collect()
 }
 
+/// Returns true if `app_id` is in the curated `DEFAULT_EXCLUDED_APPS` list (case-insensitive).
+pub fn is_default_excluded_app(app_id: &str) -> bool {
+    let norm = app_id.trim();
+    !norm.is_empty()
+        && DEFAULT_EXCLUDED_APPS
+            .iter()
+            .any(|a| a.eq_ignore_ascii_case(norm))
+}
+
+/// Maps known OS bundle IDs, executable names, and X11 `WM_CLASS` identifiers to
+/// human-readable application names.
+pub fn known_app_display_name(app_id: &str) -> Option<&'static str> {
+    let norm = app_id.trim().to_ascii_lowercase();
+    match norm.as_str() {
+        // Terminals — macOS
+        "com.apple.terminal" => Some("Terminal"),
+        "com.googlecode.iterm2" => Some("iTerm2"),
+        "dev.warp.warp-stable" | "warpterminal" => Some("Warp"),
+        "net.kovidgoyal.kitty" | "kitty" => Some("Kitty"),
+        "io.alacritty" | "alacritty.exe" | "alacritty" => Some("Alacritty"),
+        "com.github.wez.wezterm" | "wezterm-gui.exe" | "wezterm" => Some("WezTerm"),
+        "com.mitchellh.ghostty" | "ghostty" => Some("Ghostty"),
+        // Terminals — Windows
+        "windowsterminal.exe" => Some("Windows Terminal"),
+        "cmd.exe" => Some("Command Prompt"),
+        "powershell.exe" | "pwsh.exe" => Some("PowerShell"),
+        "mintty.exe" => Some("MinTTY"),
+        "conemu64.exe" => Some("ConEmu"),
+        "putty.exe" => Some("PuTTY"),
+        // Terminals — Linux X11
+        "gnome-terminal" | "gnome-terminal-server" => Some("GNOME Terminal"),
+        "konsole" => Some("Konsole"),
+        "xfce4-terminal" => Some("Xfce Terminal"),
+        "tilix" => Some("Tilix"),
+        "terminator" => Some("Terminator"),
+        "xterm" => Some("XTerm"),
+        "urxvt" => Some("rxvt-unicode"),
+        "foot" => Some("Foot"),
+        // IDEs & code editors — macOS / Windows / Linux
+        "com.microsoft.vscode" | "code.exe" | "code" => Some("Visual Studio Code"),
+        "com.microsoft.vscodeinsiders" | "code - insiders.exe" => Some("VS Code Insiders"),
+        "code-oss" => Some("Code - OSS"),
+        "com.vscodium" | "vscodium.exe" | "vscodium" => Some("VSCodium"),
+        "com.todesktop.230313mzl4w4u92" | "cursor.exe" | "cursor" => Some("Cursor"),
+        "dev.zed.zed" | "zed.exe" | "zed" => Some("Zed"),
+        "devenv.exe" => Some("Visual Studio"),
+        "com.jetbrains.intellij" | "idea64.exe" | "jetbrains-idea" => Some("IntelliJ IDEA"),
+        "com.jetbrains.pycharm" | "pycharm64.exe" | "jetbrains-pycharm" => Some("PyCharm"),
+        "com.jetbrains.webstorm" | "webstorm64.exe" | "jetbrains-webstorm" => Some("WebStorm"),
+        "com.jetbrains.clion" | "clion64.exe" | "jetbrains-clion" => Some("CLion"),
+        "com.jetbrains.rustrover" | "rustrover64.exe" | "jetbrains-rustrover" => Some("RustRover"),
+        "com.jetbrains.goland" | "goland64.exe" | "jetbrains-goland" => Some("GoLand"),
+        "com.apple.dt.xcode" => Some("Xcode"),
+        "com.sublimetext.4" | "com.sublimetext.3" | "sublime_text.exe" | "sublime_text" => {
+            Some("Sublime Text")
+        }
+        "notepad++.exe" => Some("Notepad++"),
+        "emacs" => Some("Emacs"),
+        "gvim" => Some("GVim"),
+        "neovide" => Some("Neovide"),
+        // Password managers — macOS / Windows / Linux
+        "com.1password.1password"
+        | "com.agilebits.onepassword7"
+        | "1password.exe"
+        | "1password" => Some("1Password"),
+        "com.bitwarden.desktop" | "bitwarden.exe" | "bitwarden" => Some("Bitwarden"),
+        "org.keepassxc.keepassxc" | "keepassxc.exe" | "keepassxc" => Some("KeePassXC"),
+        "keepass.exe" | "keepass2" => Some("KeePass"),
+        "enpass.exe" | "enpass" => Some("Enpass"),
+        "dashlane.exe" => Some("Dashlane"),
+        "com.apple.keychainaccess" => Some("Keychain Access"),
+        "com.apple.passwords" => Some("Passwords"),
+        "seahorse" => Some("Passwords and Keys"),
+        _ => None,
+    }
+}
+
+/// Formats an unknown raw OS identifier (bundle ID, executable name, or WM_CLASS)
+/// into a clean, readable fallback display name.
+pub fn format_app_id_fallback(app_id: &str) -> String {
+    let trimmed = app_id.trim();
+    if trimmed.is_empty() {
+        return "Current App".to_string();
+    }
+
+    // Strip trailing `.exe` (case-insensitive) for Windows executables.
+    let without_exe = if trimmed.len() > 4 && trimmed[trimmed.len() - 4..].eq_ignore_ascii_case(".exe")
+    {
+        &trimmed[..trimmed.len() - 4]
+    } else {
+        trimmed
+    };
+
+    // For reverse-DNS bundle IDs like `com.example.my-tool` or `com.vendor.app.4`,
+    // pick the last non-numeric segment.
+    let base = if without_exe.contains('.') {
+        let parts: Vec<&str> = without_exe
+            .split('.')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        parts
+            .iter()
+            .rev()
+            .find(|seg| !seg.chars().all(|c| c.is_ascii_digit()))
+            .or_else(|| parts.last())
+            .copied()
+            .unwrap_or(without_exe)
+    } else {
+        without_exe
+    };
+
+    let mut words = Vec::new();
+    for token in base.split(|c: char| c == '-' || c == '_' || c.is_whitespace()) {
+        if token.is_empty() {
+            continue;
+        }
+        let mut chars = token.chars();
+        if let Some(first) = chars.next() {
+            let mut w = String::with_capacity(token.len());
+            w.extend(first.to_uppercase());
+            w.push_str(chars.as_str());
+            words.push(w);
+        }
+    }
+
+    if words.is_empty() {
+        trimmed.to_string()
+    } else {
+        words.join(" ")
+    }
+}
+
+/// Resolves the best human-readable name for `app_id`, preferring:
+/// 1. Curated lookup table (`known_app_display_name`),
+/// 2. Native OS display name when non-empty and not a raw bundle ID / `.exe`,
+/// 3. Clean fallback formatting of `app_id`.
+pub fn resolve_app_display_name(app_id: &str, native_name: Option<&str>) -> String {
+    if let Some(known) = known_app_display_name(app_id) {
+        return known.to_string();
+    }
+    if let Some(native) = native_name.map(str::trim).filter(|s| !s.is_empty()) {
+        let looks_like_exe =
+            native.len() > 4 && native[native.len() - 4..].eq_ignore_ascii_case(".exe");
+        let looks_like_bundle = native.contains('.')
+            && !native.contains(' ')
+            && native.split('.').count() >= 3;
+        if !looks_like_exe && !looks_like_bundle {
+            return native.to_string();
+        }
+    }
+    format_app_id_fallback(app_id)
+}
+
 fn parse_excluded_apps(val: &str) -> Vec<String> {
     let mut out = Vec::new();
     for item in val.split(',') {
@@ -370,5 +524,52 @@ mod tests {
         assert!(!cfg.is_app_excluded("com.example.NicheTool"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn every_default_excluded_app_has_a_curated_friendly_name() {
+        for &app_id in DEFAULT_EXCLUDED_APPS {
+            let name = known_app_display_name(app_id);
+            assert!(
+                name.is_some(),
+                "missing curated display name for DEFAULT_EXCLUDED_APPS entry {app_id:?}"
+            );
+            let name = name.unwrap();
+            assert!(!name.trim().is_empty());
+            assert!(
+                !name.ends_with(".exe"),
+                "display name for {app_id:?} should not end with .exe: {name:?}"
+            );
+        }
+        assert_eq!(resolve_app_display_name("com.todesktop.230313mzl4w4u92", None), "Cursor");
+        assert_eq!(resolve_app_display_name("com.apple.terminal", None), "Terminal");
+        assert_eq!(resolve_app_display_name("windowsterminal.exe", None), "Windows Terminal");
+        assert_eq!(resolve_app_display_name("gnome-terminal-server", None), "GNOME Terminal");
+        assert_eq!(resolve_app_display_name("gnome-terminal", None), "GNOME Terminal");
+    }
+
+    #[test]
+    fn resolve_app_display_name_uses_native_name_and_clean_fallback() {
+        // Curated lookup wins over raw native name or bundle ID.
+        assert_eq!(
+            resolve_app_display_name("com.todesktop.230313mzl4w4u92", Some("com.todesktop.230313mzl4w4u92")),
+            "Cursor"
+        );
+        // Clean native OS name is preferred for unknown apps.
+        assert_eq!(
+            resolve_app_display_name("com.example.chatapp", Some("Example Chat")),
+            "Example Chat"
+        );
+        // Raw bundle IDs or .exe passed as native name fall back to formatted app_id.
+        assert_eq!(
+            resolve_app_display_name("com.example.my-cool-tool", Some("com.example.my-cool-tool")),
+            "My Cool Tool"
+        );
+        assert_eq!(
+            resolve_app_display_name("my_custom_editor.exe", Some("my_custom_editor.exe")),
+            "My Custom Editor"
+        );
+        assert_eq!(resolve_app_display_name("com.vendor.app.4", None), "App");
+        assert_eq!(resolve_app_display_name("slack", None), "Slack");
     }
 }

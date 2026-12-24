@@ -54,6 +54,11 @@ static ENGINE_LOADED: AtomicBool = AtomicBool::new(false);
 /// True while a `Job::Warm` request is queued or running on the worker.
 static WARM_PENDING: AtomicBool = AtomicBool::new(false);
 
+const IDLE_SUBMENU_TITLE: &str = "Save Memory After";
+const FOCUS_POLL_INTERVAL: Duration = Duration::from_millis(350);
+const MAX_RECENT_APPS: usize = 8;
+const MAX_PAUSED_SUBMENU_APPS: usize = 12;
+
 const IDLE_PRESETS: &[(&str, u64)] = &[
     ("15 seconds", 15),
     ("30 seconds", 30),
@@ -149,6 +154,7 @@ enum AppEvent {
     ToggleChanged(bool),
     FocusChanged {
         app_id: Option<String>,
+        display_name: Option<String>,
         paused_reason: Option<String>,
     },
     ErrorState(ErrorKind),
@@ -175,7 +181,7 @@ impl LiveState {
         self.seq = self.seq.wrapping_add(1);
     }
 
-    fn move_selection(&mut self, delta: isize) -> Option<PopupModel> {
+    fn move_selection(&mut self, delta: isize, preeti: bool) -> Option<PopupModel> {
         if self.candidates.is_empty() {
             return None;
         }
@@ -185,6 +191,19 @@ impl LiveState {
             self.roman.clone(),
             self.candidates.clone(),
             self.selected,
+            preeti,
+        ))
+    }
+
+    fn current_popup(&self, preeti: bool) -> Option<PopupModel> {
+        if self.candidates.is_empty() {
+            return None;
+        }
+        Some(PopupModel::new(
+            self.roman.clone(),
+            self.candidates.clone(),
+            self.selected,
+            preeti,
         ))
     }
 }
@@ -552,23 +571,22 @@ impl InputGuard {
     }
 
     /// Updates focus and auto-pause state. Clears buffers on focus change or auto-pause entry.
+    /// Ignores self-focus (`tlm-desktop`) so clicking the tray does not overwrite the active app.
     /// Returns `(paused_reason, state_changed)`.
     fn update_focus(
         &mut self,
         focus: &os_context::FocusContext,
         excluded_apps: &[String],
     ) -> (Option<String>, bool) {
-        let paused_reason = if focus.is_password_field {
-            Some("Password field".to_string())
-        } else if let Some(ref app) = focus.app_id {
-            if config::is_app_in_list(excluded_apps, app) {
-                Some(format!("Paused in {app}"))
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+        if focus
+            .app_id
+            .as_deref()
+            .is_some_and(os_context::is_self_app)
+        {
+            return (self.last_paused_reason.clone(), false);
+        }
+
+        let paused_reason = paused_reason_for_focus(focus, excluded_apps);
 
         let app_changed = focus.app_id != self.last_app_id;
         let pause_changed = paused_reason != self.last_paused_reason;
@@ -810,7 +828,7 @@ fn worker_with_deps<I, FInit, FFind>(
                     st.roman = roman.clone();
                     st.candidates = cands.clone();
                     st.selected = 0;
-                    PopupModel::new(roman, cands, 0)
+                    PopupModel::new(roman, cands, 0, use_preeti)
                 };
                 state.send_event(AppEvent::ShowPopup(model));
             }
@@ -929,13 +947,190 @@ fn help_text() -> String {
     )
 }
 
-fn tray_status_label(enabled: bool, paused_reason: Option<&str>, error_reason: Option<&str>) -> String {
+fn paused_reason_for_focus(
+    focus: &os_context::FocusContext,
+    excluded_apps: &[String],
+) -> Option<String> {
+    if focus.is_password_field {
+        Some("Password field".to_string())
+    } else if let Some(ref app) = focus.app_id {
+        if config::is_app_in_list(excluded_apps, app) {
+            let name = focus
+                .app_display_name()
+                .unwrap_or_else(|| config::resolve_app_display_name(app, None));
+            Some(format!("Paused in {name}"))
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+fn text_tool_menu_items(is_macos: bool) -> [(&'static str, String); 3] {
+    [
+        (
+            "fix",
+            format!("Fix Spelling & Spacing ({})", format_shortcut_for("F", is_macos)),
+        ),
+        (
+            "preeti2uni",
+            format!("Preeti → Unicode ({})", format_shortcut_for("U", is_macos)),
+        ),
+        (
+            "uni2preeti",
+            format!("Unicode → Preeti ({})", format_shortcut_for("P", is_macos)),
+        ),
+    ]
+}
+
+fn pause_app_item_state(
+    app_id: Option<&str>,
+    display_name: Option<&str>,
+    excluded: bool,
+) -> (String, bool, bool) {
+    match app_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(id) => {
+            let name = config::resolve_app_display_name(id, display_name);
+            if excluded {
+                (format!("Resume in {name}"), true, true)
+            } else {
+                (format!("Pause in {name}"), true, false)
+            }
+        }
+        None => ("Pause in Current App (No App Detected)".to_string(), false, false),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PausedAppEntry {
+    app_id: String,
+    display_name: String,
+    paused: bool,
+}
+
+fn record_app_entry(
+    list: &mut Vec<(String, String)>,
+    app_id: &str,
+    display_name: Option<&str>,
+    max_len: usize,
+) {
+    let norm = os_context::normalize_app_id(app_id);
+    if norm.is_empty() || os_context::is_self_app(&norm) {
+        return;
+    }
+    let name = config::resolve_app_display_name(&norm, display_name);
+    list.retain(|(id, _)| id != &norm);
+    list.insert(0, (norm, name));
+    list.truncate(max_len);
+}
+
+fn paused_submenu_entries(
+    cfg: &config::Config,
+    recent_apps: &[(String, String)],
+    session_toggled: &[(String, String)],
+    max_entries: usize,
+) -> Vec<PausedAppEntry> {
+    let mut entries = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+
+    let mut push_entry = |app_id: &str, native_name: Option<&str>, paused: bool| {
+        if entries.len() >= max_entries {
+            return;
+        }
+        let norm = os_context::normalize_app_id(app_id);
+        if norm.is_empty() || os_context::is_self_app(&norm) || seen.contains(&norm) {
+            return;
+        }
+        seen.push(norm.clone());
+        let display_name = config::resolve_app_display_name(&norm, native_name);
+        entries.push(PausedAppEntry {
+            app_id: norm,
+            display_name,
+            paused,
+        });
+    };
+
+    // 1. Custom user-added exclusions (not part of the 90+ default list), sorted alphabetically.
+    let mut custom: Vec<(String, String)> = cfg
+        .excluded_apps
+        .iter()
+        .filter(|id| !config::is_default_excluded_app(id))
+        .map(|id| {
+            let norm = os_context::normalize_app_id(id);
+            let name = recent_apps
+                .iter()
+                .chain(session_toggled.iter())
+                .find(|(r, _)| r == &norm)
+                .map(|(_, n)| n.clone())
+                .unwrap_or_else(|| config::resolve_app_display_name(&norm, None));
+            (norm, name)
+        })
+        .collect();
+    custom.sort_by(|a, b| {
+        a.1.to_ascii_lowercase()
+            .cmp(&b.1.to_ascii_lowercase())
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    for (id, name) in custom {
+        push_entry(&id, Some(&name), true);
+    }
+
+    // 2. Apps toggled in this session (so unchecking an app keeps it visible to re-enable).
+    for (id, name) in session_toggled {
+        push_entry(id, Some(name), cfg.is_app_excluded(id));
+    }
+
+    // 3. Recently focused apps that are excluded or in the default excluded set.
+    for (id, name) in recent_apps {
+        let excluded = cfg.is_app_excluded(id);
+        if excluded || config::is_default_excluded_app(id) {
+            push_entry(id, Some(name), excluded);
+        }
+    }
+
+    entries
+}
+
+fn open_config_file(cfg: &config::Config) {
+    let path = config::path();
+    if !path.exists() {
+        let _ = config::save(cfg);
+    }
+    #[cfg(target_os = "macos")]
+    let res = std::process::Command::new("open").arg(&path).spawn();
+    #[cfg(target_os = "linux")]
+    let res = std::process::Command::new("xdg-open").arg(&path).spawn();
+    #[cfg(target_os = "windows")]
+    let res = std::process::Command::new("cmd")
+        .args(["/C", "start", ""])
+        .arg(&path)
+        .spawn();
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    let res: std::io::Result<std::process::Child> = Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "unsupported OS",
+    ));
+
+    if let Err(err) = res {
+        eprintln!("tlm-desktop: failed to open config file {}: {err}", path.display());
+    }
+}
+
+fn tray_status_label(
+    enabled: bool,
+    preeti: bool,
+    paused_reason: Option<&str>,
+    error_reason: Option<&str>,
+) -> String {
     if let Some(reason) = error_reason {
         format!("Status: {reason}")
     } else if !enabled {
         "Status: Nepali typing is OFF".into()
     } else if let Some(reason) = paused_reason {
         format!("Status: {reason}")
+    } else if preeti {
+        "Status: Nepali typing is ON (Preeti)".into()
     } else {
         "Status: Nepali typing is ON".into()
     }
@@ -963,10 +1158,16 @@ struct TrayMenuHandles {
     accessibility_item: MenuItem,
     toggle_item: CheckMenuItem,
     pause_app_item: CheckMenuItem,
+    paused_apps_submenu: Submenu,
+    paused_app_items: Vec<(String, CheckMenuItem)>,
+    paused_app_entries: Vec<PausedAppEntry>,
+    reset_paused_apps_id: MenuId,
+    open_config_id: MenuId,
     preeti_item: CheckMenuItem,
     danda_item: CheckMenuItem,
     autostart_item: CheckMenuItem,
     idle_items: Vec<(u64, CheckMenuItem)>,
+    text_tool_items: Vec<(&'static str, MenuId)>,
     quit_id: MenuId,
 }
 
@@ -982,12 +1183,67 @@ impl TrayMenuHandles {
             false
         }
     }
+
+    fn sync_pause_app_item(
+        &self,
+        app_id: Option<&str>,
+        display_name: Option<&str>,
+        excluded: bool,
+    ) {
+        let (label, enabled, checked) = pause_app_item_state(app_id, display_name, excluded);
+        self.pause_app_item.set_text(label);
+        self.pause_app_item.set_enabled(enabled);
+        self.pause_app_item.set_checked(checked);
+    }
+
+    fn rebuild_paused_apps_submenu(&mut self, entries: Vec<PausedAppEntry>) {
+        if self.paused_app_entries == entries && !self.paused_apps_submenu.items().is_empty() {
+            return;
+        }
+        while self.paused_apps_submenu.remove_at(0).is_some() {}
+        self.paused_app_items.clear();
+
+        if entries.is_empty() {
+            let empty = MenuItem::new("No custom or recent paused apps", false, None);
+            let _ = self.paused_apps_submenu.append(&empty);
+        } else {
+            for entry in &entries {
+                let item = CheckMenuItem::new(&entry.display_name, true, entry.paused, None);
+                let _ = self.paused_apps_submenu.append(&item);
+                self.paused_app_items.push((entry.app_id.clone(), item));
+            }
+        }
+
+        let reset_item = MenuItem::new("Reset Default Paused Apps", true, None);
+        let open_cfg_item = MenuItem::new("Open Config File", true, None);
+        self.reset_paused_apps_id = reset_item.id().clone();
+        self.open_config_id = open_cfg_item.id().clone();
+
+        let _ = self.paused_apps_submenu.append_items(&[
+            &PredefinedMenuItem::separator(),
+            &reset_item,
+            &open_cfg_item,
+        ]);
+        self.paused_app_entries = entries;
+    }
 }
 
-fn build_tray_menu(cfg: &config::Config, errors: &ActiveErrors) -> TrayMenuHandles {
+fn build_tray_menu(
+    cfg: &config::Config,
+    errors: &ActiveErrors,
+    paused_reason: Option<&str>,
+    current_app_id: Option<&str>,
+    current_display_name: Option<&str>,
+    paused_entries: Vec<PausedAppEntry>,
+) -> TrayMenuHandles {
     let menu = Menu::new();
+    let is_preeti = cfg.output_format.is_preeti();
 
-    let status_item = MenuItem::new(tray_status_label(cfg.enabled, None, errors.summary()), false, None);
+    let status_item = MenuItem::new(
+        tray_status_label(cfg.enabled, is_preeti, paused_reason, errors.summary()),
+        false,
+        None,
+    );
     let retry_item = MenuItem::new("Retry Setup", errors.has_any(), None);
     #[cfg(target_os = "macos")]
     let accessibility_item =
@@ -995,17 +1251,37 @@ fn build_tray_menu(cfg: &config::Config, errors: &ActiveErrors) -> TrayMenuHandl
 
     let toggle_label = format!("Nepali Typing ({})", format_shortcut("Space"));
     let toggle_item = CheckMenuItem::new(toggle_label, true, cfg.enabled, None);
-    let pause_app_item = CheckMenuItem::new("Pause in Current App", true, false, None);
-    let preeti_item = CheckMenuItem::new("Preeti Output", true, cfg.output_format.is_preeti(), None);
+    let current_excluded = current_app_id.is_some_and(|id| cfg.is_app_excluded(id));
+    let (pause_label, pause_enabled, pause_checked) =
+        pause_app_item_state(current_app_id, current_display_name, current_excluded);
+    let pause_app_item = CheckMenuItem::new(pause_label, pause_enabled, pause_checked, None);
+
+    let paused_apps_submenu = Submenu::new("Paused Apps", true);
+
+    let preeti_item = CheckMenuItem::new("Preeti Output", true, is_preeti, None);
     let danda_item = CheckMenuItem::new("Convert '.' to Danda (।)", true, cfg.danda, None);
     let autostart_item = CheckMenuItem::new("Start at Login", true, autostart::is_installed(), None);
 
-    let idle_submenu = Submenu::new("Unload Model After", true);
+    let idle_submenu = Submenu::new(IDLE_SUBMENU_TITLE, true);
     let mut idle_items = Vec::with_capacity(IDLE_PRESETS.len());
     for &(label, secs) in IDLE_PRESETS {
         let item = CheckMenuItem::new(label, true, cfg.idle_secs == secs, None);
         let _ = idle_submenu.append(&item);
         idle_items.push((secs, item));
+    }
+
+    let text_tools_submenu = Submenu::new("Text Tools", true);
+    let mut text_tool_items = Vec::with_capacity(3);
+    for (idx, (tool_key, label)) in text_tool_menu_items(cfg!(target_os = "macos"))
+        .into_iter()
+        .enumerate()
+    {
+        if idx == 1 {
+            let _ = text_tools_submenu.append(&PredefinedMenuItem::separator());
+        }
+        let item = MenuItem::new(label, true, None);
+        text_tool_items.push((tool_key, item.id().clone()));
+        let _ = text_tools_submenu.append(&item);
     }
 
     let labels = shortcut_menu_labels(cfg!(target_os = "macos"));
@@ -1016,11 +1292,6 @@ fn build_tray_menu(cfg: &config::Config, errors: &ActiveErrors) -> TrayMenuHandl
         &MenuItem::new(&labels[2], false, None),
         &MenuItem::new(&labels[3], false, None),
         &MenuItem::new(&labels[4], false, None),
-        &PredefinedMenuItem::separator(),
-        &MenuItem::new(&labels[5], false, None),
-        &PredefinedMenuItem::separator(),
-        &MenuItem::new(&labels[6], false, None),
-        &MenuItem::new(&labels[7], false, None),
     ]);
 
     let quit_item = MenuItem::new("Quit", true, None);
@@ -1034,18 +1305,20 @@ fn build_tray_menu(cfg: &config::Config, errors: &ActiveErrors) -> TrayMenuHandl
         &PredefinedMenuItem::separator(),
         &toggle_item,
         &pause_app_item,
+        &paused_apps_submenu,
         &PredefinedMenuItem::separator(),
         &preeti_item,
         &danda_item,
         &autostart_item,
         &idle_submenu,
         &PredefinedMenuItem::separator(),
+        &text_tools_submenu,
         &shortcuts_submenu,
         &PredefinedMenuItem::separator(),
         &quit_item,
     ]);
 
-    TrayMenuHandles {
+    let mut handles = TrayMenuHandles {
         menu,
         status_item,
         retry_item,
@@ -1053,16 +1326,25 @@ fn build_tray_menu(cfg: &config::Config, errors: &ActiveErrors) -> TrayMenuHandl
         accessibility_item,
         toggle_item,
         pause_app_item,
+        paused_apps_submenu,
+        paused_app_items: Vec::new(),
+        paused_app_entries: Vec::new(),
+        reset_paused_apps_id: MenuId::new("reset-paused-apps"),
+        open_config_id: MenuId::new("open-config"),
         preeti_item,
         danda_item,
         autostart_item,
         idle_items,
+        text_tool_items,
         quit_id,
-    }
+    };
+    handles.rebuild_paused_apps_submenu(paused_entries);
+    handles
 }
 
 fn tray_state_and_tooltip_for(
     enabled: bool,
+    preeti: bool,
     paused_reason: Option<&str>,
     error_reason: Option<&str>,
     is_macos: bool,
@@ -1073,7 +1355,14 @@ fn tray_state_and_tooltip_for(
     } else if !enabled {
         (TrayState::Off, format!("Nepali Typing — OFF ({toggle})"))
     } else if let Some(reason) = paused_reason {
-        (TrayState::Off, format!("Nepali Typing — Paused ({reason})"))
+        let tooltip = if reason.starts_with("Paused") {
+            format!("Nepali Typing — {reason}")
+        } else {
+            format!("Nepali Typing — Paused ({reason})")
+        };
+        (TrayState::Paused, tooltip)
+    } else if preeti {
+        (TrayState::OnPreeti, format!("Nepali Typing — ON (Preeti) ({toggle})"))
     } else {
         (TrayState::On, format!("Nepali Typing — ON ({toggle})"))
     }
@@ -1081,37 +1370,88 @@ fn tray_state_and_tooltip_for(
 
 fn tray_state_and_tooltip(
     enabled: bool,
+    preeti: bool,
     paused_reason: Option<&str>,
     error_reason: Option<&str>,
 ) -> (TrayState, String) {
-    tray_state_and_tooltip_for(enabled, paused_reason, error_reason, cfg!(target_os = "macos"))
+    tray_state_and_tooltip_for(
+        enabled,
+        preeti,
+        paused_reason,
+        error_reason,
+        cfg!(target_os = "macos"),
+    )
 }
 
 fn update_tray_ui(
     tray: Option<&TrayIcon>,
     handles: Option<&TrayMenuHandles>,
     enabled: bool,
+    preeti: bool,
     paused_reason: Option<&str>,
     errors: &ActiveErrors,
 ) {
     let error_reason = errors.summary();
     if let Some(h) = handles {
-        h.status_item.set_text(tray_status_label(enabled, paused_reason, error_reason));
+        h.status_item
+            .set_text(tray_status_label(enabled, preeti, paused_reason, error_reason));
         h.retry_item.set_enabled(errors.has_any());
         #[cfg(target_os = "macos")]
         h.accessibility_item.set_enabled(errors.has_permission_error());
     }
     let Some(tray) = tray else { return };
-    let (state, tooltip) = tray_state_and_tooltip(enabled, paused_reason, error_reason);
+    let (state, tooltip) = tray_state_and_tooltip(enabled, preeti, paused_reason, error_reason);
     if let Ok(icon) = icons::build(state) {
         let _ = tray.set_icon(Some(icon));
     }
     let _ = tray.set_tooltip(Some(tooltip));
 }
 
+fn spawn_focus_watcher(
+    excluded_apps: Arc<RwLock<Vec<String>>>,
+    proxy: EventLoopProxy<AppEvent>,
+) {
+    let _ = std::thread::Builder::new()
+        .name("tlm-focus-watch".into())
+        .spawn(move || {
+            let mut focus_cache = os_context::FocusCache::with_ttl(Duration::from_millis(200));
+            let mut last_app_id: Option<String> = None;
+            let mut last_paused_reason: Option<String> = None;
+
+            while !QUITTING.load(Ordering::SeqCst) {
+                std::thread::sleep(FOCUS_POLL_INTERVAL);
+                if QUITTING.load(Ordering::SeqCst) {
+                    break;
+                }
+                let focus = focus_cache.get();
+                if focus
+                    .app_id
+                    .as_deref()
+                    .is_some_and(os_context::is_self_app)
+                {
+                    continue;
+                }
+                let paused_reason = {
+                    let list = excluded_apps.read().unwrap_or_else(|e| e.into_inner());
+                    paused_reason_for_focus(&focus, &list)
+                };
+                if focus.app_id != last_app_id || paused_reason != last_paused_reason {
+                    last_app_id = focus.app_id.clone();
+                    last_paused_reason = paused_reason.clone();
+                    let _ = proxy.send_event(AppEvent::FocusChanged {
+                        app_id: focus.app_id.clone(),
+                        display_name: focus.app_display_name(),
+                        paused_reason,
+                    });
+                }
+            }
+        });
+}
+
 fn spawn_listener(
     tx: Sender<Job>,
     enabled: Arc<AtomicBool>,
+    preeti: Arc<AtomicBool>,
     reset_buf: Arc<AtomicBool>,
     excluded_apps: Arc<RwLock<Vec<String>>>,
     live: Arc<Mutex<LiveState>>,
@@ -1144,6 +1484,18 @@ fn spawn_listener(
                     guard.reset_buffers();
                     live.lock().unwrap().clear();
                     let _ = cb_proxy.send_event(AppEvent::HidePopup);
+                    let focus = focus_cache.get();
+                    let (paused_reason, focus_changed) = {
+                        let list = excluded_apps.read().unwrap_or_else(|e| e.into_inner());
+                        guard.update_focus(&focus, &list)
+                    };
+                    if focus_changed {
+                        let _ = cb_proxy.send_event(AppEvent::FocusChanged {
+                            app_id: focus.app_id.clone(),
+                            display_name: focus.app_display_name(),
+                            paused_reason,
+                        });
+                    }
                 }
                 EventType::KeyRelease(k) => match k {
                     Key::ShiftLeft | Key::ShiftRight => shift = false,
@@ -1173,6 +1525,7 @@ fn spawn_listener(
                         let _ = cb_proxy.send_event(AppEvent::HidePopup);
                         let _ = cb_proxy.send_event(AppEvent::FocusChanged {
                             app_id: focus.app_id.clone(),
+                            display_name: focus.app_display_name(),
                             paused_reason: paused_reason.clone(),
                         });
                     }
@@ -1236,13 +1589,15 @@ fn spawn_listener(
                             return;
                         }
                         if k == Key::DownArrow {
-                            if let Some(model) = live.lock().unwrap().move_selection(1) {
+                            let use_preeti = preeti.load(Ordering::SeqCst);
+                            if let Some(model) = live.lock().unwrap().move_selection(1, use_preeti) {
                                 let _ = cb_proxy.send_event(AppEvent::ShowPopup(model));
                             }
                             return;
                         }
                         if k == Key::UpArrow {
-                            if let Some(model) = live.lock().unwrap().move_selection(-1) {
+                            let use_preeti = preeti.load(Ordering::SeqCst);
+                            if let Some(model) = live.lock().unwrap().move_selection(-1, use_preeti) {
                                 let _ = cb_proxy.send_event(AppEvent::ShowPopup(model));
                             }
                             return;
@@ -1426,6 +1781,7 @@ fn main() {
     spawn_listener(
         tx.clone(),
         enabled_flag.clone(),
+        preeti_flag.clone(),
         reset_buf.clone(),
         excluded_apps.clone(),
         live_state.clone(),
@@ -1433,12 +1789,17 @@ fn main() {
         proxy.clone(),
         listener_running.clone(),
     );
+    // Lightweight periodic focus watcher so window switches (mouse/Alt+Tab) update tray state immediately.
+    spawn_focus_watcher(excluded_apps.clone(), proxy.clone());
 
     let mut tray_icon: Option<TrayIcon> = None;
     let mut handles: Option<TrayMenuHandles> = None;
     let mut candidate_popup: Option<CandidatePopup> = None;
     let mut active_errors = initial_errors;
     let mut current_app_id: Option<String> = None;
+    let mut current_display_name: Option<String> = None;
+    let mut recent_apps: Vec<(String, String)> = Vec::new();
+    let mut session_toggled_apps: Vec<(String, String)> = Vec::new();
     let mut paused_reason: Option<String> = None;
     let mut job_tx = Some(tx);
     let mut tcp_lock = Some(tcp_lock);
@@ -1448,9 +1809,40 @@ fn main() {
 
         match event {
             Event::NewEvents(StartCause::Init) => {
-                let built = build_tray_menu(&cfg, &active_errors);
+                let initial_focus = os_context::query_focus_once();
+                if let Some(id) = initial_focus
+                    .app_id
+                    .as_deref()
+                    .filter(|id| !os_context::is_self_app(id))
+                {
+                    let name = initial_focus
+                        .app_display_name()
+                        .unwrap_or_else(|| config::resolve_app_display_name(id, None));
+                    record_app_entry(&mut recent_apps, id, Some(&name), MAX_RECENT_APPS);
+                    current_app_id = Some(id.to_string());
+                    current_display_name = Some(name);
+                    paused_reason = paused_reason_for_focus(&initial_focus, &cfg.excluded_apps);
+                } else if initial_focus.is_password_field {
+                    paused_reason = Some("Password field".to_string());
+                }
+
+                let entries = paused_submenu_entries(
+                    &cfg,
+                    &recent_apps,
+                    &session_toggled_apps,
+                    MAX_PAUSED_SUBMENU_APPS,
+                );
+                let built = build_tray_menu(
+                    &cfg,
+                    &active_errors,
+                    paused_reason.as_deref(),
+                    current_app_id.as_deref(),
+                    current_display_name.as_deref(),
+                    entries,
+                );
                 let (state, tooltip) = tray_state_and_tooltip(
                     cfg.enabled,
+                    cfg.output_format.is_preeti(),
                     paused_reason.as_deref(),
                     active_errors.summary(),
                 );
@@ -1496,25 +1888,48 @@ fn main() {
                         tray_icon.as_ref(),
                         handles.as_ref(),
                         is_on,
+                        preeti_flag.load(Ordering::SeqCst),
                         paused_reason.as_deref(),
                         &active_errors,
                     );
                 }
-                AppEvent::FocusChanged { app_id, paused_reason: next_paused } => {
-                    if let Some(id) = app_id.filter(|id| !os_context::is_self_app(id)) {
+                AppEvent::FocusChanged {
+                    app_id,
+                    display_name,
+                    paused_reason: next_paused,
+                } => {
+                    if app_id.as_deref().is_some_and(os_context::is_self_app) {
+                        return;
+                    }
+                    if let Some(id) = app_id {
+                        let resolved = config::resolve_app_display_name(&id, display_name.as_deref());
+                        record_app_entry(&mut recent_apps, &id, Some(&resolved), MAX_RECENT_APPS);
                         current_app_id = Some(id);
+                        current_display_name = Some(resolved);
                     }
                     paused_reason = next_paused;
-                    if let Some(ref h) = handles {
+                    if let Some(ref mut h) = handles {
                         let excluded = current_app_id
                             .as_deref()
                             .is_some_and(|id| cfg.is_app_excluded(id));
-                        h.pause_app_item.set_checked(excluded);
+                        h.sync_pause_app_item(
+                            current_app_id.as_deref(),
+                            current_display_name.as_deref(),
+                            excluded,
+                        );
+                        let entries = paused_submenu_entries(
+                            &cfg,
+                            &recent_apps,
+                            &session_toggled_apps,
+                            MAX_PAUSED_SUBMENU_APPS,
+                        );
+                        h.rebuild_paused_apps_submenu(entries);
                     }
                     update_tray_ui(
                         tray_icon.as_ref(),
                         handles.as_ref(),
                         enabled_flag.load(Ordering::SeqCst),
+                        preeti_flag.load(Ordering::SeqCst),
                         paused_reason.as_deref(),
                         &active_errors,
                     );
@@ -1525,6 +1940,7 @@ fn main() {
                         tray_icon.as_ref(),
                         handles.as_ref(),
                         enabled_flag.load(Ordering::SeqCst),
+                        preeti_flag.load(Ordering::SeqCst),
                         paused_reason.as_deref(),
                         &active_errors,
                     );
@@ -1535,6 +1951,7 @@ fn main() {
                         tray_icon.as_ref(),
                         handles.as_ref(),
                         enabled_flag.load(Ordering::SeqCst),
+                        preeti_flag.load(Ordering::SeqCst),
                         paused_reason.as_deref(),
                         &active_errors,
                     );
@@ -1545,12 +1962,13 @@ fn main() {
                         tray_icon.as_ref(),
                         handles.as_ref(),
                         enabled_flag.load(Ordering::SeqCst),
+                        preeti_flag.load(Ordering::SeqCst),
                         paused_reason.as_deref(),
                         &active_errors,
                     );
                 }
                 AppEvent::Menu(ev) => {
-                    let Some(ref h) = handles else { return };
+                    let Some(ref mut h) = handles else { return };
                     if ev.id == *h.retry_item.id() {
                         if active_errors.missing_data {
                             errors.clear_missing_model();
@@ -1568,8 +1986,9 @@ fn main() {
                             active_errors.clear(ErrorKind::Listener);
                             update_tray_ui(
                                 tray_icon.as_ref(),
-                                handles.as_ref(),
+                                Some(h),
                                 enabled_flag.load(Ordering::SeqCst),
+                                preeti_flag.load(Ordering::SeqCst),
                                 paused_reason.as_deref(),
                                 &active_errors,
                             );
@@ -1577,6 +1996,7 @@ fn main() {
                                 spawn_listener(
                                     tx.clone(),
                                     enabled_flag.clone(),
+                                    preeti_flag.clone(),
                                     reset_buf.clone(),
                                     excluded_apps.clone(),
                                     live_state.clone(),
@@ -1600,45 +2020,180 @@ fn main() {
                         let _ = config::save(&cfg);
                         update_tray_ui(
                             tray_icon.as_ref(),
-                            handles.as_ref(),
+                            Some(h),
                             next,
+                            preeti_flag.load(Ordering::SeqCst),
                             paused_reason.as_deref(),
                             &active_errors,
                         );
                     } else if ev.id == *h.pause_app_item.id() {
-                        let target_app = current_app_id.clone().or_else(|| {
-                            os_context::query_focus_once()
+                        let target = if let Some(ref id) = current_app_id {
+                            Some((id.clone(), current_display_name.clone()))
+                        } else {
+                            let focus = os_context::query_focus_once();
+                            focus
                                 .app_id
+                                .as_deref()
                                 .filter(|id| !os_context::is_self_app(id))
-                        });
-                        if let Some(app) = target_app {
+                                .map(|id| (id.to_string(), focus.app_display_name()))
+                        };
+                        if let Some((app, native_name)) = target {
                             let want_pause = h.pause_app_item.is_checked();
+                            let friendly =
+                                config::resolve_app_display_name(&app, native_name.as_deref());
                             cfg.set_app_excluded(&app, want_pause);
                             if let Ok(mut list) = excluded_apps.write() {
                                 *list = cfg.excluded_apps.clone();
                             }
                             let _ = config::save(&cfg);
                             reset_buf.store(true, Ordering::SeqCst);
+                            record_app_entry(&mut recent_apps, &app, Some(&friendly), MAX_RECENT_APPS);
+                            record_app_entry(
+                                &mut session_toggled_apps,
+                                &app,
+                                Some(&friendly),
+                                MAX_PAUSED_SUBMENU_APPS,
+                            );
+                            current_app_id = Some(app.clone());
+                            current_display_name = Some(friendly.clone());
                             paused_reason = if want_pause {
-                                Some(format!("Paused in {app}"))
+                                Some(format!("Paused in {friendly}"))
                             } else {
                                 None
                             };
+                            h.sync_pause_app_item(Some(&app), Some(&friendly), want_pause);
+                            let entries = paused_submenu_entries(
+                                &cfg,
+                                &recent_apps,
+                                &session_toggled_apps,
+                                MAX_PAUSED_SUBMENU_APPS,
+                            );
+                            h.rebuild_paused_apps_submenu(entries);
                             update_tray_ui(
                                 tray_icon.as_ref(),
-                                handles.as_ref(),
+                                Some(h),
                                 enabled_flag.load(Ordering::SeqCst),
+                                preeti_flag.load(Ordering::SeqCst),
                                 paused_reason.as_deref(),
                                 &active_errors,
                             );
                         } else {
-                            h.pause_app_item.set_checked(false);
+                            h.sync_pause_app_item(None, None, false);
                         }
+                    } else if ev.id == h.reset_paused_apps_id {
+                        cfg.excluded_apps = config::default_excluded_apps();
+                        if let Ok(mut list) = excluded_apps.write() {
+                            *list = cfg.excluded_apps.clone();
+                        }
+                        let _ = config::save(&cfg);
+                        session_toggled_apps.clear();
+                        reset_buf.store(true, Ordering::SeqCst);
+                        let current_excluded = current_app_id
+                            .as_deref()
+                            .is_some_and(|id| cfg.is_app_excluded(id));
+                        paused_reason = if current_excluded {
+                            let name = current_app_id.as_deref().map(|id| {
+                                config::resolve_app_display_name(id, current_display_name.as_deref())
+                            });
+                            name.map(|n| format!("Paused in {n}"))
+                        } else if paused_reason.as_deref() == Some("Password field") {
+                            Some("Password field".to_string())
+                        } else {
+                            None
+                        };
+                        h.sync_pause_app_item(
+                            current_app_id.as_deref(),
+                            current_display_name.as_deref(),
+                            current_excluded,
+                        );
+                        let entries = paused_submenu_entries(
+                            &cfg,
+                            &recent_apps,
+                            &session_toggled_apps,
+                            MAX_PAUSED_SUBMENU_APPS,
+                        );
+                        h.rebuild_paused_apps_submenu(entries);
+                        update_tray_ui(
+                            tray_icon.as_ref(),
+                            Some(h),
+                            enabled_flag.load(Ordering::SeqCst),
+                            preeti_flag.load(Ordering::SeqCst),
+                            paused_reason.as_deref(),
+                            &active_errors,
+                        );
+                    } else if ev.id == h.open_config_id {
+                        open_config_file(&cfg);
+                    } else if let Some((app_id, want_pause)) = h
+                        .paused_app_items
+                        .iter()
+                        .find(|(_, item)| ev.id == *item.id())
+                        .map(|(id, item)| (id.clone(), item.is_checked()))
+                    {
+                        let friendly = h
+                            .paused_app_entries
+                            .iter()
+                            .find(|e| e.app_id == app_id)
+                            .map(|e| e.display_name.clone())
+                            .unwrap_or_else(|| config::resolve_app_display_name(&app_id, None));
+                        cfg.set_app_excluded(&app_id, want_pause);
+                        if let Ok(mut list) = excluded_apps.write() {
+                            *list = cfg.excluded_apps.clone();
+                        }
+                        let _ = config::save(&cfg);
+                        reset_buf.store(true, Ordering::SeqCst);
+                        record_app_entry(
+                            &mut session_toggled_apps,
+                            &app_id,
+                            Some(&friendly),
+                            MAX_PAUSED_SUBMENU_APPS,
+                        );
+                        if current_app_id.as_deref() == Some(app_id.as_str()) {
+                            paused_reason = if want_pause {
+                                Some(format!("Paused in {friendly}"))
+                            } else {
+                                None
+                            };
+                            h.sync_pause_app_item(
+                                current_app_id.as_deref(),
+                                current_display_name.as_deref(),
+                                want_pause,
+                            );
+                        }
+                        if let Some(entry) =
+                            h.paused_app_entries.iter_mut().find(|e| e.app_id == app_id)
+                        {
+                            entry.paused = want_pause;
+                        }
+                        update_tray_ui(
+                            tray_icon.as_ref(),
+                            Some(h),
+                            enabled_flag.load(Ordering::SeqCst),
+                            preeti_flag.load(Ordering::SeqCst),
+                            paused_reason.as_deref(),
+                            &active_errors,
+                        );
                     } else if ev.id == *h.preeti_item.id() {
                         let next = h.preeti_item.is_checked();
                         preeti_flag.store(next, Ordering::SeqCst);
-                        cfg.output_format = if next { config::OutputFormat::Preeti } else { config::OutputFormat::Unicode };
+                        cfg.output_format = if next {
+                            config::OutputFormat::Preeti
+                        } else {
+                            config::OutputFormat::Unicode
+                        };
                         let _ = config::save(&cfg);
+                        update_tray_ui(
+                            tray_icon.as_ref(),
+                            Some(h),
+                            enabled_flag.load(Ordering::SeqCst),
+                            next,
+                            paused_reason.as_deref(),
+                            &active_errors,
+                        );
+                        if let Some(model) = live_state.lock().unwrap().current_popup(next) {
+                            if let Some(ref mut p) = candidate_popup {
+                                p.show(&model);
+                            }
+                        }
                     } else if ev.id == *h.danda_item.id() {
                         let next = h.danda_item.is_checked();
                         danda_flag.store(next, Ordering::SeqCst);
@@ -1650,6 +2205,17 @@ fn main() {
                         if let Err(err) = res {
                             h.autostart_item.set_checked(!want);
                             notify::notify_autostart_error(&err);
+                        }
+                    } else if let Some(&(tool, _)) =
+                        h.text_tool_items.iter().find(|(_, id)| ev.id == *id)
+                    {
+                        reset_buf.store(true, Ordering::SeqCst);
+                        live_state.lock().unwrap().clear();
+                        if let Some(ref mut p) = candidate_popup {
+                            p.hide();
+                        }
+                        if let Some(ref tx) = job_tx {
+                            let _ = tx.send(Job::Tool(tool));
                         }
                     } else if ev.id == h.quit_id {
                         QUITTING.store(true, Ordering::SeqCst);
@@ -1691,25 +2257,29 @@ mod tests {
 
     #[test]
     fn tray_state_and_tooltip_reflects_mode_and_error() {
-        let (st, tip) = tray_state_and_tooltip(true, None, None);
+        let (st, tip) = tray_state_and_tooltip(true, false, None, None);
         assert_eq!(st, TrayState::On);
         assert!(tip.contains("ON"));
+        assert!(!tip.contains("Preeti"));
 
-        let (st, tip) = tray_state_and_tooltip(false, None, None);
+        let (st, tip) = tray_state_and_tooltip(true, true, None, None);
+        assert_eq!(st, TrayState::OnPreeti);
+        assert!(tip.contains("ON (Preeti)"));
+
+        let (st, tip) = tray_state_and_tooltip(false, false, None, None);
         assert_eq!(st, TrayState::Off);
         assert!(tip.contains("OFF"));
 
-        let (st, tip) = tray_state_and_tooltip(true, Some("Password field"), None);
-        assert_eq!(st, TrayState::Off);
+        let (st, tip) = tray_state_and_tooltip(true, false, Some("Password field"), None);
+        assert_eq!(st, TrayState::Paused);
         assert!(tip.contains("Paused"));
         assert!(tip.contains("Password field"));
 
-        let (st, tip) = tray_state_and_tooltip(true, Some("Paused in com.apple.terminal"), None);
-        assert_eq!(st, TrayState::Off);
-        assert!(tip.contains("Paused"));
-        assert!(tip.contains("com.apple.terminal"));
+        let (st, tip) = tray_state_and_tooltip(true, true, Some("Paused in Terminal"), None);
+        assert_eq!(st, TrayState::Paused);
+        assert_eq!(tip, "Nepali Typing — Paused in Terminal");
 
-        let (st, tip) = tray_state_and_tooltip(true, None, Some("Model files not found"));
+        let (st, tip) = tray_state_and_tooltip(true, true, None, Some("Model files not found"));
         assert_eq!(st, TrayState::Error);
         assert!(tip.contains("Error"));
         assert!(tip.contains("Model files not found"));
@@ -1803,6 +2373,7 @@ mod tests {
         // Type partial word in normal chat app
         let chat = os_context::FocusContext {
             app_id: Some("slack".into()),
+            display_name: Some("Slack".into()),
             is_password_field: false,
         };
         let (paused, changed) = guard.update_focus(&chat, &excluded);
@@ -1818,6 +2389,7 @@ mod tests {
         // Switching to password field pauses and clears buffers
         let pwd = os_context::FocusContext {
             app_id: Some("slack".into()),
+            display_name: Some("Slack".into()),
             is_password_field: true,
         };
         let (paused, changed) = guard.update_focus(&pwd, &excluded);
@@ -1826,14 +2398,25 @@ mod tests {
         assert!(guard.buf.is_empty());
         assert!(guard.span.as_str().is_empty());
 
-        // Switching to an excluded terminal pauses and clears buffers
+        // Switching to an excluded terminal pauses with friendly display name and clears buffers
         let term = os_context::FocusContext {
             app_id: Some("com.apple.terminal".into()),
+            display_name: None,
             is_password_field: false,
         };
         let (paused, changed) = guard.update_focus(&term, &excluded);
-        assert_eq!(paused.as_deref(), Some("Paused in com.apple.terminal"));
+        assert_eq!(paused.as_deref(), Some("Paused in Terminal"));
         assert!(changed);
+
+        // Self-focus (clicking the tray) is ignored and keeps the prior paused state
+        let self_focus = os_context::FocusContext {
+            app_id: Some("tlm-desktop".into()),
+            display_name: Some("tlm-desktop".into()),
+            is_password_field: false,
+        };
+        let (paused, changed) = guard.update_focus(&self_focus, &excluded);
+        assert_eq!(paused.as_deref(), Some("Paused in Terminal"));
+        assert!(!changed);
 
         // Returning to chat resumes
         let (paused, changed) = guard.update_focus(&chat, &excluded);
@@ -1856,6 +2439,7 @@ mod tests {
         let excluded = config::default_excluded_apps();
         let focus = os_context::FocusContext {
             app_id: Some("slack".into()),
+            display_name: Some("Slack".into()),
             is_password_field: false,
         };
         guard.update_focus(&focus, &excluded);
@@ -2017,24 +2601,39 @@ mod tests {
         assert!(other_labels[5].starts_with("Ctrl+Alt+F"));
         assert!(other_labels[7].starts_with("Ctrl+Alt+P"));
 
-        let (st_mac, tip_mac) = tray_state_and_tooltip_for(true, None, None, true);
+        let (st_mac, tip_mac) = tray_state_and_tooltip_for(true, false, None, None, true);
         assert_eq!(st_mac, TrayState::On);
         assert!(tip_mac.contains("⌃⌥Space"));
         assert!(!tip_mac.contains("TransliterationLM"));
 
-        let (st_lin, tip_lin) = tray_state_and_tooltip_for(false, None, None, false);
+        let (st_mac_preeti, tip_mac_preeti) =
+            tray_state_and_tooltip_for(true, true, None, None, true);
+        assert_eq!(st_mac_preeti, TrayState::OnPreeti);
+        assert!(tip_mac_preeti.contains("ON (Preeti)"));
+        assert!(tip_mac_preeti.contains("⌃⌥Space"));
+
+        let (st_lin, tip_lin) = tray_state_and_tooltip_for(false, false, None, None, false);
         assert_eq!(st_lin, TrayState::Off);
         assert!(tip_lin.contains("Ctrl+Alt+Space"));
         assert!(!tip_lin.contains("TransliterationLM"));
 
-        assert_eq!(tray_status_label(true, None, None), "Status: Nepali typing is ON");
-        assert_eq!(tray_status_label(false, None, None), "Status: Nepali typing is OFF");
+        assert_eq!(tray_status_label(true, false, None, None), "Status: Nepali typing is ON");
         assert_eq!(
-            tray_status_label(true, Some("Password field"), None),
+            tray_status_label(true, true, None, None),
+            "Status: Nepali typing is ON (Preeti)"
+        );
+        assert_eq!(tray_status_label(false, false, None, None), "Status: Nepali typing is OFF");
+        assert_eq!(tray_status_label(false, true, None, None), "Status: Nepali typing is OFF");
+        assert_eq!(
+            tray_status_label(true, false, Some("Password field"), None),
             "Status: Password field"
         );
         assert_eq!(
-            tray_status_label(true, None, Some("Language data missing")),
+            tray_status_label(true, true, Some("Paused in Cursor"), None),
+            "Status: Paused in Cursor"
+        );
+        assert_eq!(
+            tray_status_label(true, false, None, Some("Language data missing")),
             "Status: Language data missing"
         );
         assert!(ACCESSIBILITY_SETTINGS_URL.contains("Privacy_Accessibility"));
@@ -2203,10 +2802,12 @@ mod tests {
             selected: 0,
             seq: 1,
         };
-        let m = live.move_selection(1).unwrap();
+        let m = live.move_selection(1, true).unwrap();
         assert_eq!(m.selected, 1);
-        let m = live.move_selection(-2).unwrap();
+        assert!(m.preeti);
+        let m = live.move_selection(-2, false).unwrap();
         assert_eq!(m.selected, 2);
+        assert!(!m.preeti);
         live.clear();
         assert!(live.candidates.is_empty());
         assert_eq!(live.selected, 0);
@@ -2215,5 +2816,76 @@ mod tests {
         assert_eq!(candidate_digit(Key::Num3, false), Some(2));
         assert_eq!(candidate_digit(Key::Num5, false), Some(4));
         assert_eq!(candidate_digit(Key::Num1, true), None);
+    }
+
+    #[test]
+    fn pause_app_item_state_formats_dynamic_app_labels() {
+        assert_eq!(
+            pause_app_item_state(Some("com.todesktop.230313mzl4w4u92"), None, false),
+            ("Pause in Cursor".into(), true, false)
+        );
+        assert_eq!(
+            pause_app_item_state(Some("com.apple.terminal"), None, true),
+            ("Resume in Terminal".into(), true, true)
+        );
+        assert_eq!(
+            pause_app_item_state(Some("windowsterminal.exe"), None, true),
+            ("Resume in Windows Terminal".into(), true, true)
+        );
+        assert_eq!(
+            pause_app_item_state(Some("com.example.chat"), Some("My Chat"), false),
+            ("Pause in My Chat".into(), true, false)
+        );
+        assert_eq!(
+            pause_app_item_state(None, None, false),
+            ("Pause in Current App (No App Detected)".into(), false, false)
+        );
+    }
+
+    #[test]
+    fn paused_submenu_entries_stays_concise_with_custom_and_recent_apps() {
+        let mut cfg = config::Config::default();
+        // Fresh default config with no recent or custom apps yields an empty list (never 90+ defaults).
+        assert!(paused_submenu_entries(&cfg, &[], &[], MAX_PAUSED_SUBMENU_APPS).is_empty());
+
+        // Adding a custom app and visiting a default excluded app surfaces only those concise items.
+        cfg.set_app_excluded("com.example.my-editor", true);
+        let mut recent = Vec::new();
+        record_app_entry(&mut recent, "slack", Some("Slack"), MAX_RECENT_APPS);
+        record_app_entry(&mut recent, "gnome-terminal-server", None, MAX_RECENT_APPS);
+        record_app_entry(&mut recent, "tlm-desktop", None, MAX_RECENT_APPS); // self-app ignored
+
+        let entries = paused_submenu_entries(&cfg, &recent, &[], MAX_PAUSED_SUBMENU_APPS);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].app_id, "com.example.my-editor");
+        assert_eq!(entries[0].display_name, "My Editor");
+        assert!(entries[0].paused);
+        assert_eq!(entries[1].app_id, "gnome-terminal-server");
+        assert_eq!(entries[1].display_name, "GNOME Terminal");
+        assert!(entries[1].paused);
+
+        // Unpausing a custom app that was toggled in this session keeps it visible with paused=false.
+        cfg.set_app_excluded("com.example.my-editor", false);
+        let toggled = vec![("com.example.my-editor".into(), "My Editor".into())];
+        let entries = paused_submenu_entries(&cfg, &recent, &toggled, MAX_PAUSED_SUBMENU_APPS);
+        assert_eq!(entries[0].app_id, "com.example.my-editor");
+        assert!(!entries[0].paused);
+    }
+
+    #[test]
+    fn idle_submenu_uses_plain_copy_and_text_tools_map_to_worker_jobs() {
+        assert_eq!(IDLE_SUBMENU_TITLE, "Save Memory After");
+        let tools_lin = text_tool_menu_items(false);
+        assert_eq!(tools_lin[0].0, "fix");
+        assert!(tools_lin[0].1.contains("Ctrl+Alt+F"));
+        assert_eq!(tools_lin[1].0, "preeti2uni");
+        assert!(tools_lin[1].1.contains("Ctrl+Alt+U"));
+        assert_eq!(tools_lin[2].0, "uni2preeti");
+        assert!(tools_lin[2].1.contains("Ctrl+Alt+P"));
+
+        let tools_mac = text_tool_menu_items(true);
+        assert!(tools_mac[0].1.contains("⌃⌥F"));
+        assert!(tools_mac[1].1.contains("⌃⌥U"));
+        assert!(tools_mac[2].1.contains("⌃⌥P"));
     }
 }
