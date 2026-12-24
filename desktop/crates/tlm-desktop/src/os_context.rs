@@ -16,8 +16,21 @@ pub const DEFAULT_CACHE_TTL: Duration = Duration::from_millis(120);
 pub struct FocusContext {
     /// Normalized lowercase app identifier (bundle ID on macOS, exe name on Windows, WM_CLASS on Linux X11).
     pub app_id: Option<String>,
+    /// Human-readable application name resolved from OS metadata or curated lookup.
+    pub display_name: Option<String>,
     /// True when OS Secure Event Input or a password control is active.
     pub is_password_field: bool,
+}
+
+impl FocusContext {
+    /// Returns a human-readable display name for the focused app, if an app is detected.
+    pub fn app_display_name(&self) -> Option<String> {
+        let app_id = self.app_id.as_deref()?;
+        Some(crate::config::resolve_app_display_name(
+            app_id,
+            self.display_name.as_deref(),
+        ))
+    }
 }
 
 /// Normalizes an application identifier for case-insensitive matching and storage.
@@ -93,10 +106,10 @@ pub fn query_focus_once() -> FocusContext {
     query_platform_focus(&mut state)
 }
 
-/// Parses an X11 `WM_CLASS` property (`instance\0class\0`) into a normalized app identifier.
+/// Parses an X11 `WM_CLASS` property (`instance\0class\0`) into `(normalized_app_id, raw_class)`.
 /// Prefers the class name when present, falling back to the instance name.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(crate) fn parse_wm_class(bytes: &[u8]) -> Option<String> {
+pub(crate) fn parse_wm_class_with_raw(bytes: &[u8]) -> Option<(String, String)> {
     let parts: Vec<&str> = bytes
         .split(|&b| b == 0)
         .filter(|s| !s.is_empty())
@@ -107,7 +120,17 @@ pub(crate) fn parse_wm_class(bytes: &[u8]) -> Option<String> {
     // WM_CLASS is `<instance>\0<class>\0`; prefer `<class>` (second element) for stable matching.
     let chosen = parts.get(1).or_else(|| parts.first())?;
     let norm = normalize_app_id(chosen);
-    if norm.is_empty() { None } else { Some(norm) }
+    if norm.is_empty() {
+        None
+    } else {
+        Some((norm, (*chosen).to_string()))
+    }
+}
+
+/// Parses an X11 `WM_CLASS` property (`instance\0class\0`) into a normalized app identifier.
+#[cfg(test)]
+pub(crate) fn parse_wm_class(bytes: &[u8]) -> Option<String> {
+    parse_wm_class_with_raw(bytes).map(|(norm, _)| norm)
 }
 
 // ---------------------------------------------------------------------------
@@ -139,12 +162,13 @@ fn query_platform_focus(_state: &mut PlatformState) -> FocusContext {
     // SAFETY: IsSecureEventInputEnabled is a thread-safe C function returning Boolean (u8).
     let is_password_field = unsafe { IsSecureEventInputEnabled() != 0 };
 
-    let app_id = unsafe {
+    let (app_id, native_name) = unsafe {
         let pool = objc_autoreleasePoolPush();
         let send0: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
             std::mem::transmute(objc_msgSend as *const ());
 
-        let mut result = None;
+        let mut bundle_result = None;
+        let mut name_result = None;
         let cls = objc_getClass(b"NSWorkspace\0".as_ptr().cast());
         if !cls.is_null() {
             let sel_shared = sel_registerName(b"sharedWorkspace\0".as_ptr().cast());
@@ -153,16 +177,31 @@ fn query_platform_focus(_state: &mut PlatformState) -> FocusContext {
                 let sel_front = sel_registerName(b"frontmostApplication\0".as_ptr().cast());
                 let app = send0(ws, sel_front);
                 if !app.is_null() {
+                    let sel_utf8 = sel_registerName(b"UTF8String\0".as_ptr().cast());
+
                     let sel_bundle = sel_registerName(b"bundleIdentifier\0".as_ptr().cast());
                     let ns_str = send0(app, sel_bundle);
                     if !ns_str.is_null() {
-                        let sel_utf8 = sel_registerName(b"UTF8String\0".as_ptr().cast());
                         let c_ptr = send0(ns_str, sel_utf8) as *const c_char;
                         if !c_ptr.is_null() {
                             if let Ok(s) = CStr::from_ptr(c_ptr).to_str() {
                                 let norm = normalize_app_id(s);
                                 if !norm.is_empty() {
-                                    result = Some(norm);
+                                    bundle_result = Some(norm);
+                                }
+                            }
+                        }
+                    }
+
+                    let sel_name = sel_registerName(b"localizedName\0".as_ptr().cast());
+                    let ns_name = send0(app, sel_name);
+                    if !ns_name.is_null() {
+                        let c_ptr = send0(ns_name, sel_utf8) as *const c_char;
+                        if !c_ptr.is_null() {
+                            if let Ok(s) = CStr::from_ptr(c_ptr).to_str() {
+                                let trimmed = s.trim();
+                                if !trimmed.is_empty() {
+                                    name_result = Some(trimmed.to_string());
                                 }
                             }
                         }
@@ -171,10 +210,18 @@ fn query_platform_focus(_state: &mut PlatformState) -> FocusContext {
             }
         }
         objc_autoreleasePoolPop(pool);
-        result
+        (bundle_result, name_result)
     };
 
-    FocusContext { app_id, is_password_field }
+    let display_name = app_id
+        .as_deref()
+        .map(|id| crate::config::resolve_app_display_name(id, native_name.as_deref()));
+
+    FocusContext {
+        app_id,
+        display_name,
+        is_password_field,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -235,6 +282,8 @@ fn query_platform_focus(state: &mut PlatformState) -> FocusContext {
                     if let Some(name) = Path::new(&full).file_name().and_then(|n| n.to_str()) {
                         let norm = normalize_app_id(name);
                         if !norm.is_empty() {
+                            ctx.display_name =
+                                Some(crate::config::resolve_app_display_name(&norm, None));
                             ctx.app_id = Some(norm);
                         }
                     }
@@ -383,15 +432,23 @@ fn query_platform_focus(state: &mut PlatformState) -> FocusContext {
         return FocusContext::default();
     }
 
-    let app_id = x11
+    let (app_id, display_name) = match x11
         .conn
         .get_property(false, active_win, x11.atom_wm_class, AtomEnum::STRING, 0, 1024)
         .ok()
         .and_then(|c| c.reply().ok())
-        .and_then(|reply| parse_wm_class(&reply.value));
+        .and_then(|reply| parse_wm_class_with_raw(&reply.value))
+    {
+        Some((norm, raw)) => {
+            let friendly = crate::config::resolve_app_display_name(&norm, Some(&raw));
+            (Some(norm), Some(friendly))
+        }
+        None => (None, None),
+    };
 
     FocusContext {
         app_id,
+        display_name,
         is_password_field: false,
     }
 }
@@ -435,6 +492,7 @@ mod tests {
             calls_ref.set(n);
             FocusContext {
                 app_id: Some(format!("app-{n}")),
+                display_name: None,
                 is_password_field: false,
             }
         });
@@ -463,5 +521,25 @@ mod tests {
         assert!(is_self_app("com.nikithamal.tlm-desktop"));
         assert!(!is_self_app("code"));
         assert!(!is_self_app("com.apple.Terminal"));
+    }
+
+    #[test]
+    fn focus_context_resolves_friendly_display_name() {
+        let cursor = FocusContext {
+            app_id: Some("com.todesktop.230313mzl4w4u92".into()),
+            display_name: None,
+            is_password_field: false,
+        };
+        assert_eq!(cursor.app_display_name().as_deref(), Some("Cursor"));
+
+        let custom = FocusContext {
+            app_id: Some("com.example.notes".into()),
+            display_name: Some("Notes".into()),
+            is_password_field: false,
+        };
+        assert_eq!(custom.app_display_name().as_deref(), Some("Notes"));
+
+        let empty = FocusContext::default();
+        assert_eq!(empty.app_display_name(), None);
     }
 }
