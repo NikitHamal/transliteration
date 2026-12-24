@@ -5,7 +5,7 @@ VERSION="$1"; OUT="${2:-dist}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 ARCH="$(dpkg --print-architecture)"
 P="$(mktemp -d)/pkg"
-mkdir -p "$P/DEBIAN" "$P/usr/bin" "$P/usr/share/tlm" "$P/usr/share/ibus/component" "$P/etc/xdg/autostart" "$OUT"
+mkdir -p "$P/DEBIAN" "$P/usr/bin" "$P/usr/share/tlm" "$P/usr/share/ibus/component" "$OUT"
 install -m755 "$ROOT/target/release/tlm-desktop" "$ROOT/target/release/tlm" "$P/usr/bin/"
 if [ -f "$ROOT/target/release/tlm-ibus" ]; then
   install -m755 "$ROOT/target/release/tlm-ibus" "$P/usr/bin/"
@@ -16,14 +16,21 @@ if [ -f "$ROOT/data/subword_lm.tsv" ]; then
 fi
 sed "s|<version>[^<]*</version>|<version>$VERSION</version>|" "$ROOT/packaging/transliterationlm.xml" > "$P/usr/share/ibus/component/transliterationlm.xml"
 chmod 644 "$P/usr/share/ibus/component/transliterationlm.xml"
-cat > "$P/etc/xdg/autostart/tlm-desktop.desktop" <<D
-[Desktop Entry]
-Type=Application
-Name=TransliterationLM
-Comment=Roman to Devanagari typing
-Exec=/usr/bin/tlm-desktop
-Terminal=false
-D
+cat > "$P/DEBIAN/postinst" <<'P'
+#!/bin/sh
+set -e
+if command -v ibus >/dev/null 2>&1; then
+  ibus write-cache --system >/dev/null 2>&1 || true
+fi
+P
+cat > "$P/DEBIAN/postrm" <<'P'
+#!/bin/sh
+set -e
+if command -v ibus >/dev/null 2>&1; then
+  ibus write-cache --system >/dev/null 2>&1 || true
+fi
+P
+chmod 755 "$P/DEBIAN/postinst" "$P/DEBIAN/postrm"
 cat > "$P/DEBIAN/control" <<C
 Package: transliterationlm
 Version: $VERSION
