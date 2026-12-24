@@ -180,10 +180,10 @@ impl Engine {
             if cs[i].is_ascii_alphabetic() || starts_digit_word {
                 let mut j = i;
                 while j < cs.len() {
-                    if cs[j].is_ascii_alphanumeric() || cs[j] == '_' {
-                        j += 1;
-                    } else if (cs[j] == '\'' || cs[j] == '\u{2019}')
-                        && cs.get(j + 1).is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    if cs[j].is_ascii_alphanumeric()
+                        || cs[j] == '_'
+                        || ((cs[j] == '\'' || cs[j] == '\u{2019}')
+                            && cs.get(j + 1).is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_'))
                     {
                         j += 1;
                     } else {

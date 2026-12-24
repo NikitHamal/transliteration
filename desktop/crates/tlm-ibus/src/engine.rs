@@ -252,16 +252,16 @@ impl IbusEngineState {
 
         // When no preedit is active, handle standalone danda or pass through
         if self.preedit.is_empty() {
-            if keyval == '.' as u32 && self.danda {
-                if self
+            if keyval == '.' as u32
+                && self.danda
+                && self
                     .prev_word
                     .as_deref()
                     .and_then(|w| w.chars().last())
                     .is_some_and(|c| ('\u{0900}'..='\u{097F}').contains(&c))
-                {
-                    self.prev_word = None;
-                    return (true, vec![Action::CommitText("।".to_string())]);
-                }
+            {
+                self.prev_word = None;
+                return (true, vec![Action::CommitText("।".to_string())]);
             }
             if matches!(keyval, KEY_RETURN | KEY_ESCAPE) {
                 self.prev_word = None;
