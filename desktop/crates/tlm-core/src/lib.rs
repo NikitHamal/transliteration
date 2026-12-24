@@ -10,6 +10,7 @@ mod lm;
 mod net;
 mod post;
 pub mod preeti;
+pub mod span;
 mod texttools;
 
 pub use hybrid::{Hybrid, Kind, Ranked};

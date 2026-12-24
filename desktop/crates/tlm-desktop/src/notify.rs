@@ -111,7 +111,7 @@ fn injector_message_for(platform: Platform) -> (&'static str, &'static str) {
         ),
         Platform::Linux => (
             "Cannot type Nepali text",
-            "Could not connect to the desktop input service. Make sure you are using an X11 or XWayland session, then click Retry Setup in the menu.",
+            "Could not connect to the desktop input service. Use the native Nepali Input Source in your system Keyboard or Input Sources settings instead.",
         ),
         Platform::Other => (
             "Cannot type Nepali text",
@@ -128,7 +128,7 @@ fn listener_message_for(platform: Platform) -> (&'static str, &'static str) {
         ),
         Platform::Linux => (
             "Cannot listen for shortcuts",
-            "Could not listen for global keyboard shortcuts. Make sure you are using an X11 or XWayland session, then click Retry Setup in the menu.",
+            "Global keyboard shortcuts are unavailable in this session. Use the native Nepali Input Source in your system Keyboard or Input Sources settings instead.",
         ),
         Platform::Other => (
             "Cannot listen for shortcuts",
@@ -172,6 +172,36 @@ fn autostart_error_message() -> (&'static str, &'static str) {
         "Could not update Start at Login",
         "Unable to change the login startup setting. Check your system permissions and try again.",
     )
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn linux_wayland_message() -> (&'static str, &'static str) {
+    (
+        "Use native Nepali Input Source",
+        "Nepali typing works natively on this desktop. Add Nepali in your system Input Sources or Keyboard settings to start typing.",
+    )
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn linux_ibus_active_message() -> (&'static str, &'static str) {
+    (
+        "Native Nepali Input Source is active",
+        "The native Nepali Input Source is already running. Typing conversion in this tray app is paused to avoid duplicate typing.",
+    )
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn notify_linux_use_native_input_source(wayland: bool, sync: bool) {
+    let (title, body) = if wayland {
+        linux_wayland_message()
+    } else {
+        linux_ibus_active_message()
+    };
+    if sync {
+        post_sync(title, body);
+    } else {
+        post_async(title, body);
+    }
 }
 
 pub fn notify_duplicate_instance() {
@@ -296,6 +326,8 @@ mod tests {
             (duplicate_instance_message().0.into(), duplicate_instance_message().1.into()),
             (tool_clipboard_error_message().0.into(), tool_clipboard_error_message().1.into()),
             (autostart_error_message().0.into(), autostart_error_message().1.into()),
+            (linux_wayland_message().0.into(), linux_wayland_message().1.into()),
+            (linux_ibus_active_message().0.into(), linux_ibus_active_message().1.into()),
         ];
         for tool in ["fix", "formal", "summary", "other"] {
             let (t, b) = tool_empty_message(tool);
@@ -310,7 +342,18 @@ mod tests {
             all_messages.push((t.into(), b.into()));
         }
 
-        let forbidden = ["TransliterationLM", "s2s.tlmw", "TLM_DATA", "libxdo", "{", "}"];
+        let forbidden = [
+            "TransliterationLM",
+            "s2s.tlmw",
+            "TLM_DATA",
+            "libxdo",
+            "tlm-ibus",
+            "tlm-desktop",
+            "X11",
+            "XWayland",
+            "{",
+            "}",
+        ];
         for (title, body) in &all_messages {
             for term in forbidden {
                 assert!(
