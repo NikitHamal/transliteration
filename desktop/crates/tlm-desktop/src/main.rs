@@ -40,7 +40,7 @@ use icons::TrayState;
 use key_hook::{GrabController, InputEvent, KeyDecision};
 use muda::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu};
 use notify::ErrorGate;
-use popup::{CandidatePopup, PopupModel};
+use popup::{CandidatePopup, PopupModel, SharedPopupBounds};
 use rdev::Key;
 use std::net::TcpListener;
 use std::path::PathBuf;
@@ -171,6 +171,7 @@ enum AppEvent {
     ClearDataError,
     ShowPopup(PopupModel),
     HidePopup,
+    PopupClicked(usize),
     EditorCommand(EditorCommand),
     RecorderKeyCaptured {
         mods: HotkeyModifiers,
@@ -1611,15 +1612,23 @@ where
         enabled: &AtomicBool,
         preeti: &AtomicBool,
         reset_buf: &AtomicBool,
+        commit_picked: &AtomicBool,
         excluded_apps: &RwLock<Vec<String>>,
         hotkeys: &RwLock<Hotkeys>,
         recording_hotkeys: &AtomicBool,
         live: &Mutex<LiveState>,
+        popup_bounds: &SharedPopupBounds,
         grab: &GrabController,
         send_ui: &mut impl FnMut(AppEvent),
     ) -> KeyDecision {
         if QUITTING.load(Ordering::SeqCst) || INJECTING.load(Ordering::SeqCst) {
             return KeyDecision::Pass;
+        }
+        if commit_picked.swap(false, Ordering::SeqCst) {
+            self.guard.buf.clear();
+            self.guard.span.clear();
+            self.guard.fresh = true;
+            grab.release_all();
         }
         if reset_buf.swap(false, Ordering::SeqCst) {
             self.guard.reset_buffers();
@@ -1629,7 +1638,17 @@ where
             send_ui(AppEvent::HidePopup);
         }
         match event {
-            InputEvent::ButtonPress => {
+            InputEvent::ButtonPress(pos) => {
+                if let Some((mx, my)) = pos {
+                    let inside_popup = popup_bounds
+                        .lock()
+                        .ok()
+                        .and_then(|b| *b)
+                        .is_some_and(|b| b.contains(mx, my));
+                    if inside_popup {
+                        return KeyDecision::Pass;
+                    }
+                }
                 self.focus_cache.invalidate();
                 self.guard.reset_buffers();
                 live.lock().unwrap().clear();
@@ -1799,6 +1818,28 @@ where
                             return KeyDecision::Suppress;
                         }
                     }
+                    if matches!(k, Key::Return | Key::KpReturn) {
+                        let picked = {
+                            let mut st = live.lock().unwrap();
+                            if !st.candidates.is_empty() {
+                                let sel = st.selected;
+                                st.clear();
+                                Some(sel)
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(idx) = picked {
+                            let roman = std::mem::take(&mut self.guard.buf);
+                            self.guard.span.clear();
+                            self.guard.fresh = true;
+                            grab.release_all();
+                            send_ui(AppEvent::HidePopup);
+                            let _ = tx.send(Job::CommitPick { roman, idx, extra_erase: 0 });
+                            self.mark_suppressed(k);
+                            return KeyDecision::Suppress;
+                        }
+                    }
                     if let Some(idx) = candidate_digit(k, shift) {
                         let can_pick = {
                             let mut st = live.lock().unwrap();
@@ -1883,10 +1924,12 @@ fn spawn_listener(
     enabled: Arc<AtomicBool>,
     preeti: Arc<AtomicBool>,
     reset_buf: Arc<AtomicBool>,
+    commit_picked: Arc<AtomicBool>,
     excluded_apps: Arc<RwLock<Vec<String>>>,
     hotkeys: Arc<RwLock<Hotkeys>>,
     recording_hotkeys: Arc<AtomicBool>,
     live: Arc<Mutex<LiveState>>,
+    popup_bounds: SharedPopupBounds,
     grab: GrabController,
     errors: Arc<ErrorGate>,
     proxy: EventLoopProxy<AppEvent>,
@@ -1906,10 +1949,12 @@ fn spawn_listener(
                 &enabled,
                 &preeti,
                 &reset_buf,
+                &commit_picked,
                 &excluded_apps,
                 &hotkeys,
                 &recording_hotkeys,
                 &live,
+                &popup_bounds,
                 &cb_grab,
                 &mut |ev| {
                     let _ = cb_proxy.send_event(ev);
@@ -2084,11 +2129,13 @@ fn main() {
     let danda_flag = Arc::new(AtomicBool::new(cfg.danda));
     let idle_secs_flag = Arc::new(AtomicU64::new(cfg.idle_secs));
     let reset_buf = Arc::new(AtomicBool::new(false));
+    let commit_picked = Arc::new(AtomicBool::new(false));
     let excluded_apps = Arc::new(RwLock::new(cfg.excluded_apps.clone()));
     let hotkeys_shared = Arc::new(RwLock::new(cfg.hotkeys.clone()));
     let recording_hotkeys = Arc::new(AtomicBool::new(false));
     let listener_running = Arc::new(AtomicBool::new(false));
     let live_state = Arc::new(Mutex::new(LiveState::default()));
+    let popup_bounds: SharedPopupBounds = Arc::new(Mutex::new(None));
     let grab_controller = GrabController::new();
 
     let state = WorkerState::new(config::load_user(), dir, errors.clone(), Some(proxy.clone()));
@@ -2111,10 +2158,12 @@ fn main() {
         enabled_flag.clone(),
         preeti_flag.clone(),
         reset_buf.clone(),
+        commit_picked.clone(),
         excluded_apps.clone(),
         hotkeys_shared.clone(),
         recording_hotkeys.clone(),
         live_state.clone(),
+        popup_bounds.clone(),
         grab_controller.clone(),
         errors.clone(),
         proxy.clone(),
@@ -2194,7 +2243,14 @@ fn main() {
                     Ok(t) => tray_icon = Some(t),
                     Err(e) => eprintln!("tlm-desktop: cannot create tray icon: {e}"),
                 }
-                match CandidatePopup::new(target) {
+                let popup_proxy = proxy.clone();
+                match CandidatePopup::new(
+                    target,
+                    popup_bounds.clone(),
+                    Arc::new(move |idx| {
+                        let _ = popup_proxy.send_event(AppEvent::PopupClicked(idx));
+                    }),
+                ) {
                     Ok(p) => candidate_popup = Some(p),
                     Err(e) => eprintln!("tlm-desktop: cannot create candidate popup: {e}"),
                 }
@@ -2258,6 +2314,28 @@ fn main() {
                     grab_controller.release_all();
                     if let Some(ref mut p) = candidate_popup {
                         p.hide();
+                    }
+                }
+                AppEvent::PopupClicked(idx) => {
+                    let picked_roman = {
+                        let mut st = live_state.lock().unwrap();
+                        if idx < st.candidates.len() && !st.roman.is_empty() {
+                            let roman = st.roman.clone();
+                            st.clear();
+                            Some(roman)
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(roman) = picked_roman {
+                        commit_picked.store(true, Ordering::SeqCst);
+                        grab_controller.release_all();
+                        if let Some(ref mut p) = candidate_popup {
+                            p.hide();
+                        }
+                        if let Some(ref tx) = job_tx {
+                            let _ = tx.send(Job::CommitPick { roman, idx, extra_erase: 0 });
+                        }
                     }
                 }
                 AppEvent::EditorCommand(cmd) => {
@@ -2489,10 +2567,12 @@ fn main() {
                                     enabled_flag.clone(),
                                     preeti_flag.clone(),
                                     reset_buf.clone(),
+                                    commit_picked.clone(),
                                     excluded_apps.clone(),
                                     hotkeys_shared.clone(),
                                     recording_hotkeys.clone(),
                                     live_state.clone(),
+                                    popup_bounds.clone(),
                                     grab_controller.clone(),
                                     errors.clone(),
                                     proxy.clone(),
@@ -3576,10 +3656,12 @@ mod tests {
         let enabled = AtomicBool::new(true);
         let preeti = AtomicBool::new(false);
         let reset_buf = AtomicBool::new(false);
+        let commit_picked = AtomicBool::new(false);
         let excluded = RwLock::new(config::default_excluded_apps());
         let hotkeys = RwLock::new(Hotkeys::from_preset(HotkeyPreset::CtrlAlt));
         let recording = AtomicBool::new(false);
         let live = Mutex::new(LiveState::default());
+        let popup_bounds: SharedPopupBounds = Arc::new(Mutex::new(None));
         let grab = GrabController::new();
         let mut ui_events = Vec::new();
 
@@ -3606,18 +3688,20 @@ mod tests {
                     &enabled,
                     &preeti,
                     &reset_buf,
+                    &commit_picked,
                     &excluded,
                     &hotkeys,
                     &recording,
                     &live,
+                    &popup_bounds,
                     &grab,
                     &mut |ev| ui_events.push(ev),
                 )
             };
         }
 
-        // 1. Before any word is typed, arrows/Escape/digits pass through to the OS.
-        for k in [Key::DownArrow, Key::UpArrow, Key::Escape, Key::Num1] {
+        // 1. Before any word is typed, arrows/Escape/Enter/digits pass through to the OS.
+        for k in [Key::DownArrow, Key::UpArrow, Key::Escape, Key::Return, Key::KpReturn, Key::Num1] {
             let dec = feed!(InputEvent::KeyPress(k));
             assert_eq!(dec, KeyDecision::Pass, "expected Pass when buffer empty for {k:?}");
         }
@@ -3647,10 +3731,54 @@ mod tests {
         assert_eq!(feed!(InputEvent::KeyRelease(Key::DownArrow)), KeyDecision::Suppress);
         assert_eq!(live.lock().unwrap().selected, 1);
 
-        assert_eq!(feed!(InputEvent::KeyPress(Key::UpArrow)), KeyDecision::Suppress);
-        assert_eq!(live.lock().unwrap().selected, 0);
+        // 4b. Enter commits the currently selected candidate (idx 1) with extra_erase == 0 and is suppressed.
+        while rx.try_recv().is_ok() {}
+        assert_eq!(feed!(InputEvent::KeyPress(Key::Return)), KeyDecision::Suppress);
+        assert_eq!(feed!(InputEvent::KeyRelease(Key::Return)), KeyDecision::Suppress);
+        assert!(listener.guard.buf.is_empty());
+        assert!(listener.guard.fresh);
+        match rx.try_recv().expect("expected CommitPick from Return") {
+            Job::CommitPick { roman, idx, extra_erase } => {
+                assert_eq!(roman, "kam");
+                assert_eq!(idx, 1);
+                assert_eq!(extra_erase, 0);
+            }
+            _ => panic!("expected Job::CommitPick"),
+        }
+
+        // 4c. KpReturn also commits the selected candidate and is suppressed.
+        for k in [Key::KeyK, Key::KeyA, Key::KeyM] {
+            let _ = feed!(InputEvent::KeyPress(k));
+        }
+        {
+            let mut st = live.lock().unwrap();
+            st.roman = "kam".into();
+            st.candidates = vec!["काम".into(), "कम".into(), "कम्".into()];
+            st.selected = 2;
+        }
+        while rx.try_recv().is_ok() {}
+        assert_eq!(feed!(InputEvent::KeyPress(Key::KpReturn)), KeyDecision::Suppress);
+        match rx.try_recv().expect("expected CommitPick from KpReturn") {
+            Job::CommitPick { roman, idx, extra_erase } => {
+                assert_eq!(roman, "kam");
+                assert_eq!(idx, 2);
+                assert_eq!(extra_erase, 0);
+            }
+            _ => panic!("expected Job::CommitPick"),
+        }
 
         // 5. Out-of-range digit '5' (only 3 candidates) is NOT suppressed.
+        for k in [Key::KeyK, Key::KeyA, Key::KeyM] {
+            let _ = feed!(InputEvent::KeyPress(k));
+        }
+        {
+            let mut st = live.lock().unwrap();
+            st.roman = "kam".into();
+            st.candidates = vec!["काम".into(), "कम".into(), "कम्".into()];
+            st.selected = 0;
+        }
+        assert_eq!(feed!(InputEvent::KeyPress(Key::UpArrow)), KeyDecision::Suppress);
+        assert_eq!(live.lock().unwrap().selected, 2);
         assert_eq!(feed!(InputEvent::KeyPress(Key::Num5)), KeyDecision::Pass);
 
         // 6. Retype "kam", populate 3 candidates, and press '2' -> suppressed + CommitPick extra_erase == 0.
@@ -3673,6 +3801,47 @@ mod tests {
             }
             _ => panic!("expected Job::CommitPick"),
         }
+
+        // 6b. ButtonPress inside popup bounds preserves buffer/live candidates; outside clears them.
+        for k in [Key::KeyK, Key::KeyA, Key::KeyM] {
+            let _ = feed!(InputEvent::KeyPress(k));
+        }
+        {
+            let mut st = live.lock().unwrap();
+            st.roman = "kam".into();
+            st.candidates = vec!["काम".into(), "कम".into()];
+            st.selected = 0;
+        }
+        *popup_bounds.lock().unwrap() = Some(popup::PopupBounds {
+            x: 100,
+            y: 200,
+            width: 240,
+            height: 94,
+            candidate_count: 2,
+        });
+        assert_eq!(feed!(InputEvent::ButtonPress(Some((150.0, 240.0)))), KeyDecision::Pass);
+        assert_eq!(listener.guard.buf, "kam", "click inside popup must not clear buffer");
+        assert_eq!(live.lock().unwrap().candidates.len(), 2);
+
+        // Simulating commit_picked set by AppEvent::PopupClicked clears buffer on next event.
+        commit_picked.store(true, Ordering::SeqCst);
+        assert_eq!(feed!(InputEvent::ButtonPress(Some((150.0, 240.0)))), KeyDecision::Pass);
+        assert!(listener.guard.buf.is_empty());
+        assert!(listener.guard.fresh);
+
+        // Click outside popup bounds resets buffer and clears candidates.
+        for k in [Key::KeyK, Key::KeyA, Key::KeyM] {
+            let _ = feed!(InputEvent::KeyPress(k));
+        }
+        {
+            let mut st = live.lock().unwrap();
+            st.roman = "kam".into();
+            st.candidates = vec!["काम".into()];
+        }
+        assert_eq!(feed!(InputEvent::ButtonPress(Some((10.0, 10.0)))), KeyDecision::Pass);
+        assert!(listener.guard.buf.is_empty());
+        assert!(live.lock().unwrap().candidates.is_empty());
+        *popup_bounds.lock().unwrap() = None;
 
         // 7. Escape while popup is visible is suppressed and clears the buffer.
         for k in [Key::KeyN, Key::KeyE, Key::KeyP] {
