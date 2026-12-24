@@ -15,17 +15,18 @@ import {
 
 const sin = $('sin'), sout = $('sout');
 const dropZone = $('s-drop-zone'), fileIn = $('s-file');
-const fileBar = $('s-file-bar'), fileNameEl = $('s-file-name'), fileMetaEl = $('s-file-meta');
+const fileBar = $('s-file-bar'), fileNameEl = $('s-file-name'), fileMetaEl = $('s-file-meta'), fileRestoreBtn = $('s-file-restore');
 const sinPreview = $('sin-preview'), previewBtn = $('s-preview'), stripHtmlBtn = $('s-strip-html');
 
 let segs = [], timer = 0, rseq = 0, active = false, saveT = 0, flashRaf = 0;
-let docxState = null; // { name, buffer, blob, dir, convertedRuns, totalRuns, untouchedRuns }
+let docxState = null; // { name, buffer, blob, dir, convertedRuns, totalRuns, untouchedRuns, sourceText, outputText, detached }
 
 const outText = () => segs.map((s) => s.out).join('');
 const baseName = () => {
   if (docxState?.name) {
     const stem = docxState.name.replace(/\.docx$/i, '');
-    return S.dir === 'uni2preeti' ? `${stem}-preeti` : `${stem}-unicode`;
+    const d = docxState.dir || S.dir;
+    return d === 'uni2preeti' ? `${stem}-preeti` : `${stem}-unicode`;
   }
   if (S.dir === 'preeti2uni') return 'nepali-unicode';
   if (S.dir === 'uni2preeti' || S.dir === 'rom2preeti') return 'nepali-preeti';
@@ -33,23 +34,51 @@ const baseName = () => {
   return 'nepali-converted';
 };
 const dlName = (ext = 'txt') => `${baseName()}.${ext}`;
+const blocksLabel = (n) => `${n} text block${n === 1 ? '' : 's'}`;
 
 function renderFileBar() {
   if (!docxState) {
     fileBar.hidden = true;
+    fileBar.classList.remove('is-detached');
     fileNameEl.textContent = '';
     fileMetaEl.textContent = '';
+    if (fileRestoreBtn) fileRestoreBtn.hidden = true;
     return;
   }
   fileBar.hidden = false;
+  fileBar.classList.toggle('is-detached', !!docxState.detached);
   fileNameEl.textContent = docxState.name;
-  fileMetaEl.textContent = `${docxState.convertedRuns}/${docxState.totalRuns} runs`;
+  const blocks = `${docxState.convertedRuns}/${docxState.totalRuns} text blocks`;
+  fileMetaEl.textContent = docxState.detached
+    ? `Original .docx ready · ${blocks}`
+    : blocks;
+  if (fileRestoreBtn) fileRestoreBtn.hidden = !docxState.detached;
 }
 
 function clearDocxState() {
   docxState = null;
   if (fileIn) fileIn.value = '';
   renderFileBar();
+}
+
+function restoreDocxState() {
+  if (!docxState) return;
+  docxState.detached = false;
+  if ((S.dir || 'fwd') !== docxState.dir) {
+    set({ dir: docxState.dir });
+    dir.set(docxState.dir, false);
+    skin();
+  }
+  sin.value = docxState.sourceText;
+  doc.set('convert', docxState.sourceText);
+  updateInputPreview();
+  clearNotice();
+  segs = docxState.outputText ? [{ src: docxState.sourceText, out: docxState.outputText, word: false }] : [];
+  paint();
+  renderFileBar();
+  const nw = (docxState.outputText.match(WORD_RE) || []).length;
+  $('s-stat').textContent = `${blocksLabel(docxState.convertedRuns)} converted · ${nw} words`;
+  toast(`Restored ${docxState.name}`);
 }
 
 const dir = seg($('dir-seg'), [
@@ -60,14 +89,15 @@ const dir = seg($('dir-seg'), [
   { value: 'rom2preeti', label: 'Roman → Preeti' },
 ], S.dir || 'fwd', (v) => {
   set({ dir: v });
-  if (docxState && (v === 'preeti2uni' || v === 'uni2preeti')) {
+  if (docxState && !docxState.detached && (v === 'preeti2uni' || v === 'uni2preeti')) {
     skin();
     processDocxBuffer(docxState.buffer, docxState.name, v);
     return;
   }
-  clearDocxState();
-  sin.value = '';
-  doc.set('convert', '');
+  if (docxState && !docxState.detached) {
+    docxState.detached = true;
+    renderFileBar();
+  }
   skin();
   run();
   sin.focus();
@@ -120,7 +150,7 @@ function skin() {
     sin.setAttribute('aria-label', 'Devanagari text');
   } else if (d === 'rom2preeti') {
     sin.placeholder = 'yo prashna ko uttar k xa? nepalma shiksha ko bikash';
-    sout.dataset.ph = 'g]kfndf lzIffsf] ljsf;';
+    sout.dataset.ph = previewOn ? 'नेपालमा शिक्षाको विकास' : 'g]kfndf lzIffsf] ljsf;';
     sin.setAttribute('aria-label', 'Roman text');
   } else {
     sin.placeholder = 'yo prashna ko uttar k xa? nepalma shiksha ko bikash';
@@ -140,7 +170,8 @@ function applyPrefs() {
 }
 
 function displayText(s) {
-  if ((S.dir || 'fwd') === 'uni2preeti' && S.preetiPreview) {
+  const d = S.dir || 'fwd';
+  if ((d === 'uni2preeti' || d === 'rom2preeti') && S.preetiPreview) {
     return preetiToUnicode(s.out);
   }
   return s.out;
@@ -290,7 +321,7 @@ function clearNotice() {
   }
 }
 
-async function processDocxBuffer(buffer, name, targetDir) {
+async function processDocxBuffer(buffer, name, targetDir, { switchedDir = false } = {}) {
   const my = ++rseq;
   const t0 = performance.now();
   clearNotice();
@@ -306,6 +337,9 @@ async function processDocxBuffer(buffer, name, targetDir) {
       convertedRuns: res.convertedRuns,
       totalRuns: res.totalRuns,
       untouchedRuns: res.untouchedRuns,
+      sourceText: res.sourceText,
+      outputText: res.outputText,
+      detached: false,
     };
     renderFileBar();
     sin.value = res.sourceText;
@@ -315,8 +349,9 @@ async function processDocxBuffer(buffer, name, targetDir) {
     paint();
     const dt = performance.now() - t0;
     const nw = (res.outputText.match(WORD_RE) || []).length;
-    $('s-stat').textContent = `${res.convertedRuns} runs converted · ${nw} words  ${dt.toFixed(1)} ms`;
-    toast(`Converted ${res.convertedRuns} run${res.convertedRuns === 1 ? '' : 's'} in ${name}`);
+    $('s-stat').textContent = `${blocksLabel(res.convertedRuns)} converted · ${nw} words  ${dt.toFixed(1)} ms`;
+    const convertedMsg = `Converted ${blocksLabel(res.convertedRuns)} in ${name}`;
+    toast(switchedDir ? `Switched to Preeti → अ · ${convertedMsg}` : convertedMsg);
   } catch (err) {
     if (my !== rseq) return;
     clearDocxState();
@@ -343,15 +378,18 @@ async function handleFile(file) {
 
   if (lower.endsWith('.docx') || file.type === DOCX_MIME) {
     let targetDir = S.dir || 'fwd';
+    let switchedDir = false;
     if (targetDir !== 'preeti2uni' && targetDir !== 'uni2preeti') {
       targetDir = 'preeti2uni';
+      switchedDir = true;
       set({ dir: targetDir });
       dir.set(targetDir, false);
       skin();
+      toast('Switched to Preeti → अ for .docx');
     }
     try {
       const buffer = await file.arrayBuffer();
-      await processDocxBuffer(buffer, name, targetDir);
+      await processDocxBuffer(buffer, name, targetDir, { switchedDir });
     } catch (err) {
       clearDocxState();
       paintNotice(err?.message || 'Failed to read .docx file.');
@@ -379,7 +417,7 @@ async function handleFile(file) {
 
 export function swapDir() {
   const cur = S.dir || 'fwd';
-  const pairs = { fwd: 'rev', rev: 'fwd', preeti2uni: 'uni2preeti', uni2preeti: 'preeti2uni' };
+  const pairs = { fwd: 'rev', rev: 'fwd', preeti2uni: 'uni2preeti', uni2preeti: 'preeti2uni', rom2preeti: 'preeti2uni' };
   const next = pairs[cur] || 'rev';
   const out = outText();
   clearDocxState();
@@ -391,6 +429,9 @@ export function swapDir() {
   }
   skin();
   run();
+  if (cur === 'rom2preeti') {
+    toast('Switched to Preeti → अ');
+  }
   sin.focus();
 }
 
@@ -451,10 +492,19 @@ export async function run() {
         : segs.filter((s) => s.word).length;
   $('s-stat').textContent = `${nw} words  ${dt.toFixed(1)} ms`;
 }
-export function activate(on) { active = on; if (on) run(); }
+export function activate(on) {
+  active = on;
+  if (on) {
+    dir.set(S.dir || 'fwd', false);
+    run();
+  }
+}
 
 sin.addEventListener('input', () => {
-  if (docxState) clearDocxState();
+  if (docxState && !docxState.detached) {
+    docxState.detached = true;
+    renderFileBar();
+  }
   updateInputPreview();
   clearTimeout(timer); timer = setTimeout(run, 45);
   clearTimeout(saveT); saveT = setTimeout(() => doc.set('convert', sin.value), 300);
@@ -467,9 +517,31 @@ fileIn.addEventListener('change', () => {
   fileIn.value = '';
   if (f) handleFile(f);
 });
+if (fileRestoreBtn) fileRestoreBtn.onclick = restoreDocxState;
 $('s-file-clear').onclick = () => {
+  if (!docxState) return;
+  const prevDocx = { ...docxState };
+  const prevStat = $('s-stat').textContent;
   clearDocxState();
   run();
+  toast(`Removed ${prevDocx.name}`, {
+    action: 'Undo',
+    onAction: () => {
+      docxState = prevDocx;
+      if ((S.dir || 'fwd') !== docxState.dir || sin.value !== docxState.sourceText) {
+        docxState.detached = true;
+      }
+      renderFileBar();
+      if (!docxState.detached) {
+        clearNotice();
+        segs = docxState.outputText ? [{ src: docxState.sourceText, out: docxState.outputText, word: false }] : [];
+        paint();
+        $('s-stat').textContent = prevStat;
+      } else {
+        run();
+      }
+    },
+  });
 };
 
 // Drag-and-drop support on input pane
@@ -511,9 +583,42 @@ previewBtn.onclick = () => {
   paint();
 };
 
-$('s-clear').onclick = () => { clearDocxState(); sin.value = ''; doc.set('convert', ''); updateInputPreview(); run(); sin.focus(); };
+$('s-clear').onclick = () => {
+  const prevText = sin.value;
+  const prevDocx = docxState ? { ...docxState } : null;
+  const prevStat = $('s-stat').textContent;
+  if (!prevText && !prevDocx) return;
+  clearDocxState();
+  sin.value = '';
+  doc.set('convert', '');
+  updateInputPreview();
+  run();
+  sin.focus();
+  toast('Cleared', {
+    action: 'Undo',
+    onAction: () => {
+      docxState = prevDocx;
+      if (docxState && ((S.dir || 'fwd') !== docxState.dir || prevText !== docxState.sourceText)) {
+        docxState.detached = true;
+      }
+      renderFileBar();
+      sin.value = prevText;
+      doc.set('convert', prevText);
+      updateInputPreview();
+      if (docxState && !docxState.detached) {
+        clearNotice();
+        segs = docxState.outputText ? [{ src: docxState.sourceText, out: docxState.outputText, word: false }] : [];
+        paint();
+        $('s-stat').textContent = prevStat;
+      } else {
+        run();
+      }
+      sin.focus();
+    },
+  });
+};
 $('s-paste').onclick = async () => {
-  try { const t = await navigator.clipboard.readText(); if (t) { clearDocxState(); sin.value = t; sin.dispatchEvent(new Event('input')); } } catch { toast('Clipboard unavailable'); sin.focus(); }
+  try { const t = await navigator.clipboard.readText(); if (t) { sin.value = t; sin.dispatchEvent(new Event('input')); } } catch { toast('Clipboard unavailable'); sin.focus(); }
 };
 export const copyOut = async () => { if (!segs.length) return; toast((await copyText(outText())) ? 'Copied' : 'Copy failed'); };
 $('s-copy').onclick = copyOut;
