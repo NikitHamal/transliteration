@@ -51,17 +51,61 @@
   load(); chrome.storage.onChanged.addListener(load);
   let errShown = false;
   let docsNoticeShown = false;
-  const DOCS_CANVAS_MSG = 'Google Docs canvas isn’t supported — use the extension popup scratchpad to type & copy';
-  const siteOff = () => S.off.includes(location.hostname);
-  function isGoogleDocsDocument() {
+  function workspaceAppFromPath(hostname, pathname) {
+    if (hostname !== 'docs.google.com') return null;
+    const p = pathname || '';
+    if (p === '/document' || p.startsWith('/document/')) return 'Google Docs';
+    if (p === '/spreadsheets' || p.startsWith('/spreadsheets/')) return 'Google Sheets';
+    if (p === '/presentation' || p.startsWith('/presentation/')) return 'Google Slides';
+    if (p === '/drawings' || p.startsWith('/drawings/')) return 'Google Drawings';
+    return null;
+  }
+  function topWorkspaceApp() {
     try {
-      const h = location.hostname, p = location.pathname || '';
-      return h === 'docs.google.com' && (p === '/document' || p.startsWith('/document/'));
+      if (window.top && window.top.location && window.top.location.hostname === 'docs.google.com') {
+        return { known: true, app: workspaceAppFromPath(window.top.location.hostname, window.top.location.pathname) };
+      }
+    } catch { /* cross-origin or unavailable */ }
+    return { known: false, app: null };
+  }
+  function isWorkspaceIframe() {
+    try {
+      if (window === window.top) return false;
+      const isBlank = location.href === 'about:blank' || location.protocol === 'about:' || !location.hostname;
+      if (!isBlank) return false;
+      const ao = location.ancestorOrigins;
+      if (!ao || !ao.length) return false;
+      let hasDocsOrigin = false;
+      for (let i = 0; i < ao.length; i++) {
+        if (ao[i] === 'https://docs.google.com') { hasDocsOrigin = true; break; }
+      }
+      if (!hasDocsOrigin) return false;
+      const top = topWorkspaceApp();
+      if (top.known && !top.app) return false;
+      return true;
     } catch {
       return false;
     }
   }
+  function currentWorkspaceCanvasApp() {
+    try {
+      const direct = workspaceAppFromPath(location.hostname, location.pathname);
+      if (direct) return direct;
+      if (isWorkspaceIframe()) {
+        const top = topWorkspaceApp();
+        return top.app || 'Google Workspace';
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+  function workspaceCanvasMsg(app) {
+    return `${app || 'Google Workspace'} canvas isn’t supported — use the extension popup scratchpad to type & copy`;
+  }
+  const siteOff = () => S.off.includes(location.hostname) || (isWorkspaceIframe() && S.off.includes('docs.google.com'));
   function isGoogleDocsCanvasTarget(t) {
+    if (isWorkspaceIframe()) return true;
     if (!t || !(t instanceof Element)) return true;
     if (t instanceof HTMLInputElement || t instanceof HTMLTextAreaElement) return false;
     const tag = (t.tagName || '').toUpperCase();
@@ -118,6 +162,7 @@
     return cur || null;
   }
   function editableOf(t) {
+    if (isWorkspaceIframe()) return null;
     if (!(t instanceof Element)) return null;
     if (t instanceof HTMLTextAreaElement) return t.readOnly || t.disabled ? null : t;
     if (t instanceof HTMLInputElement) return !SKIP_TYPES.has((t.type || 'text').toLowerCase()) && !t.readOnly && !t.disabled ? t : null;
@@ -705,9 +750,10 @@
     const target = composedTarget(e);
     const el = editableOf(target);
     if (!el) {
-      if (!docsNoticeShown && isGoogleDocsDocument() && /^[A-Za-z]$/.test(e.key || '') && isGoogleDocsCanvasTarget(target)) {
+      const wsApp = currentWorkspaceCanvasApp();
+      if (!docsNoticeShown && wsApp && /^[A-Za-z]$/.test(e.key || '') && isGoogleDocsCanvasTarget(target)) {
         docsNoticeShown = true;
-        toast(DOCS_CANVAS_MSG, false, 4500);
+        toast(workspaceCanvasMsg(wsApp), false, 4500);
       }
       return;
     }
