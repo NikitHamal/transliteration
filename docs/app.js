@@ -145,6 +145,7 @@ function makeWorkerProxy(profile) {
     candidates: (word, opts = {}) => callWorker({ op: 'candidates', word, opts, channel: opts._ch || 'ime' }).then((r) => r || []),
     analyze: (text, opts = {}) => callWorker({ op: 'analyze', text, opts, channel: opts._ch }).then((r) => r || []),
     transliterate: (text, opts = {}) => callWorker({ op: 'transliterate', text, opts }).then((r) => r || ''),
+    setChatKeep: (enabled) => callWorker({ op: 'setChatKeep', enabled: Boolean(enabled) }),
     textTool: (tool, text) => callWorker({ op: 'texttool', tool, text }),
   };
 }
@@ -163,12 +164,14 @@ async function loadModel(engine = S.engine || DEFAULT_ENGINE, { resetFallback = 
   setLoading(engine);
   setStatus('loading', 'Loading');
   try {
+    const initChatKeep = S.chatKeep;
     if (typeof Worker !== 'undefined') {
-      const initMsg = { op: 'init', baseUrl: document.baseURI, profile: engine, channel: 'init' };
+      const initMsg = { op: 'init', baseUrl: document.baseURI, profile: engine, chatKeep: initChatKeep, channel: 'init' };
       if (resetFallback) initMsg.resetFallback = true;
       const info = await callWorker(initMsg);
       if (!info || myLoad !== loadSeq) return;
       const T = makeWorkerProxy(engine);
+      if (S.chatKeep !== initChatKeep) Promise.resolve(T.setChatKeep(S.chatKeep)).catch(() => {});
       setModel(T, info.loadMs || 0, engine);
       setStatus('ready', 'Ready', getEngineStatusTip(engine));
       document.dispatchEvent(new CustomEvent('tlm:model', { detail: { engine } }));
@@ -178,6 +181,7 @@ async function loadModel(engine = S.engine || DEFAULT_ENGINE, { resetFallback = 
     const T = await loadModelProfile({
       profile: engine,
       Transliterator,
+      chatKeep: initChatKeep,
       isCanceled: () => myLoad !== loadSeq,
       onProgress: (m) => {
         if (myLoad === loadSeq && status.dataset.state === 'loading') {
@@ -186,6 +190,7 @@ async function loadModel(engine = S.engine || DEFAULT_ENGINE, { resetFallback = 
       },
     });
     if (!T || myLoad !== loadSeq) return;
+    if (S.chatKeep !== initChatKeep) T.setChatKeep?.(S.chatKeep);
     setModel(T, performance.now() - t0, engine);
     setStatus('ready', 'Ready', getEngineStatusTip(engine));
     document.dispatchEvent(new CustomEvent('tlm:model', { detail: { engine } }));
@@ -292,6 +297,9 @@ function openSettings() {
   const learnSw = switchRow('Learn my choices', S.learn, (v) => set({ learn: v }), {
     subtitle: 'Remember preferred spellings',
   });
+  const chatKeepSw = switchRow('Keep English chat slang', S.chatKeep, (v) => set({ chatKeep: v }), {
+    subtitle: 'Keep words like lol, ok, bro in English',
+  });
 
   const advSub = h('span', { class: 'set-disclosure-sub' }, 'Model diagnostics & benchmarks');
 
@@ -357,6 +365,7 @@ function openSettings() {
     ctxSw,
     digitsSw,
     learnSw,
+    chatKeepSw,
     h('div', { class: 'msep' }),
     actRow('book', 'Dictionary', openDict),
     actRow('keyboard', 'Shortcuts', openKeys),
@@ -447,7 +456,10 @@ document.addEventListener('keydown', (e) => {
   const tag = document.activeElement?.tagName;
   if (e.key === '?' && tag !== 'TEXTAREA' && tag !== 'INPUT') { e.preventDefault(); openKeys(); }
 });
-onChange((p) => { if ('lang' in p) { langSel.set(S.lang); syncContentLang(S.lang); } });
+onChange((p) => {
+  if ('lang' in p) { langSel.set(S.lang); syncContentLang(S.lang); }
+  if ('chatKeep' in p) Promise.resolve(core.T?.setChatKeep?.(S.chatKeep)).catch(() => {});
+});
 
 /* ---------- start ---------- */
 go(location.hash.slice(1) || S.view, { focus: matchMedia('(pointer: fine)').matches });
