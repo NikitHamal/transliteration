@@ -995,7 +995,19 @@ impl Dec {
     }
 }
 
+fn copy_dec_prefix(states: &mut [Dec], dst: usize, src: usize, len: usize) {
+    debug_assert_ne!(dst, src);
+    if dst < src {
+        let (left, right) = states.split_at_mut(src);
+        left[dst].copy_prefix_from(&right[0], len);
+    } else {
+        let (left, right) = states.split_at_mut(dst);
+        right[0].copy_prefix_from(&left[src], len);
+    }
+}
+
 /// Per thread temporaries.
+#[cfg(test)]
 pub struct Scratch {
     x: Vec<f32>,
     y: Vec<f32>,
@@ -1111,6 +1123,7 @@ impl Seq2Seq {
         }
     }
 
+    #[cfg(test)]
     pub fn scratch(&self) -> Scratch {
         let d = self.d;
         Scratch {
@@ -1126,7 +1139,11 @@ impl Seq2Seq {
     }
 
     pub fn new_dec(&self) -> Dec {
-        let n = self.max_pos * self.d;
+        self.new_dec_len(self.max_pos)
+    }
+
+    fn new_dec_len(&self, steps: usize) -> Dec {
+        let n = steps * self.d;
         Dec { k: vec![vec![0.0; n]; self.dec.len()], v: vec![vec![0.0; n]; self.dec.len()] }
     }
 
@@ -1231,6 +1248,7 @@ impl Seq2Seq {
     }
 
     /// Consumes `token` at position `pos` and writes log-probabilities over the target vocabulary into `out`.
+    #[cfg(test)]
     pub fn step(&self, e: &Enc, st: &mut Dec, token: usize, pos: usize, r: &mut Scratch, out: &mut [f32]) {
         let d = self.d;
         let sqrt_d = (d as f32).sqrt();
@@ -1281,35 +1299,132 @@ impl Seq2Seq {
     }
 
     /// Teacher forced log P(candidate | source) for every token sequence `[BOS, c1..cn, EOS]`.
-    /// Sequences that share a prefix reuse the decoder state, so they are scored in sorted order.
+    /// Sequences that share a prefix reuse the decoder state and are scored level-by-level in batches.
     pub fn score(&self, e: &Enc, seqs: &[Vec<usize>]) -> Vec<f32> {
-        let mut r = self.scratch();
-        let mut st = self.new_dec();
-        let mut order: Vec<usize> = (0..seqs.len()).collect();
-        order.sort_by(|&a, &b| seqs[a].cmp(&seqs[b]));
-        let mut lp: Vec<Vec<f32>> = vec![vec![0.0; self.n_tgt.max(self.out.n_out)]; self.max_pos];
-        let mut consumed: Vec<usize> = Vec::new();
         let mut res = vec![-1e9f32; seqs.len()];
-        for &ci in &order {
-            let t = &seqs[ci];
-            if t.len() < 2 || t.len() > self.max_pos {
-                continue;
-            }
-            let mut common = 0;
-            while common < consumed.len() && common < t.len() - 1 && consumed[common] == t[common] {
-                common += 1;
-            }
-            consumed.truncate(common);
-            for j in common..t.len() - 1 {
-                self.step(e, &mut st, t[j], j, &mut r, &mut lp[j]);
-                consumed.push(t[j]);
-            }
-            let mut s = 0.0;
-            for j in 0..t.len() - 1 {
-                s += lp[j][t[j + 1]];
-            }
-            res[ci] = s;
+        let mut order: Vec<usize> = (0..seqs.len())
+            .filter(|&i| seqs[i].len() >= 2 && seqs[i].len() <= self.max_pos)
+            .collect();
+        if order.is_empty() {
+            return res;
         }
+        order.sort_by(|&a, &b| {
+            let sa = &seqs[a];
+            let sb = &seqs[b];
+            sa[..sa.len() - 1].cmp(&sb[..sb.len() - 1])
+        });
+
+        let max_len = order.iter().map(|&i| seqs[i].len()).max().unwrap();
+        let mut level_counts = vec![0usize; max_len - 1];
+        let mut prev_in: &[usize] = &[];
+        for &ci in &order {
+            let curr_in = &seqs[ci][..seqs[ci].len() - 1];
+            let lcp = prev_in.iter().zip(curr_in).take_while(|(a, b)| a == b).count();
+            for count in &mut level_counts[lcp..curr_in.len()] {
+                *count += 1;
+            }
+            prev_in = curr_in;
+        }
+        let max_batch = level_counts.into_iter().max().unwrap_or(0);
+        if max_batch == 0 {
+            return res;
+        }
+
+        #[derive(Clone, Copy)]
+        struct ActiveSeq {
+            seq_idx: usize,
+            state_idx: usize,
+            score: f32,
+        }
+
+        let d = self.d;
+        let out_stride = self.out.n_out;
+        let mut r = BatchScratch::new(max_batch, d, self.ff_dim);
+        let mut outs = vec![0.0f32; max_batch * out_stride.max(self.n_tgt)];
+        let mut states: Vec<Dec> = Vec::with_capacity(max_batch);
+        let mut free_slots: Vec<usize> = Vec::with_capacity(max_batch);
+
+        let mut active_seqs: Vec<ActiveSeq> = order
+            .into_iter()
+            .map(|seq_idx| ActiveSeq { seq_idx, state_idx: 0, score: 0.0 })
+            .collect();
+        let mut next_active: Vec<ActiveSeq> = Vec::with_capacity(active_seqs.len());
+        let mut batch_states: Vec<usize> = Vec::with_capacity(max_batch);
+        let mut batch_tokens: Vec<usize> = Vec::with_capacity(max_batch);
+        let mut node_ranges: Vec<(usize, usize)> = Vec::with_capacity(max_batch);
+
+        let steps = max_len - 1;
+        for pos in 0..steps {
+            if active_seqs.is_empty() {
+                break;
+            }
+            batch_states.clear();
+            batch_tokens.clear();
+            node_ranges.clear();
+
+            let prefix_len = pos * d;
+            let mut prev_parent: Option<usize> = None;
+            let mut prev_tok: usize = 0;
+            let mut cur_slot: usize = 0;
+
+            for i in 0..active_seqs.len() {
+                let parent = active_seqs[i].state_idx;
+                let tok = seqs[active_seqs[i].seq_idx][pos];
+                let same_parent = prev_parent == Some(parent);
+                if same_parent && tok == prev_tok {
+                    active_seqs[i].state_idx = cur_slot;
+                    node_ranges.last_mut().unwrap().1 = i + 1;
+                    continue;
+                }
+
+                let slot = if pos == 0 {
+                    let s = states.len();
+                    states.push(self.new_dec_len(steps));
+                    s
+                } else if !same_parent {
+                    parent
+                } else {
+                    let s = free_slots.pop().unwrap_or_else(|| {
+                        states.push(self.new_dec_len(steps));
+                        states.len() - 1
+                    });
+                    copy_dec_prefix(&mut states, s, parent, prefix_len);
+                    s
+                };
+
+                active_seqs[i].state_idx = slot;
+                batch_states.push(slot);
+                batch_tokens.push(tok);
+                node_ranges.push((i, i + 1));
+                prev_parent = Some(parent);
+                prev_tok = tok;
+                cur_slot = slot;
+            }
+
+            self.step_batch(e, &mut states, &batch_states, &batch_tokens, pos, &mut r, &mut outs);
+
+            next_active.clear();
+            for (bi, &(start, end)) in node_ranges.iter().enumerate() {
+                let slot = batch_states[bi];
+                let row_off = bi * out_stride;
+                let mut has_survivor = false;
+                for item in &mut active_seqs[start..end] {
+                    let seq = &seqs[item.seq_idx];
+                    item.score += outs[row_off + seq[pos + 1]];
+                    if pos + 2 == seq.len() {
+                        res[item.seq_idx] = item.score;
+                    } else {
+                        has_survivor = true;
+                        next_active.push(*item);
+                    }
+                }
+                if !has_survivor {
+                    free_slots.push(slot);
+                }
+            }
+            std::mem::swap(&mut active_seqs, &mut next_active);
+        }
+
         res
     }
 
@@ -1883,5 +1998,135 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn score_batched_matches_single_step() {
+        let d = 32usize;
+        let heads = 4usize;
+        let n_tgt = 11usize;
+        let max_pos = 8usize;
+        let ff_dim = 48usize;
+        let mut rng = Rng(2027);
+
+        let enc_l = EncL {
+            n1: rng.mk_norm(d),
+            q: rng.mk_lin(d, d, 0.01),
+            k: rng.mk_lin(d, d, 0.01),
+            v: rng.mk_lin(d, d, 0.01),
+            o: rng.mk_lin(d, d, 0.01),
+            n2: rng.mk_norm(d),
+            fa: rng.mk_lin(ff_dim, d, 0.01),
+            fb: rng.mk_lin(d, ff_dim, 0.01),
+        };
+        let dec = (0..2)
+            .map(|_| DecL {
+                n1: rng.mk_norm(d),
+                sq: rng.mk_lin(d, d, 0.01),
+                sk: rng.mk_lin(d, d, 0.01),
+                sv: rng.mk_lin(d, d, 0.01),
+                so: rng.mk_lin(d, d, 0.01),
+                n2: rng.mk_norm(d),
+                cq: rng.mk_lin(d, d, 0.01),
+                ck: rng.mk_lin(d, d, 0.01),
+                cv: rng.mk_lin(d, d, 0.01),
+                co: rng.mk_lin(d, d, 0.01),
+                n3: rng.mk_norm(d),
+                fa: rng.mk_lin(ff_dim, d, 0.01),
+                fb: rng.mk_lin(d, ff_dim, 0.01),
+            })
+            .collect();
+
+        let model = Seq2Seq {
+            d,
+            heads,
+            n_tgt,
+            se: (0..12 * d).map(|_| rng.next_f32(0.2)).collect(),
+            sp: (0..max_pos * d).map(|_| rng.next_f32(0.1)).collect(),
+            te: (0..n_tgt * d).map(|_| rng.next_f32(0.2)).collect(),
+            tp: (0..max_pos * d).map(|_| rng.next_f32(0.1)).collect(),
+            ne: rng.mk_norm(d),
+            nd: rng.mk_norm(d),
+            out: rng.mk_lin(n_tgt, d, 0.02),
+            enc: vec![enc_l],
+            dec,
+            max_pos,
+            ff_dim,
+            gelu: gelu_table(),
+        };
+
+        let reference_score = |enc: &Enc, seqs: &[Vec<usize>]| -> Vec<f32> {
+            let mut r = model.scratch();
+            let mut lp = vec![0.0f32; model.n_tgt.max(model.out.n_out)];
+            seqs.iter()
+                .map(|t| {
+                    if t.len() < 2 || t.len() > model.max_pos {
+                        return -1e9f32;
+                    }
+                    let mut st = model.new_dec();
+                    let mut s = 0.0f32;
+                    for j in 0..t.len() - 1 {
+                        model.step(enc, &mut st, t[j], j, &mut r, &mut lp);
+                        s += lp[t[j + 1]];
+                    }
+                    s
+                })
+                .collect()
+        };
+
+        let enc = model.encode(&[1, 5, 3, 2]);
+
+        // Empty and all-invalid inputs
+        assert!(model.score(&enc, &[]).is_empty());
+        let all_invalid = vec![vec![], vec![1], vec![1, 3, 4, 5, 6, 7, 8, 9, 2]];
+        assert_eq!(model.score(&enc, &all_invalid), vec![-1e9f32; 3]);
+
+        // Single-sequence input
+        let single = vec![vec![1, 3, 5, 7, 2]];
+        let got_single = model.score(&enc, &single);
+        let want_single = reference_score(&enc, &single);
+        assert!(
+            (got_single[0] - want_single[0]).abs() < 1e-5,
+            "single: got={} want={}",
+            got_single[0],
+            want_single[0]
+        );
+
+        // Shared prefixes, deep branching trees, duplicates, prefix-of-another,
+        // different start tokens, min/max valid lengths, and invalid lengths mixed in.
+        let mixed = vec![
+            vec![1, 3, 5, 2],                // shared prefix [1, 3]
+            vec![1, 3, 6, 8, 2],             // branches at pos=2, longer
+            vec![1, 3, 5, 2],                // exact duplicate
+            vec![1, 3, 2],                   // prefix of [1, 3, 2, 9, 2] and shorter sibling
+            vec![1, 3, 2, 9, 2],             // extends [1, 3, 2]
+            vec![1, 4, 7, 2],                // branches at pos=1
+            vec![1, 4, 8, 9, 10, 6, 5, 2],   // exact max_pos (=8)
+            vec![1, 4, 8, 9, 10, 6, 5, 3, 2],// exceeds max_pos (=9) -> invalid
+            vec![1, 2],                      // minimum valid length (=2)
+            vec![1],                         // invalid (< 2)
+            vec![],                          // invalid (empty)
+            vec![3, 4, 5, 2],                // distinct start token at pos=0
+            vec![3, 4, 6, 2],                // branches from distinct start token
+            vec![1, 3, 6, 9, 2],             // branches at pos=3 after slot recycling
+        ];
+
+        let got = model.score(&enc, &mixed);
+        let want = reference_score(&enc, &mixed);
+        assert_eq!(got.len(), want.len());
+        for (i, (&g, &w)) in got.iter().zip(&want).enumerate() {
+            if w == -1e9f32 {
+                assert_eq!(g, -1e9f32, "idx={i} should be invalid");
+            } else {
+                assert!(
+                    (g - w).abs() < 1e-5,
+                    "idx={i} seq={:?}: got={g} want={w} diff={}",
+                    mixed[i],
+                    (g - w).abs()
+                );
+            }
+        }
+        // Duplicate sequences must yield bit-identical scores
+        assert_eq!(got[0].to_bits(), got[2].to_bits());
     }
 }
