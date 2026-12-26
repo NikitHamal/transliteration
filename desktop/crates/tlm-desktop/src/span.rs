@@ -4,9 +4,7 @@
 //! `tlm-ibus` share the exact same URL, domain, email, handle, hashtag, and file-path guards.
 
 use rdev::Key;
-pub use tlm_core::span::{
-    is_guarded_span, is_scheme_prefix, is_www_prefix, should_skip_delimiter, SpanBuffer,
-};
+pub use tlm_core::span::{is_guarded_span, SpanBuffer};
 
 /// Maps non-whitespace printable keys (US layout) to their character for span tracking.
 pub fn key_to_span_char(k: Key, shift: bool) -> Option<char> {
@@ -104,103 +102,159 @@ mod tests {
     use super::*;
 
     #[test]
-    fn scheme_and_www_prefixes_match_extension_behavior() {
-        for s in ["http", "https", "HTTPS", "ftp", "mailto", "file", "(https", "\"http", "[ftp"] {
-            assert!(is_scheme_prefix(s), "expected scheme prefix: {s}");
-        }
-        for s in ["", "htt", "https:", "namaste", "files"] {
-            assert!(!is_scheme_prefix(s), "unexpected scheme prefix: {s}");
-        }
-
-        for s in ["www", "WWW", "(www", "'www"] {
-            assert!(is_www_prefix(s), "expected www prefix: {s}");
-        }
-        for s in ["", "ww", "wwww", "www.", "namaste"] {
-            assert!(!is_www_prefix(s), "unexpected www prefix: {s}");
-        }
-    }
-
-    #[test]
-    fn guarded_span_detects_urls_domains_emails_mentions_and_paths() {
-        let guarded = [
-            "https://example.com",
-            "http://localhost:8080/path",
-            "https://example.com/a/b",
-            "mailto:user@example.com",
-            "ftp:server",
-            "file:///tmp/test",
-            "www.nepal.gov.np",
-            "example.com",
-            "sub.domain.np",
-            "name@example.com",
-            "user@",
-            "@handle",
-            "#nepal",
-            "/usr/local/bin",
-            "foo/bar",
-            "C:\\Users\\name",
-            "(https://example.com)",
-            "\"www.site.np\"",
-            "file.txt",
+    fn key_to_span_char_maps_letters_with_and_without_shift() {
+        let letters = [
+            (Key::KeyA, 'a', 'A'),
+            (Key::KeyB, 'b', 'B'),
+            (Key::KeyC, 'c', 'C'),
+            (Key::KeyD, 'd', 'D'),
+            (Key::KeyE, 'e', 'E'),
+            (Key::KeyF, 'f', 'F'),
+            (Key::KeyG, 'g', 'G'),
+            (Key::KeyH, 'h', 'H'),
+            (Key::KeyI, 'i', 'I'),
+            (Key::KeyJ, 'j', 'J'),
+            (Key::KeyK, 'k', 'K'),
+            (Key::KeyL, 'l', 'L'),
+            (Key::KeyM, 'm', 'M'),
+            (Key::KeyN, 'n', 'N'),
+            (Key::KeyO, 'o', 'O'),
+            (Key::KeyP, 'p', 'P'),
+            (Key::KeyQ, 'q', 'Q'),
+            (Key::KeyR, 'r', 'R'),
+            (Key::KeyS, 's', 'S'),
+            (Key::KeyT, 't', 'T'),
+            (Key::KeyU, 'u', 'U'),
+            (Key::KeyV, 'v', 'V'),
+            (Key::KeyW, 'w', 'W'),
+            (Key::KeyX, 'x', 'X'),
+            (Key::KeyY, 'y', 'Y'),
+            (Key::KeyZ, 'z', 'Z'),
         ];
-        for s in guarded {
-            assert!(is_guarded_span(s), "expected guarded span: {s}");
+        for (key, lower, upper) in letters {
+            assert_eq!(key_to_span_char(key, false), Some(lower));
+            assert_eq!(key_to_span_char(key, true), Some(upper));
         }
+    }
 
-        let unguarded = [
-            "",
-            "(",
-            "namaste",
-            "nepal",
-            "kasto",
-            "namaste.",
-            "100.5",
-            "hello,",
-            "k!",
-            "(namaste",
+    #[test]
+    fn key_to_span_char_maps_digits_punctuation_and_keypad() {
+        let pairs = [
+            (Key::Num0, '0', ')'),
+            (Key::Num1, '1', '!'),
+            (Key::Num2, '2', '@'),
+            (Key::Num3, '3', '#'),
+            (Key::Num4, '4', '$'),
+            (Key::Num5, '5', '%'),
+            (Key::Num6, '6', '^'),
+            (Key::Num7, '7', '&'),
+            (Key::Num8, '8', '*'),
+            (Key::Num9, '9', '('),
+            (Key::Dot, '.', '>'),
+            (Key::Comma, ',', '<'),
+            (Key::Slash, '/', '?'),
+            (Key::BackSlash, '\\', '|'),
+            (Key::SemiColon, ';', ':'),
+            (Key::Minus, '-', '_'),
+            (Key::Equal, '=', '+'),
+            (Key::LeftBracket, '[', '{'),
+            (Key::RightBracket, ']', '}'),
+            (Key::Quote, '\'', '"'),
+            (Key::BackQuote, '`', '~'),
         ];
-        for s in unguarded {
-            assert!(!is_guarded_span(s), "unexpected guarded span: {s}");
+        for (key, plain, shifted) in pairs {
+            assert_eq!(key_to_span_char(key, false), Some(plain));
+            assert_eq!(key_to_span_char(key, true), Some(shifted));
+        }
+
+        let keypad = [
+            (Key::Kp0, '0'),
+            (Key::Kp1, '1'),
+            (Key::Kp2, '2'),
+            (Key::Kp3, '3'),
+            (Key::Kp4, '4'),
+            (Key::Kp5, '5'),
+            (Key::Kp6, '6'),
+            (Key::Kp7, '7'),
+            (Key::Kp8, '8'),
+            (Key::Kp9, '9'),
+            (Key::KpDivide, '/'),
+            (Key::KpMultiply, '*'),
+            (Key::KpMinus, '-'),
+            (Key::KpPlus, '+'),
+        ];
+        for (key, ch) in keypad {
+            assert_eq!(key_to_span_char(key, false), Some(ch));
+            assert_eq!(key_to_span_char(key, true), Some(ch));
         }
     }
 
     #[test]
-    fn delimiter_skip_protects_scheme_colon_and_www_dot() {
-        assert!(should_skip_delimiter("https", ':'));
-        assert!(should_skip_delimiter("http", ':'));
-        assert!(should_skip_delimiter("(https", ':'));
-        assert!(!should_skip_delimiter("namaste", ':'));
-
-        assert!(should_skip_delimiter("www", '.'));
-        assert!(should_skip_delimiter("WWW", '.'));
-        assert!(should_skip_delimiter("(www", '.'));
-        assert!(!should_skip_delimiter("namaste", '.'));
-
-        assert!(should_skip_delimiter("https://example", '.'));
-        assert!(should_skip_delimiter("www.nepal", '.'));
-        assert!(should_skip_delimiter("name@example", '.'));
-        assert!(should_skip_delimiter("@handle", ' '));
-        assert!(should_skip_delimiter("/usr/local/bin", ' '));
+    fn key_to_span_char_returns_none_for_non_span_keys() {
+        for key in [
+            Key::Space,
+            Key::Return,
+            Key::KpReturn,
+            Key::Tab,
+            Key::Backspace,
+            Key::Escape,
+            Key::LeftArrow,
+            Key::ShiftLeft,
+            Key::ControlLeft,
+            Key::Alt,
+            Key::MetaLeft,
+            Key::F1,
+        ] {
+            assert_eq!(key_to_span_char(key, false), None);
+            assert_eq!(key_to_span_char(key, true), None);
+        }
     }
 
     #[test]
-    fn span_buffer_tracks_punctuation_and_clears_on_whitespace() {
-        let mut span = SpanBuffer::default();
-        for c in "https://example.com".chars() {
-            span.push(c);
+    fn is_navigation_or_boundary_key_classifies_keys() {
+        let boundary_keys = [
+            Key::Space,
+            Key::Return,
+            Key::KpReturn,
+            Key::Tab,
+            Key::Escape,
+            Key::Delete,
+            Key::Insert,
+            Key::LeftArrow,
+            Key::RightArrow,
+            Key::UpArrow,
+            Key::DownArrow,
+            Key::Home,
+            Key::End,
+            Key::PageUp,
+            Key::PageDown,
+        ];
+        for key in boundary_keys {
+            assert!(
+                is_navigation_or_boundary_key(key),
+                "expected boundary/navigation key: {key:?}"
+            );
         }
-        assert_eq!(span.as_str(), "https://example.com");
-        assert!(span.is_guarded());
 
-        span.push(' ');
-        assert_eq!(span.as_str(), "");
-        assert!(!span.is_guarded());
-
-        for c in "www".chars() {
-            span.push(c);
+        let non_boundary_keys = [
+            Key::KeyA,
+            Key::Num2,
+            Key::Dot,
+            Key::Slash,
+            Key::SemiColon,
+            Key::Kp0,
+            Key::Backspace,
+            Key::ShiftLeft,
+            Key::ControlLeft,
+            Key::Alt,
+            Key::MetaLeft,
+            Key::F1,
+        ];
+        for key in non_boundary_keys {
+            assert!(
+                !is_navigation_or_boundary_key(key),
+                "unexpected boundary/navigation key: {key:?}"
+            );
         }
-        assert!(span.should_skip_delimiter('.'));
-        span.pop();
-        assert!(!span.should_skip_delimiter('.'));
     }
 }

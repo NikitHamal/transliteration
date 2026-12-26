@@ -101,6 +101,22 @@ function pruneOldModelCaches(storage) {
     .catch(() => {});
 }
 
+async function evictCachedGgufAssets(cachePromise, ggufFiles, baseUrl) {
+  try {
+    const cache = await cachePromise;
+    if (!cache || typeof cache.delete !== 'function') return;
+    const urls = new Set(ggufFiles.map((name) => new URL(name, baseUrl).href));
+    if (typeof cache.keys === 'function') {
+      const reqs = await cache.keys().catch(() => []);
+      for (const req of reqs) {
+        const reqUrl = typeof req === 'string' ? req : req?.url;
+        if (reqUrl && reqUrl.endsWith('.gguf')) urls.add(reqUrl);
+      }
+    }
+    await Promise.all([...urls].map((u) => cache.delete(u).catch(() => false)));
+  } catch { /* ignore cache eviction errors */ }
+}
+
 export function openCache(cacheStorage) {
   if (cacheStorage !== undefined) {
     if (!cacheStorage) return Promise.resolve(null);
@@ -373,36 +389,44 @@ export async function loadModelProfile({
     return [...files];
   };
 
+  const fetchFileList = async (list) => {
+    await Promise.all(list.map(async (name) => {
+      if (mem.has(name)) { progress.done++; return; }
+      const data = await fetchTracked(name);
+      mem.set(name, data);
+      progress.done++;
+      emitProgress(progress.fromNetwork ? 'Downloading' : 'Loading', true);
+    }));
+  };
+
+  const switchToOnnx = async ({ evictGguf = false } = {}) => {
+    const ggufFiles = fileList.filter((name) => name.endsWith('.gguf'));
+    ggufUnavailable.add(ggufKey);
+    gguf = null;
+    for (const name of ggufFiles) mem.delete(name);
+    if (evictGguf) {
+      await evictCachedGgufAssets(sharedCachePromise, ggufFiles, baseUrl);
+    }
+    if (!ort) ort = await getOrtFn();
+    if (isCanceled()) return false;
+    fileList = buildFileList(false);
+    resetProgress(fileList.length);
+    emitProgress(progress.fromNetwork ? 'Downloading' : 'Loading', true);
+    await fetchFileList(fileList);
+    return !isCanceled();
+  };
+
   let fileList = buildFileList(Boolean(gguf));
   progress.done = 0;
   progress.total = fileList.length;
   emitProgress(progress.fromNetwork ? 'Downloading' : 'Loading', true);
 
   try {
-    await Promise.all(fileList.map(async (name) => {
-      if (mem.has(name)) { progress.done++; return; }
-      const data = await fetchTracked(name);
-      mem.set(name, data);
-      progress.done++;
-      emitProgress(progress.fromNetwork ? 'Downloading' : 'Loading', true);
-    }));
+    await fetchFileList(fileList);
   } catch (e) {
     if (!gguf || !isMissingGgufAssetError(e)) throw e;
     // GGUF asset missing (HTTP 404 or 410): fall back cleanly to ONNX
-    ggufUnavailable.add(ggufKey);
-    gguf = null;
-    if (!ort) ort = await getOrtFn();
-    if (isCanceled()) return null;
-    fileList = buildFileList(false);
-    resetProgress(fileList.length);
-    emitProgress(progress.fromNetwork ? 'Downloading' : 'Loading', true);
-    await Promise.all(fileList.map(async (name) => {
-      if (mem.has(name)) { progress.done++; return; }
-      const data = await fetchTracked(name);
-      mem.set(name, data);
-      progress.done++;
-      emitProgress(progress.fromNetwork ? 'Downloading' : 'Loading', true);
-    }));
+    if (!(await switchToOnnx())) return null;
   }
   if (isCanceled()) return null;
 
@@ -437,9 +461,24 @@ export async function loadModelProfile({
   try {
     T = await Transliterator.create({ ort, gguf, base: './model', loader: memLoader, useCtx: true, chatKeep });
   } catch (e) {
-    if (e && e.code) throw e;
-    const raw = String((e && e.message) || e);
-    throw taggedError('wasm', raw, `ONNX/WASM initialization failed (${profile}): ${raw}`);
+    if (isCanceled()) return null;
+    const isFetchError = Boolean(e && (e.networkError || e.code === 'offline' || e.code === 'http'));
+    if (gguf && !isFetchError) {
+      if (!(await switchToOnnx({ evictGguf: true }))) return null;
+      emitProgress('Starting', true);
+      try {
+        T = await Transliterator.create({ ort, gguf: null, base: './model', loader: memLoader, useCtx: true });
+      } catch (e2) {
+        if (isCanceled()) return null;
+        if (e2 && e2.code) throw e2;
+        const raw = String((e2 && e2.message) || e2);
+        throw taggedError('wasm', raw, `ONNX/WASM initialization failed (${profile}): ${raw}`);
+      }
+    } else {
+      if (e && e.code) throw e;
+      const raw = String((e && e.message) || e);
+      throw taggedError('wasm', raw, `ONNX/WASM initialization failed (${profile}): ${raw}`);
+    }
   }
   if (isCanceled()) return null;
   return T;
