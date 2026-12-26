@@ -43,6 +43,7 @@ use muda::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem,
 use notify::ErrorGate;
 use popup::{CandidatePopup, PopupModel, SharedPopupBounds};
 use rdev::Key;
+use std::collections::HashMap;
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -162,7 +163,10 @@ impl ActiveErrors {
 
 enum AppEvent {
     Menu(MenuEvent),
-    ToggleChanged(bool),
+    ToggleChanged {
+        enabled: bool,
+        per_app_recorded: bool,
+    },
     FocusChanged {
         app_id: Option<String>,
         display_name: Option<String>,
@@ -180,6 +184,105 @@ enum AppEvent {
         mods: HotkeyModifiers,
         key: Key,
     },
+}
+
+/// In-memory per-app Nepali/English input mode state shared between the key listener and UI loop.
+struct PerAppInputState {
+    remember_per_app: bool,
+    default_enabled: bool,
+    active_app: Option<String>,
+    states: HashMap<String, bool>,
+}
+
+impl PerAppInputState {
+    fn new(default_enabled: bool, remember_per_app: bool) -> Self {
+        Self {
+            remember_per_app,
+            default_enabled,
+            active_app: None,
+            states: HashMap::new(),
+        }
+    }
+
+    fn set_remember_per_app(&mut self, remember_per_app: bool) {
+        self.remember_per_app = remember_per_app;
+    }
+
+    fn set_default_enabled(&mut self, default_enabled: bool) {
+        self.default_enabled = default_enabled;
+    }
+
+    fn normalize_non_self(app_id: Option<&str>) -> Option<String> {
+        let norm = os_context::normalize_app_id(app_id?);
+        if norm.is_empty() || os_context::is_self_app(&norm) {
+            None
+        } else {
+            Some(norm)
+        }
+    }
+
+    /// Fast read-only check for whether a focus event requires switching the active per-app state.
+    fn needs_focus_sync(&self, app_id: Option<&str>) -> bool {
+        if !self.remember_per_app {
+            return false;
+        }
+        let Some(norm) = Self::normalize_non_self(app_id) else {
+            return false;
+        };
+        self.active_app.as_deref() != Some(norm.as_str())
+    }
+
+    /// Restores the remembered enabled state (or startup default for unseen apps) on a non-self app switch.
+    /// Returns `None` when per-app memory is off, `app_id` is missing/self, or the focused app is unchanged.
+    fn sync_focus(&mut self, app_id: Option<&str>) -> Option<bool> {
+        if !self.remember_per_app {
+            return None;
+        }
+        let norm = Self::normalize_non_self(app_id)?;
+        if self.active_app.as_deref() == Some(norm.as_str()) {
+            return None;
+        }
+        let restored = self.states.get(&norm).copied().unwrap_or(self.default_enabled);
+        self.active_app = Some(norm);
+        Some(restored)
+    }
+
+    /// Records a user toggle for the active non-self app when per-app memory is enabled.
+    /// Returns `true` if the toggle was stored per-app, or `false` if it should be treated as global.
+    fn record_toggle(&mut self, app_id: Option<&str>, enabled: bool) -> bool {
+        if !self.remember_per_app {
+            return false;
+        }
+        let Some(norm) = Self::normalize_non_self(app_id) else {
+            return false;
+        };
+        self.states.insert(norm.clone(), enabled);
+        self.active_app = Some(norm);
+        true
+    }
+}
+
+/// Restores `enabled_flag` from `per_app` when focus switches to a different non-self app.
+/// Uses a read-lock fast path so steady-state typing never takes a write lock.
+fn sync_enabled_for_focus(
+    per_app: &RwLock<PerAppInputState>,
+    app_id: Option<&str>,
+    enabled_flag: &AtomicBool,
+) -> Option<bool> {
+    {
+        let guard = per_app.read().unwrap_or_else(|e| e.into_inner());
+        if !guard.needs_focus_sync(app_id) {
+            return None;
+        }
+    }
+    let restored = per_app
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .sync_focus(app_id);
+    if let Some(next) = restored {
+        enabled_flag.store(next, Ordering::SeqCst);
+    }
+    restored
 }
 
 /// Shared state for the active live candidate popup.
@@ -1376,6 +1479,7 @@ struct TrayMenuHandles {
     #[cfg(target_os = "macos")]
     accessibility_item: MenuItem,
     toggle_item: CheckMenuItem,
+    remember_per_app_item: CheckMenuItem,
     pause_app_item: CheckMenuItem,
     paused_apps_submenu: Submenu,
     paused_app_items: Vec<(String, CheckMenuItem)>,
@@ -1514,6 +1618,8 @@ fn build_tray_menu(
     let is_macos = cfg!(target_os = "macos");
     let toggle_label = toggle_menu_label_for(&cfg.hotkeys, is_macos);
     let toggle_item = CheckMenuItem::new(toggle_label, true, cfg.enabled, None);
+    let remember_per_app_item =
+        CheckMenuItem::new("Remember Input Mode Per App", true, cfg.remember_per_app, None);
     let current_excluded = current_app_id.is_some_and(|id| cfg.is_app_excluded(id));
     let (pause_label, pause_enabled, pause_checked) =
         pause_app_item_state(current_app_id, current_display_name, current_excluded);
@@ -1595,6 +1701,7 @@ fn build_tray_menu(
         &retry_item,
         &PredefinedMenuItem::separator(),
         &toggle_item,
+        &remember_per_app_item,
         &pause_app_item,
         &paused_apps_submenu,
         &learned_words_submenu,
@@ -1619,6 +1726,7 @@ fn build_tray_menu(
         #[cfg(target_os = "macos")]
         accessibility_item,
         toggle_item,
+        remember_per_app_item,
         pause_app_item,
         paused_apps_submenu,
         paused_app_items: Vec::new(),
@@ -1711,6 +1819,7 @@ fn update_tray_ui(
         #[cfg(target_os = "macos")]
         h.accessibility_item.set_enabled(errors.has_permission_error());
         h.toggle_item.set_text(toggle_menu_label_for(hotkeys, is_macos));
+        h.toggle_item.set_checked(enabled);
         for (tool_key, label) in text_tool_menu_items(hotkeys, is_macos) {
             if let Some((_, item)) = h.text_tool_items.iter().find(|(k, _)| *k == tool_key) {
                 item.set_text(label);
@@ -1893,6 +2002,7 @@ impl ListenerState {
         reset_buf: &AtomicBool,
         commit_picked: &AtomicBool,
         excluded_apps: &RwLock<Vec<String>>,
+        per_app: &RwLock<PerAppInputState>,
         hotkeys: &RwLock<Hotkeys>,
         recording_hotkeys: &AtomicBool,
         live: &Mutex<LiveState>,
@@ -1938,7 +2048,9 @@ impl ListenerState {
                     let list = excluded_apps.read().unwrap_or_else(|e| e.into_inner());
                     self.guard.update_focus(&focus, &list)
                 };
-                if focus_changed {
+                let restored_enabled =
+                    sync_enabled_for_focus(per_app, focus.app_id.as_deref(), enabled);
+                if focus_changed || restored_enabled.is_some() {
                     send_ui(AppEvent::FocusChanged {
                         app_id: focus.app_id.clone(),
                         display_name: focus.app_display_name(),
@@ -1983,7 +2095,9 @@ impl ListenerState {
                     let list = excluded_apps.read().unwrap_or_else(|e| e.into_inner());
                     self.guard.update_focus(&focus, &list)
                 };
-                if focus_changed {
+                let restored_enabled =
+                    sync_enabled_for_focus(per_app, focus.app_id.as_deref(), enabled);
+                if focus_changed || restored_enabled.is_some() {
                     live.lock().unwrap().clear();
                     grab.release_all();
                     send_ui(AppEvent::HidePopup);
@@ -2031,11 +2145,18 @@ impl ListenerState {
                             HotkeyDispatch::Toggle => {
                                 let next = !enabled.load(Ordering::SeqCst);
                                 enabled.store(next, Ordering::SeqCst);
+                                let per_app_recorded = per_app
+                                    .write()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .record_toggle(self.guard.last_app_id.as_deref(), next);
                                 self.guard.reset_buffers();
                                 live.lock().unwrap().clear();
                                 grab.release_all();
                                 send_ui(AppEvent::HidePopup);
-                                send_ui(AppEvent::ToggleChanged(next));
+                                send_ui(AppEvent::ToggleChanged {
+                                    enabled: next,
+                                    per_app_recorded,
+                                });
                             }
                             HotkeyDispatch::Cycle => {
                                 let _ = tx.send(Job::Cycle);
@@ -2227,6 +2348,7 @@ fn spawn_listener(
     reset_buf: Arc<AtomicBool>,
     commit_picked: Arc<AtomicBool>,
     excluded_apps: Arc<RwLock<Vec<String>>>,
+    per_app: Arc<RwLock<PerAppInputState>>,
     shared_focus: os_context::SharedFocusState,
     hotkeys: Arc<RwLock<Hotkeys>>,
     recording_hotkeys: Arc<AtomicBool>,
@@ -2254,6 +2376,7 @@ fn spawn_listener(
                 &reset_buf,
                 &commit_picked,
                 &excluded_apps,
+                &per_app,
                 &hotkeys,
                 &recording_hotkeys,
                 &live,
@@ -2436,6 +2559,10 @@ fn main() {
     let reset_buf = Arc::new(AtomicBool::new(false));
     let commit_picked = Arc::new(AtomicBool::new(false));
     let excluded_apps = Arc::new(RwLock::new(cfg.excluded_apps.clone()));
+    let per_app_state = Arc::new(RwLock::new(PerAppInputState::new(
+        cfg.enabled,
+        cfg.remember_per_app,
+    )));
     let hotkeys_shared = Arc::new(RwLock::new(cfg.hotkeys.clone()));
     let recording_hotkeys = Arc::new(AtomicBool::new(false));
     let listener_running = Arc::new(AtomicBool::new(false));
@@ -2475,6 +2602,7 @@ fn main() {
         reset_buf.clone(),
         commit_picked.clone(),
         excluded_apps.clone(),
+        per_app_state.clone(),
         shared_focus.clone(),
         hotkeys_shared.clone(),
         recording_hotkeys.clone(),
@@ -2530,6 +2658,7 @@ fn main() {
                     current_app_id = Some(id.to_string());
                     current_display_name = Some(name);
                     paused_reason = paused_reason_for_focus(&initial_focus, &cfg.excluded_apps);
+                    sync_enabled_for_focus(&per_app_state, Some(id), &enabled_flag);
                 } else if initial_focus.is_password_field {
                     paused_reason = Some("Password field".to_string());
                 }
@@ -2761,17 +2890,23 @@ fn main() {
                         }
                     }
                 }
-                AppEvent::ToggleChanged(is_on) => {
-                    cfg.enabled = is_on;
-                    let _ = config::save(&cfg);
+                AppEvent::ToggleChanged {
+                    enabled: is_on,
+                    per_app_recorded,
+                } => {
+                    if !per_app_recorded {
+                        cfg.enabled = is_on;
+                        per_app_state
+                            .write()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .set_default_enabled(is_on);
+                        let _ = config::save(&cfg);
+                    }
                     if !is_on {
                         grab_controller.release_all();
                         if let Some(ref mut p) = candidate_popup {
                             p.hide();
                         }
-                    }
-                    if let Some(ref h) = handles {
-                        h.toggle_item.set_checked(is_on);
                     }
                     update_tray_ui(
                         tray_icon.as_ref(),
@@ -2795,6 +2930,16 @@ fn main() {
                     if let Some(id) = app_id {
                         let resolved = config::resolve_app_display_name(&id, display_name.as_deref());
                         record_app_entry(&mut recent_apps, &id, Some(&resolved), MAX_RECENT_APPS);
+                        if let Some(restored) =
+                            sync_enabled_for_focus(&per_app_state, Some(&id), &enabled_flag)
+                        {
+                            if !restored {
+                                grab_controller.release_all();
+                                if let Some(ref mut p) = candidate_popup {
+                                    p.hide();
+                                }
+                            }
+                        }
                         current_app_id = Some(id);
                         current_display_name = Some(resolved);
                     }
@@ -2910,6 +3055,7 @@ fn main() {
                                     reset_buf.clone(),
                                     commit_picked.clone(),
                                     excluded_apps.clone(),
+                                    per_app_state.clone(),
                                     shared_focus.clone(),
                                     hotkeys_shared.clone(),
                                     recording_hotkeys.clone(),
@@ -2932,8 +3078,24 @@ fn main() {
                         let next = h.toggle_item.is_checked();
                         enabled_flag.store(next, Ordering::SeqCst);
                         reset_buf.store(true, Ordering::SeqCst);
-                        cfg.enabled = next;
-                        let _ = config::save(&cfg);
+                        let per_app_recorded = per_app_state
+                            .write()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .record_toggle(current_app_id.as_deref(), next);
+                        if !per_app_recorded {
+                            cfg.enabled = next;
+                            per_app_state
+                                .write()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .set_default_enabled(next);
+                            let _ = config::save(&cfg);
+                        }
+                        if !next {
+                            grab_controller.release_all();
+                            if let Some(ref mut p) = candidate_popup {
+                                p.hide();
+                            }
+                        }
                         update_tray_ui(
                             tray_icon.as_ref(),
                             Some(h),
@@ -2944,6 +3106,21 @@ fn main() {
                             &cfg.hotkeys,
                             cfg.hotkey_preset,
                         );
+                    } else if ev.id == *h.remember_per_app_item.id() {
+                        let next = h.remember_per_app_item.is_checked();
+                        cfg.remember_per_app = next;
+                        let current_enabled = enabled_flag.load(Ordering::SeqCst);
+                        {
+                            let mut state = per_app_state.write().unwrap_or_else(|e| e.into_inner());
+                            state.set_remember_per_app(next);
+                            if next {
+                                state.record_toggle(current_app_id.as_deref(), current_enabled);
+                            } else {
+                                cfg.enabled = current_enabled;
+                                state.set_default_enabled(current_enabled);
+                            }
+                        }
+                        let _ = config::save(&cfg);
                     } else if ev.id == *h.pause_app_item.id() {
                         let target = if let Some(ref id) = current_app_id {
                             Some((id.clone(), current_display_name.clone()))
@@ -4027,6 +4204,7 @@ mod tests {
         let reset_buf = AtomicBool::new(false);
         let commit_picked = AtomicBool::new(false);
         let excluded = RwLock::new(config::default_excluded_apps());
+        let per_app = RwLock::new(PerAppInputState::new(true, true));
         let hotkeys = RwLock::new(Hotkeys::from_preset(HotkeyPreset::CtrlAlt));
         let recording = AtomicBool::new(false);
         let live = Mutex::new(LiveState::default());
@@ -4054,6 +4232,7 @@ mod tests {
                     &reset_buf,
                     &commit_picked,
                     &excluded,
+                    &per_app,
                     &hotkeys,
                     &recording,
                     &live,
@@ -4254,6 +4433,7 @@ mod tests {
         let reset_buf = Arc::new(AtomicBool::new(false));
         let commit_picked = Arc::new(AtomicBool::new(false));
         let excluded = Arc::new(RwLock::new(Vec::new()));
+        let per_app = Arc::new(RwLock::new(PerAppInputState::new(true, true)));
         let hotkeys = Arc::new(RwLock::new(Hotkeys::default()));
         let recording = Arc::new(AtomicBool::new(false));
         let live = Arc::new(Mutex::new(LiveState::default()));
@@ -4281,6 +4461,7 @@ mod tests {
                     &reset_buf,
                     &commit_picked,
                     &excluded,
+                    &per_app,
                     &hotkeys,
                     &recording,
                     &live,
@@ -4333,6 +4514,7 @@ mod tests {
         let reset_buf = AtomicBool::new(false);
         let commit_picked = AtomicBool::new(false);
         let excluded = RwLock::new(config::default_excluded_apps());
+        let per_app = RwLock::new(PerAppInputState::new(true, true));
         let hotkeys = RwLock::new(Hotkeys::from_preset(HotkeyPreset::CtrlAlt));
         let recording = AtomicBool::new(true);
         let live = Mutex::new(LiveState::default());
@@ -4359,6 +4541,7 @@ mod tests {
                     &reset_buf,
                     &commit_picked,
                     &excluded,
+                    &per_app,
                     &hotkeys,
                     &recording,
                     &live,
@@ -4442,6 +4625,232 @@ mod tests {
     }
 
     #[test]
+    fn per_app_state_lookup_self_filtering_wayland_and_toggle_off() {
+        let per_app = RwLock::new(PerAppInputState::new(true, true));
+        let enabled = AtomicBool::new(true);
+
+        // Unseen App A defaults to configured startup state (true).
+        assert_eq!(sync_enabled_for_focus(&per_app, Some("Slack"), &enabled), Some(true));
+        assert!(enabled.load(Ordering::SeqCst));
+
+        // Same app (case/whitespace variant) is a fast no-op.
+        assert_eq!(sync_enabled_for_focus(&per_app, Some("  slack "), &enabled), None);
+
+        // Switch to unseen App B -> defaults to true, then toggle OFF in App B.
+        assert_eq!(sync_enabled_for_focus(&per_app, Some("Firefox"), &enabled), Some(true));
+        assert!(per_app.write().unwrap().record_toggle(Some("firefox"), false));
+        enabled.store(false, Ordering::SeqCst);
+
+        // Self-app focus is ignored and never overwrites active app or stores a self entry.
+        assert_eq!(sync_enabled_for_focus(&per_app, Some("tlm-desktop"), &enabled), None);
+        assert_eq!(sync_enabled_for_focus(&per_app, Some("TLM-Desktop.exe"), &enabled), None);
+        assert_eq!(
+            sync_enabled_for_focus(&per_app, Some("com.nikithamal.tlm-desktop"), &enabled),
+            None
+        );
+        assert!(!per_app.write().unwrap().record_toggle(Some("tlm-desktop"), true));
+        assert!(!enabled.load(Ordering::SeqCst));
+
+        // Switching back to App A restores ON; switching back to App B restores OFF.
+        assert_eq!(sync_enabled_for_focus(&per_app, Some("slack"), &enabled), Some(true));
+        assert!(enabled.load(Ordering::SeqCst));
+        assert_eq!(sync_enabled_for_focus(&per_app, Some("firefox"), &enabled), Some(false));
+        assert!(!enabled.load(Ordering::SeqCst));
+
+        // Unseen App C still defaults to configured startup state (true), not App B's OFF state.
+        assert_eq!(sync_enabled_for_focus(&per_app, Some("notes"), &enabled), Some(true));
+        assert!(enabled.load(Ordering::SeqCst));
+
+        // Wayland (app_id: None) falls back cleanly to global enabled_flag.
+        enabled.store(false, Ordering::SeqCst);
+        assert_eq!(sync_enabled_for_focus(&per_app, None, &enabled), None);
+        assert!(!enabled.load(Ordering::SeqCst));
+        assert!(!per_app.write().unwrap().record_toggle(None, true));
+
+        // Disabling remember_per_app reverts to global toggle behavior.
+        per_app.write().unwrap().set_remember_per_app(false);
+        enabled.store(true, Ordering::SeqCst);
+        assert_eq!(sync_enabled_for_focus(&per_app, Some("firefox"), &enabled), None);
+        assert!(enabled.load(Ordering::SeqCst));
+        assert!(!per_app.write().unwrap().record_toggle(Some("firefox"), false));
+    }
+
+    #[test]
+    fn listener_restores_per_app_state_on_first_keystroke_and_preserves_precedence() {
+        QUITTING.store(false, Ordering::SeqCst);
+        INJECTING.store(false, Ordering::SeqCst);
+
+        let (tx, _rx) = channel::<Job>();
+        let enabled = AtomicBool::new(true);
+        let preeti = AtomicBool::new(false);
+        let nepali_digits = AtomicBool::new(false);
+        let reset_buf = AtomicBool::new(false);
+        let commit_picked = AtomicBool::new(false);
+        let excluded = RwLock::new(config::default_excluded_apps());
+        let per_app = RwLock::new(PerAppInputState::new(true, true));
+        let hotkeys = RwLock::new(Hotkeys::from_preset(HotkeyPreset::CtrlAlt));
+        let recording = AtomicBool::new(false);
+        let live = Mutex::new(LiveState::default());
+        let popup_bounds: SharedPopupBounds = Arc::new(Mutex::new(None));
+        let grab = GrabController::new();
+        let mut ui_events = Vec::new();
+
+        let (shared_focus, _refresh_rx) = os_context::SharedFocusState::new();
+        shared_focus.update(os_context::FocusContext {
+            app_id: Some("slack".into()),
+            display_name: Some("Slack".into()),
+            is_password_field: false,
+        });
+        let mut listener = ListenerState::new(shared_focus.clone());
+
+        macro_rules! feed {
+            ($ev:expr) => {
+                listener.handle_event(
+                    $ev,
+                    &tx,
+                    &enabled,
+                    &preeti,
+                    &nepali_digits,
+                    &reset_buf,
+                    &commit_picked,
+                    &excluded,
+                    &per_app,
+                    &hotkeys,
+                    &recording,
+                    &live,
+                    &popup_bounds,
+                    &grab,
+                    &mut |ev| ui_events.push(ev),
+                )
+            };
+        }
+
+        // 1. App A (Slack): starts ON, typing buffers letters.
+        assert_eq!(feed!(InputEvent::KeyPress(Key::KeyK)), KeyDecision::Pass);
+        assert!(enabled.load(Ordering::SeqCst));
+        assert_eq!(listener.guard.buf, "k");
+
+        // 2. Switch to App B (Firefox) and toggle OFF via Ctrl+Alt+Space.
+        shared_focus.update(os_context::FocusContext {
+            app_id: Some("firefox".into()),
+            display_name: Some("Firefox".into()),
+            is_password_field: false,
+        });
+        ui_events.clear();
+        assert_eq!(feed!(InputEvent::KeyPress(Key::ControlLeft)), KeyDecision::Pass);
+        assert_eq!(feed!(InputEvent::KeyPress(Key::Alt)), KeyDecision::Pass);
+        assert_eq!(feed!(InputEvent::KeyPress(Key::Space)), KeyDecision::Pass);
+        assert_eq!(feed!(InputEvent::KeyRelease(Key::Space)), KeyDecision::Pass);
+        assert_eq!(feed!(InputEvent::KeyRelease(Key::Alt)), KeyDecision::Pass);
+        assert_eq!(feed!(InputEvent::KeyRelease(Key::ControlLeft)), KeyDecision::Pass);
+
+        assert!(!enabled.load(Ordering::SeqCst));
+        assert!(ui_events.iter().any(|ev| matches!(
+            ev,
+            AppEvent::ToggleChanged {
+                enabled: false,
+                per_app_recorded: true
+            }
+        )));
+
+        // Typing in App B does not buffer because App B is OFF.
+        assert_eq!(feed!(InputEvent::KeyPress(Key::KeyA)), KeyDecision::Pass);
+        assert!(listener.guard.buf.is_empty());
+
+        // 3. Switch back to App A (Slack): the VERY FIRST keystroke restores ON immediately.
+        shared_focus.update(os_context::FocusContext {
+            app_id: Some("slack".into()),
+            display_name: Some("Slack".into()),
+            is_password_field: false,
+        });
+        ui_events.clear();
+        assert_eq!(feed!(InputEvent::KeyPress(Key::KeyN)), KeyDecision::Pass);
+        assert!(enabled.load(Ordering::SeqCst));
+        assert_eq!(listener.guard.buf, "n");
+        assert!(ui_events.iter().any(|ev| matches!(
+            ev,
+            AppEvent::FocusChanged { app_id: Some(id), .. } if id == "slack"
+        )));
+
+        // 4. Self-app focus does not overwrite Slack's active state.
+        shared_focus.update(os_context::FocusContext {
+            app_id: Some("tlm-desktop".into()),
+            display_name: Some("TLM Desktop".into()),
+            is_password_field: false,
+        });
+        ui_events.clear();
+        assert_eq!(feed!(InputEvent::ButtonPress(Some((5.0, 5.0)))), KeyDecision::Pass);
+        assert!(enabled.load(Ordering::SeqCst));
+        assert!(!ui_events.iter().any(|ev| matches!(ev, AppEvent::FocusChanged { .. })));
+
+        // 5. Switch back to App B (Firefox): the VERY FIRST keystroke restores OFF immediately.
+        shared_focus.update(os_context::FocusContext {
+            app_id: Some("firefox".into()),
+            display_name: Some("Firefox".into()),
+            is_password_field: false,
+        });
+        assert_eq!(feed!(InputEvent::KeyPress(Key::KeyE)), KeyDecision::Pass);
+        assert!(!enabled.load(Ordering::SeqCst));
+        assert!(listener.guard.buf.is_empty());
+
+        // 6. Excluded app precedence: Terminal is in excluded_apps, so typing stays paused even if enabled=true.
+        shared_focus.update(os_context::FocusContext {
+            app_id: Some("com.apple.terminal".into()),
+            display_name: Some("Terminal".into()),
+            is_password_field: false,
+        });
+        assert_eq!(feed!(InputEvent::KeyPress(Key::KeyL)), KeyDecision::Pass);
+        assert!(enabled.load(Ordering::SeqCst));
+        assert!(listener.guard.buf.is_empty(), "excluded app must override per-app enabled state");
+
+        // 7. Password-field precedence: even in App A (enabled=true), password field pauses conversion.
+        shared_focus.update(os_context::FocusContext {
+            app_id: Some("slack".into()),
+            display_name: Some("Slack".into()),
+            is_password_field: true,
+        });
+        assert_eq!(feed!(InputEvent::KeyPress(Key::KeyP)), KeyDecision::Pass);
+        assert!(enabled.load(Ordering::SeqCst));
+        assert!(listener.guard.buf.is_empty(), "password field must override per-app enabled state");
+
+        // 8. Focus-watcher desync recovery: if UI thread switched active_app to Firefox (OFF)
+        // while listener still had last_app_id == Slack, first keystroke in Slack restores ON.
+        shared_focus.update(os_context::FocusContext {
+            app_id: Some("slack".into()),
+            display_name: Some("Slack".into()),
+            is_password_field: false,
+        });
+        assert_eq!(sync_enabled_for_focus(&per_app, Some("firefox"), &enabled), Some(false));
+        assert!(!enabled.load(Ordering::SeqCst));
+        ui_events.clear();
+        assert_eq!(feed!(InputEvent::KeyPress(Key::KeyM)), KeyDecision::Pass);
+        assert!(enabled.load(Ordering::SeqCst));
+        assert_eq!(listener.guard.buf, "m");
+        assert!(ui_events.iter().any(|ev| matches!(
+            ev,
+            AppEvent::FocusChanged { app_id: Some(id), .. } if id == "slack"
+        )));
+
+        // 9. Wayland fallback (app_id: None) uses global enabled_flag and records global toggle.
+        shared_focus.update(os_context::FocusContext::default());
+        ui_events.clear();
+        assert_eq!(feed!(InputEvent::KeyPress(Key::ControlLeft)), KeyDecision::Pass);
+        assert_eq!(feed!(InputEvent::KeyPress(Key::Alt)), KeyDecision::Pass);
+        assert_eq!(feed!(InputEvent::KeyPress(Key::Space)), KeyDecision::Pass);
+        assert_eq!(feed!(InputEvent::KeyRelease(Key::Space)), KeyDecision::Pass);
+        assert_eq!(feed!(InputEvent::KeyRelease(Key::Alt)), KeyDecision::Pass);
+        assert_eq!(feed!(InputEvent::KeyRelease(Key::ControlLeft)), KeyDecision::Pass);
+        assert!(!enabled.load(Ordering::SeqCst));
+        assert!(ui_events.iter().any(|ev| matches!(
+            ev,
+            AppEvent::ToggleChanged {
+                enabled: false,
+                per_app_recorded: false
+            }
+        )));
+    }
+
+    #[test]
     fn nepali_digits_input_guard_listener_and_worker_behave_correctly() {
         QUITTING.store(false, Ordering::SeqCst);
         INJECTING.store(false, Ordering::SeqCst);
@@ -4513,6 +4922,7 @@ mod tests {
         let reset_buf = AtomicBool::new(false);
         let commit_picked = AtomicBool::new(false);
         let excluded = RwLock::new(config::default_excluded_apps());
+        let per_app = RwLock::new(PerAppInputState::new(true, true));
         let hotkeys = RwLock::new(Hotkeys::from_preset(HotkeyPreset::CtrlAlt));
         let recording = AtomicBool::new(false);
         let live = Mutex::new(LiveState::default());
@@ -4539,6 +4949,7 @@ mod tests {
                     &reset_buf,
                     &commit_picked,
                     &excluded,
+                    &per_app,
                     &hotkeys,
                     &recording,
                     &live,
@@ -4812,6 +5223,7 @@ mod tests {
         let reset_buf = AtomicBool::new(false);
         let commit_picked = AtomicBool::new(false);
         let excluded = Arc::new(RwLock::new(config::default_excluded_apps()));
+        let per_app = RwLock::new(PerAppInputState::new(true, true));
         let hotkeys = RwLock::new(Hotkeys::from_preset(HotkeyPreset::CtrlAlt));
         let recording = AtomicBool::new(false);
         let live = Mutex::new(LiveState::default());
@@ -4902,6 +5314,7 @@ mod tests {
                 &reset_buf,
                 &commit_picked,
                 excluded_ref,
+                &per_app,
                 &hotkeys,
                 &recording,
                 &live,
