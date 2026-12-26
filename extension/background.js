@@ -39,7 +39,13 @@ function ensureEngine() {
       try {
         const r = await chrome.runtime.sendMessage({ t: 'off:ping' });
         if (r && r.ready) {
-          if (gen === engineGen) engineReady = true;
+          if (gen === engineGen) {
+            try {
+              const st = await chrome.storage.local.get('chatKeep');
+              await chrome.runtime.sendMessage({ t: 'off:setChatKeep', enabled: !st || st.chatKeep !== false });
+            } catch {}
+            if (gen === engineGen) engineReady = true;
+          }
           return;
         }
         if (r && r.error) {
