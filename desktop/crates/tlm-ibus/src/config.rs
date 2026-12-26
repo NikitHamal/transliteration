@@ -34,6 +34,7 @@ impl OutputFormat {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     pub danda: bool,
+    pub nepali_digits: bool,
     pub idle_secs: u64,
     pub output_format: OutputFormat,
 }
@@ -42,6 +43,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             danda: true,
+            nepali_digits: tlm_common::config::DEFAULT_NEPALI_DIGITS,
             idle_secs: tlm_common::config::DEFAULT_IDLE_SECS,
             output_format: OutputFormat::Unicode,
         }
@@ -71,6 +73,9 @@ pub fn load_from(p: &Path) -> Config {
         for (key, val) in tlm_common::config::parse_entries(&text) {
             match key {
                 "danda" => c.danda = tlm_common::config::parse_bool(val),
+                tlm_common::config::KEY_NEPALI_DIGITS => {
+                    c.nepali_digits = tlm_common::config::parse_bool(val);
+                }
                 "idle_secs" => c.idle_secs = tlm_common::config::parse_idle_secs(val),
                 "output_format" => c.output_format = OutputFormat::from_str(val),
                 _ => {}
@@ -80,7 +85,7 @@ pub fn load_from(p: &Path) -> Config {
     c
 }
 
-/// Persists `danda`, `idle_secs`, and `output_format` to `p` while preserving any
+/// Persists `danda`, `nepali_digits`, `idle_secs`, and `output_format` to `p` while preserving any
 /// other existing keys (such as `enabled` or `excluded_apps` used by `tlm-desktop`).
 pub fn save_to(p: &Path, cfg: &Config) -> io::Result<()> {
     if let Some(dir) = p.parent() {
@@ -89,6 +94,7 @@ pub fn save_to(p: &Path, cfg: &Config) -> io::Result<()> {
     let existing = fs::read_to_string(p).unwrap_or_default();
     let mut out_lines: Vec<String> = Vec::new();
     let mut saw_danda = false;
+    let mut saw_nepali_digits = false;
     let mut saw_idle = false;
     let mut saw_format = false;
 
@@ -98,6 +104,15 @@ pub fn save_to(p: &Path, cfg: &Config) -> io::Result<()> {
                 "danda" => {
                     out_lines.push(format!("danda={}", if cfg.danda { 1 } else { 0 }));
                     saw_danda = true;
+                    continue;
+                }
+                tlm_common::config::KEY_NEPALI_DIGITS => {
+                    out_lines.push(format!(
+                        "{}={}",
+                        tlm_common::config::KEY_NEPALI_DIGITS,
+                        if cfg.nepali_digits { 1 } else { 0 }
+                    ));
+                    saw_nepali_digits = true;
                     continue;
                 }
                 "idle_secs" => {
@@ -118,6 +133,13 @@ pub fn save_to(p: &Path, cfg: &Config) -> io::Result<()> {
 
     if !saw_danda {
         out_lines.push(format!("danda={}", if cfg.danda { 1 } else { 0 }));
+    }
+    if !saw_nepali_digits {
+        out_lines.push(format!(
+            "{}={}",
+            tlm_common::config::KEY_NEPALI_DIGITS,
+            if cfg.nepali_digits { 1 } else { 0 }
+        ));
     }
     if !saw_idle {
         out_lines.push(format!("idle_secs={}", cfg.idle_secs.clamp(5, 3600)));
@@ -158,10 +180,12 @@ mod tests {
 
         let mut loaded = load_from(&file);
         assert!(loaded.danda);
+        assert!(!loaded.nepali_digits, "nepali_digits must default to false");
         assert_eq!(loaded.idle_secs, 45);
         assert_eq!(loaded.output_format, OutputFormat::Preeti);
 
         loaded.danda = false;
+        loaded.nepali_digits = true;
         loaded.output_format = OutputFormat::Unicode;
         save_to(&file, &loaded).unwrap();
 
@@ -172,7 +196,17 @@ mod tests {
         assert!(raw.contains("enabled=1"), "must preserve tlm-desktop keys");
         assert!(raw.contains("excluded_apps=code,kitty"), "must preserve excluded_apps");
         assert!(raw.contains("danda=0"));
+        assert!(raw.contains("nepali_digits=1"));
         assert!(raw.contains("output_format=unicode"));
+
+        for truthy in ["1", "true", "on", "yes"] {
+            fs::write(&file, format!("nepali_digits={truthy} # comment\n")).unwrap();
+            assert!(load_from(&file).nepali_digits, "expected {truthy} to parse true");
+        }
+        for falsy in ["0", "false", "off", "no"] {
+            fs::write(&file, format!("nepali_digits={falsy}\n")).unwrap();
+            assert!(!load_from(&file).nepali_digits, "expected {falsy} to parse false");
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

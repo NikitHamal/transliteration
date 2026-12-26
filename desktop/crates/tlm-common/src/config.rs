@@ -9,6 +9,10 @@ pub const DEFAULT_IDLE_SECS: u64 = 30;
 pub const MIN_IDLE_SECS: u64 = 5;
 /// Maximum allowed idle timeout in seconds.
 pub const MAX_IDLE_SECS: u64 = 3600;
+/// Shared config key for converting ASCII digits to Devanagari numerals (`०`-`९`).
+pub const KEY_NEPALI_DIGITS: &str = "nepali_digits";
+/// Default value for `nepali_digits` (off by default).
+pub const DEFAULT_NEPALI_DIGITS: bool = false;
 
 /// Resolves the shared `tlm` configuration directory:
 /// `$XDG_CONFIG_HOME/tlm`, `$APPDATA/tlm` (Windows), `$HOME/.config/tlm`, or `./tlm`.
@@ -154,6 +158,8 @@ mod tests {
 
     #[test]
     fn parse_bool_matches_truthy_literals_only() {
+        assert_eq!(KEY_NEPALI_DIGITS, "nepali_digits");
+        assert!(!DEFAULT_NEPALI_DIGITS);
         for truthy in ["1", "true", "on", "yes"] {
             assert!(parse_bool(truthy), "expected {truthy} to be true");
         }
