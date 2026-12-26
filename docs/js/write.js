@@ -79,7 +79,15 @@ async function refresh() {
       if (!core.T.isWord || core.T.isWord(t.tok)) {
         plain = await core.T.candidates(t.tok, { lang: S.lang, n: 5 });
       }
-    } catch (e) { console.error(e); }
+    } catch (e) {
+      console.error(e);
+      if (my !== seq) return;
+      cands = []; candsFor = ''; sel = 0;
+      $('ime-stat').textContent = '';
+      syncEngineUi();
+      if (core.status !== 'error' && !core.restarting) paint(null);
+      return;
+    }
     if (my !== seq) return;
     cands = plain.length ? withPrefs(plain, t) : []; candsFor = plain.length ? t.tok : ''; if (sel >= cands.length) sel = 0;
     paint(t);
@@ -124,16 +132,22 @@ function paintMirror(t) {
 }
 function syncEngineUi() {
   const err = core.status === 'error';
+  const restarting = core.restarting;
   const toolsBtn = $('ime-tools');
   if (toolsBtn) {
     toolsBtn.classList.toggle('degraded', err);
     toolsBtn.setAttribute('data-tip', err ? 'Tools (model tools unavailable)' : 'Tools');
   }
-  if (err) {
+  if (err || restarting) {
+    cands = []; candsFor = ''; sel = 0;
+    paintMirror(null);
+    $('ime-stat').textContent = '';
     box.classList.remove('show', 'docked', 'fresh');
     box.style.transform = '';
     box.classList.add('notice');
-    box.textContent = 'Devanagari suggestions are unavailable until the model loads.';
+    box.textContent = err
+      ? 'Devanagari suggestions are unavailable until the model loads.'
+      : 'Restarting typing engine…';
   } else if (box.classList.contains('notice')) {
     box.classList.remove('notice');
     box.replaceChildren();
@@ -141,7 +155,7 @@ function syncEngineUi() {
 }
 
 function paintNow(t) {
-  if (core.status === 'error') {
+  if (core.status === 'error' || core.restarting) {
     paintMirror(null);
     syncEngineUi();
     return;
@@ -770,7 +784,7 @@ mountRecoveryBanner($('write-recovery'), { contextHint: 'Plain English typing st
 syncEngineUi();
 onStatus(() => {
   syncEngineUi();
-  if (core.ready) refresh();
+  if (core.ready && core.status === 'ready') refresh();
 });
 whenReady(refresh);
 onChange((p) => { if ('lang' in p || 'ctx' in p) refresh(); if ('fs' in p) applyFs(); });

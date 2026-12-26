@@ -448,7 +448,7 @@ export async function run() {
     if (core.status === 'error') {
       paintNotice('Devanagari conversion is unavailable until the model loads. Switch to अ → A or Preeti conversion, or retry above.');
     } else if (text.trim()) {
-      paintNotice('Loading model…');
+      paintNotice(core.restarting ? 'Restarting typing engine… Your text will convert automatically.' : 'Loading model…');
     } else {
       if (flashRaf) { cancelAnimationFrame(flashRaf); flashRaf = 0; }
       segs = [];
@@ -471,10 +471,28 @@ export async function run() {
     const out = S.stripHtml ? unicodeToPreeti(text) : convertPreservingHtml(text, unicodeToPreeti);
     r = [{ src: text, out, word: false }];
   } else {
-    try { r = await core.T.analyze(text, { lang: S.lang, mode: S.mode, _ch: 'convert' }); } catch (e) { clearTimeout(busyT); console.error(e); return; }
+    try {
+      r = await core.T.analyze(text, { lang: S.lang, mode: S.mode, _ch: 'convert' });
+    } catch (e) {
+      clearTimeout(busyT);
+      console.error(e);
+      if (my !== rseq) return;
+      $('s-stat').textContent = '';
+      if (core.restarting || e?.restarting) {
+        paintNotice('Restarting typing engine… Your text will convert automatically.');
+      } else if (core.status === 'error') {
+        paintNotice('Devanagari conversion is unavailable until the model loads. Switch to अ → A or Preeti conversion, or retry above.');
+      } else {
+        paintNotice('Conversion failed. Edit text or switch conversion mode to try again.');
+      }
+      return;
+    }
   }
   clearTimeout(busyT);
-  if (my !== rseq || !r || !r.length) return;
+  if (my !== rseq || !r || !r.length) {
+    if (my === rseq) $('s-stat').textContent = '';
+    return;
+  }
   segs = r;
   if (!local) applyPrefs();
   if (d === 'rom2preeti') {

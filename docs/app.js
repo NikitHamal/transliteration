@@ -14,7 +14,10 @@ window.__tlm = core;
 
 /* ---------- model (runs off-thread in Web Worker so UI never blocks) ---------- */
 const status = $('status'), statusT = $('status-t');
-let loader = null, worker = null, rpcSeq = 0, loadSeq = 0;
+const CRASH_COOLDOWN_MS = 30_000;
+const MAX_AUTO_RESTARTS = 1;
+let loader = null, worker = null, workerGen = 0, workerReady = false, rpcSeq = 0, loadSeq = 0;
+let autoRestartCount = 0, lastCrashAt = 0;
 const rpcPending = new Map();
 
 function classifyLoadError(e, engine = S.engine || DEFAULT_ENGINE) {
@@ -89,11 +92,55 @@ function formatProgress(m) {
   return 'Loading';
 }
 
+function handleWorkerCrash(crashedWorker, gen, e, fallbackMsg) {
+  if (crashedWorker !== worker || gen !== workerGen) return;
+  const wasReady = workerReady;
+  const engine = resolveEngine(core.engine || S.engine || DEFAULT_ENGINE);
+  try { crashedWorker.terminate(); } catch { /* ignore */ }
+  worker = null;
+  workerReady = false;
+  workerGen++;
+
+  const now = Date.now();
+  if (now - lastCrashAt > CRASH_COOLDOWN_MS) {
+    autoRestartCount = 0;
+  }
+  const canAutoRestart = wasReady && autoRestartCount < MAX_AUTO_RESTARTS;
+
+  const msg = (e && e.message) || fallbackMsg;
+  const err = new Error(msg);
+  err.code = 'wasm';
+  err.detail = `Worker error: ${msg}`;
+  err.restarting = canAutoRestart;
+
+  const pending = [...rpcPending.values()];
+  rpcPending.clear();
+
+  if (canAutoRestart) {
+    autoRestartCount++;
+    lastCrashAt = now;
+    for (const p of pending) p.reject(err);
+    loadModel(engine, { restarting: true });
+    return;
+  }
+
+  loadSeq++;
+  for (const p of pending) p.reject(err);
+  const info = classifyLoadError(err, engine);
+  setError(info);
+  setStatus('error', info.pill);
+}
+
 function ensureWorker() {
   if (worker) return worker;
-  worker = new Worker(new URL('./js/worker.js', import.meta.url), { type: 'module' });
-  worker.onmessage = (e) => {
+  const w = new Worker(new URL('./js/worker.js', import.meta.url), { type: 'module' });
+  const gen = ++workerGen;
+  worker = w;
+  workerReady = false;
+  w.onmessage = (e) => {
+    if (w !== worker || gen !== workerGen) return;
     const m = e.data;
+    if (!m) return;
     if (m.type === 'progress') {
       if (status.dataset.state === 'loading') {
         statusT.textContent = formatProgress(m);
@@ -102,7 +149,7 @@ function ensureWorker() {
     }
     if (m.type === 'res') {
       const p = rpcPending.get(m.id);
-      if (!p) return;
+      if (!p || p.gen !== gen) return;
       rpcPending.delete(m.id);
       if (m.canceled) p.resolve(null);
       else if (m.error) {
@@ -113,28 +160,23 @@ function ensureWorker() {
       } else p.resolve(m.result);
     }
   };
-  worker.onerror = (e) => {
-    const err = new Error(e.message || 'Worker failed');
-    err.code = 'wasm';
-    err.detail = `Worker error: ${e.message || 'Unknown worker failure'}`;
-    const hadPending = rpcPending.size > 0;
-    for (const p of rpcPending.values()) p.reject(err);
-    rpcPending.clear();
-    worker = null;
-    if (!hadPending) {
-      const info = classifyLoadError(err);
-      setError(info);
-      setStatus('error', info.pill);
-    }
-  };
-  return worker;
+  w.onerror = (e) => handleWorkerCrash(w, gen, e, 'Worker failed');
+  w.onmessageerror = (e) => handleWorkerCrash(w, gen, e, 'Worker message error');
+  return w;
 }
 
 function callWorker(msg) {
-  const w = ensureWorker();
+  if (msg.op !== 'init' && (!worker || !workerReady)) {
+    const err = new Error(core.restarting ? 'Engine is restarting' : 'Model not loaded');
+    err.code = 'wasm';
+    err.restarting = Boolean(core.restarting);
+    return Promise.reject(err);
+  }
+  const w = msg.op === 'init' ? ensureWorker() : worker;
+  const gen = workerGen;
   const id = ++rpcSeq;
   return new Promise((resolve, reject) => {
-    rpcPending.set(id, { resolve, reject });
+    rpcPending.set(id, { resolve, reject, gen });
     w.postMessage({ ...msg, id });
   });
 }
@@ -156,18 +198,25 @@ function setStatus(state, msg, tip) {
   status.setAttribute('data-tip', tip || (state === 'error' ? 'Retry loading model' : state === 'ready' ? 'Ready' : 'Loading model'));
 }
 
-async function loadModel(engine = S.engine || DEFAULT_ENGINE, { resetFallback = false } = {}) {
-  if (resetFallback) resetGgufUnavailable();
+async function loadModel(engine = S.engine || DEFAULT_ENGINE, { resetFallback = false, restarting = false } = {}) {
+  if (resetFallback) {
+    resetGgufUnavailable();
+    autoRestartCount = 0;
+    lastCrashAt = 0;
+  }
   engine = resolveEngine(engine);
   const myLoad = ++loadSeq;
-  setLoading(engine);
-  setStatus('loading', 'Loading');
+  setLoading(engine, { clearModel: restarting, restarting });
+  setStatus('loading', restarting ? 'Restarting…' : 'Loading', restarting ? 'Restarting typing engine' : 'Loading model');
   try {
     if (typeof Worker !== 'undefined') {
       const initMsg = { op: 'init', baseUrl: document.baseURI, profile: engine, channel: 'init' };
       if (resetFallback) initMsg.resetFallback = true;
+      const w = ensureWorker();
+      const myGen = workerGen;
       const info = await callWorker(initMsg);
-      if (!info || myLoad !== loadSeq) return;
+      if (!info || myLoad !== loadSeq || worker !== w || myGen !== workerGen) return;
+      workerReady = true;
       const T = makeWorkerProxy(engine);
       setModel(T, info.loadMs || 0, engine);
       setStatus('ready', 'Ready', getEngineStatusTip(engine));
@@ -191,6 +240,7 @@ async function loadModel(engine = S.engine || DEFAULT_ENGINE, { resetFallback = 
     document.dispatchEvent(new CustomEvent('tlm:model', { detail: { engine } }));
   } catch (e) {
     if (myLoad !== loadSeq) return;
+    workerReady = false;
     console.error(e);
     const info = classifyLoadError(e, engine);
     setError(info);
