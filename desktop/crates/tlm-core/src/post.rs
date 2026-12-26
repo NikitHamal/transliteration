@@ -245,7 +245,7 @@ fn agree(segs: &mut [Seg], h: &Hybrid) {
             let prev = prev_of(segs, i);
             let nx = next_out(segs, i);
             let is_ki = KI_VERB.iter().any(|v| prev.ends_with(v))
-                || ((prev.is_empty() || CLAUSE_PUNCT.contains(&prev)) && KI_SUBJ.contains(&nx));
+                || ((prev.is_empty() || CLAUSE_PUNCT.contains(&prev)) && (nx.is_empty() || KI_SUBJ.contains(&nx)));
             segs[i].out = if is_ki { "कि".to_string() } else { "की".to_string() };
         }
     }

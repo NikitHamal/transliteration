@@ -32,8 +32,8 @@ const LITE_FILES_GGUF = ['model.q8_0.gguf', 'vocab.json', 'config.json', 'lex_ne
 const PRO_FILES = ['encoder.int8.onnx', 'decoder.int8.onnx', 'model.q8_0.gguf', 'vocab.json', 'config.json'];
 
 export const PROFILES = {
-  pro: { useCtx: true, strip: false, sub: 'v8_compact' },
-  lite: { useCtx: false, strip: true, sub: 'v7_ultra_tiny' },
+  pro: { useCtx: true, strip: false, sub: 'v11' },
+  lite: { useCtx: false, strip: true, sub: 'v11_tiny' },
   full: { useCtx: true, strip: false },
   balanced: { useCtx: true, strip: 'ensemble' },   // base model + context scorer + subword LM, no ensemble members
   legacy: { useCtx: false, strip: true },
@@ -47,6 +47,7 @@ export function profileFiles(profile = 'pro', cfg = null, { backend = 'auto' } =
   const sub = PROFILES[profile]?.sub;
   if (sub) {
     const f = baseLite.map((n) => (PRO_FILES.includes(n) ? `${sub}/${n}` : n));
+    f.push('freq_ne.bin');
     return PROFILES[profile].useCtx ? f.concat([ctxModel, 'ctx_vocab.txt']) : f;
   }
   if (profile === 'legacy') return baseLite.slice();
