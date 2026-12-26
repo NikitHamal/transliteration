@@ -2,7 +2,7 @@
 //! orthography rules settles spelling variants. This follows the reference implementation used by the web
 //! playground and the browser extension, so the three give the same answers.
 
-use crate::keys::{alt_roman, dkey, hdkey, is_nepali_6, is_nepali_num_suf, nokey, norm_roman, rkey};
+use crate::keys::{alt_roman, dkey, hdkey, is_nepali_6, is_nepali_num_suf, nepali_num_split_map, nokey, norm_roman, rkey, split_nepali_num_suf};
 use crate::lex::Lex;
 use crate::lm::CompactLM;
 use crate::net::{Seq2Seq, Weights};
@@ -660,6 +660,29 @@ impl Hybrid {
     /// Ranked candidates for one roman word, best first (at most 12 are kept).
     pub fn rank(&self, roman: &str, sent: bool) -> Vec<Ranked> {
         let w = norm_roman(&roman.to_lowercase());
+        if let Some((digits, suf)) = split_nepali_num_suf(&w) {
+            let prefix: String = digits
+                .chars()
+                .map(|c| if c.is_ascii_digit() { crate::DEV_DIGITS[(c as u8 - b'0') as usize] } else { c })
+                .collect();
+            if let Some(mapped) = nepali_num_split_map(&suf) {
+                return vec![Ranked { word: format!("{prefix}{mapped}"), score: 0.0, kind: Kind::Direct }];
+            }
+            return self
+                .rank(&suf, sent)
+                .into_iter()
+                .map(|mut r| {
+                    r.word = format!("{prefix}{}", r.word);
+                    r
+                })
+                .collect();
+        }
+        if is_nepali_num_suf(&w) && !self.direct.contains_key(&w) {
+            let expanded = alt_roman(&w);
+            if expanded != w {
+                return self.rank(&expanded, sent);
+            }
+        }
         let ck = format!("{}|{}", sent as u8, w);
         if let Some(r) = self.cache.lock().unwrap().get(&ck) {
             return r.clone();
@@ -973,13 +996,13 @@ mod tests {
             }
             _ => false,
         };
-        if !starts_ok || !t.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '\'') {
+        if !starts_ok || !t.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '\'' || c == '\u{2019}') {
             return false;
         }
         if t.chars().any(|c| c.is_ascii_digit()) && !(is_nepali_6(t) || is_nepali_num_suf(t)) {
             return false;
         }
-        let lower = t.to_lowercase();
+        let lower = t.replace('\u{2019}', "'").to_lowercase();
         let k = lower.trim_end_matches('\'');
         if m.keep.contains(k) || (chat_keep_enabled && m.chat_keep.contains(k)) || is_english_contraction(k) {
             return false;
