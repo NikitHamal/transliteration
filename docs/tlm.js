@@ -9,6 +9,7 @@ export const JOIN_DEFAULT = ['ले', 'लाई', 'मा', 'बाट', 'द�
 // (ye->ya, te->tya, v->bh) so the model can score words typed the way people really text.
 export const normRoman = (w) => w.replace(/([a-zA-Z])\1{2,}/g, '$1');
 const ALT_EY_RE = /([bcdfghjklmnpqrstvwxz])ey(?=$|[bcdfghjklmnpqrstvwxz])/g;
+const ALT_AY_AE_RE = /([bcdfghjklmnpqrstvwxz])(?:ay|ae)$/;
 const ALT_CONS_W_RE = /([bcdfghjklmnpqrstvxz])w$/;
 const NEPALI_6_RE = /^(?:[A-Za-z]*6[aeiouAEIOUnN][A-Za-z']*|[A-Za-z]{2,}6)$/;
 const NEPALI_6_EXCL = new Set(['6am', 'ipv6']);
@@ -47,6 +48,7 @@ export function altRoman(w) {
   }
   if (a.length >= 3) {
     a = a.replace(ALT_EY_RE, '$1e');
+    a = a.replace(ALT_AY_AE_RE, '$1e');
     if (/[aeiou]/.test(a)) a = a.replace(ALT_CONS_W_RE, '$1a');
   }
   return a;
@@ -475,9 +477,16 @@ export class Transliterator {
   }
   lexCands(roman) {
     const P = this.P, L = this.lex.ne, out = new Map(), k = rkey(roman);
-    for (const w of (L.full.get(k) || []).slice(0, P.n_full)) out.set(w, ['lex', L.freq.get(w)]);
-    for (const w of (L.nn.get(nokey(k)) || []).slice(0, P.n_nn)) if (!out.has(w)) out.set(w, ['lex_nn', L.freq.get(w)]);
     const rl = roman.toLowerCase().replace(/[^a-z]/g, '');
+    const keys = [k];
+    if (rl.includes('gy') && k.includes('J')) keys.push(k.replaceAll('J', 'gy'));
+    if (rl.endsWith('oo') && !rl.endsWith('ooo') && k.endsWith('u')) {
+      for (const x of [...keys]) if (x.endsWith('u')) keys.push(x.slice(0, -1) + 'o');
+    }
+    for (const kk of keys) {
+      for (const w of (L.full.get(kk) || []).slice(0, P.n_full)) if (!out.has(w)) out.set(w, ['lex', L.freq.get(w)]);
+      for (const w of (L.nn.get(nokey(kk)) || []).slice(0, P.n_nn)) if (!out.has(w)) out.set(w, ['lex_nn', L.freq.get(w)]);
+    }
     for (const [sr, sd] of this.suf) {
       if (rl.endsWith(sr) && rl.length - sr.length >= 2) {
         const sk = rkey(rl.slice(0, -sr.length)); if (!sk) continue;
