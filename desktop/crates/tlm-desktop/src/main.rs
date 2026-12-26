@@ -944,8 +944,8 @@ fn shortcut_menu_labels(hotkeys: &Hotkeys, is_macos: bool) -> [String; 8] {
             format_shortcut_for(hotkeys.toggle, is_macos),
             HotkeyAction::Toggle.label()
         ),
-        "1-5 / Arrows    —  Pick candidate from popup".to_string(),
-        "Space / Esc     —  Commit candidate / Keep Roman".to_string(),
+        "1-5 / Arrows         —  Pick candidate from popup".to_string(),
+        "Enter / Space / Esc  —  Commit candidate / Keep Roman".to_string(),
         format!(
             "{}      —  {}",
             format_shortcut_for(hotkeys.cycle, is_macos),
@@ -982,7 +982,7 @@ fn help_text_for(hotkeys: &Hotkeys, is_macos: bool) -> String {
     let preeti2uni = format_shortcut_for(hotkeys.preeti2uni, is_macos);
     let uni2preeti = format_shortcut_for(hotkeys.uni2preeti, is_macos);
     format!(
-        "tlm-desktop {}\nType roman Nepali anywhere with inline candidate suggestions.\n\n  1-5 / Arrows      pick a candidate from the popup\n  Space / Esc       commit selected candidate / keep raw Roman text\n  {toggle:<16}  turn on or off\n  {cycle:<16}  next candidate for the last word\n  {revert:<16}  undo the last conversion\n\n  On selected Nepali text:\n  {fix:<16}  fix spelling and spacing\n  {preeti2uni:<16}  convert Preeti to Unicode\n  {uni2preeti:<16}  convert Unicode to Preeti\n\n  --install         start at login\n  --uninstall       do not start at login\n\nConfig: {}",
+        "tlm-desktop {}\nType roman Nepali anywhere with inline candidate suggestions.\n\n  1-5 / Arrows         pick a candidate from the popup\n  Enter / Space / Esc  commit selected candidate / keep raw Roman text\n  {toggle:<19}  turn on or off\n  {cycle:<19}  next candidate for the last word\n  {revert:<19}  undo the last conversion\n\n  On selected Nepali text:\n  {fix:<19}  fix spelling and spacing\n  {preeti2uni:<19}  convert Preeti to Unicode\n  {uni2preeti:<19}  convert Unicode to Preeti\n\n  --install            start at login\n  --uninstall          do not start at login\n\nConfig: {}",
         env!("CARGO_PKG_VERSION"),
         config::path().display()
     )
@@ -1830,12 +1830,13 @@ where
                             }
                         };
                         if let Some(idx) = picked {
+                            let extra_erase = if grab.is_key_suppressed(k) { 0 } else { 1 };
                             let roman = std::mem::take(&mut self.guard.buf);
                             self.guard.span.clear();
                             self.guard.fresh = true;
                             grab.release_all();
                             send_ui(AppEvent::HidePopup);
-                            let _ = tx.send(Job::CommitPick { roman, idx, extra_erase: 0 });
+                            let _ = tx.send(Job::CommitPick { roman, idx, extra_erase });
                             self.mark_suppressed(k);
                             return KeyDecision::Suppress;
                         }
@@ -1851,12 +1852,13 @@ where
                             }
                         };
                         if can_pick {
+                            let extra_erase = if grab.is_key_suppressed(k) { 0 } else { 1 };
                             let roman = std::mem::take(&mut self.guard.buf);
                             self.guard.span.clear();
                             self.guard.fresh = true;
                             grab.release_all();
                             send_ui(AppEvent::HidePopup);
-                            let _ = tx.send(Job::CommitPick { roman, idx, extra_erase: 0 });
+                            let _ = tx.send(Job::CommitPick { roman, idx, extra_erase });
                             self.mark_suppressed(k);
                             return KeyDecision::Suppress;
                         }
@@ -3236,7 +3238,7 @@ mod tests {
         let mac_labels = shortcut_menu_labels(&classic, true);
         assert!(mac_labels[0].starts_with("⌃⌥Space"));
         assert!(mac_labels[1].starts_with("1-5 / Arrows"));
-        assert!(mac_labels[2].starts_with("Space / Esc"));
+        assert!(mac_labels[2].starts_with("Enter / Space / Esc"));
         assert!(mac_labels[3].starts_with("⌃⌥J"));
         assert!(mac_labels[4].starts_with("⌃⌥Z"));
         assert!(mac_labels[5].starts_with("⌃⌥F"));
@@ -3444,6 +3446,7 @@ mod tests {
     fn deprecated_formal_and_summarize_shortcuts_are_removed() {
         let classic = Hotkeys::from_preset(HotkeyPreset::CtrlAlt);
         let help = help_text_for(&classic, false);
+        assert!(help.contains("Enter / Space / Esc"));
         assert!(help.contains("Ctrl+Alt+F"));
         assert!(!help.contains("Ctrl+Alt+H"));
         assert!(!help.contains("Ctrl+Alt+S "));
@@ -3732,6 +3735,7 @@ mod tests {
         assert_eq!(live.lock().unwrap().selected, 1);
 
         // 4b. Enter commits the currently selected candidate (idx 1) with extra_erase == 0 and is suppressed.
+        grab.set_verified_keys_for_test(&[Key::Return, Key::KpReturn, Key::Num1, Key::Num2, Key::Num3]);
         while rx.try_recv().is_ok() {}
         assert_eq!(feed!(InputEvent::KeyPress(Key::Return)), KeyDecision::Suppress);
         assert_eq!(feed!(InputEvent::KeyRelease(Key::Return)), KeyDecision::Suppress);
@@ -3756,6 +3760,7 @@ mod tests {
             st.candidates = vec!["काम".into(), "कम".into(), "कम्".into()];
             st.selected = 2;
         }
+        grab.set_verified_keys_for_test(&[Key::Return, Key::KpReturn, Key::Num1, Key::Num2, Key::Num3]);
         while rx.try_recv().is_ok() {}
         assert_eq!(feed!(InputEvent::KeyPress(Key::KpReturn)), KeyDecision::Suppress);
         match rx.try_recv().expect("expected CommitPick from KpReturn") {
@@ -3791,6 +3796,7 @@ mod tests {
             st.candidates = vec!["काम".into(), "कम".into(), "कम्".into()];
             st.selected = 0;
         }
+        grab.set_verified_keys_for_test(&[Key::Return, Key::KpReturn, Key::Num1, Key::Num2, Key::Num3]);
         while rx.try_recv().is_ok() {}
         assert_eq!(feed!(InputEvent::KeyPress(Key::Num2)), KeyDecision::Suppress);
         match rx.try_recv().expect("expected CommitPick job") {
@@ -3871,5 +3877,85 @@ mod tests {
         enabled.store(true, Ordering::SeqCst);
         focus_state.lock().unwrap().is_password_field = true;
         assert_eq!(feed!(InputEvent::KeyPress(Key::DownArrow)), KeyDecision::Pass);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn commit_pick_uses_extra_erase_one_on_passive_fallback() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let enabled = Arc::new(AtomicBool::new(true));
+        let preeti = Arc::new(AtomicBool::new(false));
+        let reset_buf = Arc::new(AtomicBool::new(false));
+        let commit_picked = Arc::new(AtomicBool::new(false));
+        let excluded = Arc::new(RwLock::new(Vec::new()));
+        let hotkeys = Arc::new(RwLock::new(Hotkeys::default()));
+        let recording = Arc::new(AtomicBool::new(false));
+        let live = Arc::new(Mutex::new(LiveState::default()));
+        let popup_bounds: SharedPopupBounds = Arc::new(Mutex::new(None));
+        // Fresh GrabController has no verified X11 grabs (passive fallback).
+        let grab = GrabController::new();
+        let mut ui_events = Vec::new();
+
+        let mut listener = ListenerState {
+            mod_tracker: ModifierTracker::default(),
+            guard: InputGuard::default(),
+            focus_cache: os_context::FocusCache::with_query(Duration::from_millis(0), |_| {
+                os_context::FocusContext {
+                    app_id: Some("gedit".into()),
+                    display_name: Some("Text Editor".into()),
+                    is_password_field: false,
+                }
+            }),
+            suppressed_keys: Vec::new(),
+        };
+
+        macro_rules! feed {
+            ($ev:expr) => {
+                listener.handle_event(
+                    $ev,
+                    &tx,
+                    &enabled,
+                    &preeti,
+                    &reset_buf,
+                    &commit_picked,
+                    &excluded,
+                    &hotkeys,
+                    &recording,
+                    &live,
+                    &popup_bounds,
+                    &grab,
+                    &mut |ev| ui_events.push(ev),
+                )
+            };
+        }
+
+        for (commit_key, selected, expected_idx) in [
+            (Key::Return, 1usize, 1usize),
+            (Key::KpReturn, 2usize, 2usize),
+            (Key::Num2, 0usize, 1usize),
+        ] {
+            for k in [Key::KeyK, Key::KeyA, Key::KeyM] {
+                let _ = feed!(InputEvent::KeyPress(k));
+            }
+            {
+                let mut st = live.lock().unwrap();
+                st.roman = "kam".into();
+                st.candidates = vec!["काम".into(), "कम".into(), "कम्".into()];
+                st.selected = selected;
+            }
+            while rx.try_recv().is_ok() {}
+            assert_eq!(feed!(InputEvent::KeyPress(commit_key)), KeyDecision::Suppress);
+            match rx.try_recv().expect("expected CommitPick job") {
+                Job::CommitPick { roman, idx, extra_erase } => {
+                    assert_eq!(roman, "kam");
+                    assert_eq!(idx, expected_idx);
+                    assert_eq!(
+                        extra_erase, 1,
+                        "expected extra_erase == 1 on passive fallback for {commit_key:?}"
+                    );
+                }
+                _ => panic!("expected Job::CommitPick"),
+            }
+        }
     }
 }
