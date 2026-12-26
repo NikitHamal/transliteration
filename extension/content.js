@@ -14,7 +14,9 @@
       if (scrollRaf) { cancelAnimationFrame(scrollRaf); scrollRaf = 0; }
       endVkbDrag();
       try { host && host.remove(); toastHost && toastHost.remove(); vkbHost && vkbHost.remove(); mirrorDiv && mirrorDiv.remove(); } catch { /* gone */ }
-      vkbHost = vkbRoot = vkbPanel = lastEditable = null;
+      vkbHost = vkbRoot = vkbPanel = vkbPill = lastEditable = null;
+      vkbMinimized = false;
+      vkbTargetFrameId = null;
       mirrorDiv = mirrorSpan = mirrorText = mirrorEl = null;
       window.__tlmKeyboard = null;
     },
@@ -31,7 +33,7 @@
     if (!toastHost) {
       toastHost = document.createElement('div'); toastHost.style.cssText = 'all:initial;position:fixed;z-index:2147483647;left:50%;bottom:24px;transform:translateX(-50%);pointer-events:none';
       const r = toastHost.attachShadow({ mode: 'closed' });
-      r.innerHTML = `<style>${THEME_CSS}.t{font:400 14px/20px Roboto,system-ui,sans-serif;letter-spacing:.25px;padding:14px 16px;min-width:200px;border-radius:6px;color:var(--oninv);background:var(--inv);box-shadow:0 3px 5px -1px rgba(0,0,0,.2),0 6px 10px rgba(0,0,0,.14),0 1px 18px rgba(0,0,0,.12);opacity:0;transform:translateY(12px);transition:opacity .15s,transform .2s cubic-bezier(.2,0,0,1)}.t.on{opacity:1;transform:none}.t.bad{background:#93000a;color:#ffdad6}</style><div class="t"></div>`;
+      r.innerHTML = `<style>${THEME_CSS}.t{font:400 14px/20px Roboto,system-ui,sans-serif;letter-spacing:.25px;padding:14px 16px;min-width:200px;border-radius:6px;color:var(--oninv);background:var(--inv);box-shadow:0 3px 5px -1px rgba(0,0,0,.2),0 6px 10px rgba(0,0,0,.14),0 1px 18px rgba(0,0,0,.12);opacity:0;transform:translateY(12px);transition:opacity .15s,transform .2s cubic-bezier(.2,0,0,1)}.t.on{opacity:1;transform:none}.t.bad{background:#93000a;color:#ffdad6}</style><div class="t" role="status" aria-live="polite"></div>`;
       toastHost.__t = r.querySelector('.t'); (document.documentElement || document).appendChild(toastHost);
     }
     const t = toastHost.__t; t.textContent = msg; t.classList.toggle('bad', !!bad); t.classList.add('on');
@@ -41,11 +43,16 @@
     ? (S.enabled ? 'हिन्दी ON' : 'Hinglish typing OFF')
     : (S.enabled ? 'नेपाली ON' : 'Nepali typing OFF');
   let first = true;
-  const load = () => chrome.storage.local.get(['enabled', 'lang', 'danda', 'bar', 'vkb', 'disabledHosts', 'pref', 'enWords']).then((v) => {
+  const load = () => chrome.storage.local.get(['enabled', 'lang', 'danda', 'bar', 'vkb', 'vkbTab', 'vkbPos', 'disabledHosts', 'pref', 'enWords']).then((v) => {
     const was = S.enabled;
+    const prevLang = S.lang;
+    const prevTab = vkbTab;
     S.enabled = v.enabled !== false; S.lang = v.lang || 'ne'; S.danda = v.danda !== false; S.bar = v.bar !== false; S.vkb = !!v.vkb; S.off = v.disabledHosts || []; S.pref = v.pref || {}; S.en = v.enWords || {};
+    if (isValidVkbTab(v.vkbTab)) vkbTab = v.vkbTab;
+    if (!vkbDragOff && isValidVkbPos(v.vkbPos)) vkbPos = { x: v.vkbPos.x, y: v.vkbPos.y };
     if (!first && was !== S.enabled && document.hasFocus()) toast(toggleMsg());
     first = false; if (!active()) { st.last = null; clear(); }
+    if (vkbRoot && (prevLang !== S.lang || prevTab !== vkbTab)) renderVkb();
     syncVkb();
   }).catch(() => {});
   load(); chrome.storage.onChanged.addListener(load);
@@ -382,15 +389,22 @@
   const barOpen = () => !!(barEl && barEl.style.display === 'flex');
 
   // ---------------------------------------------------------------- floating virtual keyboard (closed shadow root)
-  let vkbHost = null, vkbRoot = null, vkbPanel = null, lastEditable = null;
-  let vkbTab = 'traditional', vkbShift = false, vkbPos = null, vkbDragOff = null;
+  let vkbHost = null, vkbRoot = null, vkbPanel = null, vkbPill = null, lastEditable = null;
+  let vkbTab = 'traditional', vkbShift = false, vkbPos = null, vkbDragOff = null, vkbMinimized = false;
+  let vkbTargetFrameId = null;
+  const VKB_NO_TARGET_MSG = 'Click a text field first to type with the virtual keyboard';
+  const VKB_TAB_IDS = new Set(['traditional', 'phonetic', 'symbols']);
+  const isValidVkbTab = (tab) => typeof tab === 'string' && (VKB_DATA && Array.isArray(VKB_DATA.VKB_TABS) ? VKB_DATA.VKB_TABS.some((t) => t.id === tab) : VKB_TAB_IDS.has(tab));
+  const isValidVkbPos = (pos) => !!(pos && typeof pos === 'object' && typeof pos.x === 'number' && typeof pos.y === 'number' && Number.isFinite(pos.x) && Number.isFinite(pos.y));
+  const vkbGripText = () => (S.lang === 'hi' ? '⋮⋮ हिन्दी' : '⋮⋮ नेपाली');
+  const vkbPillText = () => (S.lang === 'hi' ? '⌨ हिन्दी' : '⌨ नेपाली');
   const vkbSupported = () => window === window.top && location.protocol !== 'chrome-extension:' && !!VKB_DATA;
   function endVkbDrag() {
     if (vkbDragOff) { vkbDragOff(); vkbDragOff = null; }
   }
   function clampVkbPos(left, top) {
     if (!vkbPanel) return { x: left, y: top };
-    const w = vkbPanel.offsetWidth || 440, h = vkbPanel.offsetHeight || 220;
+    const w = vkbPanel.offsetWidth || 456, h = vkbPanel.offsetHeight || 220;
     const maxX = Math.max(8, innerWidth - w - 8);
     const maxY = Math.max(8, innerHeight - h - 8);
     return { x: Math.max(8, Math.min(left, maxX)), y: Math.max(8, Math.min(top, maxY)) };
@@ -409,10 +423,7 @@
     if (lastEditable && lastEditable.isConnected && editableOf(lastEditable)) return lastEditable;
     return null;
   }
-  function vkbInsertText(ch) {
-    if (siteOff() || busy) return;
-    const el = vkbTarget();
-    if (!el) return;
+  function vkbInsertTextLocal(el, ch) {
     if (deepActiveElement() !== el && el.focus) el.focus({ preventScroll: true });
     const hasPending = !!(st.word && st.el === el && st.cands.length);
     if (hasPending) {
@@ -426,10 +437,7 @@
     busy = true;
     replaceAsync(el, 0, ch).finally(() => { busy = false; });
   }
-  function vkbSpace() {
-    if (siteOff() || busy) return;
-    const el = vkbTarget();
-    if (!el) return;
+  function vkbSpaceLocal(el) {
     if (deepActiveElement() !== el && el.focus) el.focus({ preventScroll: true });
     if (st.word && st.el === el && st.cands.length) {
       if (isVal(el)) { commitSync(el, ' ', true); return; }
@@ -439,10 +447,7 @@
     if (isVal(el)) { replaceSync(el, 0, ' '); return; }
     busy = true; replaceAsync(el, 0, ' ').finally(() => { busy = false; });
   }
-  function vkbEnter() {
-    if (siteOff() || busy) return;
-    const el = vkbTarget();
-    if (!el) return;
+  function vkbEnterLocal(el) {
     if (deepActiveElement() !== el && el.focus) el.focus({ preventScroll: true });
     if (st.word && st.el === el && st.cands.length) {
       if (isVal(el)) { commitSync(el, '', false); pressEnter(el); return; }
@@ -450,10 +455,7 @@
     }
     st.last = null; clear(); pressEnter(el);
   }
-  function vkbBackspace() {
-    if (siteOff() || busy) return;
-    const el = vkbTarget();
-    if (!el) return;
+  function vkbBackspaceLocal(el) {
     if (deepActiveElement() !== el && el.focus) el.focus({ preventScroll: true });
     if (canRevert(el)) { revert(el); return; }
     st.last = null; clear();
@@ -481,6 +483,44 @@
       try { document.execCommand('delete'); } catch { /* ignore */ }
     }
   }
+  function execVkbActionLocal(action, text) {
+    if (siteOff()) return false;
+    const el = vkbTarget();
+    if (!el) return false;
+    if (busy) return true;
+    if (action === 'insert') {
+      if (typeof text !== 'string' || !text) return false;
+      vkbInsertTextLocal(el, text);
+      return true;
+    }
+    if (action === 'space') { vkbSpaceLocal(el); return true; }
+    if (action === 'enter') { vkbEnterLocal(el); return true; }
+    if (action === 'backspace') { vkbBackspaceLocal(el); return true; }
+    return false;
+  }
+  function dispatchVkbAction(action, text) {
+    if (siteOff()) return;
+    if (editableOf(deepActiveElement())) {
+      vkbTargetFrameId = null;
+      execVkbActionLocal(action, text);
+      return;
+    }
+    if (typeof vkbTargetFrameId === 'number' && vkbTargetFrameId > 0) {
+      const targetFrame = vkbTargetFrameId;
+      ask({ t: 'bg:vkbAction', frameId: targetFrame, action, text }).then((r) => {
+        if (!r || !r.ok || r.error) {
+          if (vkbTargetFrameId === targetFrame) vkbTargetFrameId = null;
+          toast(VKB_NO_TARGET_MSG);
+        }
+      });
+      return;
+    }
+    if (!execVkbActionLocal(action, text)) toast(VKB_NO_TARGET_MSG);
+  }
+  function vkbInsertText(ch) { dispatchVkbAction('insert', ch); }
+  function vkbSpace() { dispatchVkbAction('space'); }
+  function vkbEnter() { dispatchVkbAction('enter'); }
+  function vkbBackspace() { dispatchVkbAction('backspace'); }
   function ensureVkb() {
     if (vkbHost || !vkbSupported()) return;
     vkbHost = document.createElement('div');
@@ -493,15 +533,18 @@
         background:var(--s);color:var(--on);border:1px solid var(--olv);box-shadow:0 8px 28px rgba(0,0,0,.22),0 2px 6px rgba(0,0,0,.12);
         font:400 13px/1 Roboto,'Noto Sans Devanagari',system-ui,sans-serif;-webkit-font-smoothing:antialiased}
       .vkb.show{display:flex}
-      .hdr{display:flex;align-items:center;gap:6px;cursor:grab;padding-bottom:2px}
+      .hdr{display:flex;align-items:center;gap:6px;cursor:grab;padding-bottom:2px;touch-action:none}
       .hdr.drag{cursor:grabbing}
       .grip{font:600 12px/1 'Noto Sans Devanagari',Roboto,sans-serif;color:var(--onv);padding:0 4px;white-space:nowrap}
       .tabs{display:inline-flex;gap:2px;padding:2px;border-radius:8px;background:var(--s2);overflow-x:auto;scrollbar-width:none;flex:1;min-width:0}
       .tabs::-webkit-scrollbar{display:none}
       .tab{border:0;background:transparent;color:var(--onv);font:500 11px/1 Roboto,system-ui,sans-serif;height:24px;padding:0 8px;border-radius:6px;cursor:pointer;white-space:nowrap}
       .tab.on{background:var(--pc);color:var(--on);font-weight:600}
-      .x{border:0;background:transparent;color:var(--onv);width:24px;height:24px;border-radius:6px;font:500 16px/1 Roboto,sans-serif;cursor:pointer;display:grid;place-items:center;flex:none}
-      .x:hover{background:var(--s2);color:var(--on)}
+      .min,.x{border:0;background:transparent;color:var(--onv);width:24px;height:24px;border-radius:6px;font:500 16px/1 Roboto,sans-serif;cursor:pointer;display:grid;place-items:center;flex:none}
+      .min:hover,.x:hover{background:var(--s2);color:var(--on)}
+      .pill{pointer-events:auto;position:fixed;right:16px;bottom:16px;display:none;align-items:center;gap:6px;height:32px;padding:0 12px;border-radius:999px;border:1px solid var(--olv);background:var(--s);color:var(--on);box-shadow:0 4px 14px rgba(0,0,0,.2);font:600 12px/1 'Noto Sans Devanagari',Roboto,system-ui,sans-serif;cursor:pointer;user-select:none}
+      .pill:hover{border-color:var(--p);background:var(--s2)}
+      .pill.show{display:inline-flex}
       .matras{display:grid;grid-template-columns:repeat(13,minmax(0,1fr));gap:3px}
       .m{border:1px solid var(--olv);background:var(--s2);color:var(--on);height:26px;min-width:0;border-radius:6px;font:500 13px/1 'Noto Sans Devanagari',sans-serif;cursor:pointer;display:grid;place-items:center;padding:0}
       .m:hover{border-color:var(--p)}
@@ -521,59 +564,111 @@
       [hidden]{display:none!important}
     </style>
     <div class="vkb" role="region" aria-label="Devanagari virtual keyboard">
-      <div class="hdr"><span class="grip">⋮⋮ नेपाली</span><div class="tabs" role="tablist"></div><button type="button" class="x" aria-label="Close virtual keyboard" title="Close">×</button></div>
-      <div class="matras"></div>
-      <div class="rows"></div>
+      <div class="hdr"><span class="grip">${vkbGripText()}</span><div class="tabs" role="tablist" aria-label="Keyboard layout"></div><button type="button" class="min" tabindex="-1" aria-label="Minimize virtual keyboard" title="Minimize on this tab">−</button><button type="button" class="x" tabindex="-1" aria-label="Close virtual keyboard" title="Turn off virtual keyboard everywhere">×</button></div>
+      <div class="matras" role="group" aria-label="Matras and marks"></div>
+      <div class="rows" role="tabpanel"></div>
       <div class="acts">
-        <button type="button" class="a sh" data-act="shift" aria-pressed="false">Shift</button>
-        <button type="button" class="a sp" data-act="space">Space</button>
-        <button type="button" class="a" data-act="bksp">Backspace</button>
-        <button type="button" class="a ent" data-act="enter">Enter</button>
+        <button type="button" class="a sh" tabindex="-1" data-act="shift" aria-pressed="false">Shift</button>
+        <button type="button" class="a sp" tabindex="-1" data-act="space">Space</button>
+        <button type="button" class="a" tabindex="-1" data-act="bksp" aria-label="Backspace">Backspace</button>
+        <button type="button" class="a ent" tabindex="-1" data-act="enter">Enter</button>
       </div>
-    </div>`;
+    </div>
+    <button type="button" class="pill" tabindex="-1" aria-label="Restore virtual keyboard" title="Show virtual keyboard">${vkbPillText()}</button>`;
     vkbPanel = vkbRoot.querySelector('.vkb');
+    vkbPill = vkbRoot.querySelector('.pill');
     const hdr = vkbRoot.querySelector('.hdr');
     const tabsEl = vkbRoot.querySelector('.tabs');
     const matrasEl = vkbRoot.querySelector('.matras');
+    const minBtn = vkbRoot.querySelector('.min');
     const closeBtn = vkbRoot.querySelector('.x');
 
     for (const t of VKB_DATA.VKB_TABS) {
       const b = document.createElement('button');
       b.type = 'button'; b.className = 'tab'; b.dataset.tab = t.id; b.textContent = t.label;
+      b.setAttribute('role', 'tab');
+      b.tabIndex = -1;
+      b.setAttribute('aria-selected', String(t.id === vkbTab));
       tabsEl.appendChild(b);
     }
     for (const m of VKB_DATA.MATRA_STRIP) {
       const b = document.createElement('button');
       b.type = 'button'; b.className = 'm'; b.dataset.dev = m.dev; b.title = m.label; b.textContent = m.dev;
+      b.tabIndex = -1;
+      b.setAttribute('aria-label', m.label);
       matrasEl.appendChild(b);
     }
 
-    vkbPanel.addEventListener('mousedown', (e) => {
+    vkbPanel.addEventListener('mousedown', (e) => { e.preventDefault(); });
+    vkbPill.addEventListener('mousedown', (e) => { e.preventDefault(); });
+    vkbPill.addEventListener('pointerdown', (e) => { e.preventDefault(); });
+    vkbPill.addEventListener('click', () => { vkbMinimized = false; syncVkb(); });
+
+    vkbPanel.addEventListener('pointerdown', (e) => {
       e.preventDefault();
+      if (e.pointerType === 'mouse' && typeof e.button === 'number' && e.button !== 0) return;
       if (hdr.contains(e.target) && !e.target.closest('button')) {
+        endVkbDrag();
         const r = vkbPanel.getBoundingClientRect();
         const startX = e.clientX, startY = e.clientY, origL = r.left, origT = r.top;
+        const pointerId = e.pointerId;
+        let moved = false;
         hdr.classList.add('drag');
+        try { if (typeof hdr.setPointerCapture === 'function' && pointerId !== undefined) hdr.setPointerCapture(pointerId); } catch { /* ignore */ }
         const onMove = (ev) => {
+          if (pointerId !== undefined && ev.pointerId !== undefined && ev.pointerId !== pointerId) return;
+          moved = true;
           vkbPos = clampVkbPos(origL + (ev.clientX - startX), origT + (ev.clientY - startY));
           applyVkbPos();
         };
-        const onUp = () => { hdr.classList.remove('drag'); endVkbDrag(); };
-        addEventListener('mousemove', onMove, true);
-        addEventListener('mouseup', onUp, true);
-        vkbDragOff = () => { removeEventListener('mousemove', onMove, true); removeEventListener('mouseup', onUp, true); };
+        const onEnd = (ev) => {
+          if (ev && pointerId !== undefined && ev.pointerId !== undefined && ev.pointerId !== pointerId) return;
+          endVkbDrag();
+          if (moved && vkbPos) {
+            vkbPos = clampVkbPos(vkbPos.x, vkbPos.y);
+            applyVkbPos();
+            try { chrome.storage.local.set({ vkbPos }); } catch { /* orphaned */ }
+          }
+        };
+        addEventListener('pointermove', onMove, true);
+        addEventListener('pointerup', onEnd, true);
+        addEventListener('pointercancel', onEnd, true);
+        hdr.addEventListener('lostpointercapture', onEnd);
+        vkbDragOff = () => {
+          hdr.classList.remove('drag');
+          removeEventListener('pointermove', onMove, true);
+          removeEventListener('pointerup', onEnd, true);
+          removeEventListener('pointercancel', onEnd, true);
+          hdr.removeEventListener('lostpointercapture', onEnd);
+          try {
+            if (typeof hdr.releasePointerCapture === 'function' && pointerId !== undefined && (!hdr.hasPointerCapture || hdr.hasPointerCapture(pointerId))) {
+              hdr.releasePointerCapture(pointerId);
+            }
+          } catch { /* ignore */ }
+        };
       }
     });
 
     vkbPanel.addEventListener('click', (e) => {
       const btn = e.target.closest('button');
       if (!btn) return;
+      if (btn === minBtn) {
+        vkbMinimized = true;
+        syncVkb();
+        return;
+      }
       if (btn === closeBtn) {
+        vkbMinimized = false;
         S.vkb = false; syncVkb();
         try { chrome.storage.local.set({ vkb: false }); } catch { /* orphaned */ }
         return;
       }
-      if (btn.dataset.tab) { vkbTab = btn.dataset.tab; renderVkb(); return; }
+      if (btn.dataset.tab) {
+        vkbTab = btn.dataset.tab;
+        renderVkb();
+        try { chrome.storage.local.set({ vkbTab }); } catch { /* orphaned */ }
+        return;
+      }
       if (btn.dataset.dev) { vkbInsertText(btn.dataset.dev); return; }
       const act = btn.dataset.act;
       if (act === 'shift') { vkbShift = !vkbShift; renderVkb(); }
@@ -587,6 +682,9 @@
   }
   function renderVkb() {
     if (!vkbRoot || !VKB_DATA) return;
+    const grip = vkbRoot.querySelector('.grip');
+    if (grip) grip.textContent = vkbGripText();
+    if (vkbPill) vkbPill.textContent = vkbPillText();
     const isTrad = vkbTab === 'traditional';
     vkbRoot.querySelectorAll('.tab').forEach((b) => {
       const on = b.dataset.tab === vkbTab;
@@ -610,7 +708,7 @@
       rEl.style.setProperty('--cols', String(row.length));
       for (const k of row) {
         const b = document.createElement('button');
-        b.type = 'button'; b.className = 'k'; b.dataset.dev = k.dev;
+        b.type = 'button'; b.className = 'k'; b.dataset.dev = k.dev; b.tabIndex = -1;
         if (k.hint) b.title = `${k.dev} (${k.hint})`;
         const d = document.createElement('span'); d.className = 'd'; d.textContent = k.dev;
         b.appendChild(d);
@@ -619,17 +717,34 @@
       }
       rowsEl.appendChild(rEl);
     }
-    if (vkbPos) applyVkbPos();
+    if (vkbPos && vkbPanel && vkbPanel.classList.contains('show')) applyVkbPos();
   }
   function syncVkb() {
     if (!vkbSupported()) return;
+    const wsApp = currentWorkspaceCanvasApp();
+    if (S.vkb && !siteOff() && wsApp) {
+      if (vkbPanel) { vkbPanel.classList.remove('show'); endVkbDrag(); }
+      if (vkbPill) vkbPill.classList.remove('show');
+      if (!docsNoticeShown) {
+        docsNoticeShown = true;
+        toast(workspaceCanvasMsg(wsApp), false, 4500);
+      }
+      return;
+    }
     const show = !!(S.vkb && !siteOff());
     if (show) {
       ensureVkb();
-      if (vkbPanel) { vkbPanel.classList.add('show'); if (vkbPos) applyVkbPos(); }
-    } else if (vkbPanel) {
-      vkbPanel.classList.remove('show');
-      endVkbDrag();
+      if (vkbMinimized) {
+        if (vkbPanel) { vkbPanel.classList.remove('show'); endVkbDrag(); }
+        if (vkbPill) vkbPill.classList.add('show');
+      } else {
+        if (vkbPill) vkbPill.classList.remove('show');
+        if (vkbPanel) { vkbPanel.classList.add('show'); if (vkbPos) applyVkbPos(); }
+      }
+    } else {
+      vkbMinimized = false;
+      if (vkbPanel) { vkbPanel.classList.remove('show'); endVkbDrag(); }
+      if (vkbPill) vkbPill.classList.remove('show');
     }
   }
 
@@ -840,7 +955,13 @@
   }, true);
   on('focusin', (e) => {
     const ed = editableOf(composedTarget(e));
-    if (ed) lastEditable = ed;
+    if (ed) {
+      lastEditable = ed;
+      if (window === window.top) vkbTargetFrameId = null;
+      else {
+        try { chrome.runtime.sendMessage({ t: 'bg:vkbFocus' }, () => { void chrome.runtime.lastError; }); } catch { /* orphaned */ }
+      }
+    }
     if (st.last && ed !== st.last.el) st.last = null;
   }, true);
   on('blur', () => { invalidateMirrorStyle(); mirrorEl = null; mirrorWidth = -1; lastInputEl = null; lastInputPrefix = null; if (!busy) { st.last = null; clear(); } }, true);
@@ -874,6 +995,21 @@
     if (!m || m.t !== 'content:toast') return;
     if (window === window.top && m.msg) toast(m.msg, !!m.bad);
     if (send) send({ ok: true });
+  });
+
+  chrome.runtime.onMessage.addListener((m, _s, send) => {
+    if (!m || m.t !== 'content:vkbTargetFrame') return;
+    if (window === window.top && typeof m.frameId === 'number' && m.frameId > 0) {
+      vkbTargetFrameId = m.frameId;
+      lastEditable = null;
+    }
+    if (send) send({ ok: true });
+  });
+
+  chrome.runtime.onMessage.addListener((m, _s, send) => {
+    if (!m || m.t !== 'content:vkbAction') return;
+    const ok = execVkbActionLocal(m.action, m.text);
+    if (send) send({ ok });
   });
 
   // ---------------------------------------------------------------- "convert selection" (context menu)
