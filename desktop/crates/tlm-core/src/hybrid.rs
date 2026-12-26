@@ -17,6 +17,7 @@ pub enum Kind {
     Comp,
     Comp2,
     Direct,
+    KeepComp,
     Beam,
     Alt,
 }
@@ -424,6 +425,34 @@ impl Hybrid {
 
     // ------------------------------------------------------------ lexicon candidates
 
+    fn is_active_keep(&self, k: &str) -> bool {
+        self.keep.contains(k) || (self.chat_keep() && self.chat_keep_words.contains(k))
+    }
+
+    pub fn keep_stem_split(&self, roman: &str) -> Option<(String, String)> {
+        let rl: String = roman.to_lowercase().chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+        if rl.len() < 5 || self.direct.contains_key(&rl) {
+            return None;
+        }
+        if let Some((_, top_f)) = self.lex.full_with_freq(&rkey(&rl)).next() {
+            if top_f >= 500 {
+                return None;
+            }
+        }
+        let mut best: Option<(&str, &str, &str)> = None;
+        for (sr, sd) in &self.suffixes {
+            if rl.ends_with(sr.as_str()) && rl.len() - sr.len() >= 3 {
+                let stem_r = &rl[..rl.len() - sr.len()];
+                if self.is_active_keep(stem_r) && !self.direct.contains_key(stem_r) {
+                    if best.map_or(true, |(bsr, _, _)| sr.len() > bsr.len()) {
+                        best = Some((sr.as_str(), stem_r, sd.as_str()));
+                    }
+                }
+            }
+        }
+        best.map(|(_, st, sd)| (st.to_string(), sd.to_string()))
+    }
+
     fn lex_cands(&self, roman: &str) -> Vec<(String, Kind, f64)> {
         let p = &self.p;
         let mut out: Vec<(String, Kind, f64)> = Vec::new();
@@ -480,6 +509,12 @@ impl Hybrid {
                 }
             }
         }
+        if let Some((st, sd)) = self.keep_stem_split(roman) {
+            let w = format!("{st}{sd}");
+            if seen.insert(w.clone()) {
+                out.push((w, Kind::KeepComp, 0.0));
+            }
+        }
         out
     }
 
@@ -514,7 +549,7 @@ impl Hybrid {
     }
 
     fn canon(&self, n0: &str, kind: Kind, w: &str, lp: f64) -> String {
-        if kind == Kind::Direct {
+        if kind == Kind::KeepComp || kind == Kind::Direct {
             return n0.to_string();
         }
         let mut n = n0.to_string();
@@ -622,6 +657,7 @@ impl Hybrid {
                 Some(fw) => self.base(fw as f64),
                 None => self.base(f) - p.comp_pen,
             },
+            Kind::KeepComp => p.direct,
             Kind::Alt => 0.0,
         }
     }
@@ -739,7 +775,8 @@ impl Hybrid {
         let e = self.encode(w);
         let mut pool = Pool::default();
         for (n, kind, f) in self.lex_cands(w) {
-            pool.push(n, kind, f, None);
+            let lp = if kind == Kind::KeepComp { Some(0.0) } else { None };
+            pool.push(n, kind, f, lp);
         }
         if let Some(ds) = self.direct.get(w) {
             for (pos, n) in ds.iter().enumerate() {
@@ -752,7 +789,8 @@ impl Hybrid {
         if alt {
             for (n, kind, f) in self.lex_cands(&a) {
                 if !pool.has(&n) {
-                    pool.push(n, kind, f, None);
+                    let lp = if kind == Kind::KeepComp { Some(0.0) } else { None };
+                    pool.push(n, kind, f, lp);
                 }
             }
             self.fill_scores(&mut pool, &e);
@@ -764,9 +802,13 @@ impl Hybrid {
             None
         };
         if let Some(ea) = &ea {
-            let names: Vec<String> = pool.items.iter().map(|i| i.n.clone()).collect();
-            for (s, it) in self.score(ea, &names).into_iter().zip(pool.items.iter_mut()) {
-                it.lp = Some(it.lp.unwrap_or(-1e9).max(s - p.alt_pen));
+            let idx_score: Vec<usize> = (0..pool.items.len()).filter(|&i| pool.items[i].kind != Kind::KeepComp).collect();
+            let names: Vec<String> = idx_score.iter().map(|&i| pool.items[i].n.clone()).collect();
+            if !names.is_empty() {
+                for (s, &i) in self.score(ea, &names).into_iter().zip(&idx_score) {
+                    let it = &mut pool.items[i];
+                    it.lp = Some(it.lp.unwrap_or(-1e9).max(s - p.alt_pen));
+                }
             }
             mx = pool.items.iter().map(|i| i.lp.unwrap_or(-1e9)).fold(-1e9, f64::max);
         }
@@ -923,19 +965,21 @@ impl Hybrid {
     }
 
     pub fn set_chat_keep(&self, enabled: bool) {
-        self.chat_keep.store(enabled, Ordering::Relaxed);
+        let prev = self.chat_keep.swap(enabled, Ordering::Relaxed);
+        if prev != enabled {
+            self.cache.lock().unwrap().clear();
+        }
     }
 
     pub fn keeps_latin(&self, t: &str) -> bool {
         let lower = t.replace('\u{2019}', "'").to_lowercase();
         let k = lower.trim_end_matches('\'');
-        let in_active = |s: &str| self.keep.contains(s) || (self.chat_keep() && self.chat_keep_words.contains(s));
-        if in_active(k) {
+        if self.is_active_keep(k) {
             return true;
         }
         if k.contains('-') {
             let stripped = k.replace('-', "");
-            if !stripped.is_empty() && in_active(&stripped) {
+            if !stripped.is_empty() && self.is_active_keep(&stripped) {
                 return true;
             }
         }
@@ -962,10 +1006,13 @@ impl Hybrid {
         if !starts_ok || !t.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '\'' || c == '\u{2019}') {
             return false;
         }
-        if t.chars().any(|c| c.is_ascii_digit()) && !(is_nepali_6(t) || is_nepali_num_suf(t)) {
+        if self.keeps_latin(t) {
             return false;
         }
-        !self.keeps_latin(t)
+        if t.chars().any(|c| c.is_ascii_digit()) && !(is_nepali_6(t) || is_nepali_num_suf(t) || self.keep_stem_split(t).is_some()) {
+            return false;
+        }
+        true
     }
 }
 
@@ -1161,6 +1208,22 @@ mod tests {
             .map(|(t, _)| t)
             .collect();
         assert_eq!(toks, vec!["6a", " ", "garey", " ", "bro", " ", "lol", " ", "6", " ", "60", " ", "2080", " ", "6am"]);
+    }
+
+    #[test]
+    fn meta_parses_informal_suffixes_and_keep_terms() {
+        let raw = make_stub_meta(true, &["exam", "intern", "daraz"], &["bro"]).replace(
+            "#src",
+            "s\tmai\tमै\ns\tpachi\tपछि\ns\thrubata\tहरूबाट\ns\tma\tमा\n#src",
+        );
+        let meta = parse_meta(&raw).expect("meta with informal suffixes parses");
+        assert!(meta.suffixes.iter().any(|(r, d)| r == "mai" && d == "मै"));
+        assert!(meta.suffixes.iter().any(|(r, d)| r == "pachi" && d == "पछि"));
+        assert!(meta.suffixes.iter().any(|(r, d)| r == "hrubata" && d == "हरूबाट"));
+        assert!(meta.keep.contains("exam"));
+        assert!(meta.keep.contains("intern"));
+        assert!(meta.keep.contains("daraz"));
+        assert!(meta.chat_keep.contains("bro"));
     }
 
     #[test]
