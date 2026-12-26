@@ -15,7 +15,10 @@ function createHarness(opts = {}) {
   const calls = [];
   const menus = new Map();
   let offscreenOpen = Boolean(opts.initialOffscreenOpen);
-  const storage = { enabled: opts.initialEnabled !== undefined ? opts.initialEnabled : true };
+  const storage = {
+    enabled: opts.initialEnabled !== undefined ? opts.initialEnabled : true,
+    ...(opts.initialChatKeep !== undefined ? { chatKeep: opts.initialChatKeep } : {}),
+  };
   let badgeText = storage.enabled ? '' : 'off';
   let badgeColor = '#64748b';
   let actionTitle = 'Nepali keyboard';
@@ -41,6 +44,7 @@ function createHarness(opts = {}) {
       throw new Error('Could not establish connection. Receiving end does not exist.');
     }
     if (msg.t === 'off:ping') return { ready: true };
+    if (msg.t === 'off:setChatKeep') return { ok: true, chatKeep: Boolean(msg.enabled) };
     if (msg.t === 'off:cands') return { word: msg.word, cands: ['नमस्ते'] };
     if (msg.t === 'off:convert') return { out: 'नमस्ते' };
     if (msg.t === 'off:texttool') return { out: msg.text };
@@ -191,7 +195,7 @@ function createHarness(opts = {}) {
 test('warm tlm:cands forwards directly in 1 IPC call with zero getContexts or off:ping calls', async () => {
   const h = createHarness();
 
-  // Cold start: getContexts -> createDocument -> off:ping -> off:cands
+  // Cold start: getContexts -> createDocument -> off:ping -> off:setChatKeep -> off:cands
   const coldRes = await h.dispatch({ t: 'tlm:cands', word: 'namaste', lang: 'ne', n: 5 });
   assert.deepEqual(coldRes, { word: 'namaste', cands: ['नमस्ते'] });
   assert.deepEqual(
@@ -200,6 +204,7 @@ test('warm tlm:cands forwards directly in 1 IPC call with zero getContexts or of
       'runtime.getContexts',
       'offscreen.createDocument',
       'runtime.sendMessage:off:ping',
+      'runtime.sendMessage:off:setChatKeep',
       'runtime.sendMessage:off:cands',
     ],
   );
@@ -260,6 +265,7 @@ test('missing-receiver rejection clears engineReady, runs ensureEngine(), and su
       'runtime.getContexts',
       'offscreen.createDocument',
       'runtime.sendMessage:off:ping',
+      'runtime.sendMessage:off:setChatKeep',
       'runtime.sendMessage:off:cands', // single retry succeeds
     ],
   );
@@ -284,6 +290,7 @@ test('undefined response on optimistic send clears engineReady, runs ensureEngin
       return undefined;
     }
     if (msg.t === 'off:ping') return { ready: true };
+    if (msg.t === 'off:setChatKeep') return { ok: true, chatKeep: Boolean(msg.enabled) };
     if (msg.t === 'off:cands') return { word: msg.word, cands: ['नेपाल'] };
     return { error: 'unexpected' };
   });
@@ -297,6 +304,7 @@ test('undefined response on optimistic send clears engineReady, runs ensureEngin
       'runtime.getContexts',
       'offscreen.createDocument',
       'runtime.sendMessage:off:ping',
+      'runtime.sendMessage:off:setChatKeep',
       'runtime.sendMessage:off:cands',
     ],
   );
@@ -321,6 +329,7 @@ test('bg:restart clears engineReady before closing offscreen so next request run
       'runtime.getContexts',
       'offscreen.createDocument',
       'runtime.sendMessage:off:ping',
+      'runtime.sendMessage:off:setChatKeep',
       'runtime.sendMessage:off:cands',
     ],
   );
@@ -563,4 +572,38 @@ test('injectAll injects engine/guard.js and content.js into all frames of open s
   assert.equal(injectCalls.length, 2);
   assert.deepEqual(injectCalls[0].spec, { target: { tabId: 101, allFrames: true }, files: ['engine/guard.js', 'engine/keyboard-data.js', 'content.js'] });
   assert.deepEqual(injectCalls[1].spec, { target: { tabId: 202, allFrames: true }, files: ['engine/guard.js', 'engine/keyboard-data.js', 'content.js'] });
+});
+
+test('ensureEngine syncs stored chatKeep to offscreen on cold start and after restart, and forwards tlm:setChatKeep', async () => {
+  // Stored chatKeep: false must be pushed to offscreen right after off:ping
+  const h = createHarness({ initialChatKeep: false });
+  await h.dispatch({ t: 'tlm:cands', word: 'lol', lang: 'ne', n: 5 });
+
+  const syncCalls = h.calls.filter((c) => c.api === 'runtime.sendMessage' && c.msg.t === 'off:setChatKeep');
+  assert.equal(syncCalls.length, 1);
+  assert.deepEqual(syncCalls[0].msg, { t: 'off:setChatKeep', enabled: false });
+
+  // Direct tlm:setChatKeep forwards cleanly to off:setChatKeep
+  h.resetCalls();
+  const res = await h.dispatch({ t: 'tlm:setChatKeep', enabled: true });
+  assert.deepEqual(res, { ok: true, chatKeep: true });
+  assert.deepEqual(
+    h.calls.map((c) => `${c.api}:${c.msg.t}:${c.msg.enabled}`),
+    ['runtime.sendMessage:off:setChatKeep:true'],
+  );
+
+  // Restarting offscreen re-syncs stored chatKeep (still false in storage)
+  await h.dispatch({ t: 'bg:restart' });
+  h.resetCalls();
+  await h.dispatch({ t: 'tlm:ping' });
+  const postRestartSync = h.calls.filter((c) => c.api === 'runtime.sendMessage' && c.msg.t === 'off:setChatKeep');
+  assert.equal(postRestartSync.length, 1);
+  assert.deepEqual(postRestartSync[0].msg, { t: 'off:setChatKeep', enabled: false });
+
+  // Missing chatKeep in storage defaults to true
+  const hDefault = createHarness();
+  await hDefault.dispatch({ t: 'tlm:ping' });
+  const defaultSync = hDefault.calls.filter((c) => c.api === 'runtime.sendMessage' && c.msg.t === 'off:setChatKeep');
+  assert.equal(defaultSync.length, 1);
+  assert.deepEqual(defaultSync[0].msg, { t: 'off:setChatKeep', enabled: true });
 });
