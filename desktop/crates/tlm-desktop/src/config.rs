@@ -310,6 +310,7 @@ fn parse_excluded_apps(val: &str) -> Vec<String> {
 pub struct Config {
     pub enabled: bool,
     pub danda: bool,
+    pub chat_keep: bool,
     /// Seconds without typing before the model is released from memory.
     pub idle_secs: u64,
     pub output_format: OutputFormat,
@@ -327,6 +328,7 @@ impl Default for Config {
         Self {
             enabled: true,
             danda: true,
+            chat_keep: true,
             idle_secs: tlm_common::config::DEFAULT_IDLE_SECS,
             output_format: OutputFormat::Unicode,
             excluded_apps: default_excluded_apps(),
@@ -386,6 +388,7 @@ pub fn load_from(p: &Path) -> Config {
             match key {
                 "enabled" => c.enabled = tlm_common::config::parse_bool(val),
                 "danda" => c.danda = tlm_common::config::parse_bool(val),
+                "chat_keep" => c.chat_keep = tlm_common::config::parse_bool(val),
                 "idle_secs" => c.idle_secs = tlm_common::config::parse_idle_secs(val),
                 "output_format" => c.output_format = OutputFormat::from_str(val),
                 "excluded_apps" => c.excluded_apps = parse_excluded_apps(val),
@@ -469,9 +472,10 @@ pub fn save_to(p: &Path, cfg: &Config) -> io::Result<()> {
         .collect::<Vec<_>>()
         .join(",");
     let mut text = format!(
-        "enabled={}\ndanda={}\nidle_secs={}\noutput_format={}\nexcluded_apps={}\nhotkey_preset={}\n",
+        "enabled={}\ndanda={}\nchat_keep={}\nidle_secs={}\noutput_format={}\nexcluded_apps={}\nhotkey_preset={}\n",
         if cfg.enabled { 1 } else { 0 },
         if cfg.danda { 1 } else { 0 },
+        if cfg.chat_keep { 1 } else { 0 },
         tlm_common::config::clamp_idle_secs(cfg.idle_secs),
         cfg.output_format.as_str(),
         excluded,
@@ -520,6 +524,7 @@ mod tests {
         let custom = Config {
             enabled: false,
             danda: false,
+            chat_keep: false,
             idle_secs: 300,
             output_format: OutputFormat::Preeti,
             excluded_apps: vec!["com.apple.terminal".into(), "my.custom.tool".into()],
@@ -532,6 +537,7 @@ mod tests {
         let clamped = Config {
             enabled: true,
             danda: true,
+            chat_keep: true,
             idle_secs: 99999,
             output_format: OutputFormat::Unicode,
             excluded_apps: Vec::new(),
@@ -540,6 +546,7 @@ mod tests {
         };
         save_to(&file, &clamped).expect("save_to should clamp");
         let loaded = load_from(&file);
+        assert!(loaded.chat_keep);
         assert_eq!(loaded.idle_secs, 3600);
         assert_eq!(loaded.output_format, OutputFormat::Unicode);
         assert!(loaded.excluded_apps.is_empty(), "explicit empty excluded_apps must round-trip");
@@ -564,6 +571,7 @@ mod tests {
         let loaded = load_from(&file);
         assert!(!loaded.enabled);
         assert!(loaded.danda);
+        assert!(loaded.chat_keep, "legacy config without chat_keep must default to true");
         assert_eq!(loaded.idle_secs, 60);
         assert_eq!(loaded.output_format, OutputFormat::Preeti);
         assert_eq!(loaded.excluded_apps, default_excluded_apps());
