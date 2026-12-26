@@ -161,15 +161,27 @@ function renderShortcut(el, shortcut) {
   });
 }
 const WEB_WRITER_URL = 'https://nikithamal.github.io/transliteration/';
+const SCRATCHPAD_STORAGE_KEY = 'scratchpadDraft';
+const DRAFT_SAVE_DEBOUNCE_MS = 200;
 
-export function isGoogleDocsCanvasUrl(url) {
-  if (!url || typeof url !== 'string') return false;
+export function googleWorkspaceCanvasApp(url) {
+  if (!url || typeof url !== 'string') return null;
   try {
     const u = new URL(url);
-    return u.hostname === 'docs.google.com' && (u.pathname === '/document' || u.pathname.startsWith('/document/'));
+    if (u.hostname !== 'docs.google.com') return null;
+    const p = u.pathname || '';
+    if (p === '/document' || p.startsWith('/document/')) return 'Google Docs';
+    if (p === '/spreadsheets' || p.startsWith('/spreadsheets/')) return 'Google Sheets';
+    if (p === '/presentation' || p.startsWith('/presentation/')) return 'Google Slides';
+    if (p === '/drawings' || p.startsWith('/drawings/')) return 'Google Drawings';
+    return null;
   } catch {
-    return false;
+    return null;
   }
+}
+
+export function isGoogleDocsCanvasUrl(url) {
+  return googleWorkspaceCanvasApp(url) !== null;
 }
 
 const LANG_COPY = {
@@ -178,7 +190,7 @@ const LANG_COPY = {
 };
 (async () => {
   $('ver').textContent = 'v' + chrome.runtime.getManifest().version + ' · no network · no tracking';
-  const v = await chrome.storage.local.get(['enabled', 'lang', 'danda', 'bar', 'vkb', 'disabledHosts', 'pref', 'enWords']);
+  const v = await chrome.storage.local.get(['enabled', 'lang', 'danda', 'bar', 'vkb', 'disabledHosts', 'pref', 'enWords', SCRATCHPAD_STORAGE_KEY]);
   const paintLearned = (p, e) => { $('learned').textContent = Object.keys(p || {}).length + ' choices · ' + Object.keys(e || {}).length + ' English words'; };
   paintLearned(v.pref, v.enWords);
   let undoSnap = null;
@@ -207,9 +219,15 @@ const LANG_COPY = {
   const allowFileAccess = tabUrl.toLowerCase().startsWith('file:') ? await isAllowedFileAccess() : false;
   const pageStatus = classifyTabUrl(tabUrl, { allowFileAccess });
   const host = pageStatus.restricted ? '' : pageStatus.host;
-  const isGoogleDocs = !pageStatus.restricted && isGoogleDocsCanvasUrl(tabUrl);
+  const workspaceApp = !pageStatus.restricted ? googleWorkspaceCanvasApp(tabUrl) : null;
   const canvasBanner = $('canvasBanner');
-  if (canvasBanner) canvasBanner.hidden = !isGoogleDocs;
+  if (canvasBanner) {
+    canvasBanner.hidden = !workspaceApp;
+    const bannerTitle = $('canvasBannerTitle');
+    if (bannerTitle && workspaceApp) bannerTitle.textContent = `${workspaceApp} uses a canvas editor`;
+  }
+  const statusChip = $('statusChip');
+  if (statusChip && statusChip.classList) statusChip.classList.toggle('warn', !!workspaceApp);
   const off = new Set(v.disabledHosts || []);
   let lang = v.lang || 'ne';
   $('enabled').checked = v.enabled !== false; $('danda').checked = v.danda !== false; $('bar').checked = v.bar !== false;
@@ -234,7 +252,7 @@ const LANG_COPY = {
     document.title = c.title;
     $('mark').textContent = c.mark;
     $('title').textContent = c.title;
-    $('tryLabel').textContent = c.tryLabel;
+    $('tryLabel').textContent = workspaceApp ? 'Scratchpad · auto-saved' : c.tryLabel;
     $('dandaHint').textContent = c.dandaHint;
   };
   paintLang();
@@ -251,10 +269,69 @@ const LANG_COPY = {
   for (const id of ['enabled', 'bar', 'vkb', 'danda', 'siteoff']) { const el = $(id); if (el) el.addEventListener('change', save); }
   document.querySelectorAll('#lang button').forEach((b) => b.addEventListener('click', () => { lang = b.dataset.v; paintLang(); save(); }));
   let copyTimer = 0;
+  let draftTimer = 0;
+  let draftDirty = false;
+  const tryEl = $('try');
   const copyBtn = $('copyTry');
+  const clearBtn = $('clearTry');
+  const draftStatus = $('draftStatus');
+  const syncScratchpadActions = () => {
+    const hasText = !!(tryEl && tryEl.value);
+    if (copyBtn) copyBtn.disabled = !hasText;
+    if (clearBtn) clearBtn.disabled = !hasText;
+  };
+  const saveDraftNow = async () => {
+    if (!tryEl) return;
+    draftDirty = false;
+    const text = tryEl.value || '';
+    try { await chrome.storage.local.set({ [SCRATCHPAD_STORAGE_KEY]: text }); } catch { /* ignore */ }
+    if (draftStatus) draftStatus.textContent = text ? 'Draft saved locally' : '';
+  };
+  const flushDraft = () => {
+    if (!draftDirty) return;
+    clearTimeout(draftTimer);
+    draftTimer = 0;
+    saveDraftNow();
+  };
+  if (tryEl) {
+    const restored = typeof v[SCRATCHPAD_STORAGE_KEY] === 'string' ? v[SCRATCHPAD_STORAGE_KEY] : '';
+    tryEl.value = restored;
+    syncScratchpadActions();
+    if (draftStatus) draftStatus.textContent = restored ? 'Draft saved locally' : '';
+    tryEl.addEventListener('input', () => {
+      syncScratchpadActions();
+      draftDirty = true;
+      clearTimeout(draftTimer);
+      draftTimer = setTimeout(() => {
+        draftTimer = 0;
+        saveDraftNow();
+      }, DRAFT_SAVE_DEBOUNCE_MS);
+    });
+  }
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('pagehide', flushDraft);
+  }
+  if (typeof document.addEventListener === 'function') {
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') flushDraft();
+    });
+  }
+  if (clearBtn) {
+    clearBtn.addEventListener('click', async () => {
+      if (!tryEl) return;
+      clearTimeout(draftTimer);
+      draftTimer = 0;
+      draftDirty = false;
+      tryEl.value = '';
+      syncScratchpadActions();
+      try { await chrome.storage.local.set({ [SCRATCHPAD_STORAGE_KEY]: '' }); } catch { /* ignore */ }
+      if (draftStatus) draftStatus.textContent = 'Draft cleared';
+      tryEl.focus();
+    });
+  }
   if (copyBtn) {
     copyBtn.addEventListener('click', async () => {
-      const text = $('try').value;
+      const text = tryEl ? tryEl.value : '';
       if (!text) return;
       try {
         await navigator.clipboard.writeText(text);
@@ -273,14 +350,14 @@ const LANG_COPY = {
       else window.open(WEB_WRITER_URL, '_blank', 'noopener');
     });
   }
-  setTimeout(() => $('try').focus(), 60);
+  setTimeout(() => tryEl && tryEl.focus(), 60);
 
   async function health() {   // lightweight readiness ping through service worker -> engine -> back
     $('dot').className = 'dot'; $('stat').textContent = 'Starting model…'; $('diag').classList.remove('on');
     const r = await call({ t: 'tlm:ping' });
     if (r && r.ready) {
-      if (isGoogleDocs) {
-        $('dot').className = 'dot warn'; $('stat').textContent = 'Limited on Google Docs';
+      if (workspaceApp) {
+        $('dot').className = 'dot warn'; $('stat').textContent = `Limited on ${workspaceApp}`;
       } else {
         $('dot').className = 'dot ok'; $('stat').textContent = 'Ready';
       }
