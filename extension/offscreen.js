@@ -17,6 +17,10 @@ chrome.runtime.onMessage.addListener((m, _s, send) => {
     if (!T) return send({ error: 'engine: ' + err });
     try {
       if (m.t === 'off:ping') return send({ ready: true });
+      if (m.t === 'off:setChatKeep') {
+        T.setChatKeep(Boolean(m.enabled));
+        return send({ ok: true, chatKeep: T.chatKeep });
+      }
       if (m.t === 'off:cands') {
         const lang = m.lang || 'ne';
         const n = m.n || 5;

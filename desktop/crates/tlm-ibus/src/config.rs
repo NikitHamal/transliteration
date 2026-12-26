@@ -34,6 +34,7 @@ impl OutputFormat {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     pub danda: bool,
+    pub chat_keep: bool,
     pub idle_secs: u64,
     pub output_format: OutputFormat,
 }
@@ -42,6 +43,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             danda: true,
+            chat_keep: true,
             idle_secs: tlm_common::config::DEFAULT_IDLE_SECS,
             output_format: OutputFormat::Unicode,
         }
@@ -71,6 +73,7 @@ pub fn load_from(p: &Path) -> Config {
         for (key, val) in tlm_common::config::parse_entries(&text) {
             match key {
                 "danda" => c.danda = tlm_common::config::parse_bool(val),
+                "chat_keep" => c.chat_keep = tlm_common::config::parse_bool(val),
                 "idle_secs" => c.idle_secs = tlm_common::config::parse_idle_secs(val),
                 "output_format" => c.output_format = OutputFormat::from_str(val),
                 _ => {}
@@ -80,7 +83,7 @@ pub fn load_from(p: &Path) -> Config {
     c
 }
 
-/// Persists `danda`, `idle_secs`, and `output_format` to `p` while preserving any
+/// Persists `danda`, `chat_keep`, `idle_secs`, and `output_format` to `p` while preserving any
 /// other existing keys (such as `enabled` or `excluded_apps` used by `tlm-desktop`).
 pub fn save_to(p: &Path, cfg: &Config) -> io::Result<()> {
     if let Some(dir) = p.parent() {
@@ -89,6 +92,7 @@ pub fn save_to(p: &Path, cfg: &Config) -> io::Result<()> {
     let existing = fs::read_to_string(p).unwrap_or_default();
     let mut out_lines: Vec<String> = Vec::new();
     let mut saw_danda = false;
+    let mut saw_chat_keep = false;
     let mut saw_idle = false;
     let mut saw_format = false;
 
@@ -98,6 +102,11 @@ pub fn save_to(p: &Path, cfg: &Config) -> io::Result<()> {
                 "danda" => {
                     out_lines.push(format!("danda={}", if cfg.danda { 1 } else { 0 }));
                     saw_danda = true;
+                    continue;
+                }
+                "chat_keep" => {
+                    out_lines.push(format!("chat_keep={}", if cfg.chat_keep { 1 } else { 0 }));
+                    saw_chat_keep = true;
                     continue;
                 }
                 "idle_secs" => {
@@ -118,6 +127,9 @@ pub fn save_to(p: &Path, cfg: &Config) -> io::Result<()> {
 
     if !saw_danda {
         out_lines.push(format!("danda={}", if cfg.danda { 1 } else { 0 }));
+    }
+    if !saw_chat_keep {
+        out_lines.push(format!("chat_keep={}", if cfg.chat_keep { 1 } else { 0 }));
     }
     if !saw_idle {
         out_lines.push(format!("idle_secs={}", cfg.idle_secs.clamp(5, 3600)));
@@ -158,10 +170,12 @@ mod tests {
 
         let mut loaded = load_from(&file);
         assert!(loaded.danda);
+        assert!(loaded.chat_keep, "missing chat_keep must default to true");
         assert_eq!(loaded.idle_secs, 45);
         assert_eq!(loaded.output_format, OutputFormat::Preeti);
 
         loaded.danda = false;
+        loaded.chat_keep = false;
         loaded.output_format = OutputFormat::Unicode;
         save_to(&file, &loaded).unwrap();
 
@@ -172,6 +186,7 @@ mod tests {
         assert!(raw.contains("enabled=1"), "must preserve tlm-desktop keys");
         assert!(raw.contains("excluded_apps=code,kitty"), "must preserve excluded_apps");
         assert!(raw.contains("danda=0"));
+        assert!(raw.contains("chat_keep=0"));
         assert!(raw.contains("output_format=unicode"));
 
         let _ = fs::remove_dir_all(&dir);

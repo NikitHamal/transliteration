@@ -216,7 +216,7 @@ const LANG_COPY = {
 };
 (async () => {
   $('ver').textContent = 'v' + chrome.runtime.getManifest().version + ' · no network · no tracking';
-  const v = await chrome.storage.local.get(['enabled', 'lang', 'danda', 'bar', 'vkb', 'digits', 'autojoin', 'learn', 'ctx', 'disabledHosts', 'pref', 'enWords']);
+  const v = await chrome.storage.local.get(['enabled', 'lang', 'danda', 'bar', 'vkb', 'chatKeep', 'digits', 'autojoin', 'learn', 'ctx', 'disabledHosts', 'pref', 'enWords']);
   const paintLearned = (p, e) => {
     const prefCount = Object.keys(p || {}).length;
     const enCount = Object.keys(e || {}).length;
@@ -265,6 +265,7 @@ const LANG_COPY = {
   $('danda').checked = v.danda !== false;
   $('bar').checked = v.bar !== false;
   if ($('vkb')) $('vkb').checked = !!v.vkb;
+  if ($('chatKeep')) $('chatKeep').checked = v.chatKeep !== false;
   if ($('digits')) $('digits').checked = v.digits !== false;
   if ($('autojoin')) $('autojoin').checked = v.autojoin !== false;
   if ($('learn')) $('learn').checked = v.learn !== false;
@@ -348,6 +349,7 @@ const LANG_COPY = {
       disabledHosts: [...off],
     };
     if ($('vkb')) patch.vkb = $('vkb').checked;
+    if ($('chatKeep')) patch.chatKeep = $('chatKeep').checked;
     if ($('digits')) patch.digits = $('digits').checked;
     if ($('autojoin')) patch.autojoin = $('autojoin').checked;
     if ($('learn')) patch.learn = $('learn').checked;
@@ -359,6 +361,13 @@ const LANG_COPY = {
   for (const id of ['enabled', 'bar', 'vkb', 'danda', 'digits', 'autojoin', 'learn', 'ctx', 'siteoff']) {
     const ctrl = $(id);
     if (ctrl) ctrl.addEventListener('change', save);
+  }
+  const chatKeepEl = $('chatKeep');
+  if (chatKeepEl) {
+    chatKeepEl.addEventListener('change', async () => {
+      await save();
+      await call({ t: 'tlm:setChatKeep', enabled: chatKeepEl.checked });
+    });
   }
   langBtns.forEach((b, idx) => {
     b.addEventListener('click', () => { lang = b.dataset.v; paintLang(); save(); });
