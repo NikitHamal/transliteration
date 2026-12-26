@@ -2,7 +2,16 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { performance } from 'node:perf_hooks';
-import { preetiToUnicode, unicodeToPreeti } from '../docs/js/preeti.js';
+import {
+  preetiToUnicode,
+  unicodeToPreeti,
+  registerLegacyFont,
+  getLegacyFonts,
+  getLegacyFont,
+  matchLegacyFont,
+  isLegacyFont,
+  legacyToUnicode,
+} from '../docs/js/preeti.js';
 
 const GOLDEN_PATH = new URL('../desktop/crates/tlm-core/tests/preeti_vectors.json', import.meta.url);
 const GOLDEN_VECTORS = JSON.parse(readFileSync(GOLDEN_PATH, 'utf8'));
@@ -209,4 +218,81 @@ test('performance: 2,000-word document converts in under 10 ms', () => {
   assert.equal(outPreeti, docPreeti);
   assert.ok(dtP2U < 10, `preetiToUnicode took ${dtP2U.toFixed(2)} ms (>= 10 ms)`);
   assert.ok(dtU2P < 10, `unicodeToPreeti took ${dtU2P.toFixed(2)} ms (>= 10 ms)`);
+});
+
+test('legacy font registry: lists built-in fonts and matches family variants', () => {
+  const ids = getLegacyFonts().map((f) => f.id);
+  assert.deepEqual(ids.slice(0, 5), ['preeti', 'kantipur', 'pcs_nepali', 'fontasy_himali', 'sagarmatha']);
+
+  assert.equal(matchLegacyFont('Preeti Bold')?.id, 'preeti');
+  assert.equal(matchLegacyFont('Kantipur')?.id, 'kantipur');
+  assert.equal(matchLegacyFont('KANTIPUR-Regular')?.id, 'kantipur');
+  assert.equal(matchLegacyFont('PCS Nepali')?.id, 'pcs_nepali');
+  assert.equal(matchLegacyFont('PCS_Nepali Bold')?.id, 'pcs_nepali');
+  assert.equal(matchLegacyFont('PCSNepali')?.id, 'pcs_nepali');
+  assert.equal(matchLegacyFont('Fontasy Himali')?.id, 'fontasy_himali');
+  assert.equal(matchLegacyFont('Fontasy Himali TT')?.id, 'fontasy_himali');
+  assert.equal(matchLegacyFont('Himali Bold')?.id, 'fontasy_himali');
+  assert.equal(matchLegacyFont('Sagarmatha')?.id, 'sagarmatha');
+  assert.equal(matchLegacyFont('Sagarmatha-Regular')?.id, 'sagarmatha');
+
+  assert.equal(isLegacyFont('Kantipur'), true);
+  assert.equal(isLegacyFont('Calibri'), false);
+  assert.equal(isLegacyFont('Noto Sans Devanagari'), false);
+  assert.equal(isLegacyFont('Ananda'), false);
+  assert.equal(isLegacyFont(null), false);
+  assert.equal(matchLegacyFont(''), null);
+});
+
+test('legacyToUnicode: applies per-font glyph deltas layered over shared reordering pipeline', () => {
+  // Shared Nepali text works across all 5 legacy fonts
+  for (const id of ['preeti', 'kantipur', 'pcs_nepali', 'fontasy_himali', 'sagarmatha']) {
+    assert.equal(legacyToUnicode('g]kfndf lzIffsf] ljsf;', id), 'नेपालमा शिक्षाको विकास', `shared phrase for ${id}`);
+  }
+
+  // Kantipur deltas
+  assert.equal(legacyToUnicode('¬', 'kantipur'), 'ॐ');
+  assert.equal(legacyToUnicode('¤/', 'kantipur'), 'घर');
+  assert.equal(legacyToUnicode('k|m', 'kantipur'), 'फ्र');
+  assert.equal(legacyToUnicode('´f', 'kantipur'), 'झ');
+  assert.equal(legacyToUnicode('æg]kfnÆ', 'kantipur'), '“नेपाल”');
+  assert.equal(legacyToUnicode('Ö', 'kantipur'), '=');
+
+  // PCS Nepali deltas
+  assert.equal(legacyToUnicode('¢f/f', 'pcs_nepali'), 'द्वारा');
+  assert.equal(legacyToUnicode("a'¤", 'pcs_nepali'), 'बुद्ध');
+  assert.equal(legacyToUnicode('²', 'pcs_nepali'), 'द्म');
+  assert.equal(legacyToUnicode('³', 'pcs_nepali'), 'हृ');
+  assert.equal(legacyToUnicode('¶d', 'pcs_nepali'), 'क्रम');
+  assert.equal(legacyToUnicode('¹', 'pcs_nepali'), 'ह्म');
+
+  // Fontasy Himali deltas
+  assert.equal(legacyToUnicode('Åf/f', 'fontasy_himali'), 'द्वारा');
+  assert.equal(legacyToUnicode('À', 'fontasy_himali'), 'ह्य');
+  assert.equal(legacyToUnicode('Á', 'fontasy_himali'), 'ह्म');
+  assert.equal(legacyToUnicode('Ò', 'fontasy_himali'), 'क्त');
+  assert.equal(legacyToUnicode('É', 'fontasy_himali'), 'ट्ट');
+  assert.equal(legacyToUnicode('¬', 'fontasy_himali'), 'ॐ');
+
+  // Sagarmatha deltas
+  assert.equal(legacyToUnicode('Åf/f', 'sagarmatha'), 'द्वारा');
+  assert.equal(legacyToUnicode('Ò', 'sagarmatha'), 'क्त');
+  assert.equal(legacyToUnicode('¶d', 'sagarmatha'), 'क्रम');
+  assert.equal(legacyToUnicode('¬', 'sagarmatha'), 'ॐ');
+
+  // Auto defaults to Preeti for raw text
+  assert.equal(legacyToUnicode('g]kfn', 'auto'), 'नेपाल');
+});
+
+test('registerLegacyFont: supports pluggable custom legacy fonts', () => {
+  registerLegacyFont({
+    id: 'test_custom_legacy',
+    label: 'Test Custom',
+    match: /^test\s+custom/i,
+    multiOverrides: [['@@', 'क्ष']],
+    charOverrides: { '¤': 'ॐ' },
+  });
+  assert.equal(getLegacyFont('test_custom_legacy')?.label, 'Test Custom');
+  assert.equal(matchLegacyFont('Test Custom Bold')?.id, 'test_custom_legacy');
+  assert.equal(legacyToUnicode('@@ ¤ g]kfn', 'test_custom_legacy'), 'क्ष ॐ नेपाल');
 });

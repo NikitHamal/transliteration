@@ -15,7 +15,10 @@ function createHarness(opts = {}) {
   const calls = [];
   const menus = new Map();
   let offscreenOpen = Boolean(opts.initialOffscreenOpen);
-  const storage = { enabled: opts.initialEnabled !== undefined ? opts.initialEnabled : true };
+  const storage = {
+    enabled: opts.initialEnabled !== undefined ? opts.initialEnabled : true,
+    ...(opts.initialChatKeep !== undefined ? { chatKeep: opts.initialChatKeep } : {}),
+  };
   let badgeText = storage.enabled ? '' : 'off';
   let badgeColor = '#64748b';
   let actionTitle = 'Nepali keyboard';
@@ -41,6 +44,7 @@ function createHarness(opts = {}) {
       throw new Error('Could not establish connection. Receiving end does not exist.');
     }
     if (msg.t === 'off:ping') return { ready: true };
+    if (msg.t === 'off:setChatKeep') return { ok: true, chatKeep: Boolean(msg.enabled) };
     if (msg.t === 'off:cands') return { word: msg.word, cands: ['नमस्ते'] };
     if (msg.t === 'off:convert') return { out: 'नमस्ते' };
     if (msg.t === 'off:texttool') return { out: msg.text };
@@ -191,7 +195,7 @@ function createHarness(opts = {}) {
 test('warm tlm:cands forwards directly in 1 IPC call with zero getContexts or off:ping calls', async () => {
   const h = createHarness();
 
-  // Cold start: getContexts -> createDocument -> off:ping -> off:cands
+  // Cold start: getContexts -> createDocument -> off:ping -> off:setChatKeep -> off:cands
   const coldRes = await h.dispatch({ t: 'tlm:cands', word: 'namaste', lang: 'ne', n: 5 });
   assert.deepEqual(coldRes, { word: 'namaste', cands: ['नमस्ते'] });
   assert.deepEqual(
@@ -200,6 +204,7 @@ test('warm tlm:cands forwards directly in 1 IPC call with zero getContexts or of
       'runtime.getContexts',
       'offscreen.createDocument',
       'runtime.sendMessage:off:ping',
+      'runtime.sendMessage:off:setChatKeep',
       'runtime.sendMessage:off:cands',
     ],
   );
@@ -260,6 +265,7 @@ test('missing-receiver rejection clears engineReady, runs ensureEngine(), and su
       'runtime.getContexts',
       'offscreen.createDocument',
       'runtime.sendMessage:off:ping',
+      'runtime.sendMessage:off:setChatKeep',
       'runtime.sendMessage:off:cands', // single retry succeeds
     ],
   );
@@ -284,6 +290,7 @@ test('undefined response on optimistic send clears engineReady, runs ensureEngin
       return undefined;
     }
     if (msg.t === 'off:ping') return { ready: true };
+    if (msg.t === 'off:setChatKeep') return { ok: true, chatKeep: Boolean(msg.enabled) };
     if (msg.t === 'off:cands') return { word: msg.word, cands: ['नेपाल'] };
     return { error: 'unexpected' };
   });
@@ -297,6 +304,7 @@ test('undefined response on optimistic send clears engineReady, runs ensureEngin
       'runtime.getContexts',
       'offscreen.createDocument',
       'runtime.sendMessage:off:ping',
+      'runtime.sendMessage:off:setChatKeep',
       'runtime.sendMessage:off:cands',
     ],
   );
@@ -321,6 +329,7 @@ test('bg:restart clears engineReady before closing offscreen so next request run
       'runtime.getContexts',
       'offscreen.createDocument',
       'runtime.sendMessage:off:ping',
+      'runtime.sendMessage:off:setChatKeep',
       'runtime.sendMessage:off:cands',
     ],
   );
@@ -445,7 +454,7 @@ test('context menu click injects engine/guard.js and content.js into target fram
   assert.deepEqual(sendCalls[0], { api: 'tabs.sendMessage', tabId: 12, msg: { t: 'content:textTool', tool: 'fix' }, opts: { frameId: 5 } });
   assert.deepEqual(sendCalls[1], { api: 'tabs.sendMessage', tabId: 12, msg: { t: 'content:textTool', tool: 'fix' }, opts: { frameId: 5 } });
   assert.equal(injectCalls.length, 1);
-  assert.deepEqual(injectCalls[0].spec, { target: { tabId: 12, frameIds: [5] }, files: ['engine/guard.js', 'engine/keyboard-data.js', 'content.js'] });
+  assert.deepEqual(injectCalls[0].spec, { target: { tabId: 12, frameIds: [5] }, files: ['engine/guard.js', 'engine/keyboard-data.js', 'engine/compose-context.js', 'content.js'] });
   assert.equal(h.getBadge().badgeText, '', 'successful retry must not flash error badge');
   assert.equal(h.getScheduledTimers().length, 0);
 });
@@ -534,7 +543,7 @@ test('bg:toast relays iframe toast requests to top frame (frameId 0) with inject
   assert.deepEqual(res2, { ok: true });
   assert.deepEqual(
     h2.calls.filter((c) => c.api === 'scripting.executeScript')[0].spec,
-    { target: { tabId: 55, frameIds: [0] }, files: ['engine/guard.js', 'engine/keyboard-data.js', 'content.js'] },
+    { target: { tabId: 55, frameIds: [0] }, files: ['engine/guard.js', 'engine/keyboard-data.js', 'engine/compose-context.js', 'content.js'] },
   );
 
   // Top frame uninjectable -> flashes error badge with message
@@ -561,6 +570,104 @@ test('injectAll injects engine/guard.js and content.js into all frames of open s
 
   const injectCalls = h.calls.filter((c) => c.api === 'scripting.executeScript');
   assert.equal(injectCalls.length, 2);
-  assert.deepEqual(injectCalls[0].spec, { target: { tabId: 101, allFrames: true }, files: ['engine/guard.js', 'engine/keyboard-data.js', 'content.js'] });
-  assert.deepEqual(injectCalls[1].spec, { target: { tabId: 202, allFrames: true }, files: ['engine/guard.js', 'engine/keyboard-data.js', 'content.js'] });
+  assert.deepEqual(injectCalls[0].spec, { target: { tabId: 101, allFrames: true }, files: ['engine/guard.js', 'engine/keyboard-data.js', 'engine/compose-context.js', 'content.js'] });
+  assert.deepEqual(injectCalls[1].spec, { target: { tabId: 202, allFrames: true }, files: ['engine/guard.js', 'engine/keyboard-data.js', 'engine/compose-context.js', 'content.js'] });
+});
+
+test('bg:vkbFocus forwards subframe frameId to top frame (frameId 0) and ignores invalid/top senders without error badge', async () => {
+  const h = createHarness({ manualTimers: true });
+
+  const res = await h.dispatch({ t: 'bg:vkbFocus' }, { tab: { id: 42 }, frameId: 7 });
+  assert.deepEqual(res, { ok: true });
+  const sendCalls = h.calls.filter((c) => c.api === 'tabs.sendMessage');
+  assert.equal(sendCalls.length, 1);
+  assert.deepEqual(sendCalls[0], {
+    api: 'tabs.sendMessage',
+    tabId: 42,
+    msg: { t: 'content:vkbTargetFrame', frameId: 7 },
+    opts: { frameId: 0 },
+  });
+
+  // Top frame sender (frameId 0) or missing tabId is rejected quietly
+  h.resetCalls();
+  assert.deepEqual(await h.dispatch({ t: 'bg:vkbFocus' }, { tab: { id: 42 }, frameId: 0 }), { ok: false });
+  assert.deepEqual(await h.dispatch({ t: 'bg:vkbFocus' }, { frameId: 7 }), { ok: false });
+  assert.equal(h.calls.filter((c) => c.api === 'tabs.sendMessage').length, 0);
+
+  // Top frame unreachable does not flash error badge
+  h.setTabsSendMessageHandler(async () => { throw new Error('Receiving end does not exist.'); });
+  assert.deepEqual(await h.dispatch({ t: 'bg:vkbFocus' }, { tab: { id: 42 }, frameId: 9 }), { ok: false });
+  assert.equal(h.getBadge().badgeText, '');
+  assert.equal(h.getScheduledTimers().length, 0);
+});
+
+test('bg:vkbAction relays action to target subframe and returns stale without flashing error badge when frame is gone', async () => {
+  const h = createHarness({
+    manualTimers: true,
+    tabsSendMessage: async (_tabId, msg, opts) => {
+      if (opts && opts.frameId === 7 && msg.t === 'content:vkbAction') return { ok: true };
+      throw new Error('Receiving end does not exist.');
+    },
+  });
+
+  const okRes = await h.dispatch(
+    { t: 'bg:vkbAction', frameId: 7, action: 'insert', text: 'क' },
+    { tab: { id: 42 }, frameId: 0 },
+  );
+  assert.deepEqual(okRes, { ok: true });
+  const sendCalls = h.calls.filter((c) => c.api === 'tabs.sendMessage');
+  assert.equal(sendCalls.length, 1);
+  assert.deepEqual(sendCalls[0], {
+    api: 'tabs.sendMessage',
+    tabId: 42,
+    msg: { t: 'content:vkbAction', action: 'insert', text: 'क' },
+    opts: { frameId: 7 },
+  });
+
+  // Detached/navigated subframe returns { ok: false, stale: true } without flashing error badge
+  const staleRes = await h.dispatch(
+    { t: 'bg:vkbAction', frameId: 99, action: 'backspace' },
+    { tab: { id: 42 }, frameId: 0 },
+  );
+  assert.deepEqual(staleRes, { ok: false, stale: true });
+  assert.equal(h.getBadge().badgeText, '');
+  assert.equal(h.getScheduledTimers().length, 0);
+
+  // Invalid frameId or missing action is rejected
+  assert.deepEqual(await h.dispatch({ t: 'bg:vkbAction', frameId: 0, action: 'space' }, { tab: { id: 42 }, frameId: 0 }), { ok: false });
+  assert.deepEqual(await h.dispatch({ t: 'bg:vkbAction', frameId: 7 }, { tab: { id: 42 }, frameId: 0 }), { ok: false });
+});
+
+test('ensureEngine syncs stored chatKeep to offscreen on cold start and after restart, and forwards tlm:setChatKeep', async () => {
+  // Stored chatKeep: false must be pushed to offscreen right after off:ping
+  const h = createHarness({ initialChatKeep: false });
+  await h.dispatch({ t: 'tlm:cands', word: 'lol', lang: 'ne', n: 5 });
+
+  const syncCalls = h.calls.filter((c) => c.api === 'runtime.sendMessage' && c.msg.t === 'off:setChatKeep');
+  assert.equal(syncCalls.length, 1);
+  assert.deepEqual(syncCalls[0].msg, { t: 'off:setChatKeep', enabled: false });
+
+  // Direct tlm:setChatKeep forwards cleanly to off:setChatKeep
+  h.resetCalls();
+  const res = await h.dispatch({ t: 'tlm:setChatKeep', enabled: true });
+  assert.deepEqual(res, { ok: true, chatKeep: true });
+  assert.deepEqual(
+    h.calls.map((c) => `${c.api}:${c.msg.t}:${c.msg.enabled}`),
+    ['runtime.sendMessage:off:setChatKeep:true'],
+  );
+
+  // Restarting offscreen re-syncs stored chatKeep (still false in storage)
+  await h.dispatch({ t: 'bg:restart' });
+  h.resetCalls();
+  await h.dispatch({ t: 'tlm:ping' });
+  const postRestartSync = h.calls.filter((c) => c.api === 'runtime.sendMessage' && c.msg.t === 'off:setChatKeep');
+  assert.equal(postRestartSync.length, 1);
+  assert.deepEqual(postRestartSync[0].msg, { t: 'off:setChatKeep', enabled: false });
+
+  // Missing chatKeep in storage defaults to true
+  const hDefault = createHarness();
+  await hDefault.dispatch({ t: 'tlm:ping' });
+  const defaultSync = hDefault.calls.filter((c) => c.api === 'runtime.sendMessage' && c.msg.t === 'off:setChatKeep');
+  assert.equal(defaultSync.length, 1);
+  assert.deepEqual(defaultSync[0].msg, { t: 'off:setChatKeep', enabled: true });
 });

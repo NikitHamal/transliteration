@@ -1,7 +1,7 @@
 // Service worker: owns the offscreen document that hosts the ONNX engine, relays requests, toggles state.
 const OFFSCREEN = 'offscreen.html';
 const SUPPORTED_URLS = ['http://*/*', 'https://*/*', 'file:///*'];
-const CONTENT_SCRIPTS = ['engine/guard.js', 'engine/keyboard-data.js', 'content.js'];
+const CONTENT_SCRIPTS = ['engine/guard.js', 'engine/keyboard-data.js', 'engine/compose-context.js', 'content.js'];
 const DEFAULT_ACTION_TITLE = 'Nepali keyboard';
 const BADGE_NORMAL_COLOR = '#64748b';
 const BADGE_ERROR_COLOR = '#b3261e';
@@ -39,7 +39,13 @@ function ensureEngine() {
       try {
         const r = await chrome.runtime.sendMessage({ t: 'off:ping' });
         if (r && r.ready) {
-          if (gen === engineGen) engineReady = true;
+          if (gen === engineGen) {
+            try {
+              const st = await chrome.storage.local.get('chatKeep');
+              await chrome.runtime.sendMessage({ t: 'off:setChatKeep', enabled: !st || st.chatKeep !== false });
+            } catch {}
+            if (gen === engineGen) engineReady = true;
+          }
           return;
         }
         if (r && r.error) {
@@ -163,6 +169,40 @@ chrome.runtime.onMessage.addListener((m, sender, send) => {
     (async () => {
       const ok = await deliverToFrame(tabId, 0, { t: 'content:toast', msg, bad: !!m.bad }, msg);
       send({ ok });
+    })();
+    return true;
+  }
+  if (m && m.t === 'bg:vkbFocus') {
+    const tabId = sender && sender.tab && sender.tab.id;
+    const frameId = sender && sender.frameId;
+    if (typeof tabId !== 'number' || typeof frameId !== 'number' || frameId <= 0) {
+      send({ ok: false });
+      return;
+    }
+    (async () => {
+      try {
+        await chrome.tabs.sendMessage(tabId, { t: 'content:vkbTargetFrame', frameId }, { frameId: 0 });
+        send({ ok: true });
+      } catch {
+        send({ ok: false });
+      }
+    })();
+    return true;
+  }
+  if (m && m.t === 'bg:vkbAction') {
+    const tabId = sender && sender.tab && sender.tab.id;
+    const frameId = m.frameId;
+    if (typeof tabId !== 'number' || typeof frameId !== 'number' || frameId <= 0 || typeof m.action !== 'string') {
+      send({ ok: false });
+      return;
+    }
+    (async () => {
+      try {
+        const r = await chrome.tabs.sendMessage(tabId, { t: 'content:vkbAction', action: m.action, text: m.text }, { frameId });
+        send(r && typeof r === 'object' ? r : { ok: false });
+      } catch {
+        send({ ok: false, stale: true });
+      }
     })();
     return true;
   }

@@ -203,6 +203,10 @@ impl Engine {
                         || cs[j] == '_'
                         || ((cs[j] == '\'' || cs[j] == '\u{2019}')
                             && cs.get(j + 1).is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_'))
+                        || (cs[j] == '-'
+                            && j > i
+                            && cs[j - 1] != '-'
+                            && cs.get(j + 1).is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_'))
                     {
                         j += 1;
                     } else {
@@ -233,10 +237,32 @@ impl Engine {
         raw_toks
     }
 
+    /// Expands any non-kept hyphenated Latin token back into `[part, "-", part, ...]`.
+    pub fn expand_tokens_with<F>(raw_toks: Vec<(String, bool)>, keeps_latin: F) -> Vec<(String, bool)>
+    where
+        F: Fn(&str) -> bool,
+    {
+        let mut out = Vec::with_capacity(raw_toks.len());
+        for (tok, is_alpha) in raw_toks {
+            if is_alpha && tok.contains('-') && !keeps_latin(&tok) {
+                for (pi, part) in tok.split('-').enumerate() {
+                    if pi > 0 {
+                        out.push(("-".to_string(), false));
+                    }
+                    let part_alpha = part.chars().any(|c| c.is_ascii_alphabetic());
+                    out.push((part.to_string(), part_alpha));
+                }
+            } else {
+                out.push((tok, is_alpha));
+            }
+        }
+        out
+    }
+
     /// Converts running text with Nepali grammar (Byakaran) agreement and Padayog/Padabiyog joining.
     /// Roman words are converted, digits become Devanagari digits, and a full stop after Devanagari becomes a danda.
     pub fn convert_text(&self, text: &str) -> String {
-        let raw_toks = Self::tokenize_text(text);
+        let raw_toks = Self::expand_tokens_with(Self::tokenize_text(text), |tok| self.h.keeps_latin(tok));
         let has_ft = self.h.has_freq_tab();
         let sentence = raw_toks
             .iter()

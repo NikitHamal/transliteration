@@ -98,3 +98,35 @@ fn v11_model_and_context_scoring() {
     let avg_ms = t0.elapsed().as_secs_f64() * 1000.0 / words.len() as f64;
     assert!(avg_ms < 15.0, "expected < 15ms per lookup, got {avg_ms:.2}ms");
 }
+
+#[test]
+fn confidence_gated_beam_and_alt_roman_parity() {
+    let e = Engine::bundled();
+    // High-confidence short-pool words (previously triggered forced interactive beam)
+    for (roman, want) in [
+        ("namaste", "नमस्ते"),
+        ("dhanyabad", "धन्यवाद"),
+        ("pokharabata", "पोखराबाट"),
+        ("paryavaran", "पर्यावरण"),
+    ] {
+        let c = e.suggest(roman, 5);
+        assert!(!c.is_empty() && c.len() <= 5, "{roman}: {c:?}");
+        assert_eq!(c[0], want, "{roman}");
+    }
+
+    // High-confidence `v` words where alt_roman rewrites `v` -> `bh`
+    for (roman, want) in [
+        ("vyavasthapan", "व्यवस्थापन"),
+        ("parivartan", "परिवर्तन"),
+        ("biswavidyalayaharu", "विश्वविद्यालयहरू"),
+    ] {
+        let c = e.suggest(roman, 5);
+        assert!(!c.is_empty() && c.len() <= 5, "{roman}: {c:?}");
+        assert_eq!(c[0], want, "{roman}");
+    }
+
+    // Low-confidence `v` word still triggers alt_roman neural scoring and beam fallback
+    let c = e.suggest("samvidhan", 5);
+    assert!(!c.is_empty() && c.len() <= 5, "samvidhan: {c:?}");
+    assert_eq!(c[0], "संविधान", "samvidhan");
+}

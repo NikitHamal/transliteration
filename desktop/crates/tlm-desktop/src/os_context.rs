@@ -4,11 +4,14 @@
 //! - Windows: Win32 foreground process name + `ES_PASSWORD` / `EM_GETPASSWORDCHAR` + UI Automation `CurrentIsPassword`.
 //! - Linux: X11 `_NET_ACTIVE_WINDOW` + `WM_CLASS` via `x11rb`; degrades gracefully on Wayland.
 //!
-//! Results are cached with a short TTL (`DEFAULT_CACHE_TTL`) and invalidated on focus-switching
-//! events (mouse clicks, Tab/Return, modifier chords) so keystroke callbacks stay well under 2 ms.
+//! Results are queried on the background `tlm-focus-watch` thread using `FocusCache` and
+//! shared in memory via `SharedFocusState`, so keystroke callbacks stay well under 2 ms.
 
+use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
+#[allow(dead_code)]
 pub const DEFAULT_CACHE_TTL: Duration = Duration::from_millis(120);
 
 /// Snapshot of the currently focused OS application and password-input status.
@@ -53,6 +56,7 @@ pub struct FocusCache<F = fn(&mut PlatformState) -> FocusContext> {
 }
 
 impl FocusCache<fn(&mut PlatformState) -> FocusContext> {
+    #[allow(dead_code)]
     pub fn new() -> Self {
         Self::with_ttl(DEFAULT_CACHE_TTL)
     }
@@ -97,6 +101,58 @@ where
         let ctx = (self.query_fn)(&mut self.platform);
         self.cached = Some((now, ctx.clone()));
         ctx
+    }
+}
+
+/// Thread-safe shared snapshot of the latest OS `FocusContext`, paired with a bounded
+/// coalescing refresh channel (`capacity = 1`) to wake the background focus watcher
+/// without blocking the OS key hook callback.
+#[derive(Clone)]
+pub struct SharedFocusState {
+    current: Arc<RwLock<FocusContext>>,
+    refresh_tx: SyncSender<()>,
+}
+
+impl SharedFocusState {
+    /// Creates a new `SharedFocusState` initialized with `FocusContext::default()` and
+    /// returns the paired refresh receiver for the background focus watcher.
+    pub fn new() -> (Self, Receiver<()>) {
+        Self::with_initial(FocusContext::default())
+    }
+
+    /// Creates a new `SharedFocusState` seeded with `initial` and returns the paired
+    /// refresh receiver.
+    pub fn with_initial(initial: FocusContext) -> (Self, Receiver<()>) {
+        let (refresh_tx, refresh_rx) = mpsc::sync_channel(1);
+        (
+            Self {
+                current: Arc::new(RwLock::new(initial)),
+                refresh_tx,
+            },
+            refresh_rx,
+        )
+    }
+
+    /// Returns a cloned snapshot of the latest `FocusContext` from memory without OS IPC.
+    pub fn snapshot(&self) -> FocusContext {
+        self.current
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Replaces the cached `FocusContext` snapshot in memory.
+    pub fn update(&self, focus: FocusContext) {
+        let mut guard = self.current.write().unwrap_or_else(|e| e.into_inner());
+        *guard = focus;
+    }
+
+    /// Signals the background focus watcher to refresh immediately.
+    ///
+    /// Never blocks: repeated signals coalesce into the single bounded slot, and
+    /// disconnected channels during shutdown are ignored.
+    pub fn request_refresh(&self) {
+        let _ = self.refresh_tx.try_send(());
     }
 }
 
@@ -541,5 +597,30 @@ mod tests {
 
         let empty = FocusContext::default();
         assert_eq!(empty.app_display_name(), None);
+    }
+
+    #[test]
+    fn shared_focus_state_snapshot_update_and_coalesced_refresh() {
+        let (shared, rx) = SharedFocusState::new();
+        assert_eq!(shared.snapshot(), FocusContext::default());
+
+        let updated = FocusContext {
+            app_id: Some("slack".into()),
+            display_name: Some("Slack".into()),
+            is_password_field: true,
+        };
+        shared.update(updated.clone());
+        assert_eq!(shared.snapshot(), updated);
+
+        // Multiple rapid refresh requests must not block and must coalesce to 1 signal.
+        for _ in 0..16 {
+            shared.request_refresh();
+        }
+        assert_eq!(rx.try_recv(), Ok(()));
+        assert!(rx.try_recv().is_err());
+
+        // Dropping the receiver must not panic or block subsequent refresh requests.
+        drop(rx);
+        shared.request_refresh();
     }
 }
