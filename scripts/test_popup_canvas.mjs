@@ -553,14 +553,14 @@ test('popup shows amber warning chip and matching banner title for Google Docs, 
 test('popup handles restricted browser pages (chrome:// and missing tab.url) without throwing', async () => {
   const h1 = createPopupHarness({ tabUrl: 'chrome://extensions/' });
   await h1.flush();
-  assert.equal(h1.elements.get('dot').className, 'dot ok');
-  assert.equal(h1.elements.get('stat').textContent, 'Ready');
+  assert.equal(h1.elements.get('dot').className, 'dot warn');
+  assert.equal(h1.elements.get('stat').textContent, 'Unavailable on this page');
   assert.equal(h1.elements.get('canvasBanner').hidden, true);
 
   const h2 = createPopupHarness({ tabsResult: [{}] });
   await h2.flush();
-  assert.equal(h2.elements.get('dot').className, 'dot ok');
-  assert.equal(h2.elements.get('stat').textContent, 'Ready');
+  assert.equal(h2.elements.get('dot').className, 'dot warn');
+  assert.equal(h2.elements.get('stat').textContent, 'Unavailable on this page');
   assert.equal(h2.elements.get('canvasBanner').hidden, true);
   assert.equal(h2.elements.get('host').textContent, 'this site');
 });
@@ -615,7 +615,7 @@ test('popup scratchpad auto-saves, restores drafts, disables empty actions, copi
   assert.equal(hReopened.elements.get('draftStatus').textContent, 'Draft saved locally');
 
   // 5. Clicking a character guide button inserts into textarea and updates saved draft
-  const firstVowelBtn = hReopened.elements.get('g-vowels').childNodes[0].childNodes[0];
+  const firstVowelBtn = hReopened.elements.get('g-vowels').childNodes[0].childNodes[0].childNodes[0].childNodes[0];
   hReopened.elements.get('try').setSelectionRange(
     hReopened.elements.get('try').value.length,
     hReopened.elements.get('try').value.length,

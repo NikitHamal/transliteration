@@ -1,4 +1,4 @@
-// Service worker: owns the offscreen document that hosts the ONNX engine, relays requests, toggles state.
+// Service worker: owns the offscreen document that hosts the GGUF engine, relays requests, toggles state.
 const OFFSCREEN = 'offscreen.html';
 const SUPPORTED_URLS = ['http://*/*', 'https://*/*', 'file:///*'];
 const CONTENT_SCRIPTS = ['engine/guard.js', 'engine/keyboard-data.js', 'engine/compose-context.js', 'content.js'];
@@ -28,7 +28,7 @@ function ensureEngine() {
   const p = (async () => {
     if (!(await hasOffscreen())) {
       if (!creating) {
-        creating = chrome.offscreen.createDocument({ url: OFFSCREEN, reasons: ['WORKERS'], justification: 'Run the on-device ONNX transliteration model (WASM)' })
+        creating = chrome.offscreen.createDocument({ url: OFFSCREEN, reasons: ['WORKERS'], justification: 'Run the on-device GGUF transliteration model (WASM)' })
           .finally(() => { creating = null; });
       }
       await creating;
@@ -157,6 +157,7 @@ chrome.runtime.onMessage.addListener((m, sender, send) => {
   if (m && m.t === 'bg:badge') {
     clearErrorBadgeTimer();
     restoreActionBadge(!!m.enabled);
+    if (send) send({ ok: true });
     return;
   }
   if (m && m.t === 'bg:toast') {

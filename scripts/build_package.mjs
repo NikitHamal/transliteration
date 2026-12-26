@@ -42,12 +42,12 @@ fs.writeFileSync(path.join(ext, 'engine/compose-context.js'), ctxClassic);
 cp(path.join(root, 'docs/js/cheatsheet-data.js'), path.join(ext, 'engine/cheatsheet-data.js'));
 cp(path.join(root, 'docs/texttools.json'), path.join(ext, 'model/texttools.json'));
 const keepLite = process.argv.includes('--lite-ext');
-const hasGguf = fs.existsSync(path.join(mdir, 'v8_compact/model.q8_0.gguf')) && fs.existsSync(path.join(mdir, 'ctx.q8_0.gguf'));
-// the pro profile reads the v8 Compact seq2seq from v8_compact/, the lexicons and the sentence-context scorer from the model root
+const hasGguf = fs.existsSync(path.join(mdir, 'v11/model.q8_0.gguf')) && fs.existsSync(path.join(mdir, 'ctx.q8_0.gguf'));
+// the pro profile reads the v11 seq2seq from v11/, the lexicons, frequency table, and sentence-context scorer from the model root
 const LITE = new Set([
-  'lex_ne.tsv', 'lex_hi.tsv', 'direct_ne.tsv',
+  'lex_ne.tsv', 'lex_hi.tsv', 'direct_ne.tsv', 'freq_ne.bin',
   hasGguf ? 'ctx.q8_0.gguf' : 'ctx.int8.onnx', 'ctx_vocab.txt',
-  ...(hasGguf ? ['model.q8_0.gguf', 'vocab.json', 'config.json'] : ['encoder.int8.onnx', 'decoder.int8.onnx', 'vocab.json', 'config.json']).map((n) => 'v8_compact/' + n),
+  ...(hasGguf ? ['model.q8_0.gguf', 'vocab.json', 'config.json'] : ['encoder.int8.onnx', 'decoder.int8.onnx', 'vocab.json', 'config.json']).map((n) => 'v11/' + n),
 ]);
 for (const f of walk(mdir)) {
   const rel = path.relative(mdir, f);

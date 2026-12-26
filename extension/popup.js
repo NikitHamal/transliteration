@@ -7,6 +7,13 @@ const el = (tag, cls, text) => {
   if (text != null) n.textContent = text;
   return n;
 };
+function syncCopyBtn() {
+  const copyBtn = $('copyTry');
+  const clearBtn = $('clearTry');
+  const input = $('try');
+  if (copyBtn && input) copyBtn.disabled = !String(input.value || '').trim();
+  if (clearBtn && input) clearBtn.disabled = !input.value;
+}
 function insertIntoTry(text) {
   const input = $('try');
   if (!input || !text) return;
@@ -19,24 +26,32 @@ function insertIntoTry(text) {
     input.setRangeText(text, start, end, 'end');
     input.dispatchEvent(new Event('input', { bubbles: true }));
   }
+  syncCopyBtn();
 }
 function renderGuide() {
   const vGrid = el('div', 'g-grid');
   for (const v of VOWELS) {
-    const cell = el('button', 'g-cell');
-    cell.type = 'button';
-    cell.title = `Insert ${v.dev}`;
-    cell.addEventListener('mousedown', (e) => e.preventDefault());
-    cell.addEventListener('click', () => insertIntoTry(v.dev));
+    const cell = el('div', 'g-cell-split');
     const glyph = el('div', 'g-glyph');
-    glyph.append(el('span', 'g-dev', v.dev));
+    const baseBtn = el('button', 'g-char g-dev', v.dev);
+    baseBtn.type = 'button';
+    baseBtn.title = `Insert ${v.dev}`;
+    baseBtn.setAttribute('aria-label', `Insert vowel ${v.dev} (${v.rom})`);
+    baseBtn.addEventListener('mousedown', (e) => e.preventDefault());
+    baseBtn.addEventListener('click', () => insertIntoTry(v.dev));
+    glyph.append(baseBtn);
     if (v.matra) {
-      const m = el('span', 'g-matra', v.matra);
-      m.title = `Insert matra ${v.matra}`;
-      m.addEventListener('click', (e) => { e.stopPropagation(); insertIntoTry(v.matra); });
-      glyph.append(m);
+      const mBtn = el('button', 'g-char g-matra', v.matra);
+      mBtn.type = 'button';
+      mBtn.title = `Insert matra ${v.matra}`;
+      mBtn.setAttribute('aria-label', `Insert matra ${v.matra} (${v.rom})`);
+      mBtn.addEventListener('mousedown', (e) => e.preventDefault());
+      mBtn.addEventListener('click', () => insertIntoTry(v.matra));
+      glyph.append(mBtn);
     }
-    cell.append(glyph, el('span', 'g-rom', v.rom));
+    const rom = el('span', 'g-rom', v.rom);
+    rom.setAttribute('aria-hidden', 'true');
+    cell.append(glyph, rom);
     vGrid.append(cell);
   }
   $('g-vowels').replaceChildren(vGrid);
@@ -46,6 +61,7 @@ function renderGuide() {
     const cell = el('button', 'g-cell');
     cell.type = 'button';
     cell.title = `Insert ${c.dev}`;
+    cell.setAttribute('aria-label', `Insert consonant ${c.dev} (${c.rom})`);
     cell.addEventListener('mousedown', (e) => e.preventDefault());
     cell.addEventListener('click', () => insertIntoTry(c.dev));
     cell.append(el('span', 'g-dev', c.dev), el('span', 'g-rom', c.rom));
@@ -58,6 +74,7 @@ function renderGuide() {
     const row = el('button', 'g-row');
     row.type = 'button';
     row.title = `Insert ${s.dev}`;
+    row.setAttribute('aria-label', `Insert ${s.label} ${s.dev}`);
     row.addEventListener('mousedown', (e) => e.preventDefault());
     row.addEventListener('click', () => insertIntoTry(s.dev));
     const meta = el('div', 'g-meta');
@@ -68,15 +85,38 @@ function renderGuide() {
   $('g-specials').replaceChildren(sList);
 }
 renderGuide();
-document.querySelectorAll('#guide-tabs button').forEach((btn) => btn.addEventListener('click', () => {
-  const tab = btn.dataset.tab;
-  document.querySelectorAll('#guide-tabs button').forEach((b) => {
+const guideTabBtns = [...document.querySelectorAll('#guide-tabs button')];
+const guidePanels = [...document.querySelectorAll('.g-panel')];
+function selectGuideTab(tab, focus = false) {
+  let activeBtn = null;
+  guideTabBtns.forEach((b) => {
     const on = b.dataset.tab === tab;
     b.classList.toggle('on', on);
     b.setAttribute('aria-selected', String(on));
+    b.setAttribute('tabindex', on ? '0' : '-1');
+    if (on) activeBtn = b;
   });
-  document.querySelectorAll('.g-panel').forEach((p) => p.classList.toggle('on', p.id === 'g-' + tab));
-}));
+  guidePanels.forEach((p) => {
+    const on = p.id === 'g-' + tab;
+    p.classList.toggle('on', on);
+    p.hidden = !on;
+  });
+  if (focus && activeBtn) activeBtn.focus();
+}
+guideTabBtns.forEach((btn, idx) => {
+  btn.addEventListener('click', () => selectGuideTab(btn.dataset.tab, false));
+  btn.addEventListener('keydown', (e) => {
+    let next = -1;
+    if (e.key === 'ArrowRight' || e.key === 'ArrowDown') next = (idx + 1) % guideTabBtns.length;
+    else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') next = (idx - 1 + guideTabBtns.length) % guideTabBtns.length;
+    else if (e.key === 'Home') next = 0;
+    else if (e.key === 'End') next = guideTabBtns.length - 1;
+    if (next >= 0) {
+      e.preventDefault();
+      selectGuideTab(guideTabBtns[next].dataset.tab, true);
+    }
+  });
+});
 const call = (m) => new Promise((res) => { try { chrome.runtime.sendMessage(m, (x) => res(chrome.runtime.lastError ? { error: chrome.runtime.lastError.message } : x || {})); } catch (e) { res({ error: String(e) }); } });
 const getCommands = () => new Promise((res) => {
   try {
@@ -190,13 +230,24 @@ const LANG_COPY = {
 };
 (async () => {
   $('ver').textContent = 'v' + chrome.runtime.getManifest().version + ' · no network · no tracking';
-  const v = await chrome.storage.local.get(['enabled', 'lang', 'danda', 'bar', 'vkb', 'chatKeep', 'disabledHosts', 'pref', 'enWords', SCRATCHPAD_STORAGE_KEY]);
-  const paintLearned = (p, e) => { $('learned').textContent = Object.keys(p || {}).length + ' choices · ' + Object.keys(e || {}).length + ' English words'; };
+  const v = await chrome.storage.local.get(['enabled', 'lang', 'danda', 'bar', 'vkb', 'chatKeep', 'digits', 'autojoin', 'learn', 'ctx', 'disabledHosts', 'pref', 'enWords', SCRATCHPAD_STORAGE_KEY]);
+  const paintLearned = (p, e) => {
+    const prefCount = Object.keys(p || {}).length;
+    const enCount = Object.keys(e || {}).length;
+    $('learned').textContent = prefCount + ' choices · ' + enCount + ' English words';
+    $('forget').disabled = prefCount + enCount === 0;
+  };
   paintLearned(v.pref, v.enWords);
   let undoSnap = null;
   $('forget').addEventListener('click', async () => {
     const cur = await chrome.storage.local.get(['pref', 'enWords']);
-    undoSnap = { pref: { ...(cur.pref || {}) }, enWords: { ...(cur.enWords || {}) } };
+    const pref = { ...(cur.pref || {}) };
+    const enWords = { ...(cur.enWords || {}) };
+    if (Object.keys(pref).length + Object.keys(enWords).length === 0) {
+      paintLearned(pref, enWords);
+      return;
+    }
+    undoSnap = { pref, enWords };
     await chrome.storage.local.set({ pref: {}, enWords: {} });
     $('learned').textContent = 'Cleared';
     $('forget').hidden = true;
@@ -230,9 +281,15 @@ const LANG_COPY = {
   if (statusChip && statusChip.classList) statusChip.classList.toggle('warn', !!workspaceApp);
   const off = new Set(v.disabledHosts || []);
   let lang = v.lang || 'ne';
-  $('enabled').checked = v.enabled !== false; $('danda').checked = v.danda !== false; $('bar').checked = v.bar !== false;
+  $('enabled').checked = v.enabled !== false;
+  $('danda').checked = v.danda !== false;
+  $('bar').checked = v.bar !== false;
   if ($('vkb')) $('vkb').checked = !!v.vkb;
   if ($('chatKeep')) $('chatKeep').checked = v.chatKeep !== false;
+  if ($('digits')) $('digits').checked = v.digits !== false;
+  if ($('autojoin')) $('autojoin').checked = v.autojoin !== false;
+  if ($('learn')) $('learn').checked = v.learn !== false;
+  if ($('ctx')) $('ctx').checked = v.ctx !== false;
   if (pageStatus.restricted) {
     $('siteRow').hidden = true;
     $('siteStatusRow').hidden = false;
@@ -247,8 +304,15 @@ const LANG_COPY = {
     $('siteoff').checked = off.has(host);
     $('siteoff').disabled = !host;
   }
+  const langBtns = [...document.querySelectorAll('#lang button')];
   const paintLang = () => {
-    document.querySelectorAll('#lang button').forEach((b) => b.classList.toggle('on', b.dataset.v === lang));
+    const activeIdx = Math.max(0, langBtns.findIndex((b) => b.dataset.v === lang));
+    langBtns.forEach((b, idx) => {
+      const on = b.dataset.v === lang;
+      b.classList.toggle('on', on);
+      b.setAttribute('aria-checked', String(on));
+      b.setAttribute('tabindex', idx === activeIdx ? '0' : '-1');
+    });
     const c = LANG_COPY[lang] || LANG_COPY.ne;
     document.title = c.title;
     $('mark').textContent = c.mark;
@@ -261,22 +325,63 @@ const LANG_COPY = {
     const cmd = cmds.find((c) => c && c.name === 'toggle-keyboard');
     if (cmd) renderShortcut($('toggleKey'), cmd.shortcut || '');
   });
+  let engineState = 'starting';
+  let engineError = '';
+  const paintStatus = () => {
+    if (engineState === 'starting') {
+      $('dot').className = 'dot';
+      $('stat').textContent = 'Starting model…';
+      $('diag').classList.remove('on');
+      return;
+    }
+    if (engineState === 'error') {
+      $('dot').className = 'dot bad';
+      $('stat').textContent = 'Model not running';
+      $('why').textContent = engineError;
+      $('diag').classList.add('on');
+      return;
+    }
+    $('diag').classList.remove('on');
+    if (pageStatus.restricted) {
+      $('dot').className = 'dot warn';
+      $('stat').textContent = 'Unavailable on this page';
+    } else if (!$('enabled').checked) {
+      $('dot').className = 'dot warn';
+      $('stat').textContent = 'Paused · Keyboard off';
+    } else if ($('siteoff').checked) {
+      $('dot').className = 'dot warn';
+      $('stat').textContent = host ? `Paused on ${host}` : 'Paused on this site';
+    } else if (workspaceApp) {
+      $('dot').className = 'dot warn';
+      $('stat').textContent = `Limited on ${workspaceApp}`;
+    } else {
+      $('dot').className = 'dot ok';
+      $('stat').textContent = 'Ready';
+    }
+  };
   const save = async () => {
     if (host) { $('siteoff').checked ? off.add(host) : off.delete(host); }
-    const vkbEl = $('vkb');
-    const chatKeepEl = $('chatKeep');
-    await chrome.storage.local.set({
+    const patch = {
       enabled: $('enabled').checked,
       lang,
       danda: $('danda').checked,
       bar: $('bar').checked,
-      ...(vkbEl ? { vkb: vkbEl.checked } : {}),
-      ...(chatKeepEl ? { chatKeep: chatKeepEl.checked } : {}),
       disabledHosts: [...off],
-    });
-    chrome.action.setBadgeText({ text: $('enabled').checked ? '' : 'off' });
+    };
+    if ($('vkb')) patch.vkb = $('vkb').checked;
+    if ($('chatKeep')) patch.chatKeep = $('chatKeep').checked;
+    if ($('digits')) patch.digits = $('digits').checked;
+    if ($('autojoin')) patch.autojoin = $('autojoin').checked;
+    if ($('learn')) patch.learn = $('learn').checked;
+    if ($('ctx')) patch.ctx = $('ctx').checked;
+    await chrome.storage.local.set(patch);
+    call({ t: 'bg:badge', enabled: $('enabled').checked });
+    paintStatus();
   };
-  for (const id of ['enabled', 'bar', 'vkb', 'danda', 'siteoff']) { const el = $(id); if (el) el.addEventListener('change', save); }
+  for (const id of ['enabled', 'bar', 'vkb', 'danda', 'digits', 'autojoin', 'learn', 'ctx', 'siteoff']) {
+    const ctrl = $(id);
+    if (ctrl) ctrl.addEventListener('change', save);
+  }
   const chatKeepEl = $('chatKeep');
   if (chatKeepEl) {
     chatKeepEl.addEventListener('change', async () => {
@@ -284,7 +389,23 @@ const LANG_COPY = {
       await call({ t: 'tlm:setChatKeep', enabled: chatKeepEl.checked });
     });
   }
-  document.querySelectorAll('#lang button').forEach((b) => b.addEventListener('click', () => { lang = b.dataset.v; paintLang(); save(); }));
+  langBtns.forEach((b, idx) => {
+    b.addEventListener('click', () => { lang = b.dataset.v; paintLang(); save(); });
+    b.addEventListener('keydown', (e) => {
+      let next = -1;
+      if (e.key === 'ArrowRight' || e.key === 'ArrowDown') next = (idx + 1) % langBtns.length;
+      else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') next = (idx - 1 + langBtns.length) % langBtns.length;
+      else if (e.key === 'Home') next = 0;
+      else if (e.key === 'End') next = langBtns.length - 1;
+      if (next >= 0) {
+        e.preventDefault();
+        lang = langBtns[next].dataset.v;
+        paintLang();
+        save();
+        langBtns[next].focus();
+      }
+    });
+  });
   let copyTimer = 0;
   let draftTimer = 0;
   let draftDirty = false;
@@ -293,9 +414,10 @@ const LANG_COPY = {
   const clearBtn = $('clearTry');
   const draftStatus = $('draftStatus');
   const syncScratchpadActions = () => {
-    const hasText = !!(tryEl && tryEl.value);
-    if (copyBtn) copyBtn.disabled = !hasText;
-    if (clearBtn) clearBtn.disabled = !hasText;
+    const hasValue = !!(tryEl && tryEl.value);
+    const hasNonWhitespace = !!(tryEl && String(tryEl.value || '').trim());
+    if (copyBtn) copyBtn.disabled = !hasNonWhitespace;
+    if (clearBtn) clearBtn.disabled = !hasValue;
   };
   const saveDraftNow = async () => {
     if (!tryEl) return;
@@ -367,21 +489,20 @@ const LANG_COPY = {
       else window.open(WEB_WRITER_URL, '_blank', 'noopener');
     });
   }
-  setTimeout(() => tryEl && tryEl.focus(), 60);
+
 
   async function health() {   // lightweight readiness ping through service worker -> engine -> back
-    $('dot').className = 'dot'; $('stat').textContent = 'Starting model…'; $('diag').classList.remove('on');
+    engineState = 'starting';
+    engineError = '';
+    paintStatus();
     const r = await call({ t: 'tlm:ping' });
     if (r && r.ready) {
-      if (workspaceApp) {
-        $('dot').className = 'dot warn'; $('stat').textContent = `Limited on ${workspaceApp}`;
-      } else {
-        $('dot').className = 'dot ok'; $('stat').textContent = 'Ready';
-      }
+      engineState = 'ready';
     } else {
-      $('dot').className = 'dot bad'; $('stat').textContent = 'Model not running';
-      $('why').textContent = String((r && r.error) || 'unknown error').slice(0, 160); $('diag').classList.add('on');
+      engineState = 'error';
+      engineError = String((r && r.error) || 'unknown error').slice(0, 160);
     }
+    paintStatus();
   }
   $('retry').addEventListener('click', async () => { await call({ t: 'bg:restart' }); health(); });
   health();

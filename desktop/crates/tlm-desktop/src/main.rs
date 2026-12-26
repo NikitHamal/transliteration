@@ -69,6 +69,7 @@ const IDLE_SUBMENU_TITLE: &str = "Save Memory After";
 const FOCUS_POLL_INTERVAL: Duration = Duration::from_millis(350);
 const MAX_RECENT_APPS: usize = 8;
 const MAX_PAUSED_SUBMENU_APPS: usize = 12;
+const MAX_LEARNED_SUBMENU_WORDS: usize = 15;
 
 const IDLE_PRESETS: &[(&str, u64)] = &[
     ("15 seconds", 15),
@@ -174,6 +175,7 @@ enum AppEvent {
     ErrorState(ErrorKind),
     ClearError(ErrorKind),
     ClearDataError,
+    LearnedWordsChanged(Vec<(String, String)>),
     ShowPopup(PopupModel),
     HidePopup,
     PopupClicked(usize),
@@ -337,6 +339,7 @@ struct WorkerState {
     tools: Option<TextTools>,
     used: Instant,
     user: Vec<(String, String)>,
+    learned_path: PathBuf,
     dir: Option<PathBuf>,
     errors: Arc<ErrorGate>,
     proxy: Option<EventLoopProxy<AppEvent>>,
@@ -357,11 +360,18 @@ impl WorkerState {
             tools: None,
             used: Instant::now(),
             user,
+            learned_path: tlm_common::config::learned_path(),
             dir,
             errors,
             proxy,
             chat_keep,
         }
+    }
+
+    #[cfg(test)]
+    fn with_learned_path(mut self, path: PathBuf) -> Self {
+        self.learned_path = path;
+        self
     }
 
     fn send_event(&self, ev: AppEvent) {
@@ -470,6 +480,8 @@ enum Job {
     Numeral(char),
     Cycle,
     Revert,
+    ForgetLearned(String),
+    ClearLearned,
     Warm,
     Tool(&'static str),
     RetrySetup,
@@ -484,6 +496,7 @@ struct Last {
     idx: usize,
     delimiter: Option<char>,
     shown: usize,
+    learned: bool,
 }
 
 fn candidate_digit(k: Key, shift: bool) -> Option<usize> {
@@ -676,7 +689,56 @@ fn record_learned(state: &mut WorkerState, roman: &str, word: &str) {
     if let Some(e) = state.engine.as_mut() {
         e.learn(&key, word);
     }
-    tlm_common::config::save_user(&state.user);
+    tlm_common::config::save_user_to(&state.learned_path, &state.user);
+    state.send_event(AppEvent::LearnedWordsChanged(state.user.clone()));
+}
+
+fn forget_learned(state: &mut WorkerState, roman: &str) -> bool {
+    let removed = tlm_common::config::forget_user_to(&state.learned_path, &mut state.user, roman);
+    if let Some(e) = state.engine.as_mut() {
+        e.forget(roman);
+    }
+    if removed {
+        state.send_event(AppEvent::LearnedWordsChanged(state.user.clone()));
+    }
+    removed
+}
+
+fn clear_learned(state: &mut WorkerState) -> usize {
+    let cleared = tlm_common::config::clear_user_to(&state.learned_path, &mut state.user);
+    if let Some(e) = state.engine.as_mut() {
+        e.clear_learned();
+    }
+    state.send_event(AppEvent::LearnedWordsChanged(state.user.clone()));
+    cleared
+}
+
+fn apply_cycle_or_revert<I: TextInjector>(
+    inj: &mut I,
+    state: &mut WorkerState,
+    l: &mut Last,
+    prev_word: &mut Option<String>,
+    cycle: bool,
+    use_danda: bool,
+    use_preeti: bool,
+) {
+    l.idx = if cycle { (l.idx + 1) % (l.cands.len() + 1) } else { l.cands.len() };
+    let is_cand = l.idx < l.cands.len();
+    let word = l.cands.get(l.idx).cloned().unwrap_or_else(|| l.roman.clone());
+    let text = format_committed_word(&word, l.delimiter, use_danda, use_preeti && is_cand);
+    inj.replace(l.shown, &text);
+    l.shown = text.chars().count();
+    if cycle && is_cand {
+        record_learned(state, &l.roman, &word);
+        l.learned = true;
+        *prev_word = Some(word);
+    } else {
+        if !cycle && l.learned {
+            forget_learned(state, &l.roman);
+            l.learned = false;
+        }
+        *prev_word = None;
+    }
 }
 
 enum KeyAction {
@@ -1029,7 +1091,7 @@ fn worker_with_deps<I, FInit, FFind>(
                 inj.replace(roman.chars().count() + extra_erase, &text);
                 record_learned(&mut state, &roman, &word);
                 prev_word = Some(word);
-                last = Some(Last { roman, cands, idx: picked_idx, delimiter: None, shown });
+                last = Some(Last { roman, cands, idx: picked_idx, delimiter: None, shown, learned: true });
             }
             Job::Convert { roman, delimiter, selected, typed } => {
                 last = None;
@@ -1062,7 +1124,8 @@ fn worker_with_deps<I, FInit, FFind>(
                     );
                 }
                 inj.replace(roman.chars().count() + 1 + extra.chars().count(), &format!("{text}{extra}"));
-                if picked_idx > 0 {
+                let learned = picked_idx > 0;
+                if learned {
                     record_learned(&mut state, &roman, &word);
                 }
                 prev_word = if matches!(delimiter, '.' | '?' | '!' | ';' | ':') {
@@ -1070,23 +1133,33 @@ fn worker_with_deps<I, FInit, FFind>(
                 } else {
                     Some(word)
                 };
-                last = Some(Last { roman, cands, idx: picked_idx, delimiter: Some(delimiter), shown });
+                last = Some(Last { roman, cands, idx: picked_idx, delimiter: Some(delimiter), shown, learned });
             }
             Job::Cycle | Job::Revert => {
                 let Some(l) = last.as_mut() else { continue };
                 let Some(inj) = ensure_injector(&mut enigo, &mut init_injector, &state) else { continue };
-                let cycle = matches!(job, Job::Cycle);
-                l.idx = if cycle { (l.idx + 1) % (l.cands.len() + 1) } else { l.cands.len() };
-                let is_cand = l.idx < l.cands.len();
-                let word = l.cands.get(l.idx).cloned().unwrap_or_else(|| l.roman.clone());
-                let text = format_committed_word(&word, l.delimiter, use_danda, use_preeti && is_cand);
-                inj.replace(l.shown, &text);
-                l.shown = text.chars().count();
-                if cycle && is_cand {
-                    record_learned(&mut state, &l.roman, &word);
-                    prev_word = Some(word);
-                } else {
-                    prev_word = None;
+                apply_cycle_or_revert(
+                    inj,
+                    &mut state,
+                    l,
+                    &mut prev_word,
+                    matches!(job, Job::Cycle),
+                    use_danda,
+                    use_preeti,
+                );
+            }
+            Job::ForgetLearned(roman) => {
+                forget_learned(&mut state, &roman);
+                if let Some(ref mut l) = last {
+                    if l.roman.eq_ignore_ascii_case(&roman) {
+                        l.learned = false;
+                    }
+                }
+            }
+            Job::ClearLearned => {
+                clear_learned(&mut state);
+                if let Some(ref mut l) = last {
+                    l.learned = false;
                 }
             }
         }
@@ -1108,8 +1181,8 @@ fn shortcut_menu_labels(hotkeys: &Hotkeys, is_macos: bool) -> [String; 8] {
             format_shortcut_for(hotkeys.toggle, is_macos),
             HotkeyAction::Toggle.label()
         ),
-        "1-5 / Arrows    —  Pick candidate from popup".to_string(),
-        "Space / Esc     —  Commit candidate / Keep Roman".to_string(),
+        "1-5 / Arrows         —  Pick candidate from popup".to_string(),
+        "Enter / Space / Esc  —  Commit candidate / Keep Roman".to_string(),
         format!(
             "{}      —  {}",
             format_shortcut_for(hotkeys.cycle, is_macos),
@@ -1146,7 +1219,7 @@ fn help_text_for(hotkeys: &Hotkeys, is_macos: bool) -> String {
     let preeti2uni = format_shortcut_for(hotkeys.preeti2uni, is_macos);
     let uni2preeti = format_shortcut_for(hotkeys.uni2preeti, is_macos);
     format!(
-        "tlm-desktop {}\nType roman Nepali anywhere with inline candidate suggestions.\n\n  1-5 / Arrows      pick a candidate from the popup\n  Space / Esc       commit selected candidate / keep raw Roman text\n  {toggle:<16}  turn on or off\n  {cycle:<16}  next candidate for the last word\n  {revert:<16}  undo the last conversion\n\n  On selected Nepali text:\n  {fix:<16}  fix spelling and spacing\n  {preeti2uni:<16}  convert Preeti to Unicode\n  {uni2preeti:<16}  convert Unicode to Preeti\n\n  --install         start at login\n  --uninstall       do not start at login\n\nConfig: {}",
+        "tlm-desktop {}\nType roman Nepali anywhere with inline candidate suggestions.\n\n  1-5 / Arrows         pick a candidate from the popup\n  Enter / Space / Esc  commit selected candidate / keep raw Roman text\n  {toggle:<19}  turn on or off\n  {cycle:<19}  next candidate for the last word\n  {revert:<19}  undo the last conversion\n\n  On selected Nepali text:\n  {fix:<19}  fix spelling and spacing\n  {preeti2uni:<19}  convert Preeti to Unicode\n  {uni2preeti:<19}  convert Unicode to Preeti\n\n  --install            start at login\n  --uninstall          do not start at login\n\nConfig: {}",
         env!("CARGO_PKG_VERSION"),
         tlm_common::config::config_path().display()
     )
@@ -1297,19 +1370,47 @@ fn paused_submenu_entries(
     entries
 }
 
-fn open_config_file(cfg: &config::Config) {
-    let path = tlm_common::config::config_path();
-    if !path.exists() {
-        let _ = config::save(cfg);
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LearnedWordEntry {
+    roman: String,
+    word: String,
+    label: String,
+}
+
+fn learned_submenu_entries(
+    user: &[(String, String)],
+    max_entries: usize,
+) -> Vec<LearnedWordEntry> {
+    let mut entries = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    for (roman, word) in user.iter().rev() {
+        if entries.len() >= max_entries {
+            break;
+        }
+        let key = roman.trim().to_ascii_lowercase();
+        if key.is_empty() || word.is_empty() || seen.contains(&key) {
+            continue;
+        }
+        seen.push(key.clone());
+        let label = format!("{key} → {word}");
+        entries.push(LearnedWordEntry {
+            roman: key,
+            word: word.clone(),
+            label,
+        });
     }
+    entries
+}
+
+fn open_path_in_os(path: &std::path::Path, description: &str) {
     #[cfg(target_os = "macos")]
-    let res = std::process::Command::new("open").arg(&path).spawn();
+    let res = std::process::Command::new("open").arg(path).spawn();
     #[cfg(target_os = "linux")]
-    let res = std::process::Command::new("xdg-open").arg(&path).spawn();
+    let res = std::process::Command::new("xdg-open").arg(path).spawn();
     #[cfg(target_os = "windows")]
     let res = std::process::Command::new("cmd")
         .args(["/C", "start", ""])
-        .arg(&path)
+        .arg(path)
         .spawn();
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     let res: std::io::Result<std::process::Child> = Err(std::io::Error::new(
@@ -1318,8 +1419,24 @@ fn open_config_file(cfg: &config::Config) {
     ));
 
     if let Err(err) = res {
-        eprintln!("tlm-desktop: failed to open config file {}: {err}", path.display());
+        eprintln!("tlm-desktop: failed to open {description} {}: {err}", path.display());
     }
+}
+
+fn open_config_file(cfg: &config::Config) {
+    let path = tlm_common::config::config_path();
+    if !path.exists() {
+        let _ = config::save(cfg);
+    }
+    open_path_in_os(&path, "config file");
+}
+
+fn open_learned_words_file() {
+    let path = tlm_common::config::learned_path();
+    if !path.exists() {
+        tlm_common::config::save_user_to(&path, &[]);
+    }
+    open_path_in_os(&path, "learned words file");
 }
 
 fn tray_status_label(
@@ -1369,13 +1486,18 @@ struct TrayMenuHandles {
     paused_app_entries: Vec<PausedAppEntry>,
     reset_paused_apps_id: MenuId,
     open_config_id: MenuId,
+    learned_words_submenu: Submenu,
+    learned_word_items: Vec<(String, MenuItem)>,
+    learned_word_entries: Vec<LearnedWordEntry>,
+    clear_learned_words_id: MenuId,
+    open_learned_file_id: MenuId,
     preeti_item: CheckMenuItem,
     danda_item: CheckMenuItem,
     nepali_digits_item: CheckMenuItem,
     chat_keep_item: CheckMenuItem,
     autostart_item: CheckMenuItem,
     idle_items: Vec<(u64, CheckMenuItem)>,
-    text_tool_items: Vec<(&'static str, MenuId)>,
+    text_tool_items: Vec<(&'static str, MenuItem)>,
     shortcut_items: [MenuItem; 8],
     preset_items: Vec<(HotkeyPreset, CheckMenuItem)>,
     reset_hotkeys_item: MenuItem,
@@ -1438,6 +1560,37 @@ impl TrayMenuHandles {
         ]);
         self.paused_app_entries = entries;
     }
+
+    fn rebuild_learned_words_submenu(&mut self, entries: Vec<LearnedWordEntry>) {
+        if self.learned_word_entries == entries && !self.learned_words_submenu.items().is_empty() {
+            return;
+        }
+        while self.learned_words_submenu.remove_at(0).is_some() {}
+        self.learned_word_items.clear();
+
+        if entries.is_empty() {
+            let empty = MenuItem::new("No learned words yet", false, None);
+            let _ = self.learned_words_submenu.append(&empty);
+        } else {
+            for entry in &entries {
+                let item = MenuItem::new(&entry.label, true, None);
+                let _ = self.learned_words_submenu.append(&item);
+                self.learned_word_items.push((entry.roman.clone(), item));
+            }
+        }
+
+        let clear_item = MenuItem::new("Clear All Learned Words", !entries.is_empty(), None);
+        let open_file_item = MenuItem::new("Open Learned Words File", true, None);
+        self.clear_learned_words_id = clear_item.id().clone();
+        self.open_learned_file_id = open_file_item.id().clone();
+
+        let _ = self.learned_words_submenu.append_items(&[
+            &PredefinedMenuItem::separator(),
+            &clear_item,
+            &open_file_item,
+        ]);
+        self.learned_word_entries = entries;
+    }
 }
 
 fn build_tray_menu(
@@ -1447,6 +1600,7 @@ fn build_tray_menu(
     current_app_id: Option<&str>,
     current_display_name: Option<&str>,
     paused_entries: Vec<PausedAppEntry>,
+    learned_entries: Vec<LearnedWordEntry>,
 ) -> TrayMenuHandles {
     let menu = Menu::new();
     let is_preeti = cfg.output_format.is_preeti();
@@ -1472,6 +1626,7 @@ fn build_tray_menu(
     let pause_app_item = CheckMenuItem::new(pause_label, pause_enabled, pause_checked, None);
 
     let paused_apps_submenu = Submenu::new("Paused Apps", true);
+    let learned_words_submenu = Submenu::new("Learned Words", true);
 
     let preeti_item = CheckMenuItem::new("Preeti Output", true, is_preeti, None);
     let danda_item = CheckMenuItem::new("Convert '.' to Danda (।)", true, cfg.danda, None);
@@ -1498,8 +1653,8 @@ fn build_tray_menu(
             let _ = text_tools_submenu.append(&PredefinedMenuItem::separator());
         }
         let item = MenuItem::new(label, true, None);
-        text_tool_items.push((tool_key, item.id().clone()));
         let _ = text_tools_submenu.append(&item);
+        text_tool_items.push((tool_key, item));
     }
 
     let labels = shortcut_menu_labels(&cfg.hotkeys, is_macos);
@@ -1549,6 +1704,7 @@ fn build_tray_menu(
         &remember_per_app_item,
         &pause_app_item,
         &paused_apps_submenu,
+        &learned_words_submenu,
         &PredefinedMenuItem::separator(),
         &preeti_item,
         &danda_item,
@@ -1577,6 +1733,11 @@ fn build_tray_menu(
         paused_app_entries: Vec::new(),
         reset_paused_apps_id: MenuId::new("reset-paused-apps"),
         open_config_id: MenuId::new("open-config"),
+        learned_words_submenu,
+        learned_word_items: Vec::new(),
+        learned_word_entries: Vec::new(),
+        clear_learned_words_id: MenuId::new("clear-learned-words"),
+        open_learned_file_id: MenuId::new("open-learned-file"),
         preeti_item,
         danda_item,
         nepali_digits_item,
@@ -1591,6 +1752,7 @@ fn build_tray_menu(
         quit_id,
     };
     handles.rebuild_paused_apps_submenu(paused_entries);
+    handles.rebuild_learned_words_submenu(learned_entries);
     handles
 }
 
@@ -1658,6 +1820,11 @@ fn update_tray_ui(
         h.accessibility_item.set_enabled(errors.has_permission_error());
         h.toggle_item.set_text(toggle_menu_label_for(hotkeys, is_macos));
         h.toggle_item.set_checked(enabled);
+        for (tool_key, label) in text_tool_menu_items(hotkeys, is_macos) {
+            if let Some((_, item)) = h.text_tool_items.iter().find(|(k, _)| *k == tool_key) {
+                item.set_text(label);
+            }
+        }
         let labels = shortcut_menu_labels(hotkeys, is_macos);
         for (item, label) in h.shortcut_items.iter().zip(labels.iter()) {
             item.set_text(label);
@@ -1916,7 +2083,8 @@ impl ListenerState {
                     grab.release_all();
                     send_ui(AppEvent::HidePopup);
                     send_ui(AppEvent::RecorderKeyCaptured { mods, key: k });
-                    return KeyDecision::Pass;
+                    self.mark_suppressed(k);
+                    return KeyDecision::Suppress;
                 }
 
                 if ctrl || alt || meta || matches!(k, Key::Tab | Key::Return | Key::KpReturn) {
@@ -2063,12 +2231,13 @@ impl ListenerState {
                             }
                         };
                         if let Some(idx) = picked {
+                            let extra_erase = if grab.is_key_suppressed(k) { 0 } else { 1 };
                             let roman = std::mem::take(&mut self.guard.buf);
                             self.guard.span.clear();
                             self.guard.fresh = true;
                             grab.release_all();
                             send_ui(AppEvent::HidePopup);
-                            let _ = tx.send(Job::CommitPick { roman, idx, extra_erase: 0 });
+                            let _ = tx.send(Job::CommitPick { roman, idx, extra_erase });
                             self.mark_suppressed(k);
                             return KeyDecision::Suppress;
                         }
@@ -2084,12 +2253,13 @@ impl ListenerState {
                             }
                         };
                         if can_pick {
+                            let extra_erase = if grab.is_key_suppressed(k) { 0 } else { 1 };
                             let roman = std::mem::take(&mut self.guard.buf);
                             self.guard.span.clear();
                             self.guard.fresh = true;
                             grab.release_all();
                             send_ui(AppEvent::HidePopup);
-                            let _ = tx.send(Job::CommitPick { roman, idx, extra_erase: 0 });
+                            let _ = tx.send(Job::CommitPick { roman, idx, extra_erase });
                             self.mark_suppressed(k);
                             return KeyDecision::Suppress;
                         }
@@ -2400,8 +2570,9 @@ fn main() {
     let popup_bounds: SharedPopupBounds = Arc::new(Mutex::new(None));
     let grab_controller = GrabController::new();
 
+    let initial_user = tlm_common::config::load_user();
     let state = WorkerState::new(
-        tlm_common::config::load_user(),
+        initial_user.clone(),
         dir,
         errors.clone(),
         Some(proxy.clone()),
@@ -2464,6 +2635,7 @@ fn main() {
     let mut current_display_name: Option<String> = None;
     let mut recent_apps: Vec<(String, String)> = Vec::new();
     let mut session_toggled_apps: Vec<(String, String)> = Vec::new();
+    let mut learned_words: Vec<(String, String)> = initial_user;
     let mut paused_reason: Option<String> = None;
     let mut job_tx = Some(tx);
     let mut tcp_lock = Some(tcp_lock);
@@ -2497,6 +2669,8 @@ fn main() {
                     &session_toggled_apps,
                     MAX_PAUSED_SUBMENU_APPS,
                 );
+                let learned_entries =
+                    learned_submenu_entries(&learned_words, MAX_LEARNED_SUBMENU_WORDS);
                 let built = build_tray_menu(
                     &cfg,
                     &active_errors,
@@ -2504,6 +2678,7 @@ fn main() {
                     current_app_id.as_deref(),
                     current_display_name.as_deref(),
                     entries,
+                    learned_entries,
                 );
                 let (state, tooltip) = tray_state_and_tooltip(
                     cfg.enabled,
@@ -2571,6 +2746,13 @@ fn main() {
                                 let _ = proxy.send_event(AppEvent::EditorCommand(cmd));
                             }
                         }
+                        WindowEvent::ScaleFactorChanged { .. } => {
+                            if let Some(ref mut ed) = shortcut_editor {
+                                if ed.is_visible() {
+                                    ed.refresh(&editor_state);
+                                }
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -2578,7 +2760,7 @@ fn main() {
             Event::RedrawRequested(window_id) => {
                 if let Some(ref mut ed) = shortcut_editor {
                     if ed.window_id() == window_id && ed.is_visible() {
-                        ed.refresh(&editor_state);
+                        ed.on_redraw(&editor_state);
                     }
                 }
             }
@@ -2829,6 +3011,14 @@ fn main() {
                         cfg.hotkey_preset,
                     );
                 }
+                AppEvent::LearnedWordsChanged(next_user) => {
+                    learned_words = next_user;
+                    if let Some(ref mut h) = handles {
+                        let entries =
+                            learned_submenu_entries(&learned_words, MAX_LEARNED_SUBMENU_WORDS);
+                        h.rebuild_learned_words_submenu(entries);
+                    }
+                }
                 AppEvent::Menu(ev) => {
                     let Some(ref mut h) = handles else { return };
                     if ev.id == *h.retry_item.id() {
@@ -3032,6 +3222,21 @@ fn main() {
                         );
                     } else if ev.id == h.open_config_id {
                         open_config_file(&cfg);
+                    } else if ev.id == h.clear_learned_words_id {
+                        if let Some(ref tx) = job_tx {
+                            let _ = tx.send(Job::ClearLearned);
+                        }
+                    } else if ev.id == h.open_learned_file_id {
+                        open_learned_words_file();
+                    } else if let Some(roman) = h
+                        .learned_word_items
+                        .iter()
+                        .find(|(_, item)| ev.id == *item.id())
+                        .map(|(r, _)| r.clone())
+                    {
+                        if let Some(ref tx) = job_tx {
+                            let _ = tx.send(Job::ForgetLearned(roman));
+                        }
                     } else if let Some((app_id, want_pause)) = h
                         .paused_app_items
                         .iter()
@@ -3132,9 +3337,10 @@ fn main() {
                             h.autostart_item.set_checked(!want);
                             notify::notify_autostart_error(&err);
                         }
-                    } else if let Some(&(tool, _)) =
-                        h.text_tool_items.iter().find(|(_, id)| ev.id == *id)
+                    } else if let Some((tool, _)) =
+                        h.text_tool_items.iter().find(|(_, item)| ev.id == *item.id())
                     {
+                        let tool = *tool;
                         reset_buf.store(true, Ordering::SeqCst);
                         live_state.lock().unwrap().clear();
                         if let Some(ref mut p) = candidate_popup {
@@ -3587,7 +3793,7 @@ mod tests {
         let mac_labels = shortcut_menu_labels(&classic, true);
         assert!(mac_labels[0].starts_with("⌃⌥Space"));
         assert!(mac_labels[1].starts_with("1-5 / Arrows"));
-        assert!(mac_labels[2].starts_with("Space / Esc"));
+        assert!(mac_labels[2].starts_with("Enter / Space / Esc"));
         assert!(mac_labels[3].starts_with("⌃⌥J"));
         assert!(mac_labels[4].starts_with("⌃⌥Z"));
         assert!(mac_labels[5].starts_with("⌃⌥F"));
@@ -3782,6 +3988,7 @@ mod tests {
     fn deprecated_formal_and_summarize_shortcuts_are_removed() {
         let classic = Hotkeys::from_preset(HotkeyPreset::CtrlAlt);
         let help = help_text_for(&classic, false);
+        assert!(help.contains("Enter / Space / Esc"));
         assert!(help.contains("Ctrl+Alt+F"));
         assert!(!help.contains("Ctrl+Alt+H"));
         assert!(!help.contains("Ctrl+Alt+S "));
@@ -4068,6 +4275,7 @@ mod tests {
         assert_eq!(live.lock().unwrap().selected, 1);
 
         // 4b. Enter commits the currently selected candidate (idx 1) with extra_erase == 0 and is suppressed.
+        grab.set_verified_keys_for_test(&[Key::Return, Key::KpReturn, Key::Num1, Key::Num2, Key::Num3]);
         while rx.try_recv().is_ok() {}
         assert_eq!(feed!(InputEvent::KeyPress(Key::Return)), KeyDecision::Suppress);
         assert_eq!(feed!(InputEvent::KeyRelease(Key::Return)), KeyDecision::Suppress);
@@ -4092,6 +4300,7 @@ mod tests {
             st.candidates = vec!["काम".into(), "कम".into(), "कम्".into()];
             st.selected = 2;
         }
+        grab.set_verified_keys_for_test(&[Key::Return, Key::KpReturn, Key::Num1, Key::Num2, Key::Num3]);
         while rx.try_recv().is_ok() {}
         assert_eq!(feed!(InputEvent::KeyPress(Key::KpReturn)), KeyDecision::Suppress);
         match rx.try_recv().expect("expected CommitPick from KpReturn") {
@@ -4127,6 +4336,7 @@ mod tests {
             st.candidates = vec!["काम".into(), "कम".into(), "कम्".into()];
             st.selected = 0;
         }
+        grab.set_verified_keys_for_test(&[Key::Return, Key::KpReturn, Key::Num1, Key::Num2, Key::Num3]);
         while rx.try_recv().is_ok() {}
         assert_eq!(feed!(InputEvent::KeyPress(Key::Num2)), KeyDecision::Suppress);
         match rx.try_recv().expect("expected CommitPick job") {
@@ -4211,6 +4421,207 @@ mod tests {
             is_password_field: true,
         });
         assert_eq!(feed!(InputEvent::KeyPress(Key::DownArrow)), KeyDecision::Pass);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn commit_pick_uses_extra_erase_one_on_passive_fallback() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let enabled = Arc::new(AtomicBool::new(true));
+        let preeti = Arc::new(AtomicBool::new(false));
+        let nepali_digits = Arc::new(AtomicBool::new(false));
+        let reset_buf = Arc::new(AtomicBool::new(false));
+        let commit_picked = Arc::new(AtomicBool::new(false));
+        let excluded = Arc::new(RwLock::new(Vec::new()));
+        let per_app = Arc::new(RwLock::new(PerAppInputState::new(true, true)));
+        let hotkeys = Arc::new(RwLock::new(Hotkeys::default()));
+        let recording = Arc::new(AtomicBool::new(false));
+        let live = Arc::new(Mutex::new(LiveState::default()));
+        let popup_bounds: SharedPopupBounds = Arc::new(Mutex::new(None));
+        // Fresh GrabController has no verified X11 grabs (passive fallback).
+        let grab = GrabController::new();
+        let mut ui_events = Vec::new();
+
+        let (shared_focus, _refresh_rx) = os_context::SharedFocusState::new();
+        shared_focus.update(os_context::FocusContext {
+            app_id: Some("gedit".into()),
+            display_name: Some("Text Editor".into()),
+            is_password_field: false,
+        });
+        let mut listener = ListenerState::new(shared_focus);
+
+        macro_rules! feed {
+            ($ev:expr) => {
+                listener.handle_event(
+                    $ev,
+                    &tx,
+                    &enabled,
+                    &preeti,
+                    &nepali_digits,
+                    &reset_buf,
+                    &commit_picked,
+                    &excluded,
+                    &per_app,
+                    &hotkeys,
+                    &recording,
+                    &live,
+                    &popup_bounds,
+                    &grab,
+                    &mut |ev| ui_events.push(ev),
+                )
+            };
+        }
+
+        for (commit_key, selected, expected_idx) in [
+            (Key::Return, 1usize, 1usize),
+            (Key::KpReturn, 2usize, 2usize),
+            (Key::Num2, 0usize, 1usize),
+        ] {
+            for k in [Key::KeyK, Key::KeyA, Key::KeyM] {
+                let _ = feed!(InputEvent::KeyPress(k));
+            }
+            {
+                let mut st = live.lock().unwrap();
+                st.roman = "kam".into();
+                st.candidates = vec!["काम".into(), "कम".into(), "कम्".into()];
+                st.selected = selected;
+            }
+            while rx.try_recv().is_ok() {}
+            assert_eq!(feed!(InputEvent::KeyPress(commit_key)), KeyDecision::Suppress);
+            match rx.try_recv().expect("expected CommitPick job") {
+                Job::CommitPick { roman, idx, extra_erase } => {
+                    assert_eq!(roman, "kam");
+                    assert_eq!(idx, expected_idx);
+                    assert_eq!(
+                        extra_erase, 1,
+                        "expected extra_erase == 1 on passive fallback for {commit_key:?}"
+                    );
+                }
+                _ => panic!("expected Job::CommitPick"),
+            }
+        }
+    }
+
+    #[test]
+    fn recording_hotkeys_suppresses_press_and_release_and_emits_capture_event() {
+        QUITTING.store(false, Ordering::SeqCst);
+        INJECTING.store(false, Ordering::SeqCst);
+
+        let (tx, _rx) = channel::<Job>();
+        let enabled = AtomicBool::new(true);
+        let preeti = AtomicBool::new(false);
+        let nepali_digits = AtomicBool::new(false);
+        let reset_buf = AtomicBool::new(false);
+        let commit_picked = AtomicBool::new(false);
+        let excluded = RwLock::new(config::default_excluded_apps());
+        let per_app = RwLock::new(PerAppInputState::new(true, true));
+        let hotkeys = RwLock::new(Hotkeys::from_preset(HotkeyPreset::CtrlAlt));
+        let recording = AtomicBool::new(true);
+        let live = Mutex::new(LiveState::default());
+        let popup_bounds: SharedPopupBounds = Arc::new(Mutex::new(None));
+        let grab = GrabController::new();
+        let mut ui_events = Vec::new();
+
+        let (shared_focus, _refresh_rx) = os_context::SharedFocusState::new();
+        shared_focus.update(os_context::FocusContext {
+            app_id: Some("firefox".into()),
+            display_name: Some("Firefox".into()),
+            is_password_field: false,
+        });
+        let mut listener = ListenerState::new(shared_focus);
+
+        macro_rules! feed {
+            ($ev:expr) => {
+                listener.handle_event(
+                    $ev,
+                    &tx,
+                    &enabled,
+                    &preeti,
+                    &nepali_digits,
+                    &reset_buf,
+                    &commit_picked,
+                    &excluded,
+                    &per_app,
+                    &hotkeys,
+                    &recording,
+                    &live,
+                    &popup_bounds,
+                    &grab,
+                    &mut |ev| ui_events.push(ev),
+                )
+            };
+        }
+
+        // Pressing Cmd+W while recording: Meta passes through to keep OS modifier state clean,
+        // while W press + release are both suppressed and captured.
+        assert_eq!(feed!(InputEvent::KeyPress(Key::MetaLeft)), KeyDecision::Pass);
+        assert_eq!(feed!(InputEvent::KeyPress(Key::KeyW)), KeyDecision::Suppress);
+        assert_eq!(feed!(InputEvent::KeyRelease(Key::KeyW)), KeyDecision::Suppress);
+        assert_eq!(feed!(InputEvent::KeyRelease(Key::MetaLeft)), KeyDecision::Pass);
+
+        assert!(ui_events.iter().any(|ev| matches!(
+            ev,
+            AppEvent::RecorderKeyCaptured {
+                mods,
+                key: Key::KeyW
+            } if mods.meta && !mods.ctrl && !mods.alt && !mods.shift
+        )));
+
+        // Pressing Ctrl+Shift+Q while recording: Q press + release are both suppressed.
+        ui_events.clear();
+        assert_eq!(feed!(InputEvent::KeyPress(Key::ControlLeft)), KeyDecision::Pass);
+        assert_eq!(feed!(InputEvent::KeyPress(Key::ShiftLeft)), KeyDecision::Pass);
+        assert_eq!(feed!(InputEvent::KeyPress(Key::KeyQ)), KeyDecision::Suppress);
+        assert_eq!(feed!(InputEvent::KeyRelease(Key::KeyQ)), KeyDecision::Suppress);
+        assert_eq!(feed!(InputEvent::KeyRelease(Key::ShiftLeft)), KeyDecision::Pass);
+        assert_eq!(feed!(InputEvent::KeyRelease(Key::ControlLeft)), KeyDecision::Pass);
+
+        assert!(ui_events.iter().any(|ev| matches!(
+            ev,
+            AppEvent::RecorderKeyCaptured {
+                mods,
+                key: Key::KeyQ
+            } if mods.ctrl && mods.shift && !mods.alt && !mods.meta
+        )));
+
+        // Once recording ends, keys pass through normally again.
+        recording.store(false, Ordering::Release);
+        assert_eq!(feed!(InputEvent::KeyPress(Key::KeyW)), KeyDecision::Pass);
+        assert_eq!(feed!(InputEvent::KeyRelease(Key::KeyW)), KeyDecision::Pass);
+    }
+
+    #[test]
+    fn text_tool_menu_items_reflect_preset_switches_and_custom_edits() {
+        let mut hk = Hotkeys::from_preset(HotkeyPreset::CtrlAlt);
+        let initial = text_tool_menu_items(&hk, false);
+        assert!(initial[0].1.contains("Ctrl+Alt+F"));
+        assert!(initial[1].1.contains("Ctrl+Alt+U"));
+        assert!(initial[2].1.contains("Ctrl+Alt+P"));
+
+        // Switch preset to Ctrl+Shift
+        hk = Hotkeys::from_preset(HotkeyPreset::CtrlShift);
+        let switched = text_tool_menu_items(&hk, false);
+        assert!(switched[0].1.contains("Ctrl+Shift+F"));
+        assert!(switched[1].1.contains("Ctrl+Shift+U"));
+        assert!(switched[2].1.contains("Ctrl+Shift+P"));
+
+        // Edit one binding and clear another
+        hk.set(
+            HotkeyAction::Fix,
+            Some(HotkeyChord::new(HotkeyModifiers::ALT_SHIFT, Key::KeyK)),
+        )
+        .unwrap();
+        hk.set(HotkeyAction::Uni2Preeti, None).unwrap();
+
+        let edited_lin = text_tool_menu_items(&hk, false);
+        assert!(edited_lin[0].1.contains("Alt+Shift+K"));
+        assert!(edited_lin[1].1.contains("Ctrl+Shift+U"));
+        assert!(edited_lin[2].1.contains("Unassigned"));
+
+        let edited_mac = text_tool_menu_items(&hk, true);
+        assert!(edited_mac[0].1.contains("⌥⇧K"));
+        assert!(edited_mac[1].1.contains("⌃⇧U"));
+        assert!(edited_mac[2].1.contains("Unassigned"));
     }
 
     #[test]
@@ -4623,6 +5034,181 @@ mod tests {
 
         let calls = replaced.lock().unwrap();
         assert_eq!(*calls, vec![(1, "२".to_string()), (1, "०".to_string())]);
+    }
+
+    #[test]
+    fn revert_unlearns_newly_learned_commit_and_cycle_but_preserves_prior_learned_mapping() {
+        std::env::set_var("TLM_NO_NOTIFY", "1");
+        let dir = std::env::temp_dir().join(format!("tlm-desktop-revert-{}", std::process::id()));
+        let lp = dir.join("learned.tsv");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let replaced = Arc::new(Mutex::new(Vec::new()));
+        let mut inj = MockInjector { replaced: replaced.clone() };
+
+        // 1. Reverting a newly learned CommitPick / non-default Convert forgets the word
+        let mut state = WorkerState::new(
+            Vec::new(),
+            None,
+            Arc::new(ErrorGate::new()),
+            None,
+            Arc::new(AtomicBool::new(true)),
+        )
+        .with_learned_path(lp.clone());
+        record_learned(&mut state, "kam", "कम");
+        assert_eq!(tlm_common::config::load_user_from(&lp), vec![("kam".into(), "कम".into())]);
+
+        let mut prev_word = Some("कम".to_string());
+        let mut last = Last {
+            roman: "kam".into(),
+            cands: vec!["काम".into(), "कम".into(), "कम्".into()],
+            idx: 1,
+            delimiter: Some(' '),
+            shown: "कम ".chars().count(),
+            learned: true,
+        };
+        apply_cycle_or_revert(&mut inj, &mut state, &mut last, &mut prev_word, false, true, false);
+        assert_eq!(replaced.lock().unwrap().last().unwrap().1, "kam ");
+        assert!(prev_word.is_none());
+        assert!(!last.learned);
+        assert!(state.user.is_empty());
+        assert!(tlm_common::config::load_user_from(&lp).is_empty());
+
+        // 2. Reverting a default Convert (learned == false) must NOT erase an earlier learned mapping
+        record_learned(&mut state, "kam", "कम");
+        let mut prev_word = Some("कम".to_string());
+        let mut last_unlearned = Last {
+            roman: "kam".into(),
+            cands: vec!["कम".into(), "काम".into()],
+            idx: 0,
+            delimiter: Some(' '),
+            shown: "कम ".chars().count(),
+            learned: false,
+        };
+        apply_cycle_or_revert(&mut inj, &mut state, &mut last_unlearned, &mut prev_word, false, true, false);
+        assert_eq!(replaced.lock().unwrap().last().unwrap().1, "kam ");
+        assert_eq!(state.user, vec![("kam".into(), "कम".into())]);
+        assert_eq!(tlm_common::config::load_user_from(&lp), vec![("kam".into(), "कम".into())]);
+
+        // 3. Cycling to a candidate learns it, and then reverting forgets it
+        let mut last_cycle = Last {
+            roman: "nepal".into(),
+            cands: vec!["नेपाल".into(), "नेपाल्".into()],
+            idx: 0,
+            delimiter: Some(' '),
+            shown: "नेपाल ".chars().count(),
+            learned: false,
+        };
+        apply_cycle_or_revert(&mut inj, &mut state, &mut last_cycle, &mut prev_word, true, true, false);
+        assert!(last_cycle.learned);
+        assert_eq!(prev_word.as_deref(), Some("नेपाल्"));
+        assert!(tlm_common::config::load_user_from(&lp)
+            .iter()
+            .any(|(r, w)| r == "nepal" && w == "नेपाल्"));
+
+        apply_cycle_or_revert(&mut inj, &mut state, &mut last_cycle, &mut prev_word, false, true, false);
+        assert!(!last_cycle.learned);
+        assert_eq!(replaced.lock().unwrap().last().unwrap().1, "nepal ");
+        assert_eq!(state.user, vec![("kam".into(), "कम".into())]);
+        assert_eq!(tlm_common::config::load_user_from(&lp), vec![("kam".into(), "कम".into())]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn worker_forget_and_clear_learned_preserve_lazy_model_loading() {
+        std::env::set_var("TLM_NO_NOTIFY", "1");
+        QUITTING.store(false, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("tlm-desktop-lazy-forget-{}", std::process::id()));
+        let lp = dir.join("learned.tsv");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let initial = vec![
+            ("kam".to_string(), "कम".to_string()),
+            ("nepal".to_string(), "नेपाल्".to_string()),
+        ];
+        tlm_common::config::save_user_to(&lp, &initial);
+
+        let find_calls = Arc::new(AtomicU64::new(0));
+        let find_calls_w = find_calls.clone();
+        let replaced = Arc::new(Mutex::new(Vec::new()));
+        let replaced_w = replaced.clone();
+
+        let (tx, rx) = channel::<Job>();
+        let state = WorkerState::new(
+            initial,
+            None,
+            Arc::new(ErrorGate::new()),
+            None,
+            Arc::new(AtomicBool::new(true)),
+        )
+        .with_learned_path(lp.clone());
+        assert!(!state.is_loaded());
+
+        let live = Arc::new(Mutex::new(LiveState::default()));
+        let danda = Arc::new(AtomicBool::new(true));
+        let preeti = Arc::new(AtomicBool::new(false));
+        let idle_secs = Arc::new(AtomicU64::new(60));
+
+        let handle = std::thread::spawn(move || {
+            worker_with_deps(
+                rx,
+                state,
+                live,
+                danda,
+                preeti,
+                idle_secs,
+                move || Ok(MockInjector { replaced: replaced_w.clone() }),
+                move || {
+                    find_calls_w.fetch_add(1, Ordering::SeqCst);
+                    None
+                },
+            );
+        });
+
+        tx.send(Job::ForgetLearned("KAM".into())).unwrap();
+        // Wait briefly for ForgetLearned to flush to disk
+        for _ in 0..50 {
+            if tlm_common::config::load_user_from(&lp).len() == 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            tlm_common::config::load_user_from(&lp),
+            vec![("nepal".to_string(), "नेपाल्".to_string())]
+        );
+
+        tx.send(Job::ClearLearned).unwrap();
+        tx.send(Job::Quit).unwrap();
+        handle.join().expect("worker joins cleanly");
+
+        assert!(tlm_common::config::load_user_from(&lp).is_empty());
+        assert_eq!(find_calls.load(Ordering::SeqCst), 0, "must not load model data");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn learned_submenu_entries_orders_most_recent_first_deduplicates_and_caps_at_15() {
+        assert!(learned_submenu_entries(&[], MAX_LEARNED_SUBMENU_WORDS).is_empty());
+
+        let mut user = Vec::new();
+        for i in 1..=20 {
+            user.push((format!("word{i}"), format!("शब्द{i}")));
+        }
+        // Add a duplicate of an older word in mixed case as the most recent entry
+        user.push(("Word2".to_string(), "नयाँ२".to_string()));
+
+        let entries = learned_submenu_entries(&user, MAX_LEARNED_SUBMENU_WORDS);
+        assert_eq!(entries.len(), 15);
+        assert_eq!(entries[0].roman, "word2");
+        assert_eq!(entries[0].word, "नयाँ२");
+        assert_eq!(entries[0].label, "word2 → नयाँ२");
+        assert_eq!(entries[1].roman, "word20");
+        assert_eq!(entries[14].roman, "word7");
+        // Ensure no duplicate "word2" appears later in the list
+        assert_eq!(entries.iter().filter(|e| e.roman == "word2").count(), 1);
     }
 
     #[test]

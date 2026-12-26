@@ -3,6 +3,7 @@
 //! A lexicon with phonetic keys and morphology proposes candidates, a small int8 transformer scores them and
 //! beam-searches unknown words, and spelling rules pick the final form. No runtime dependencies.
 
+mod freqtab;
 mod hybrid;
 mod keys;
 mod lex;
@@ -13,6 +14,7 @@ pub mod preeti;
 pub mod span;
 mod texttools;
 
+pub use freqtab::FreqTab;
 pub use hybrid::{Hybrid, Kind, Ranked};
 pub use keys::{alt_roman, dkey, norm_roman, rkey};
 pub use lex::Lex;
@@ -55,6 +57,12 @@ impl Engine {
         if !lm_raw.is_empty() {
             e.h = e.h.with_lm(Some(CompactLM::parse(lm_raw)));
         }
+        let ft_raw = include_bytes!("../../../data/freq_ne.bin");
+        if !ft_raw.is_empty() {
+            if let Ok(ft) = FreqTab::parse(ft_raw) {
+                e.h = e.h.with_freq_tab(Some(ft));
+            }
+        }
         e
     }
 
@@ -72,7 +80,7 @@ impl Engine {
         Engine::load_dir_with_lex(dir, lex)
     }
 
-    /// Loads `direct_ne.tsv`, `model.meta`, `s2s.tlmw`, and optional `subword_lm.tsv` from a directory using an already parsed lexicon.
+    /// Loads `direct_ne.tsv`, `model.meta`, `s2s.tlmw`, optional `subword_lm.tsv`, and optional `freq_ne.bin` from a directory using an already parsed lexicon.
     pub fn load_dir_with_lex(dir: &Path, lex: Arc<Lex>) -> Result<Engine, String> {
         let text = |n: &str| std::fs::read_to_string(dir.join(n)).map_err(|e| format!("{}: {e}", dir.join(n).display()));
         let weights = std::fs::read(dir.join("s2s.tlmw")).map_err(|e| format!("s2s.tlmw: {e}"))?;
@@ -80,7 +88,13 @@ impl Engine {
             .ok()
             .filter(|s| !s.is_empty())
             .map(|s| CompactLM::parse(&s));
-        let h = Hybrid::with_lex(lex, &text("direct_ne.tsv")?, &text("model.meta")?, weights)?.with_lm(lm);
+        let ft = std::fs::read(dir.join("freq_ne.bin"))
+            .ok()
+            .filter(|b| !b.is_empty())
+            .and_then(|b| FreqTab::parse(&b).ok());
+        let h = Hybrid::with_lex(lex, &text("direct_ne.tsv")?, &text("model.meta")?, weights)?
+            .with_lm(lm)
+            .with_freq_tab(ft);
         Ok(Engine { h, user: HashMap::new() })
     }
 
@@ -90,6 +104,10 @@ impl Engine {
 
     pub fn has_context_lm(&self) -> bool {
         self.h.has_lm()
+    }
+
+    pub fn has_freq_tab(&self) -> bool {
+        self.h.has_freq_tab()
     }
 
     pub fn lex(&self) -> Arc<Lex> {
@@ -107,6 +125,10 @@ impl Engine {
 
     pub fn forget(&mut self, roman: &str) {
         self.user.remove(&roman.to_ascii_lowercase());
+    }
+
+    pub fn clear_learned(&mut self) {
+        self.user.clear();
     }
 
     pub fn learned(&self) -> impl Iterator<Item = (&String, &String)> {
@@ -254,7 +276,15 @@ impl Engine {
     /// Roman words are converted, digits become Devanagari digits, and a full stop after Devanagari becomes a danda.
     pub fn convert_text(&self, text: &str) -> String {
         let raw_toks = Self::expand_tokens_with(Self::tokenize_text(text), |tok| self.h.keeps_latin(tok));
-        let sentence = raw_toks.iter().filter(|(t, is_alpha)| *is_alpha && self.is_word(t)).count() >= 2;
+        let has_ft = self.h.has_freq_tab();
+        let sentence = raw_toks
+            .iter()
+            .filter(|(t, is_alpha)| {
+                (*is_alpha && self.is_word(t))
+                    || (has_ft && t.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric()))
+            })
+            .count()
+            >= 2;
         let mut segs: Vec<post::Seg> = Vec::with_capacity(raw_toks.len());
         for (idx, (tok, is_alpha)) in raw_toks.iter().enumerate() {
             if *is_alpha && self.is_word(tok) {
@@ -312,10 +342,16 @@ mod tests {
     fn common_words() {
         let e = Engine::bundled();
         assert!(e.word_count() > 100_000);
-        assert_eq!(e.best("ma"), "म");
+        assert!(e.has_freq_tab(), "v11 bundled engine should load freq_ne.bin");
+        assert_eq!(e.convert_text("ma"), "म");
+        assert!(e.suggest("ma", 5).contains(&"म".to_string()));
         assert_eq!(e.best("nepal"), "नेपाल");
         assert!(e.suggest("namaste", 5).contains(&"नमस्ते".to_string()));
         assert_eq!(e.best("ramro"), "राम्रो");
+        assert_eq!(e.best("ali"), "अलि");
+        assert_eq!(e.best("baje"), "बजे");
+        assert_eq!(e.best("ki"), "कि");
+        assert_eq!(e.convert_text("ki"), "कि");
     }
 
     #[test]

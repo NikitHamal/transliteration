@@ -22,7 +22,6 @@ use zbus::{OwnedObjectPath, OwnedVariant, Structure, Variant};
 
 const BUS_NAME: &str = "org.freedesktop.IBus.TransliterationLM";
 const FACTORY_PATH: &str = "/org/freedesktop/IBus/Factory";
-const PROP_TYPE_TOGGLE: u32 = 1;
 
 /// Discover the IBus D-Bus socket address from `IBUS_ADDRESS` or `~/.config/ibus/bus/`.
 pub fn discover_ibus_address() -> Result<String, String> {
@@ -163,7 +162,7 @@ fn make_ibus_property(prop: &PanelProperty) -> OwnedVariant {
             .add_field("IBusProperty")
             .add_field(empty_attachments())
             .add_field(prop.key.to_string())
-            .add_field(PROP_TYPE_TOGGLE)
+            .add_field(prop.prop_type)
             .add_field(Variant::from(make_ibus_text(prop.label, false)))
             .add_field(String::new())
             .add_field(Variant::from(make_ibus_text(prop.tooltip, false)))
@@ -321,7 +320,7 @@ enum ContextRequest {
     ActivateProperty {
         prop_name: String,
         prop_state: u32,
-        reply: OneshotSender<Option<PanelProperty>>,
+        reply: OneshotSender<(Option<PanelProperty>, Vec<Action>)>,
     },
 }
 
@@ -547,17 +546,18 @@ impl IbusEngineObject {
         prop_state: u32,
     ) {
         let prop_name = prop_name.to_string();
-        let updated = self
+        let (updated, actions) = self
             .call(|reply| ContextRequest::ActivateProperty {
                 prop_name,
                 prop_state,
                 reply,
             })
             .await
-            .flatten();
+            .unwrap_or((None, Vec::new()));
         if let Some(prop) = updated {
             let _ = Self::update_property(&emitter, make_ibus_property(&prop)).await;
         }
+        self.emit_actions(&emitter, actions).await;
     }
 
     async fn set_cursor_location(&self, _x: i32, _y: i32, _w: i32, _h: i32) {}
@@ -670,25 +670,37 @@ pub fn run_ibus_daemon() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::{PROP_DANDA, PROP_PREETI};
+    use crate::engine::{
+        PROP_CLEAR_LEARNED, PROP_DANDA, PROP_PREETI, PROP_TYPE_NORMAL, PROP_TYPE_TOGGLE,
+    };
 
     #[test]
     fn ibus_property_and_prop_list_variants_serialize_cleanly() {
         let props = vec![
             PanelProperty {
                 key: PROP_PREETI,
+                prop_type: PROP_TYPE_TOGGLE,
                 label: "Preeti Output",
                 tooltip: "Output Nepali text in Preeti encoding instead of Unicode",
                 checked: true,
             },
             PanelProperty {
                 key: PROP_DANDA,
+                prop_type: PROP_TYPE_TOGGLE,
                 label: "Convert '.' to Danda (।)",
                 tooltip: "Convert period to Nepali danda after Devanagari words",
                 checked: false,
             },
+            PanelProperty {
+                key: PROP_CLEAR_LEARNED,
+                prop_type: PROP_TYPE_NORMAL,
+                label: "Clear Learned Words",
+                tooltip: "Forget all learned Nepali word choices",
+                checked: false,
+            },
         ];
-        let _prop_variant = make_ibus_property(&props[0]);
+        let _toggle_variant = make_ibus_property(&props[0]);
+        let _normal_variant = make_ibus_property(&props[2]);
         let _list_variant = make_ibus_prop_list(&props);
     }
 
@@ -730,7 +742,7 @@ mod tests {
                 .call(|reply| ContextRequest::PanelProperties { reply })
                 .await
                 .unwrap();
-            assert_eq!(props.len(), 4);
+            assert_eq!(props.len(), 5);
 
             let destroy_actions = ctx1.call_destroy().await;
             assert!(destroy_actions.contains(&Action::HidePreedit));

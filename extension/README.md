@@ -1,6 +1,6 @@
 # Nepali Roman Keyboard, browser extension
 
-Type Romanized Nepali in any text field and get Devanagari as you type. The v6 Pro model and its sentence-context scorer run inside the extension, so nothing leaves your machine. Works in Chrome, Edge and Brave (Manifest V3).
+Type Romanized Nepali in any text field and get Devanagari as you type. The on-device GGUF model and sentence-context scorer run inside the extension, so nothing leaves your machine. Works in Chrome, Edge and Brave (Manifest V3).
 
 ## What it does
 
@@ -21,12 +21,12 @@ After you update the extension, reload the tabs that were already open. Old tabs
 ## Build
 
 ```sh
-npm i --prefix /tmp/ort onnxruntime-web@1.20.1
-ORT_DIR=/tmp/ort node scripts/build_extension.mjs   # writes dist/tlm-keyboard-extension.zip
+./scripts/fetch-models.sh
+node scripts/build_extension.mjs   # writes dist/tlm-keyboard-extension.zip
 ```
 
-The build copies the engine and the model files into `extension/` and vendors the ONNX Runtime WebAssembly files, because Manifest V3 does not allow remote code.
+The build copies the engine, the compact GGUF WebAssembly runtime, and the model files into `extension/`, because Manifest V3 does not allow remote code.
 
 ## How it is put together
 
-`content.js` runs in every frame and handles keys and the candidate bar. It asks `background.js` (the service worker), which forwards the request to `offscreen.js`. That page hosts ONNX Runtime Web (WebAssembly, one thread, no cross-origin isolation needed) and the engine. Candidates are cached per word, and the model is warmed up at startup.
+`content.js` runs in every frame and handles keys and the candidate bar. It asks `background.js` (the service worker), which forwards the request to `offscreen.js`. That page hosts the GGUF WebAssembly runtime and the engine (with sentence-context scoring). Candidates are cached per word/context, and the model is warmed up at startup.
