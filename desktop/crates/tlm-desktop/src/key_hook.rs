@@ -27,6 +27,30 @@ pub enum InputEvent {
     ButtonPress(Option<(f64, f64)>),
 }
 
+/// Maps popup navigation and selection keys to distinct bit positions for lock-free
+/// active-grab status queries on Linux X11.
+#[cfg(target_os = "linux")]
+fn key_grab_bit(key: Key) -> u32 {
+    match key {
+        Key::Escape => 1 << 0,
+        Key::Return => 1 << 1,
+        Key::KpReturn => 1 << 2,
+        Key::UpArrow => 1 << 3,
+        Key::DownArrow => 1 << 4,
+        Key::Num1 => 1 << 5,
+        Key::Num2 => 1 << 6,
+        Key::Num3 => 1 << 7,
+        Key::Num4 => 1 << 8,
+        Key::Num5 => 1 << 9,
+        Key::Kp1 => 1 << 10,
+        Key::Kp2 => 1 << 11,
+        Key::Kp3 => 1 << 12,
+        Key::Kp4 => 1 << 13,
+        Key::Kp5 => 1 << 14,
+        _ => 0,
+    }
+}
+
 /// Controls dynamic key grabbing for platforms that separate passive observation from active
 /// key grabbing (Linux X11). On Windows and macOS, suppression happens inline in the hook
 /// callback so this handle is a zero-cost no-op.
@@ -34,6 +58,8 @@ pub enum InputEvent {
 pub struct GrabController {
     #[cfg(target_os = "linux")]
     inner: std::sync::Arc<std::sync::Mutex<linux_grab::X11GrabState>>,
+    #[cfg(target_os = "linux")]
+    grabbed_mask: std::sync::Arc<std::sync::atomic::AtomicU32>,
 }
 
 impl GrabController {
@@ -41,19 +67,25 @@ impl GrabController {
         Self {
             #[cfg(target_os = "linux")]
             inner: std::sync::Arc::new(std::sync::Mutex::new(linux_grab::X11GrabState::new())),
+            #[cfg(target_os = "linux")]
+            grabbed_mask: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)),
         }
     }
 
     /// Updates the number of visible candidates (`0` = popup hidden, `1..=5` = popup visible).
-    /// On Linux X11, grabs `Up`, `Down`, `Escape`, and digits `1..=count` when `count > 0`,
-    /// and ungrabs all keys when `count == 0`.
+    /// On Linux X11, grabs `Up`, `Down`, `Escape`, `Return`, `KpReturn`, and digits `1..=count`
+    /// when `count > 0`, and ungrabs all keys when `count == 0`.
     pub fn set_active_candidates(&self, count: usize) {
         let clamped = count.min(5);
         #[cfg(target_os = "linux")]
         {
-            if let Ok(mut guard) = self.inner.lock() {
+            let mask = if let Ok(mut guard) = self.inner.lock() {
                 guard.set_active_candidates(clamped);
-            }
+                guard.verified_mask
+            } else {
+                0
+            };
+            self.grabbed_mask.store(mask, std::sync::atomic::Ordering::Release);
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -61,9 +93,43 @@ impl GrabController {
         }
     }
 
+    /// Reports whether `key` is currently suppressed by an active OS grab/hook.
+    ///
+    /// On Windows and macOS, active hooks suppress keys inline when `KeyDecision::Suppress` is
+    /// returned, so this always returns `true`. On Linux, this performs a lock-free atomic check
+    /// against the bitmask of keys whose X11 `grab_key` cookies succeeded.
+    pub fn is_key_suppressed(&self, key: Key) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            let bit = key_grab_bit(key);
+            bit != 0 && (self.grabbed_mask.load(std::sync::atomic::Ordering::Acquire) & bit) != 0
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = key;
+            true
+        }
+    }
+
     /// Releases any active OS key grabs immediately.
     pub fn release_all(&self) {
         self.set_active_candidates(0);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_verified_keys_for_test(&self, keys: &[Key]) {
+        #[cfg(target_os = "linux")]
+        {
+            let mut mask = 0u32;
+            for &k in keys {
+                mask |= key_grab_bit(k);
+            }
+            self.grabbed_mask.store(mask, std::sync::atomic::Ordering::Release);
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = keys;
+        }
     }
 }
 
@@ -105,8 +171,8 @@ where
 // ---------------------------------------------------------------------------
 #[cfg(target_os = "linux")]
 mod linux_grab {
-    use super::{InputEvent, KeyDecision};
-    use rdev::{listen, EventType};
+    use super::{key_grab_bit, InputEvent, KeyDecision};
+    use rdev::{listen, EventType, Key};
     use x11rb::connection::Connection;
     use x11rb::protocol::xproto::{ConnectionExt, GrabMode, ModMask};
     use x11rb::rust_connection::RustConnection;
@@ -145,19 +211,23 @@ mod linux_grab {
         [ModMask::M2, ModMask::LOCK | ModMask::M2]
     }
 
+    const DIGIT_KEYS: [Key; 5] = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5];
+    const KP_DIGIT_KEYS: [Key; 5] = [Key::Kp1, Key::Kp2, Key::Kp3, Key::Kp4, Key::Kp5];
+
     struct X11GrabConn {
         conn: RustConnection,
         root: u32,
-        nav_keycodes: Vec<u8>,
+        nav_keycodes: Vec<(Key, u8)>,
         digit_keycodes: [Option<u8>; 5],
         kp_digit_keycodes: [Option<u8>; 5],
     }
 
     pub struct X11GrabState {
         conn: Option<X11GrabConn>,
-        unavailable: bool,
+        pub(super) unavailable: bool,
         pub(super) active_candidates: usize,
         pub(super) grabbed_keycodes: Vec<u8>,
+        pub(super) verified_mask: u32,
     }
 
     impl X11GrabState {
@@ -167,6 +237,7 @@ mod linux_grab {
                 unavailable: false,
                 active_candidates: 0,
                 grabbed_keycodes: Vec::new(),
+                verified_mask: 0,
             }
         }
 
@@ -215,11 +286,15 @@ mod linux_grab {
             };
 
             let mut nav_keycodes = Vec::with_capacity(5);
-            for sym in [XK_ESCAPE, XK_RETURN, XK_KP_RETURN, XK_UP, XK_DOWN] {
+            for (key, sym) in [
+                (Key::Escape, XK_ESCAPE),
+                (Key::Return, XK_RETURN),
+                (Key::KpReturn, XK_KP_RETURN),
+                (Key::UpArrow, XK_UP),
+                (Key::DownArrow, XK_DOWN),
+            ] {
                 if let Some(kc) = find_keycode(sym) {
-                    if !nav_keycodes.contains(&kc) {
-                        nav_keycodes.push(kc);
-                    }
+                    nav_keycodes.push((key, kc));
                 }
             }
             let digit_keycodes = [
@@ -256,6 +331,7 @@ mod linux_grab {
                 return;
             }
             let prev_grabbed = std::mem::take(&mut self.grabbed_keycodes);
+            self.verified_mask = 0;
             let Some(c) = self.ensure_conn() else {
                 self.active_candidates = 0;
                 return;
@@ -267,61 +343,69 @@ mod linux_grab {
             }
 
             let mut next_grabbed = Vec::new();
+            let mut verified_mask = 0u32;
             if count > 0 {
                 let base_masks = base_lock_masks();
                 let num_masks = numlock_masks();
-                for &kc in &c.nav_keycodes {
-                    for &mask in &base_masks {
-                        let _ = c.conn.grab_key(
+                let mut pending = Vec::new();
+
+                let mut queue_grab = |key: Key, kc: u8, masks: &[ModMask]| {
+                    let mut cookies = Vec::with_capacity(masks.len());
+                    let mut send_failed = false;
+                    for &mask in masks {
+                        match c.conn.grab_key(
                             false,
                             c.root,
                             mask,
                             kc,
                             GrabMode::ASYNC,
                             GrabMode::ASYNC,
-                        );
+                        ) {
+                            Ok(cookie) => cookies.push(cookie),
+                            Err(_) => send_failed = true,
+                        }
                     }
-                    next_grabbed.push(kc);
+                    pending.push((key, kc, cookies, send_failed));
+                };
+
+                for &(key, kc) in &c.nav_keycodes {
+                    queue_grab(key, kc, &base_masks);
                 }
-                for &opt_kc in &c.digit_keycodes[..count] {
+                for (i, &opt_kc) in c.digit_keycodes[..count].iter().enumerate() {
                     if let Some(kc) = opt_kc {
-                        for &mask in &base_masks {
-                            let _ = c.conn.grab_key(
-                                false,
-                                c.root,
-                                mask,
-                                kc,
-                                GrabMode::ASYNC,
-                                GrabMode::ASYNC,
-                            );
-                        }
-                        if !next_grabbed.contains(&kc) {
-                            next_grabbed.push(kc);
-                        }
+                        queue_grab(DIGIT_KEYS[i], kc, &base_masks);
                     }
                 }
-                for &opt_kc in &c.kp_digit_keycodes[..count] {
+                for (i, &opt_kc) in c.kp_digit_keycodes[..count].iter().enumerate() {
                     if let Some(kc) = opt_kc {
-                        for &mask in &num_masks {
-                            let _ = c.conn.grab_key(
-                                false,
-                                c.root,
-                                mask,
-                                kc,
-                                GrabMode::ASYNC,
-                                GrabMode::ASYNC,
-                            );
-                        }
-                        if !next_grabbed.contains(&kc) {
-                            next_grabbed.push(kc);
-                        }
+                        queue_grab(KP_DIGIT_KEYS[i], kc, &num_masks);
                     }
                 }
+
+                let _ = c.conn.flush();
+                for (key, kc, cookies, send_failed) in pending {
+                    let mut any_ok = false;
+                    let mut all_ok = !send_failed && !cookies.is_empty();
+                    for cookie in cookies {
+                        match cookie.check() {
+                            Ok(()) => any_ok = true,
+                            Err(_) => all_ok = false,
+                        }
+                    }
+                    if any_ok && !next_grabbed.contains(&kc) {
+                        next_grabbed.push(kc);
+                    }
+                    if all_ok {
+                        verified_mask |= key_grab_bit(key);
+                    }
+                }
+            } else {
+                let _ = c.conn.flush();
             }
 
-            let _ = c.conn.flush();
             while let Ok(Some(_)) = c.conn.poll_for_event() {}
             self.grabbed_keycodes = next_grabbed;
+            self.verified_mask = verified_mask;
             self.active_candidates = count;
         }
     }
@@ -837,8 +921,11 @@ mod linux_tests {
     };
     use x11rb::rust_connection::RustConnection;
 
+    static X11_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn x11_grab_controller_grabs_and_releases_keys_and_active_window_anchors() {
+        let _x11_guard = X11_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         if std::env::var_os("DISPLAY").is_none() {
             return;
         }
@@ -890,6 +977,9 @@ mod linux_tests {
 
         // Verify GrabController grabs 3 candidates + nav keys and releases them cleanly.
         let grab = GrabController::new();
+        assert!(!grab.is_key_suppressed(Key::Return));
+        assert!(!grab.is_key_suppressed(Key::Num1));
+
         grab.set_active_candidates(3);
         {
             let st = grab.inner.lock().unwrap();
@@ -900,12 +990,25 @@ mod linux_tests {
                 st.grabbed_keycodes
             );
         }
+        assert!(grab.is_key_suppressed(Key::Return));
+        assert!(grab.is_key_suppressed(Key::Escape));
+        assert!(grab.is_key_suppressed(Key::UpArrow));
+        assert!(grab.is_key_suppressed(Key::DownArrow));
+        assert!(grab.is_key_suppressed(Key::Num1));
+        assert!(grab.is_key_suppressed(Key::Num2));
+        assert!(grab.is_key_suppressed(Key::Num3));
+        assert!(!grab.is_key_suppressed(Key::Num4));
+        assert!(!grab.is_key_suppressed(Key::Num5));
+
         grab.release_all();
         {
             let st = grab.inner.lock().unwrap();
             assert_eq!(st.active_candidates, 0);
             assert!(st.grabbed_keycodes.is_empty());
+            assert_eq!(st.verified_mask, 0);
         }
+        assert!(!grab.is_key_suppressed(Key::Return));
+        assert!(!grab.is_key_suppressed(Key::Num1));
 
         // Verify caret::caret_anchor() resolves the active X11 window bounds rather than (0, 0) pointer.
         let anchor = crate::caret::caret_anchor().expect("expected X11 active window anchor");
@@ -916,5 +1019,85 @@ mod linux_tests {
 
         let _ = conn.destroy_window(win);
         let _ = conn.flush();
+    }
+
+    #[test]
+    fn x11_grab_controller_reports_failed_grab_on_conflict_and_unavailable() {
+        let _x11_guard = X11_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // 1. Unavailable X11 state always reports false for all keys.
+        let unavailable_grab = GrabController::new();
+        {
+            let mut st = unavailable_grab.inner.lock().unwrap();
+            st.unavailable = true;
+        }
+        unavailable_grab.set_active_candidates(5);
+        assert!(!unavailable_grab.is_key_suppressed(Key::Return));
+        assert!(!unavailable_grab.is_key_suppressed(Key::Num1));
+        assert!(!unavailable_grab.is_key_suppressed(Key::Escape));
+
+        // 2. Real X11 BadAccess conflict: another client holds Return, so Return fails while
+        //    non-conflicting keys (Num1..=Num3) succeed.
+        if std::env::var_os("DISPLAY").is_none() {
+            return;
+        }
+        let Ok((other_conn, screen_num)) = RustConnection::connect(None) else {
+            return;
+        };
+        let root = other_conn.setup().roots[screen_num].root;
+        let min_kc = other_conn.setup().min_keycode;
+        let max_kc = other_conn.setup().max_keycode;
+        let count = max_kc.saturating_sub(min_kc).saturating_add(1);
+        let Ok(reply) = other_conn
+            .get_keyboard_mapping(min_kc, count)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .ok_or(())
+        else {
+            return;
+        };
+        let per = reply.keysyms_per_keycode as usize;
+        let return_kc = reply
+            .keysyms
+            .chunks(per)
+            .enumerate()
+            .find_map(|(idx, chunk)| {
+                if chunk.contains(&0xff0d) {
+                    Some(min_kc.saturating_add(idx as u8))
+                } else {
+                    None
+                }
+            });
+        let Some(return_kc) = return_kc else {
+            return;
+        };
+
+        // Hold a conflicting grab on Return (bare mask) from the second X11 client.
+        other_conn
+            .grab_key(
+                false,
+                root,
+                x11rb::protocol::xproto::ModMask::from(0u16),
+                return_kc,
+                x11rb::protocol::xproto::GrabMode::ASYNC,
+                x11rb::protocol::xproto::GrabMode::ASYNC,
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+
+        let grab = GrabController::new();
+        grab.set_active_candidates(3);
+        assert!(
+            !grab.is_key_suppressed(Key::Return),
+            "Return must be reported unsuppressed when another X11 client holds the grab"
+        );
+        assert!(grab.is_key_suppressed(Key::Num1));
+        assert!(grab.is_key_suppressed(Key::Num2));
+        assert!(grab.is_key_suppressed(Key::Num3));
+        assert!(!grab.is_key_suppressed(Key::Num4));
+
+        grab.release_all();
+        let _ = other_conn.ungrab_key(return_kc, root, x11rb::protocol::xproto::ModMask::ANY);
+        let _ = other_conn.flush();
     }
 }
