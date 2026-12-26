@@ -899,10 +899,17 @@ impl Hybrid {
     pub fn keeps_latin(&self, t: &str) -> bool {
         let lower = t.replace('\u{2019}', "'").to_lowercase();
         let k = lower.trim_end_matches('\'');
-        if self.keep.contains(k)
-            || (self.chat_keep() && self.chat_keep_words.contains(k))
-            || is_english_contraction(k)
-        {
+        let in_active = |s: &str| self.keep.contains(s) || (self.chat_keep() && self.chat_keep_words.contains(s));
+        if in_active(k) {
+            return true;
+        }
+        if k.contains('-') {
+            let stripped = k.replace('-', "");
+            if !stripped.is_empty() && in_active(&stripped) {
+                return true;
+            }
+        }
+        if is_english_contraction(k) {
             return true;
         }
         t.chars().count() >= 2 && t == t.to_uppercase()
@@ -1124,6 +1131,81 @@ mod tests {
             .map(|(t, _)| t)
             .collect();
         assert_eq!(toks, vec!["6a", " ", "garey", " ", "bro", " ", "lol", " ", "6", " ", "60", " ", "2080", " ", "6am"]);
+    }
+
+    #[test]
+    fn hyphenated_keep_compounds_and_nepali_reduplications() {
+        let base = ["gen-z", "wi-fi", "wifi", "t-shirt", "pre-payment", "check-in", "e-commerce", "x-ray"];
+        let chat = ["e-sewa", "esewa"];
+        let meta = parse_meta(&make_stub_meta(true, &base, &chat)).expect("valid meta");
+
+        let keeps = |m: &Meta, chat_on: bool, t: &str| -> bool {
+            let lower = t.replace('\u{2019}', "'").to_lowercase();
+            let k = lower.trim_end_matches('\'');
+            let in_active = |s: &str| m.keep.contains(s) || (chat_on && m.chat_keep.contains(s));
+            if in_active(k) {
+                return true;
+            }
+            if k.contains('-') {
+                let stripped = k.replace('-', "");
+                if !stripped.is_empty() && in_active(&stripped) {
+                    return true;
+                }
+            }
+            is_english_contraction(k) || (t.chars().count() >= 2 && t == t.to_uppercase())
+        };
+
+        // Single internal hyphens stay intact in tokenize_text; leading, trailing, and double hyphens split
+        let toks = |s: &str| -> Vec<String> { Engine::tokenize_text(s).into_iter().map(|(t, _)| t).collect() };
+        assert_eq!(toks("gen-z e-sewa wi-fi t-shirt pre-payment check-in e-commerce x-ray"), vec![
+            "gen-z", " ", "e-sewa", " ", "wi-fi", " ", "t-shirt", " ",
+            "pre-payment", " ", "check-in", " ", "e-commerce", " ", "x-ray",
+        ]);
+        assert_eq!(toks("-ghar"), vec!["-", "ghar"]);
+        assert_eq!(toks("ghar-"), vec!["ghar", "-"]);
+        assert_eq!(toks("a--b"), vec!["a", "-", "-", "b"]);
+
+        // Kept compounds (including case variants) stay intact after expansion
+        for tok in ["gen-z", "e-sewa", "wi-fi", "t-shirt", "pre-payment", "check-in", "e-commerce", "x-ray", "Gen-Z", "E-Sewa", "Wi-Fi", "X-Ray"] {
+            assert!(keeps(&meta, true, tok), "expected keeps({tok:?}) == true");
+            let expanded: Vec<String> = Engine::expand_tokens_with(Engine::tokenize_text(tok), |t| keeps(&meta, true, t))
+                .into_iter()
+                .map(|(t, _)| t)
+                .collect();
+            assert_eq!(expanded, vec![tok]);
+        }
+
+        // Nepali reduplications are not kept and expand back into [part, "-", part]
+        for (inp, exp) in [
+            ("ram-ram", vec!["ram", "-", "ram"]),
+            ("ghar-ghar", vec!["ghar", "-", "ghar"]),
+            ("sano-sano", vec!["sano", "-", "sano"]),
+            ("aaja-bholi", vec!["aaja", "-", "bholi"]),
+        ] {
+            assert!(!keeps(&meta, true, inp), "expected keeps({inp:?}) == false");
+            let expanded: Vec<String> = Engine::expand_tokens_with(Engine::tokenize_text(inp), |t| keeps(&meta, true, t))
+                .into_iter()
+                .map(|(t, _)| t)
+                .collect();
+            assert_eq!(expanded, exp);
+        }
+
+        // Hyphen-stripped fallback matches wifi / esewa even without hyphenated entries in meta
+        let stripped_meta = parse_meta(&make_stub_meta(true, &["wifi"], &["esewa"])).expect("valid meta");
+        assert!(keeps(&stripped_meta, true, "wi-fi"));
+        assert!(keeps(&stripped_meta, true, "Wi-Fi"));
+        assert!(keeps(&stripped_meta, true, "e-sewa"));
+        assert!(keeps(&stripped_meta, true, "E-Sewa"));
+
+        // When chat_keep is off, e-sewa splits while base keep compounds stay intact
+        assert!(keeps(&meta, false, "gen-z"));
+        assert!(keeps(&meta, false, "wi-fi"));
+        assert!(!keeps(&meta, false, "e-sewa"));
+        let expanded_off: Vec<String> = Engine::expand_tokens_with(Engine::tokenize_text("e-sewa"), |t| keeps(&meta, false, t))
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect();
+        assert_eq!(expanded_off, vec!["e", "-", "sewa"]);
     }
 }
 
