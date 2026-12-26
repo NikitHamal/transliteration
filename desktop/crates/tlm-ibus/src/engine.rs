@@ -7,7 +7,8 @@
 
 use crate::config::{self, Config, OutputFormat};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use tlm_core::span::{is_guarded_span, SpanBuffer};
 use tlm_core::Engine;
@@ -127,18 +128,189 @@ impl EngineBackend {
     }
 }
 
-/// Shared engine resources (lazy-loaded model, learned words, settings, and idle timer)
-/// shared across all per-window `IbusEngineState` instances.
-pub struct SharedEngine {
+enum PersistMsg {
+    SaveUser {
+        path: PathBuf,
+        entries: Vec<(String, String)>,
+    },
+    SaveConfig {
+        path: PathBuf,
+        config: Config,
+    },
+    #[cfg(test)]
+    Flush(mpsc::Sender<()>),
+    Shutdown,
+}
+
+#[cfg(test)]
+type TestLoader = Arc<dyn Fn() -> Result<EngineBackend, String> + Send + Sync>;
+
+#[cfg(test)]
+type TestWriteHook = Arc<dyn Fn() + Send + Sync>;
+
+fn spawn_persistence_worker(
+    rx: mpsc::Receiver<PersistMsg>,
+    #[cfg(test)] write_hook: Option<TestWriteHook>,
+) -> Option<JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("tlm-ibus-persist".into())
+        .spawn(move || {
+            let mut pending_user: Option<(PathBuf, Vec<(String, String)>)> = None;
+            let mut pending_config: Option<(PathBuf, Config)> = None;
+            #[cfg(test)]
+            let mut flush_waiters: Vec<mpsc::Sender<()>> = Vec::new();
+            let mut shutdown = false;
+
+            loop {
+                let first = match rx.recv() {
+                    Ok(msg) => msg,
+                    Err(_) => break,
+                };
+
+                let mut absorb = |msg: PersistMsg| match msg {
+                    PersistMsg::SaveUser { path, entries } => {
+                        pending_user = Some((path, entries));
+                    }
+                    PersistMsg::SaveConfig { path, config } => {
+                        pending_config = Some((path, config));
+                    }
+                    #[cfg(test)]
+                    PersistMsg::Flush(ack) => {
+                        flush_waiters.push(ack);
+                    }
+                    PersistMsg::Shutdown => {
+                        shutdown = true;
+                    }
+                };
+
+                absorb(first);
+                while let Ok(msg) = rx.try_recv() {
+                    absorb(msg);
+                }
+
+                if let Some((path, entries)) = pending_user.take() {
+                    #[cfg(test)]
+                    if let Some(ref hook) = write_hook {
+                        hook();
+                    }
+                    config::save_user_to(&path, &entries);
+                }
+                if let Some((path, cfg)) = pending_config.take() {
+                    #[cfg(test)]
+                    if let Some(ref hook) = write_hook {
+                        hook();
+                    }
+                    let _ = config::save_to(&path, &cfg);
+                }
+
+                #[cfg(test)]
+                for ack in flush_waiters.drain(..) {
+                    let _ = ack.send(());
+                }
+
+                if shutdown {
+                    break;
+                }
+            }
+        })
+        .ok()
+}
+
+struct SharedEngineInner {
     backend: Option<EngineBackend>,
+    loading: bool,
     data_dir: Option<PathBuf>,
     config_path: PathBuf,
     learned_path: PathBuf,
     user: Vec<(String, String)>,
+    pending_picks: Vec<(String, String)>,
     config: Config,
     last_used: Instant,
     active_preedits: usize,
     model_error_notified: bool,
+    persist_tx: Option<mpsc::Sender<PersistMsg>>,
+    user_dirty: bool,
+    config_dirty: bool,
+    #[cfg(test)]
+    loader: Option<TestLoader>,
+}
+
+struct LoadGuard<'a> {
+    shared: &'a SharedEngine,
+    active: bool,
+}
+
+impl<'a> LoadGuard<'a> {
+    fn new(shared: &'a SharedEngine) -> Self {
+        Self {
+            shared,
+            active: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for LoadGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            if let Ok(mut inner) = self.shared.inner.lock() {
+                inner.loading = false;
+                inner.pending_picks.clear();
+            }
+            self.shared.load_cv.notify_all();
+        }
+    }
+}
+
+/// Shared engine resources (lazy-loaded model, learned words, settings, and idle timer)
+/// shared across all per-window `IbusEngineState` instances.
+pub struct SharedEngine {
+    inner: Mutex<SharedEngineInner>,
+    load_cv: Condvar,
+    persist_thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Drop for SharedEngine {
+    fn drop(&mut self) {
+        let (tx, user_dirty, config_dirty, learned_path, user, config_path, cfg) = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                inner.persist_tx.take(),
+                inner.user_dirty,
+                inner.config_dirty,
+                inner.learned_path.clone(),
+                inner.user.clone(),
+                inner.config_path.clone(),
+                inner.config.clone(),
+            )
+        };
+
+        let mut worker_ok = false;
+        if let Some(tx) = tx {
+            let sent = tx.send(PersistMsg::Shutdown).is_ok();
+            drop(tx);
+            if let Some(handle) = self
+                .persist_thread
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
+                worker_ok = sent && handle.join().is_ok();
+            }
+        }
+
+        if !worker_ok {
+            if user_dirty {
+                config::save_user_to(&learned_path, &user);
+            }
+            if config_dirty {
+                let _ = config::save_to(&config_path, &cfg);
+            }
+        }
+    }
 }
 
 impl SharedEngine {
@@ -149,16 +321,34 @@ impl SharedEngine {
         cfg: Config,
     ) -> Self {
         let user = config::load_user_from(&learned_path);
+        let (tx, rx) = mpsc::channel();
+        let handle = spawn_persistence_worker(
+            rx,
+            #[cfg(test)]
+            None,
+        );
+        let persist_tx = handle.as_ref().map(|_| tx);
         Self {
-            backend: None,
-            data_dir,
-            config_path,
-            learned_path,
-            user,
-            config: cfg,
-            last_used: Instant::now(),
-            active_preedits: 0,
-            model_error_notified: false,
+            inner: Mutex::new(SharedEngineInner {
+                backend: None,
+                loading: false,
+                data_dir,
+                config_path,
+                learned_path,
+                user,
+                pending_picks: Vec::new(),
+                config: cfg,
+                last_used: Instant::now(),
+                active_preedits: 0,
+                model_error_notified: false,
+                persist_tx,
+                user_dirty: false,
+                config_dirty: false,
+                #[cfg(test)]
+                loader: None,
+            }),
+            load_cv: Condvar::new(),
+            persist_thread: Mutex::new(handle),
         }
     }
 
@@ -169,133 +359,353 @@ impl SharedEngine {
         learned_path: PathBuf,
         cfg: Config,
     ) -> Self {
+        Self::with_backend_and_hook(backend, config_path, learned_path, cfg, None)
+    }
+
+    #[cfg(test)]
+    fn with_backend_and_hook(
+        backend: EngineBackend,
+        config_path: PathBuf,
+        learned_path: PathBuf,
+        cfg: Config,
+        write_hook: Option<TestWriteHook>,
+    ) -> Self {
         let user = config::load_user_from(&learned_path);
         let mut backend = backend;
         for (r, w) in &user {
             backend.learn(r, w);
         }
+        let (tx, rx) = mpsc::channel();
+        let handle = spawn_persistence_worker(rx, write_hook);
+        let persist_tx = handle.as_ref().map(|_| tx);
         Self {
-            backend: Some(backend),
-            data_dir: None,
-            config_path,
-            learned_path,
-            user,
-            config: cfg,
-            last_used: Instant::now(),
-            active_preedits: 0,
-            model_error_notified: false,
+            inner: Mutex::new(SharedEngineInner {
+                backend: Some(backend),
+                loading: false,
+                data_dir: None,
+                config_path,
+                learned_path,
+                user,
+                pending_picks: Vec::new(),
+                config: cfg,
+                last_used: Instant::now(),
+                active_preedits: 0,
+                model_error_notified: false,
+                persist_tx,
+                user_dirty: false,
+                config_dirty: false,
+                loader: None,
+            }),
+            load_cv: Condvar::new(),
+            persist_thread: Mutex::new(handle),
         }
     }
 
-    /// Release model memory if idle for longer than `idle_secs` and no context has an active preedit.
-    pub fn reclaim_if_idle(&mut self) -> bool {
-        if self.backend.is_some()
-            && self.active_preedits == 0
-            && self.last_used.elapsed() >= Duration::from_secs(self.config.idle_secs)
-        {
-            self.backend = None;
+    #[cfg(test)]
+    fn with_loader(
+        loader: TestLoader,
+        config_path: PathBuf,
+        learned_path: PathBuf,
+        cfg: Config,
+    ) -> Self {
+        let user = config::load_user_from(&learned_path);
+        let (tx, rx) = mpsc::channel();
+        let handle = spawn_persistence_worker(rx, None);
+        let persist_tx = handle.as_ref().map(|_| tx);
+        Self {
+            inner: Mutex::new(SharedEngineInner {
+                backend: None,
+                loading: false,
+                data_dir: None,
+                config_path,
+                learned_path,
+                user,
+                pending_picks: Vec::new(),
+                config: cfg,
+                last_used: Instant::now(),
+                active_preedits: 0,
+                model_error_notified: false,
+                persist_tx,
+                user_dirty: false,
+                config_dirty: false,
+                loader: Some(loader),
+            }),
+            load_cv: Condvar::new(),
+            persist_thread: Mutex::new(handle),
+        }
+    }
+
+    /// Release model memory if idle for longer than `idle_secs`, no model load is in progress,
+    /// and no context has an active preedit. Drops the backend and releases memory outside the lock.
+    pub fn reclaim_if_idle(&self) -> bool {
+        let old_backend = {
+            let mut inner = self.inner.lock().unwrap();
+            if !inner.loading
+                && inner.backend.is_some()
+                && inner.active_preedits == 0
+                && inner.last_used.elapsed() >= Duration::from_secs(inner.config.idle_secs)
+            {
+                inner.backend.take()
+            } else {
+                None
+            }
+        };
+        if let Some(backend) = old_backend {
+            drop(backend);
             tlm_core::release_memory();
             return true;
         }
         false
     }
 
-    fn ensure_engine(&mut self) -> Result<&mut EngineBackend, ModelLoadError> {
-        self.last_used = Instant::now();
-        if self.backend.is_none() {
-            let Some(dir) = self.data_dir.as_ref() else {
-                eprintln!("tlm-ibus: language data directory not found");
-                return if !self.model_error_notified {
-                    self.model_error_notified = true;
-                    Err(ModelLoadError::Missing)
-                } else {
-                    Err(ModelLoadError::AlreadyNotified)
-                };
-            };
-            match Engine::load_dir(dir) {
-                Ok(mut e) => {
-                    for (r, w) in &self.user {
-                        e.learn(r, w);
-                    }
-                    self.backend = Some(EngineBackend::Real(e));
-                    self.model_error_notified = false;
+    fn suggest_for_preedit(
+        &self,
+        pre: &str,
+        prev: Option<&str>,
+    ) -> Result<Vec<String>, ModelLoadError> {
+        let mut inner = self.inner.lock().unwrap();
+        inner.last_used = Instant::now();
+
+        if inner.backend.is_none() {
+            if inner.loading {
+                while inner.loading {
+                    inner = self.load_cv.wait(inner).unwrap();
                 }
-                Err(err) => {
-                    eprintln!("tlm-ibus: failed to load model from {}: {err}", dir.display());
-                    return if !self.model_error_notified {
-                        self.model_error_notified = true;
+                inner.last_used = Instant::now();
+                if inner.backend.is_none() {
+                    return if !inner.model_error_notified {
+                        inner.model_error_notified = true;
                         Err(ModelLoadError::LoadFailed)
                     } else {
                         Err(ModelLoadError::AlreadyNotified)
                     };
                 }
+            } else {
+                #[cfg(test)]
+                let test_loader = inner.loader.clone();
+                let dir = inner.data_dir.clone();
+
+                #[cfg(test)]
+                let has_source = test_loader.is_some() || dir.is_some();
+                #[cfg(not(test))]
+                let has_source = dir.is_some();
+
+                if !has_source {
+                    eprintln!("tlm-ibus: language data directory not found");
+                    return if !inner.model_error_notified {
+                        inner.model_error_notified = true;
+                        Err(ModelLoadError::Missing)
+                    } else {
+                        Err(ModelLoadError::AlreadyNotified)
+                    };
+                }
+
+                inner.loading = true;
+                inner.pending_picks.clear();
+                let user_snapshot = inner.user.clone();
+                drop(inner);
+
+                let mut guard = LoadGuard::new(self);
+                let load_result: Result<EngineBackend, String> = {
+                    #[cfg(test)]
+                    {
+                        if let Some(loader) = test_loader {
+                            loader()
+                        } else {
+                            let d = dir.as_ref().unwrap();
+                            Engine::load_dir(d)
+                                .map(EngineBackend::Real)
+                                .map_err(|e| format!("{}: {e}", d.display()))
+                        }
+                    }
+                    #[cfg(not(test))]
+                    {
+                        let d = dir.as_ref().unwrap();
+                        Engine::load_dir(d)
+                            .map(EngineBackend::Real)
+                            .map_err(|e| format!("{}: {e}", d.display()))
+                    }
+                };
+
+                let loaded_backend = match load_result {
+                    Ok(mut backend) => {
+                        for (r, w) in &user_snapshot {
+                            backend.learn(r, w);
+                        }
+                        Ok(backend)
+                    }
+                    Err(err) => Err(err),
+                };
+
+                inner = self.inner.lock().unwrap();
+                inner.loading = false;
+                guard.disarm();
+                inner.last_used = Instant::now();
+
+                match loaded_backend {
+                    Ok(mut backend) => {
+                        for (r, w) in inner.pending_picks.drain(..) {
+                            backend.learn(&r, &w);
+                        }
+                        inner.backend = Some(backend);
+                        inner.model_error_notified = false;
+                        self.load_cv.notify_all();
+                    }
+                    Err(err) => {
+                        inner.pending_picks.clear();
+                        eprintln!("tlm-ibus: failed to load model from {err}");
+                        let load_err = if !inner.model_error_notified {
+                            inner.model_error_notified = true;
+                            ModelLoadError::LoadFailed
+                        } else {
+                            ModelLoadError::AlreadyNotified
+                        };
+                        self.load_cv.notify_all();
+                        return Err(load_err);
+                    }
+                }
             }
         }
-        Ok(self.backend.as_mut().unwrap())
-    }
 
-    fn record_pick(&mut self, roman: &str, chosen: &str) {
-        let key = roman.to_ascii_lowercase();
-        self.user.retain(|(r, _)| r.to_ascii_lowercase() != key);
-        self.user.push((key, chosen.to_string()));
-        if let Some(e) = self.backend.as_mut() {
-            e.learn(roman, chosen);
+        let engine = inner.backend.as_ref().unwrap();
+        if engine.is_word(pre) {
+            Ok(engine.suggest_with_context(pre, prev, MAX_CANDIDATES))
+        } else {
+            Ok(vec![pre.to_string()])
         }
-        config::save_user_to(&self.learned_path, &self.user);
     }
 
-    pub fn panel_properties(&self) -> Vec<PanelProperty> {
+    fn record_pick_locked(inner: &mut SharedEngineInner, roman: &str, chosen: &str) {
+        let key = roman.to_ascii_lowercase();
+        inner.user.retain(|(r, _)| r.to_ascii_lowercase() != key);
+        inner.user.push((key.clone(), chosen.to_string()));
+        if let Some(e) = inner.backend.as_mut() {
+            e.learn(roman, chosen);
+        } else if inner.loading {
+            inner.pending_picks.push((key, chosen.to_string()));
+        }
+        inner.user_dirty = true;
+        if let Some(tx) = inner.persist_tx.as_ref() {
+            let _ = tx.send(PersistMsg::SaveUser {
+                path: inner.learned_path.clone(),
+                entries: inner.user.clone(),
+            });
+        }
+    }
+
+    #[cfg(test)]
+    fn record_pick(&self, roman: &str, chosen: &str) {
+        let mut inner = self.inner.lock().unwrap();
+        Self::record_pick_locked(&mut inner, roman, chosen);
+    }
+
+    fn record_pick_and_get_output_settings(
+        &self,
+        roman: &str,
+        chosen: &str,
+        learn: bool,
+    ) -> (bool, OutputFormat) {
+        let mut inner = self.inner.lock().unwrap();
+        if learn && !roman.is_empty() && chosen != roman {
+            Self::record_pick_locked(&mut inner, roman, chosen);
+        }
+        (inner.config.danda, inner.config.output_format)
+    }
+
+    fn output_settings(&self) -> (bool, OutputFormat) {
+        let inner = self.inner.lock().unwrap();
+        (inner.config.danda, inner.config.output_format)
+    }
+
+    fn adjust_active_preedits(&self, delta: isize) {
+        if let Ok(mut inner) = self.inner.lock() {
+            if delta > 0 {
+                inner.active_preedits = inner.active_preedits.saturating_add(delta as usize);
+            } else if delta < 0 {
+                inner.active_preedits = inner.active_preedits.saturating_sub((-delta) as usize);
+            }
+        }
+    }
+
+    fn panel_properties_from_config(cfg: &Config) -> Vec<PanelProperty> {
         vec![
             PanelProperty {
                 key: PROP_PREETI,
                 label: "Preeti Output",
                 tooltip: "Output Nepali text in Preeti encoding instead of Unicode",
-                checked: self.config.output_format.is_preeti(),
+                checked: cfg.output_format.is_preeti(),
             },
             PanelProperty {
                 key: PROP_DANDA,
                 label: "Convert '.' to Danda (।)",
                 tooltip: "Convert period to Nepali danda after Devanagari words",
-                checked: self.config.danda,
+                checked: cfg.danda,
             },
         ]
     }
 
-    pub fn activate_property(&mut self, prop_name: &str, prop_state: u32) -> Option<PanelProperty> {
+    pub fn panel_properties(&self) -> Vec<PanelProperty> {
+        let inner = self.inner.lock().unwrap();
+        Self::panel_properties_from_config(&inner.config)
+    }
+
+    pub fn activate_property(&self, prop_name: &str, prop_state: u32) -> Option<PanelProperty> {
         let checked = prop_state == PROP_STATE_CHECKED;
+        let mut inner = self.inner.lock().unwrap();
         match prop_name {
             PROP_PREETI => {
-                self.config.output_format = if checked {
+                inner.config.output_format = if checked {
                     OutputFormat::Preeti
                 } else {
                     OutputFormat::Unicode
                 };
             }
             PROP_DANDA => {
-                self.config.danda = checked;
+                inner.config.danda = checked;
             }
             _ => return None,
         }
-        let _ = config::save_to(&self.config_path, &self.config);
-        self.panel_properties()
+        inner.config_dirty = true;
+        if let Some(tx) = inner.persist_tx.as_ref() {
+            let _ = tx.send(PersistMsg::SaveConfig {
+                path: inner.config_path.clone(),
+                config: inner.config.clone(),
+            });
+        }
+        Self::panel_properties_from_config(&inner.config)
             .into_iter()
             .find(|p| p.key == prop_name)
     }
 
     #[cfg(test)]
-    pub fn config(&self) -> &Config {
-        &self.config
+    pub fn flush_persistence(&self) {
+        let (ack_tx, ack_rx) = mpsc::channel();
+        let sent = {
+            let inner = self.inner.lock().unwrap();
+            inner
+                .persist_tx
+                .as_ref()
+                .is_some_and(|tx| tx.send(PersistMsg::Flush(ack_tx)).is_ok())
+        };
+        if sent {
+            let _ = ack_rx.recv();
+        }
+    }
+
+    #[cfg(test)]
+    pub fn config(&self) -> Config {
+        self.inner.lock().unwrap().config.clone()
     }
 
     #[cfg(test)]
     pub fn is_loaded(&self) -> bool {
-        self.backend.is_some()
+        self.inner.lock().unwrap().backend.is_some()
     }
 }
 
 /// Isolated per-input-context state owned by a single `IbusEngineObject`.
 pub struct IbusEngineState {
-    shared: Arc<Mutex<SharedEngine>>,
+    shared: Arc<SharedEngine>,
     preedit: String,
     span: SpanBuffer,
     candidates: Vec<String>,
@@ -307,16 +717,14 @@ pub struct IbusEngineState {
 impl Drop for IbusEngineState {
     fn drop(&mut self) {
         if self.has_active_preedit {
-            if let Ok(mut shared) = self.shared.lock() {
-                shared.active_preedits = shared.active_preedits.saturating_sub(1);
-            }
+            self.shared.adjust_active_preedits(-1);
             self.has_active_preedit = false;
         }
     }
 }
 
 impl IbusEngineState {
-    pub fn new(shared: Arc<Mutex<SharedEngine>>) -> Self {
+    pub fn new(shared: Arc<SharedEngine>) -> Self {
         Self {
             shared,
             preedit: String::new(),
@@ -349,26 +757,18 @@ impl IbusEngineState {
     }
 
     pub fn panel_properties(&self) -> Vec<PanelProperty> {
-        self.shared.lock().unwrap().panel_properties()
+        self.shared.panel_properties()
     }
 
     pub fn activate_property(&self, prop_name: &str, prop_state: u32) -> Option<PanelProperty> {
-        self.shared
-            .lock()
-            .unwrap()
-            .activate_property(prop_name, prop_state)
+        self.shared.activate_property(prop_name, prop_state)
     }
 
     fn sync_preedit_active(&mut self) {
         let now_active = !self.preedit.is_empty();
         if now_active != self.has_active_preedit {
-            if let Ok(mut shared) = self.shared.lock() {
-                if now_active {
-                    shared.active_preedits += 1;
-                } else {
-                    shared.active_preedits = shared.active_preedits.saturating_sub(1);
-                }
-            }
+            self.shared
+                .adjust_active_preedits(if now_active { 1 } else { -1 });
             self.has_active_preedit = now_active;
         }
     }
@@ -383,34 +783,25 @@ impl IbusEngineState {
         let pre = self.preedit.clone();
         let prev = self.prev_word.clone();
         let mut notify_action = None;
-        let cands = {
-            let mut shared = self.shared.lock().unwrap();
-            match shared.ensure_engine() {
-                Ok(engine) => {
-                    if engine.is_word(&pre) {
-                        engine.suggest_with_context(&pre, prev.as_deref(), MAX_CANDIDATES)
-                    } else {
-                        vec![pre.clone()]
-                    }
-                }
-                Err(ModelLoadError::Missing) => {
-                    let (title, body) = missing_model_notification();
-                    notify_action = Some(Action::Notify {
-                        title: title.to_string(),
-                        body: body.to_string(),
-                    });
-                    vec![pre.clone()]
-                }
-                Err(ModelLoadError::LoadFailed) => {
-                    let (title, body) = model_load_notification();
-                    notify_action = Some(Action::Notify {
-                        title: title.to_string(),
-                        body: body.to_string(),
-                    });
-                    vec![pre.clone()]
-                }
-                Err(ModelLoadError::AlreadyNotified) => vec![pre.clone()],
+        let cands = match self.shared.suggest_for_preedit(&pre, prev.as_deref()) {
+            Ok(cands) => cands,
+            Err(ModelLoadError::Missing) => {
+                let (title, body) = missing_model_notification();
+                notify_action = Some(Action::Notify {
+                    title: title.to_string(),
+                    body: body.to_string(),
+                });
+                vec![pre.clone()]
             }
+            Err(ModelLoadError::LoadFailed) => {
+                let (title, body) = model_load_notification();
+                notify_action = Some(Action::Notify {
+                    title: title.to_string(),
+                    body: body.to_string(),
+                });
+                vec![pre.clone()]
+            }
+            Err(ModelLoadError::AlreadyNotified) => vec![pre.clone()],
         };
         self.candidates = cands;
         self.cursor = 0;
@@ -460,13 +851,9 @@ impl IbusEngineState {
         self.cursor = 0;
         self.sync_preedit_active();
 
-        let (danda, output_format) = {
-            let mut shared = self.shared.lock().unwrap();
-            if learn && !roman.is_empty() && chosen != roman {
-                shared.record_pick(&roman, &chosen);
-            }
-            (shared.config.danda, shared.config.output_format)
-        };
+        let (danda, output_format) = self
+            .shared
+            .record_pick_and_get_output_settings(&roman, &chosen, learn);
 
         let mut out = chosen.clone();
         if let Some(ch) = suffix {
@@ -546,10 +933,7 @@ impl IbusEngineState {
         // When no preedit is active, track span, handle standalone danda, or pass through
         if self.preedit.is_empty() {
             if keyval == '.' as u32 {
-                let (danda, output_format) = {
-                    let shared = self.shared.lock().unwrap();
-                    (shared.config.danda, shared.config.output_format)
-                };
+                let (danda, output_format) = self.shared.output_settings();
                 let skip = self.span.should_skip_delimiter('.');
                 self.span.push('.');
                 if danda
@@ -815,17 +1199,17 @@ mod tests {
         std::env::temp_dir().join(format!("tlm-ibus-{tag}-{}.{ext}", std::process::id()))
     }
 
-    fn mock_shared(tag: &str, cfg: Config) -> (Arc<Mutex<SharedEngine>>, PathBuf, PathBuf) {
+    fn mock_shared(tag: &str, cfg: Config) -> (Arc<SharedEngine>, PathBuf, PathBuf) {
         let cp = temp_path(tag, "cfg");
         let lp = temp_path(tag, "tsv");
         let _ = std::fs::remove_file(&cp);
         let _ = std::fs::remove_file(&lp);
-        let shared = Arc::new(Mutex::new(SharedEngine::with_backend(
+        let shared = Arc::new(SharedEngine::with_backend(
             EngineBackend::Mock(MockEngine::new()),
             cp.clone(),
             lp.clone(),
             cfg,
-        )));
+        ));
         (shared, cp, lp)
     }
 
@@ -892,6 +1276,7 @@ mod tests {
         let (handled, actions) = st.process_key_event('3' as u32, 0);
         assert!(handled);
         assert!(actions.contains(&Action::CommitText(third.clone())));
+        shared.flush_persistence();
         assert!(Path::new(&lp).is_file(), "learned.tsv must be written");
 
         // Re-type 'kam': candidate #3 is now promoted to #1
@@ -901,12 +1286,12 @@ mod tests {
         assert_eq!(st.candidates()[0], third);
 
         // Fresh shared engine loading the same learned.tsv also promotes it to #1
-        let shared2 = Arc::new(Mutex::new(SharedEngine::with_backend(
+        let shared2 = Arc::new(SharedEngine::with_backend(
             EngineBackend::Mock(MockEngine::new()),
             cp.clone(),
             lp.clone(),
             Config::default(),
-        )));
+        ));
         let mut st2 = IbusEngineState::new(shared2);
         for ch in "kam".chars() {
             st2.process_key_event(ch as u32, 0);
@@ -1046,16 +1431,17 @@ mod tests {
             .activate_property(PROP_PREETI, PROP_STATE_CHECKED)
             .expect("preeti property should update");
         assert!(updated.checked);
-        assert_eq!(shared.lock().unwrap().config().output_format, OutputFormat::Preeti);
+        assert_eq!(shared.config().output_format, OutputFormat::Preeti);
 
         // Disable Danda via PropertyActivate
         let updated = st
             .activate_property(PROP_DANDA, PROP_STATE_UNCHECKED)
             .expect("danda property should update");
         assert!(!updated.checked);
-        assert!(!shared.lock().unwrap().config().danda);
+        assert!(!shared.config().danda);
 
         // Persisted to config file
+        shared.flush_persistence();
         let reloaded = config::load_from(&cp);
         assert_eq!(reloaded.output_format, OutputFormat::Preeti);
         assert!(!reloaded.danda);
@@ -1093,8 +1479,8 @@ mod tests {
         assert_eq!(ctx_b.preedit(), "nepal");
 
         // Idle reclaim must NOT unload while any context has an active preedit
-        assert!(!shared.lock().unwrap().reclaim_if_idle());
-        assert!(shared.lock().unwrap().is_loaded());
+        assert!(!shared.reclaim_if_idle());
+        assert!(shared.is_loaded());
 
         // Resetting ctx_a leaves ctx_b completely untouched
         let actions_a = ctx_a.reset();
@@ -1104,7 +1490,7 @@ mod tests {
         assert_eq!(ctx_b.candidates()[0], "नेपाल");
 
         // Still active in ctx_b, so reclaim still holds off
-        assert!(!shared.lock().unwrap().reclaim_if_idle());
+        assert!(!shared.reclaim_if_idle());
 
         // Commit ctx_b and verify prev_word is isolated to ctx_b
         let (_, actions_b) = ctx_b.process_key_event(KEY_SPACE, 0);
@@ -1113,8 +1499,8 @@ mod tests {
         assert_eq!(ctx_a.prev_word(), None);
 
         // Now all contexts have empty preedit, so idle reclaim succeeds
-        assert!(shared.lock().unwrap().reclaim_if_idle());
-        assert!(!shared.lock().unwrap().is_loaded());
+        assert!(shared.reclaim_if_idle());
+        assert!(!shared.is_loaded());
 
         let _ = std::fs::remove_file(&cp);
         let _ = std::fs::remove_file(&lp);
@@ -1128,12 +1514,12 @@ mod tests {
         let _ = std::fs::remove_file(&lp);
 
         // Missing data_dir
-        let shared = Arc::new(Mutex::new(SharedEngine::new(
+        let shared = Arc::new(SharedEngine::new(
             None,
             cp.clone(),
             lp.clone(),
             Config::default(),
-        )));
+        ));
         let mut st = IbusEngineState::new(shared);
 
         let (_, actions1) = st.process_key_event('n' as u32, 0);
@@ -1157,12 +1543,12 @@ mod tests {
 
         // Unreadable / nonexistent directory also emits one notification
         let bad_dir = std::env::temp_dir().join(format!("tlm-nonexistent-{}", std::process::id()));
-        let shared_bad = Arc::new(Mutex::new(SharedEngine::new(
+        let shared_bad = Arc::new(SharedEngine::new(
             Some(bad_dir),
             cp.clone(),
             lp.clone(),
             Config::default(),
-        )));
+        ));
         let mut st_bad = IbusEngineState::new(shared_bad);
         let (_, bad_actions) = st_bad.process_key_event('a' as u32, 0);
         assert_eq!(
@@ -1172,6 +1558,403 @@ mod tests {
                 .count(),
             1
         );
+
+        let _ = std::fs::remove_file(&cp);
+        let _ = std::fs::remove_file(&lp);
+    }
+
+    #[test]
+    fn record_pick_returns_without_blocking_on_disk_writes_and_coalesces_bursts() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cp = temp_path("nonblock-pick", "cfg");
+        let lp = temp_path("nonblock-pick", "tsv");
+        let _ = std::fs::remove_file(&cp);
+        let _ = std::fs::remove_file(&lp);
+
+        let write_count = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+
+        let hook_writes = Arc::clone(&write_count);
+        let hook_entered = Arc::clone(&entered);
+        let hook_release = Arc::clone(&release);
+        let hook: TestWriteHook = Arc::new(move || {
+            let n = hook_writes.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                let (lock, cv) = &*hook_entered;
+                *lock.lock().unwrap() = true;
+                cv.notify_all();
+
+                let (rlock, rcv) = &*hook_release;
+                let mut open = rlock.lock().unwrap();
+                while !*open {
+                    open = rcv.wait(open).unwrap();
+                }
+            }
+        });
+
+        let shared = Arc::new(SharedEngine::with_backend_and_hook(
+            EngineBackend::Mock(MockEngine::new()),
+            cp.clone(),
+            lp.clone(),
+            Config::default(),
+            Some(hook),
+        ));
+
+        // First pick triggers the worker and stalls it on the write hook
+        let t0 = Instant::now();
+        shared.record_pick("kam", "कम");
+        assert!(
+            t0.elapsed() < Duration::from_millis(50),
+            "record_pick must not block on disk writes"
+        );
+
+        // Wait until the worker is actually blocked inside the first disk write
+        {
+            let (lock, cv) = &*entered;
+            let mut started = lock.lock().unwrap();
+            while !*started {
+                started = cv.wait(started).unwrap();
+            }
+        }
+
+        // Enqueue a rapid burst of 20 picks while the worker is stalled
+        let burst_start = Instant::now();
+        for i in 0..20 {
+            shared.record_pick(&format!("word{i}"), "शब्द");
+        }
+        shared.record_pick("kam", "कम्");
+        assert!(
+            burst_start.elapsed() < Duration::from_millis(50),
+            "burst of record_pick calls must not block on stalled persistence worker"
+        );
+
+        // Release the write hook and flush
+        {
+            let (rlock, rcv) = &*release;
+            *rlock.lock().unwrap() = true;
+            rcv.notify_all();
+        }
+        shared.flush_persistence();
+
+        // Coalescing should collapse the 21 queued writes into a single follow-up write (total 2)
+        let total_writes = write_count.load(Ordering::SeqCst);
+        assert!(
+            total_writes <= 3,
+            "rapid picks should coalesce on the worker, got {total_writes} writes"
+        );
+
+        let persisted = config::load_user_from(&lp);
+        assert!(persisted.iter().any(|(r, w)| r == "kam" && w == "कम्"));
+        assert!(persisted.iter().any(|(r, _)| r == "word19"));
+
+        let _ = std::fs::remove_file(&cp);
+        let _ = std::fs::remove_file(&lp);
+    }
+
+    #[test]
+    fn concurrent_reloads_run_once_and_reclaim_holds_off_while_loading() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cp = temp_path("concurrent-load", "cfg");
+        let lp = temp_path("concurrent-load", "tsv");
+        let _ = std::fs::remove_file(&cp);
+        let _ = std::fs::remove_file(&lp);
+
+        let load_calls = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+
+        let l_calls = Arc::clone(&load_calls);
+        let l_entered = Arc::clone(&entered);
+        let l_release = Arc::clone(&release);
+        let loader: TestLoader = Arc::new(move || {
+            l_calls.fetch_add(1, Ordering::SeqCst);
+            {
+                let (lock, cv) = &*l_entered;
+                *lock.lock().unwrap() = true;
+                cv.notify_all();
+            }
+            {
+                let (rlock, rcv) = &*l_release;
+                let mut open = rlock.lock().unwrap();
+                while !*open {
+                    open = rcv.wait(open).unwrap();
+                }
+            }
+            Ok(EngineBackend::Mock(MockEngine::new()))
+        });
+
+        let cfg = Config {
+            danda: true,
+            idle_secs: 0,
+            output_format: OutputFormat::Unicode,
+        };
+        let shared = Arc::new(SharedEngine::with_loader(
+            loader,
+            cp.clone(),
+            lp.clone(),
+            cfg,
+        ));
+
+        let mut handles = Vec::new();
+        for _ in 0..3 {
+            let s = Arc::clone(&shared);
+            handles.push(std::thread::spawn(move || {
+                let mut st = IbusEngineState::new(s);
+                for ch in "kam".chars() {
+                    st.process_key_event(ch as u32, 0);
+                }
+                let top = st.candidates().first().cloned();
+                st.reset();
+                top
+            }));
+        }
+
+        // Wait until one thread has entered the loader
+        {
+            let (lock, cv) = &*entered;
+            let mut started = lock.lock().unwrap();
+            while !*started {
+                started = cv.wait(started).unwrap();
+            }
+        }
+
+        // While the model is loading:
+        // 1. panel_properties() must return immediately without waiting for load_dir
+        let t_props = Instant::now();
+        let props = shared.panel_properties();
+        assert_eq!(props.len(), 2);
+        assert!(
+            t_props.elapsed() < Duration::from_millis(50),
+            "panel_properties must not block during model reload"
+        );
+
+        // 2. reclaim_if_idle() must skip active loads
+        assert!(!shared.reclaim_if_idle());
+
+        // 3. A pick recorded mid-load must be replayed once the model finishes loading
+        shared.record_pick("kam", "कम्");
+
+        // Release the loader so all 3 waiting threads proceed
+        {
+            let (rlock, rcv) = &*release;
+            *rlock.lock().unwrap() = true;
+            rcv.notify_all();
+        }
+
+        for h in handles {
+            let top = h.join().unwrap();
+            assert_eq!(
+                top.as_deref(),
+                Some("कम्"),
+                "mid-load pick must be replayed onto the loaded backend"
+            );
+        }
+
+        assert_eq!(
+            load_calls.load(Ordering::SeqCst),
+            1,
+            "concurrent reloads must execute the loader exactly once"
+        );
+        assert!(shared.is_loaded());
+
+        // After all contexts reset and loading finished, idle reclaim succeeds
+        assert!(shared.reclaim_if_idle());
+        assert!(!shared.is_loaded());
+
+        let _ = std::fs::remove_file(&cp);
+        let _ = std::fs::remove_file(&lp);
+    }
+
+    #[test]
+    fn concurrent_load_failure_wakes_waiters_with_single_notification() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cp = temp_path("concurrent-fail", "cfg");
+        let lp = temp_path("concurrent-fail", "tsv");
+        let _ = std::fs::remove_file(&cp);
+        let _ = std::fs::remove_file(&lp);
+
+        let load_calls = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+
+        let l_calls = Arc::clone(&load_calls);
+        let l_entered = Arc::clone(&entered);
+        let l_release = Arc::clone(&release);
+        let loader: TestLoader = Arc::new(move || {
+            l_calls.fetch_add(1, Ordering::SeqCst);
+            {
+                let (lock, cv) = &*l_entered;
+                *lock.lock().unwrap() = true;
+                cv.notify_all();
+            }
+            {
+                let (rlock, rcv) = &*l_release;
+                let mut open = rlock.lock().unwrap();
+                while !*open {
+                    open = rcv.wait(open).unwrap();
+                }
+            }
+            Err("simulated load failure".to_string())
+        });
+
+        let shared = Arc::new(SharedEngine::with_loader(
+            loader,
+            cp.clone(),
+            lp.clone(),
+            Config::default(),
+        ));
+
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let s = Arc::clone(&shared);
+            handles.push(std::thread::spawn(move || {
+                let mut st = IbusEngineState::new(s);
+                let (_, actions) = st.process_key_event('n' as u32, 0);
+                actions
+                    .iter()
+                    .filter(|a| matches!(a, Action::Notify { .. }))
+                    .count()
+            }));
+        }
+
+        {
+            let (lock, cv) = &*entered;
+            let mut started = lock.lock().unwrap();
+            while !*started {
+                started = cv.wait(started).unwrap();
+            }
+        }
+        // Give the second thread a moment to enter the Condvar wait
+        std::thread::sleep(Duration::from_millis(15));
+        {
+            let (rlock, rcv) = &*release;
+            *rlock.lock().unwrap() = true;
+            rcv.notify_all();
+        }
+
+        let total_notes: usize = handles.into_iter().map(|h| h.join().unwrap()).sum();
+        assert_eq!(load_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            total_notes, 1,
+            "failed concurrent reload must emit exactly one notification"
+        );
+        assert!(!shared.is_loaded());
+
+        let _ = std::fs::remove_file(&cp);
+        let _ = std::fs::remove_file(&lp);
+    }
+
+    #[test]
+    fn drop_flushes_dirty_snapshots_when_worker_channel_is_closed() {
+        let cp = temp_path("drop-fallback", "cfg");
+        let lp = temp_path("drop-fallback", "tsv");
+        let _ = std::fs::remove_file(&cp);
+        let _ = std::fs::remove_file(&lp);
+
+        {
+            let shared = SharedEngine::with_backend(
+                EngineBackend::Mock(MockEngine::new()),
+                cp.clone(),
+                lp.clone(),
+                Config::default(),
+            );
+            // Simulate a closed persistence channel before final edits
+            shared.inner.lock().unwrap().persist_tx = None;
+            shared.record_pick("kam", "कम्");
+            shared.activate_property(PROP_PREETI, PROP_STATE_CHECKED);
+        }
+
+        let persisted_user = config::load_user_from(&lp);
+        assert!(persisted_user.iter().any(|(r, w)| r == "kam" && w == "कम्"));
+        let persisted_cfg = config::load_from(&cp);
+        assert_eq!(persisted_cfg.output_format, OutputFormat::Preeti);
+
+        let _ = std::fs::remove_file(&cp);
+        let _ = std::fs::remove_file(&lp);
+    }
+
+    #[test]
+    fn latency_large_learned_tsv_commit_and_panel_properties_during_reload() {
+        let cp = temp_path("latency", "cfg");
+        let lp = temp_path("latency", "tsv");
+        let _ = std::fs::remove_file(&cp);
+        let _ = std::fs::remove_file(&lp);
+
+        // Pre-populate a large learned.tsv (5,000 entries)
+        let mut large_entries = Vec::with_capacity(5_000);
+        for i in 0..5_000 {
+            large_entries.push((format!("word{i:04}"), format!("शब्द{i:04}")));
+        }
+        config::save_user_to(&lp, &large_entries);
+
+        let shared = Arc::new(SharedEngine::with_backend(
+            EngineBackend::Mock(MockEngine::new()),
+            cp.clone(),
+            lp.clone(),
+            Config::default(),
+        ));
+        let mut st = IbusEngineState::new(Arc::clone(&shared));
+        for ch in "kam".chars() {
+            st.process_key_event(ch as u32, 0);
+        }
+
+        let commit_start = Instant::now();
+        let (handled, _) = st.process_key_event('3' as u32, 0);
+        let commit_elapsed = commit_start.elapsed();
+        assert!(handled);
+        assert!(
+            commit_elapsed < Duration::from_millis(25),
+            "commit_index with 5,000 learned entries should not block on disk write (took {commit_elapsed:?})"
+        );
+        shared.flush_persistence();
+
+        // Measure panel_properties() latency during a simulated 150 ms model reload
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let l_entered = Arc::clone(&entered);
+        let slow_loader: TestLoader = Arc::new(move || {
+            {
+                let (lock, cv) = &*l_entered;
+                *lock.lock().unwrap() = true;
+                cv.notify_all();
+            }
+            std::thread::sleep(Duration::from_millis(150));
+            Ok(EngineBackend::Mock(MockEngine::new()))
+        });
+
+        let reload_shared = Arc::new(SharedEngine::with_loader(
+            slow_loader,
+            cp.clone(),
+            lp.clone(),
+            Config::default(),
+        ));
+        let bg_shared = Arc::clone(&reload_shared);
+        let reload_thread = std::thread::spawn(move || {
+            let mut bg_state = IbusEngineState::new(bg_shared);
+            bg_state.process_key_event('k' as u32, 0);
+        });
+
+        {
+            let (lock, cv) = &*entered;
+            let mut started = lock.lock().unwrap();
+            while !*started {
+                started = cv.wait(started).unwrap();
+            }
+        }
+
+        let props_start = Instant::now();
+        let props = reload_shared.panel_properties();
+        let props_elapsed = props_start.elapsed();
+        assert_eq!(props.len(), 2);
+        assert!(
+            props_elapsed < Duration::from_millis(25),
+            "panel_properties during 150ms reload must not block on loader (took {props_elapsed:?})"
+        );
+
+        reload_thread.join().unwrap();
 
         let _ = std::fs::remove_file(&cp);
         let _ = std::fs::remove_file(&lp);

@@ -9,9 +9,12 @@ use crate::engine::{
     PROP_STATE_UNCHECKED,
 };
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
+use std::task::{Context, Poll, Waker};
 use zbus::connection::Builder;
 use zbus::interface;
 use zbus::object_server::SignalEmitter;
@@ -226,11 +229,186 @@ fn send_desktop_notification(title: String, body: String) {
         });
 }
 
+struct OneshotState<T> {
+    value: Option<T>,
+    waker: Option<Waker>,
+    closed: bool,
+}
+
+struct OneshotSender<T>(Arc<Mutex<OneshotState<T>>>);
+struct OneshotReceiver<T>(Arc<Mutex<OneshotState<T>>>);
+
+fn oneshot<T>() -> (OneshotSender<T>, OneshotReceiver<T>) {
+    let shared = Arc::new(Mutex::new(OneshotState {
+        value: None,
+        waker: None,
+        closed: false,
+    }));
+    (OneshotSender(Arc::clone(&shared)), OneshotReceiver(shared))
+}
+
+impl<T> OneshotSender<T> {
+    fn send(self, val: T) {
+        let waker = {
+            let mut st = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            st.value = Some(val);
+            st.waker.take()
+        };
+        if let Some(w) = waker {
+            w.wake();
+        }
+    }
+}
+
+impl<T> Drop for OneshotSender<T> {
+    fn drop(&mut self) {
+        let waker = {
+            let mut st = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            if st.value.is_none() {
+                st.closed = true;
+                st.waker.take()
+            } else {
+                None
+            }
+        };
+        if let Some(w) = waker {
+            w.wake();
+        }
+    }
+}
+
+impl<T> Future for OneshotReceiver<T> {
+    type Output = Option<T>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let mut st = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(val) = st.value.take() {
+            return Poll::Ready(Some(val));
+        }
+        if st.closed {
+            return Poll::Ready(None);
+        }
+        st.waker = Some(cx.waker().clone());
+        Poll::Pending
+    }
+}
+
+enum ContextRequest {
+    ProcessKeyEvent {
+        keyval: u32,
+        state: u32,
+        reply: OneshotSender<(bool, Vec<Action>)>,
+    },
+    CandidateClicked {
+        index: u32,
+        reply: OneshotSender<Vec<Action>>,
+    },
+    CursorUp {
+        reply: OneshotSender<Vec<Action>>,
+    },
+    CursorDown {
+        reply: OneshotSender<Vec<Action>>,
+    },
+    Reset {
+        reply: OneshotSender<Vec<Action>>,
+    },
+    Destroy {
+        reply: OneshotSender<Vec<Action>>,
+    },
+    PanelProperties {
+        reply: OneshotSender<Vec<PanelProperty>>,
+    },
+    ActivateProperty {
+        prop_name: String,
+        prop_state: u32,
+        reply: OneshotSender<Option<PanelProperty>>,
+    },
+}
+
 struct IbusEngineObject {
-    state: Mutex<IbusEngineState>,
+    tx: Mutex<Option<mpsc::Sender<ContextRequest>>>,
 }
 
 impl IbusEngineObject {
+    fn spawn(id: u64, shared: Arc<SharedEngine>) -> Result<Self, String> {
+        let (tx, rx) = mpsc::channel::<ContextRequest>();
+        std::thread::Builder::new()
+            .name(format!("tlm-ibus-ctx-{id}"))
+            .spawn(move || {
+                let mut state = IbusEngineState::new(shared);
+                while let Ok(req) = rx.recv() {
+                    match req {
+                        ContextRequest::ProcessKeyEvent {
+                            keyval,
+                            state: mods,
+                            reply,
+                        } => {
+                            reply.send(state.process_key_event(keyval, mods));
+                        }
+                        ContextRequest::CandidateClicked { index, reply } => {
+                            reply.send(state.candidate_clicked(index));
+                        }
+                        ContextRequest::CursorUp { reply } => {
+                            reply.send(state.cursor_up());
+                        }
+                        ContextRequest::CursorDown { reply } => {
+                            reply.send(state.cursor_down());
+                        }
+                        ContextRequest::Reset { reply } => {
+                            reply.send(state.reset());
+                        }
+                        ContextRequest::Destroy { reply } => {
+                            reply.send(state.reset());
+                            break;
+                        }
+                        ContextRequest::PanelProperties { reply } => {
+                            reply.send(state.panel_properties());
+                        }
+                        ContextRequest::ActivateProperty {
+                            prop_name,
+                            prop_state,
+                            reply,
+                        } => {
+                            reply.send(state.activate_property(&prop_name, prop_state));
+                        }
+                    }
+                }
+            })
+            .map_err(|e| format!("failed to spawn context worker: {e}"))?;
+        Ok(Self {
+            tx: Mutex::new(Some(tx)),
+        })
+    }
+
+    async fn call<T>(&self, make_req: impl FnOnce(OneshotSender<T>) -> ContextRequest) -> Option<T> {
+        let (reply_tx, reply_rx) = oneshot();
+        let sent = {
+            let guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .as_ref()
+                .is_some_and(|tx| tx.send(make_req(reply_tx)).is_ok())
+        };
+        if !sent {
+            return None;
+        }
+        reply_rx.await
+    }
+
+    async fn call_destroy(&self) -> Vec<Action> {
+        let (reply_tx, reply_rx) = oneshot();
+        let tx = {
+            let mut guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
+            guard.take()
+        };
+        let Some(tx) = tx else {
+            return Vec::new();
+        };
+        if tx.send(ContextRequest::Destroy { reply: reply_tx }).is_err() {
+            return Vec::new();
+        }
+        reply_rx.await.unwrap_or_default()
+    }
+
     async fn emit_actions(&self, emitter: &SignalEmitter<'_>, actions: Vec<Action>) {
         for action in actions {
             match action {
@@ -262,11 +440,12 @@ impl IbusEngineObject {
     }
 
     async fn emit_register_properties(&self, emitter: &SignalEmitter<'_>) {
-        let props = {
-            let st = self.state.lock().unwrap();
-            st.panel_properties()
-        };
-        let _ = Self::register_properties(emitter, make_ibus_prop_list(&props)).await;
+        if let Some(props) = self
+            .call(|reply| ContextRequest::PanelProperties { reply })
+            .await
+        {
+            let _ = Self::register_properties(emitter, make_ibus_prop_list(&props)).await;
+        }
     }
 }
 
@@ -279,10 +458,14 @@ impl IbusEngineObject {
         _keycode: u32,
         state: u32,
     ) -> bool {
-        let (handled, actions) = {
-            let mut st = self.state.lock().unwrap();
-            st.process_key_event(keyval, state)
-        };
+        let (handled, actions) = self
+            .call(|reply| ContextRequest::ProcessKeyEvent {
+                keyval,
+                state,
+                reply,
+            })
+            .await
+            .unwrap_or((false, Vec::new()));
         self.emit_actions(&emitter, actions).await;
         handled
     }
@@ -294,26 +477,26 @@ impl IbusEngineObject {
         _button: u32,
         _state: u32,
     ) {
-        let actions = {
-            let mut st = self.state.lock().unwrap();
-            st.candidate_clicked(index)
-        };
+        let actions = self
+            .call(|reply| ContextRequest::CandidateClicked { index, reply })
+            .await
+            .unwrap_or_default();
         self.emit_actions(&emitter, actions).await;
     }
 
     async fn cursor_up(&self, #[zbus(signal_emitter)] emitter: SignalEmitter<'_>) {
-        let actions = {
-            let mut st = self.state.lock().unwrap();
-            st.cursor_up()
-        };
+        let actions = self
+            .call(|reply| ContextRequest::CursorUp { reply })
+            .await
+            .unwrap_or_default();
         self.emit_actions(&emitter, actions).await;
     }
 
     async fn cursor_down(&self, #[zbus(signal_emitter)] emitter: SignalEmitter<'_>) {
-        let actions = {
-            let mut st = self.state.lock().unwrap();
-            st.cursor_down()
-        };
+        let actions = self
+            .call(|reply| ContextRequest::CursorDown { reply })
+            .await
+            .unwrap_or_default();
         self.emit_actions(&emitter, actions).await;
     }
 
@@ -330,18 +513,18 @@ impl IbusEngineObject {
     }
 
     async fn focus_out(&self, #[zbus(signal_emitter)] emitter: SignalEmitter<'_>) {
-        let actions = {
-            let mut st = self.state.lock().unwrap();
-            st.reset()
-        };
+        let actions = self
+            .call(|reply| ContextRequest::Reset { reply })
+            .await
+            .unwrap_or_default();
         self.emit_actions(&emitter, actions).await;
     }
 
     async fn reset(&self, #[zbus(signal_emitter)] emitter: SignalEmitter<'_>) {
-        let actions = {
-            let mut st = self.state.lock().unwrap();
-            st.reset()
-        };
+        let actions = self
+            .call(|reply| ContextRequest::Reset { reply })
+            .await
+            .unwrap_or_default();
         self.emit_actions(&emitter, actions).await;
     }
 
@@ -350,10 +533,10 @@ impl IbusEngineObject {
     }
 
     async fn disable(&self, #[zbus(signal_emitter)] emitter: SignalEmitter<'_>) {
-        let actions = {
-            let mut st = self.state.lock().unwrap();
-            st.reset()
-        };
+        let actions = self
+            .call(|reply| ContextRequest::Reset { reply })
+            .await
+            .unwrap_or_default();
         self.emit_actions(&emitter, actions).await;
     }
 
@@ -363,10 +546,15 @@ impl IbusEngineObject {
         prop_name: &str,
         prop_state: u32,
     ) {
-        let updated = {
-            let st = self.state.lock().unwrap();
-            st.activate_property(prop_name, prop_state)
-        };
+        let prop_name = prop_name.to_string();
+        let updated = self
+            .call(|reply| ContextRequest::ActivateProperty {
+                prop_name,
+                prop_state,
+                reply,
+            })
+            .await
+            .flatten();
         if let Some(prop) = updated {
             let _ = Self::update_property(&emitter, make_ibus_property(&prop)).await;
         }
@@ -377,10 +565,7 @@ impl IbusEngineObject {
     async fn set_capabilities(&self, _cap: u32) {}
 
     async fn destroy(&self, #[zbus(signal_emitter)] emitter: SignalEmitter<'_>) {
-        let actions = {
-            let mut st = self.state.lock().unwrap();
-            st.reset()
-        };
+        let actions = self.call_destroy().await;
         self.emit_actions(&emitter, actions).await;
     }
 
@@ -420,7 +605,7 @@ impl IbusEngineObject {
 
 struct IbusFactory {
     next_id: AtomicU64,
-    shared_engine: Arc<Mutex<SharedEngine>>,
+    shared_engine: Arc<SharedEngine>,
 }
 
 #[interface(name = "org.freedesktop.IBus.Factory")]
@@ -434,9 +619,8 @@ impl IbusFactory {
         let path_str = format!("/org/freedesktop/IBus/Engine/{id}");
         let path = OwnedObjectPath::try_from(path_str)
             .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
-        let obj = IbusEngineObject {
-            state: Mutex::new(IbusEngineState::new(Arc::clone(&self.shared_engine))),
-        };
+        let obj = IbusEngineObject::spawn(id, Arc::clone(&self.shared_engine))
+            .map_err(zbus::fdo::Error::Failed)?;
         server
             .at(&path, obj)
             .await
@@ -455,12 +639,12 @@ pub fn run_ibus_daemon() -> Result<(), String> {
         eprintln!("tlm-ibus: warning: model data directory not found (set TLM_DATA or install to /usr/share/tlm)");
     }
 
-    let shared_engine = Arc::new(Mutex::new(SharedEngine::new(
+    let shared_engine = Arc::new(SharedEngine::new(
         dir,
         config::config_path(),
         config::learned_path(),
         cfg,
-    )));
+    ));
 
     let factory = IbusFactory {
         next_id: AtomicU64::new(1),
@@ -479,9 +663,7 @@ pub fn run_ibus_daemon() -> Result<(), String> {
     // Periodic idle memory reclamation loop while zbus handles D-Bus calls on its internal executor
     loop {
         std::thread::sleep(std::time::Duration::from_secs(5));
-        if let Ok(mut shared) = shared_engine.lock() {
-            shared.reclaim_if_idle();
-        }
+        shared_engine.reclaim_if_idle();
     }
 }
 
@@ -508,5 +690,59 @@ mod tests {
         ];
         let _prop_variant = make_ibus_property(&props[0]);
         let _list_variant = make_ibus_prop_list(&props);
+    }
+
+    #[test]
+    fn engine_object_preserves_per_context_order_and_isolates_contexts() {
+        let dir = std::env::temp_dir();
+        let cp = dir.join(format!("tlm-ibus-dbus-order-{}.cfg", std::process::id()));
+        let lp = dir.join(format!("tlm-ibus-dbus-order-{}.tsv", std::process::id()));
+        let _ = std::fs::remove_file(&cp);
+        let _ = std::fs::remove_file(&lp);
+
+        let shared = Arc::new(SharedEngine::new(None, cp.clone(), lp.clone(), config::Config::default()));
+        let ctx1 = IbusEngineObject::spawn(1, Arc::clone(&shared)).unwrap();
+        let ctx2 = IbusEngineObject::spawn(2, Arc::clone(&shared)).unwrap();
+
+        zbus::block_on(async {
+            // Sequential keystrokes on ctx1 must execute strictly in FIFO order
+            let mut preedits = Vec::new();
+            for ch in "abc".chars() {
+                let (handled, actions) = ctx1
+                    .call(|reply| ContextRequest::ProcessKeyEvent {
+                        keyval: ch as u32,
+                        state: 0,
+                        reply,
+                    })
+                    .await
+                    .unwrap();
+                assert!(handled);
+                for a in actions {
+                    if let Action::UpdatePreedit { text, .. } = a {
+                        preedits.push(text);
+                    }
+                }
+            }
+            assert_eq!(preedits, vec!["a", "ab", "abc"]);
+
+            // ctx2 can independently query and toggle panel properties
+            let props = ctx2
+                .call(|reply| ContextRequest::PanelProperties { reply })
+                .await
+                .unwrap();
+            assert_eq!(props.len(), 2);
+
+            let destroy_actions = ctx1.call_destroy().await;
+            assert!(destroy_actions.contains(&Action::HidePreedit));
+
+            // Subsequent calls after destroy safely return None without hanging
+            let after_destroy = ctx1
+                .call(|reply| ContextRequest::PanelProperties { reply })
+                .await;
+            assert!(after_destroy.is_none());
+        });
+
+        let _ = std::fs::remove_file(&cp);
+        let _ = std::fs::remove_file(&lp);
     }
 }
