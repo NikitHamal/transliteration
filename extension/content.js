@@ -130,9 +130,15 @@
     isWwwPrefix = () => false,
   } = globalThis.__tlmGuard || {};
   const VKB_DATA = globalThis.__tlmKeyboardData || null;
+  const {
+    contextWordsBefore = () => [],
+    mergeContextCandidates = () => null,
+    shouldAutoJoin = () => false,
+  } = globalThis.__tlmComposeContext || {};
 
-  const st = { el: null, word: '', cands: [], sel: 0, seq: 0, skip: '', converted: false, loading: false, pending: null, last: null };
+  const st = { el: null, word: '', cands: [], sel: 0, selMoved: false, seq: 0, skip: '', converted: false, loading: false, pending: null, last: null };
   const cache = new Map();           // `${lang}|${word}` -> cands
+  const ctxCache = new Map();        // `${lang}|${context}|${word}` -> cands
 
   // ---------------------------------------------------------------- editable helpers
   function composedTarget(e) {
@@ -260,6 +266,21 @@
     if (r && r.cands && r.cands.length) { errShown = false; cache.set(key, r.cands); if (cache.size > 800) cache.delete(cache.keys().next().value); return r.cands; }
     return null;
   }
+  async function contextCandidatesFor(word, context, plain) {
+    if (S.lang !== 'ne' || !context || !word) return null;
+    const key = S.lang + '|' + context + '|' + word;
+    if (ctxCache.has(key)) return ctxCache.get(key);
+    const r = await ask({ t: 'tlm:ctxcands', context, word, lang: S.lang, n: 5 });
+    if (r && Array.isArray(r.cands) && r.cands.length) {
+      const merged = mergeContextCandidates(r.cands, plain, 5);
+      if (merged && merged.length) {
+        ctxCache.set(key, merged);
+        if (ctxCache.size > 800) ctxCache.delete(ctxCache.keys().next().value);
+        return merged;
+      }
+    }
+    return null;
+  }
 
   // ---------------------------------------------------------------- on-device learning (never leaves the browser)
   const lw = (w) => w.toLowerCase();
@@ -374,9 +395,10 @@
   }
   function render() {
     if (!S.bar || !st.el || !st.word) return hideBar();
-    ensureBar(); st.sel = Math.min(st.sel, st.cands.length);
+    ensureBar();
     if (!st.cands.length) { barEl.innerHTML = `<div class="hint">${st.loading ? 'loading model…' : ''}</div>`; if (!st.loading) return hideBar(); }
     else {
+      st.sel = Math.min(st.sel, st.cands.length);
       const esc = (t) => t.replace(/&/g, '&amp;').replace(/</g, '&lt;');
       const n = st.cands.length;
       barEl.innerHTML = st.cands.map((c, i) => `<div class="c${i === st.sel ? ' s' : ''}" data-i="${i}"><i>${i + 1}</i>${esc(c)}</div>`).join('')
@@ -752,7 +774,7 @@
   let busy = false; const kq = [];                  // keys typed while an async commit is in flight are replayed in order
   let barClick = false, barClickT = 0;
   const race = (p, ms) => Promise.race([p, new Promise((r) => setTimeout(() => r(null), ms))]);
-  function clear() { st.word = ''; st.cands = []; st.sel = 0; st.seq++; hideBar(); }
+  function clear() { st.word = ''; st.cands = []; st.sel = 0; st.selMoved = false; st.seq++; hideBar(); }
   function active() { return S.enabled && !siteOff(); }
 
   async function refresh(el) {
@@ -763,34 +785,79 @@
     if (!m) { st.skip = ''; return clear(); }
     if (st.skip && m[0].startsWith(st.skip)) return clear();      // Esc / English chip: this word stays Latin until a delimiter
     st.skip = ''; st.last = null;
-    st.el = el; const word = m[0], seq = ++st.seq;
-    if (word !== st.word) { st.sel = S.en[lw(word)] ? 99 : 0; if (!cache.has(S.lang + '|' + word)) st.cands = []; }
+    st.el = el; const word = m[0], lang = S.lang, seq = ++st.seq;
+    const beforeWord = before.slice(0, before.length - word.length);
+    const ctxWords = lang === 'ne' ? contextWordsBefore(beforeWord, 6) : [];
+    const ctxKey = ctxWords.length ? ctxWords.join(' ') : '';
+    const fullCtxKey = ctxKey ? lang + '|' + ctxKey + '|' + word : '';
+    const hit = cache.get(lang + '|' + word);
+    const ctxHit = fullCtxKey ? ctxCache.get(fullCtxKey) : null;
+    if (word !== st.word) { st.sel = S.en[lw(word)] ? 99 : 0; st.selMoved = false; if (!hit && !ctxHit) st.cands = []; }
     st.word = word; st.loading = true;
-    const hit = cache.get(S.lang + '|' + word); if (hit) { st.cands = rank(word, hit); st.loading = false; render(); }
-    else if (S.bar) render();
-    const pend = candidatesFor(word); st.pending = pend;
-    const c = await pend;
-    if (seq !== st.seq) return;                 // a newer keystroke superseded this request
-    st.loading = false; if (c) { st.cands = rank(word, c); st.sel = Math.min(st.sel, c.length); } else { st.cands = []; }
+    if (ctxHit) {
+      const next = rank(word, ctxHit);
+      const englishSelected = st.cands.length > 0 && st.sel >= st.cands.length;
+      st.cands = next; st.sel = englishSelected ? next.length : Math.min(st.sel, next.length); st.loading = false;
+      render();
+      return;
+    }
+    let plain = hit || null;
+    if (hit) {
+      st.cands = rank(word, hit); st.sel = Math.min(st.sel, st.cands.length); st.loading = false;
+      render();
+    } else {
+      if (S.bar) render();
+      const pend = candidatesFor(word); st.pending = pend;
+      const c = await pend;
+      if (seq !== st.seq || lang !== S.lang) return;                 // a newer keystroke superseded this request
+      st.loading = false;
+      if (c) { plain = c; st.cands = rank(word, c); st.sel = Math.min(st.sel, st.cands.length); } else { st.cands = []; }
+      render();
+    }
+    if (!plain || !plain.length || !ctxKey) return;
+    const better = await contextCandidatesFor(word, ctxKey, plain);
+    if (seq !== st.seq || lang !== S.lang || !better || !better.length) return;
+    if (st.selMoved) return;
+    const next = rank(word, better);
+    if (next.join('|') === st.cands.join('|')) return;
+    const englishSelected = st.cands.length > 0 && st.sel >= st.cands.length;
+    st.cands = next;
+    st.sel = englishSelected ? next.length : Math.min(st.sel, next.length);
     render();
   }
 
+  function canJoinBefore(el, beforeWord, w, c) {
+    if (!shouldAutoJoin(beforeWord, c, S.lang)) return false;
+    if (!isVal(el)) {
+      const p = caretPos(el);
+      if (!p || p.offset < w.length + 1) return false;
+    }
+    return true;
+  }
   function commitSync(el, delim = '', insertDelim = false) {      // inputs: replace the roman word before the browser inserts the delimiter
     const w = st.word, c = st.cands[st.sel];
     if (!w || !c) return false;
     const before = textBeforeCaret(el); if (!before || !before.endsWith(w)) return false;
-    learnPick(w, c, st.sel); replaceSync(el, w.length, insertDelim ? c + delim : c);
+    const beforeWord = before.slice(0, before.length - w.length);
+    const join = canJoinBefore(el, beforeWord, w, c);
+    const restore = (join ? beforeWord.slice(-1) : '') + w;
+    const replaceLen = join ? w.length + 1 : w.length;
+    learnPick(w, c, st.sel); replaceSync(el, replaceLen, insertDelim ? c + delim : c);
     st.converted = true; clear();
-    st.last = { el, text: c, delim, out: c + delim, word: w };
+    st.last = { el, text: c, delim, out: c + delim, word: w, restore };
     return true;
   }
   async function commitAsync(el, tail = '') {   // `tail` (a delimiter) is inserted in the same edit so the caret can never jump in between
     const w = st.word, c = st.cands[st.sel];
     if (!w || !c) return false;
     const before = textBeforeCaret(el); if (!before || !before.endsWith(w)) return false;
-    learnPick(w, c, st.sel); clear(); await replaceAsync(el, w.length, c + tail, w);
+    const beforeWord = before.slice(0, before.length - w.length);
+    const join = canJoinBefore(el, beforeWord, w, c);
+    const restore = (join ? beforeWord.slice(-1) : '') + w;
+    const replaceLen = join ? w.length + 1 : w.length;
+    learnPick(w, c, st.sel); clear(); await replaceAsync(el, replaceLen, c + tail, w);
     st.converted = true;
-    st.last = { el, text: c, delim: tail, out: c + tail, word: w };
+    st.last = { el, text: c, delim: tail, out: c + tail, word: w, restore };
     return true;
   }
   const matchOut = (el, before, out) => !!before && before.length >= out.length
@@ -810,13 +877,14 @@
     const l = st.last;
     if (!l || !canRevert(el)) { st.last = null; return; }
     st.last = null; st.skip = ''; st.converted = false;
+    const restore = l.restore || l.word;
     if (isVal(el)) {
-      replaceSync(el, l.out.length, l.word);
+      replaceSync(el, l.out.length, restore);
       refresh(el);
       return;
     }
     busy = true;
-    replaceAsync(el, l.out.length, l.word).then(() => {
+    replaceAsync(el, l.out.length, restore).then(() => {
       if (el.isConnected) return refresh(el);
     }).finally(() => {
       if (kq.length && el.isConnected) drain(el);
@@ -898,6 +966,7 @@
       e.preventDefault(); e.stopImmediatePropagation();
       const next = k === 'ArrowDown' || k === 'ArrowRight';
       st.sel = (st.sel + (next ? 1 : st.cands.length)) % (st.cands.length + 1);
+      st.selMoved = true;
       if (st.sel === st.cands.length) st.converted = false;
       render(); return;
     }
