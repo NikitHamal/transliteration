@@ -359,6 +359,15 @@ pub fn alt_roman(w: &str) -> String {
         a = out;
         let bs = a.as_bytes();
         if bs.len() >= 3
+            && is_cons(bs[bs.len() - 3])
+            && bs[bs.len() - 2] == b'a'
+            && matches!(bs[bs.len() - 1], b'y' | b'e')
+        {
+            a.truncate(bs.len() - 2);
+            a.push('e');
+        }
+        let bs = a.as_bytes();
+        if bs.len() >= 3
             && bs[bs.len() - 1] == b'w'
             && is_cons(bs[bs.len() - 2])
             && bs[bs.len() - 2] != b'w'
@@ -451,6 +460,19 @@ mod tests {
         assert_eq!(rkey("shree"), dkey("श्री"));
         assert_eq!(alt_roman("yesto"), "yasto");
         assert_eq!(alt_roman("vayo"), "bhayo");
+        assert_eq!(alt_roman("garnay"), "garne");
+        assert_eq!(alt_roman("garay"), "gare");
+        assert_eq!(alt_roman("mailay"), "maile");
+        assert_eq!(alt_roman("lay"), "le");
+        assert_eq!(alt_roman("lae"), "le");
+        assert_eq!(alt_roman("prachandae"), "prachande");
+        assert_eq!(alt_roman("ay"), "ay");
+        assert_eq!(alt_roman("ae"), "ae");
+        assert_eq!(alt_roman("aay"), "aay");
+        assert_eq!(alt_roman("shreya"), "shreya");
+        assert_eq!(rkey("gyan"), dkey("ज्ञान"));
+        assert_eq!(rkey("bigyan"), dkey("विज्ञान"));
+        assert_eq!(rkey("haroo"), dkey("हरू"));
     }
 
     #[test]

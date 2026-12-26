@@ -429,17 +429,31 @@ impl Hybrid {
         let mut out: Vec<(String, Kind, f64)> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
         let k = rkey(roman);
-        for (w, freq) in self.lex.full_with_freq(&k).take(p.n_full) {
-            if seen.insert(w.to_string()) {
-                out.push((w.to_string(), Kind::Lex, freq as f64));
-            }
-        }
-        for (w, freq) in self.lex.nn_with_freq(&nokey(&k)).take(p.n_nn) {
-            if seen.insert(w.to_string()) {
-                out.push((w.to_string(), Kind::LexNn, freq as f64));
-            }
-        }
         let rl: String = roman.to_lowercase().chars().filter(|c| c.is_ascii_lowercase()).collect();
+        let mut keys = vec![k.clone()];
+        if rl.contains("gy") && k.contains('J') {
+            keys.push(k.replace('J', "gy"));
+        }
+        if rl.ends_with("oo") && !rl.ends_with("ooo") && k.ends_with('u') {
+            let extra: Vec<String> = keys
+                .iter()
+                .filter(|x| x.ends_with('u'))
+                .map(|x| format!("{}o", &x[..x.len() - 1]))
+                .collect();
+            keys.extend(extra);
+        }
+        for kk in &keys {
+            for (w, freq) in self.lex.full_with_freq(kk).take(p.n_full) {
+                if seen.insert(w.to_string()) {
+                    out.push((w.to_string(), Kind::Lex, freq as f64));
+                }
+            }
+            for (w, freq) in self.lex.nn_with_freq(&nokey(kk)).take(p.n_nn) {
+                if seen.insert(w.to_string()) {
+                    out.push((w.to_string(), Kind::LexNn, freq as f64));
+                }
+            }
+        }
         for (sr, sd) in &self.suffixes {
             if rl.ends_with(sr.as_str()) && rl.len() - sr.len() >= 2 {
                 let stem_r = &rl[..rl.len() - sr.len()];
