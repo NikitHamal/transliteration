@@ -401,7 +401,7 @@ export function openContext({ x = 0, y = 0, header, chips, items, anchor = null,
 }
 
 /* ---- inline model load recovery banner ---- */
-export function mountRecoveryBanner(host, { contextHint = '' } = {}) {
+export function mountRecoveryBanner(host, { contextHint = '', action = null } = {}) {
   if (!host) return () => {};
   const view = host.closest('.view');
   const render = () => {
@@ -425,6 +425,13 @@ export function mountRecoveryBanner(host, { contextHint = '' } = {}) {
         detailsBtn.setAttribute('aria-expanded', String(open));
       },
     }, 'Details');
+    const actionBtn = action && action.label && typeof action.onClick === 'function'
+      ? h('button', {
+        type: 'button',
+        class: `btn sm ${action.className || 'tonal'} recovery-action`,
+        onclick: () => action.onClick(),
+      }, action.icon ? icon(action.icon) : null, action.label)
+      : null;
 
     const banner = h('div', { class: 'recovery-banner', role: 'alert' },
       h('div', { class: 'recovery-main' },
@@ -435,6 +442,7 @@ export function mountRecoveryBanner(host, { contextHint = '' } = {}) {
             h('p', { class: 'recovery-sub' }, subText))),
         h('div', { class: 'recovery-actions' },
           h('button', { type: 'button', class: 'btn filled sm', onclick: () => retryModel() }, 'Retry'),
+          actionBtn,
           h('button', { type: 'button', class: 'btn sm recovery-switch', onclick: () => openEngineSettings() }, 'Switch model'),
           detailsBtn)),
       detailsEl);
