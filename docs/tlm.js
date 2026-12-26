@@ -53,7 +53,8 @@ export function altRoman(w) {
 }
 const WHO_NEXT = new Set(['हो', 'हुन्', 'हुनुहुन्छ', 'होइन', 'छ', 'छन्', 'हुन्छ']);
 const PRONOUN = new Set(['तपाईं', 'तिमी', 'ऊ', 'यो', 'त्यो', 'उनी', 'को']);
-export const TOKEN_RE = /https?:\/\/\S+|www\.\S+|[\p{L}\p{N}_.+-]+@[\p{L}\p{N}_-]+\.[\p{L}\p{N}_.-]+|[#@][\p{L}\p{N}_]+|(?:[0-9]+(?=[A-Za-z])|[A-Za-z])[A-Za-z0-9_]*(?:['\u2019]+[A-Za-z0-9_]+)*|\d+(?:[.,]\d+)*|\s+|[\s\S]/gu;
+export const TOKEN_RE = /https?:\/\/\S+|www\.\S+|[\p{L}\p{N}_.+-]+@[\p{L}\p{N}_-]+\.[\p{L}\p{N}_.-]+|[#@][\p{L}\p{N}_]+|(?:[0-9]+(?=[A-Za-z])|[A-Za-z])[A-Za-z0-9_]*(?:(?:['\u2019]+|-)[A-Za-z0-9_]+)*|\d+(?:[.,]\d+)*|\s+|[\s\S]/gu;
+const HYPHEN_WORD_RE = /^(?:[0-9]+(?=[A-Za-z])|[A-Za-z])[A-Za-z0-9_]*(?:(?:['\u2019]+|-)[A-Za-z0-9_]+)*$/;
 const SENT_SPLIT_RE = /([Hh][Tt][Tt][Pp][Ss]?:\/\/\S+|[Ww][Ww][Ww]\.\S+|[\p{L}\p{M}\p{N}_.+-]+@[\p{L}\p{M}\p{N}_-]+\.[\p{L}\p{M}\p{N}_.-]+)|([।?!])|(\.)|([^\S\n]*\n\s*)/gu;
 const NL_LOOKAHEAD_PREV_RE = /^(?:ko+|co|ma|khana|pani|par+a+|ki+|kee)$/i;
 const NL_LOOKAHEAD_NEXT_RE = /^ma$/i;
@@ -678,7 +679,28 @@ export class Transliterator {
   }
   keepsLatin(t) {
     const k = t.replaceAll('\u2019', "'").toLowerCase().replace(/'+$/, '');
-    return this.keep.has(k) || (k.includes("'") && EN_CONTRACTION_RE.test(k)) || (t.length >= 2 && t === t.toUpperCase());
+    if (this.keep.has(k)) return true;
+    if (k.includes('-')) {
+      const stripped = k.replaceAll('-', '');
+      if (stripped && this.keep.has(stripped)) return true;
+    }
+    return (k.includes("'") && EN_CONTRACTION_RE.test(k)) || (t.length >= 2 && t === t.toUpperCase());
+  }
+
+  _expandTokens(toks) {
+    const out = [];
+    for (const t of toks) {
+      if (t.includes('-') && HYPHEN_WORD_RE.test(t) && !this.keepsLatin(t)) {
+        const parts = t.split('-');
+        for (let j = 0; j < parts.length; j++) {
+          if (j > 0) out.push('-');
+          out.push(parts[j]);
+        }
+      } else {
+        out.push(t);
+      }
+    }
+    return out;
   }
 
   isWord(t) {
@@ -707,10 +729,10 @@ export class Transliterator {
 
   // ------------------------------------------------------------ layer 3: sentence
   _hasTwoWords(text) {
-    TOKEN_RE.lastIndex = 0;
-    let count = 0, m;
-    while ((m = TOKEN_RE.exec(text)) !== null) {
-      if (this.isWord(m[0]) && ++count >= 2) return true;
+    const toks = this._expandTokens(text.match(TOKEN_RE) || []);
+    let count = 0;
+    for (const t of toks) {
+      if (this.isWord(t) && ++count >= 2) return true;
     }
     return false;
   }
@@ -781,7 +803,7 @@ export class Transliterator {
     return rawChunks;
   }
   async _analyzeUnit(text, { lang, mode, sent, devanagariDigits = true }) {
-    const toks = text.match(TOKEN_RE) || [], segs = [], ranked = new Map();
+    const toks = this._expandTokens(text.match(TOKEN_RE) || []), segs = [], ranked = new Map();
     let wordCount = 0;
     for (let i = 0; i < toks.length; i++) {
       const t = toks[i];
