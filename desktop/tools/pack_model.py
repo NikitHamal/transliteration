@@ -69,7 +69,8 @@ def main(src, out):
         if isinstance(v, bool):
             v = 1 if v else 0
         lines.append(f"p\t{k}\t{v}")
-    for k, v in cfg["suffixes"].items():
+    suffixes = cfg["suffixes"]
+    for k, v in (suffixes.items() if isinstance(suffixes, dict) else suffixes):
         lines.append(f"s\t{k}\t{v}")
     for w in cfg["join"]:
         lines.append(f"j\t{w}")
