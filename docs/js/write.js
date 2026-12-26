@@ -35,7 +35,10 @@ function replace(start, end, text) {
   if (!ok) { ta.setRangeText(text, start, end, 'end'); ta.dispatchEvent(new Event('input', { bubbles: true })); }
 }
 function fit() {
-  const y = scrollY; ta.style.height = '0px'; ta.style.height = ta.scrollHeight + 'px'; if (scrollY !== y) scrollTo(scrollX, y);
+  const y = scrollY;
+  ta.style.height = 'auto';
+  if (ta.scrollHeight > ta.clientHeight) ta.style.height = ta.scrollHeight + 'px';
+  if (scrollY !== y) scrollTo(scrollX, y);
 }
 function counts() {
   const w = ta.value.trim() ? ta.value.trim().split(/\s+/).length : 0, c = [...ta.value].length;
@@ -635,40 +638,55 @@ function openStats() {
 /* ---------- toolbar ---------- */
 const vkbHost = $('vkb'), vkbBtn = $('ime-vkb');
 let vkbApi = null;
+let savedInputMode = null;
+function runVkbEdit(opts, fn) {
+  const keepBtn = opts?.keyboard && vkbHost?.contains(document.activeElement) ? document.activeElement : null;
+  fn();
+  if (keepBtn && keepBtn.isConnected) keepBtn.focus({ preventScroll: true });
+}
 function flushPendingForVkb() {
   const t = getTok();
   if (!t) return;
   if (cands.length && candsFor === t.tok) { commit(sel, ''); return; }
   cands = []; candsFor = ''; sel = 0; seq++; paint(null);
 }
-function insertVkbChar(ch) {
-  flushPendingForVkb();
-  replace(ta.selectionStart, ta.selectionEnd, ch);
+function insertVkbChar(ch, opts) {
+  runVkbEdit(opts, () => {
+    flushPendingForVkb();
+    replace(ta.selectionStart, ta.selectionEnd, ch);
+  });
 }
-function insertVkbSpace() {
-  const t = getTok();
-  if (t && cands.length && candsFor === t.tok && commit(sel, ' ')) { refresh(); return; }
-  cands = []; candsFor = ''; sel = 0; seq++; paint(null);
-  replace(ta.selectionStart, ta.selectionEnd, ' ');
+function insertVkbSpace(opts) {
+  runVkbEdit(opts, () => {
+    const t = getTok();
+    if (t && cands.length && candsFor === t.tok && commit(sel, ' ')) { refresh(); return; }
+    cands = []; candsFor = ''; sel = 0; seq++; paint(null);
+    replace(ta.selectionStart, ta.selectionEnd, ' ');
+  });
 }
-function insertVkbEnter() {
-  const t = getTok();
-  if (t && cands.length && candsFor === t.tok && commit(sel, '\n')) { refresh(); return; }
-  cands = []; candsFor = ''; sel = 0; seq++; paint(null);
-  replace(ta.selectionStart, ta.selectionEnd, '\n');
+function insertVkbEnter(opts) {
+  runVkbEdit(opts, () => {
+    const t = getTok();
+    if (t && cands.length && candsFor === t.tok && commit(sel, '\n')) { refresh(); return; }
+    cands = []; candsFor = ''; sel = 0; seq++; paint(null);
+    replace(ta.selectionStart, ta.selectionEnd, '\n');
+  });
 }
-function vkbBackspace() {
-  const a = ta.selectionStart, b = ta.selectionEnd;
-  if (a !== b) { replace(a, b, ''); return; }
-  if (revert()) return;
-  if (a > 0) {
-    const chars = [...ta.value.slice(0, a)];
-    const delLen = chars.length ? chars[chars.length - 1].length : 1;
-    replace(a - delLen, a, '');
-  }
+function vkbBackspace(opts) {
+  runVkbEdit(opts, () => {
+    const a = ta.selectionStart, b = ta.selectionEnd;
+    if (a !== b) { replace(a, b, ''); return; }
+    if (revert()) return;
+    if (a > 0) {
+      const chars = [...ta.value.slice(0, a)];
+      const delLen = chars.length ? chars[chars.length - 1].length : 1;
+      replace(a - delLen, a, '');
+    }
+  });
 }
-export function toggleVkb(force) {
+export function toggleVkb(force, { restoreFocus = false } = {}) {
   if (!vkbHost) return false;
+  const wasOpen = !vkbHost.hidden;
   const open = typeof force === 'boolean' ? force : vkbHost.hidden;
   if (open && !vkbApi) {
     vkbApi = mountVirtualKeyboard(vkbHost, {
@@ -676,12 +694,32 @@ export function toggleVkb(force) {
       onBackspace: vkbBackspace,
       onSpace: insertVkbSpace,
       onEnter: insertVkbEnter,
-      onClose: () => toggleVkb(false),
+      onClose: (opts) => toggleVkb(false, opts),
+      onDeviceKeyboard: () => {
+        toggleVkb(false);
+        ta.focus({ preventScroll: true });
+      },
     });
+  }
+  if (open && !wasOpen) {
+    savedInputMode = ta.getAttribute('inputmode');
+    ta.inputMode = 'none';
+    ta.setAttribute('inputmode', 'none');
+  } else if (!open && wasOpen) {
+    if (savedInputMode !== null) {
+      ta.inputMode = savedInputMode;
+      ta.setAttribute('inputmode', savedInputMode);
+    } else {
+      ta.inputMode = '';
+      ta.removeAttribute('inputmode');
+    }
+    savedInputMode = null;
   }
   vkbHost.hidden = !open;
   if (vkbBtn) vkbBtn.setAttribute('aria-pressed', String(open));
   if (editor) editor.classList.toggle('vkb-open', open);
+  fit();
+  if (!open && restoreFocus && vkbBtn) vkbBtn.focus({ preventScroll: true });
   return open;
 }
 if (vkbBtn) vkbBtn.onclick = () => toggleVkb();
@@ -766,7 +804,14 @@ C('copy-roman', 'Copy as Roman', 'roman', () => exportRoman('copy'));
 /* ---------- boot ---------- */
 ta.value = library.active().text;
 applyFs(); counts();
-mountRecoveryBanner($('write-recovery'), { contextHint: 'Plain English typing still works.' });
+mountRecoveryBanner($('write-recovery'), {
+  contextHint: 'Plain English typing and the offline Devanagari virtual keyboard still work.',
+  action: {
+    label: 'Open virtual keyboard',
+    icon: 'keyboard',
+    onClick: () => toggleVkb(true),
+  },
+});
 syncEngineUi();
 onStatus(() => {
   syncEngineUi();
