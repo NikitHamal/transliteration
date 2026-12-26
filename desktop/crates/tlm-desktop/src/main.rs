@@ -1510,44 +1510,90 @@ fn update_tray_ui(
     let _ = tray.set_tooltip(Some(tooltip));
 }
 
+fn run_focus_watcher_loop<F>(
+    mut focus_cache: os_context::FocusCache<F>,
+    shared_focus: os_context::SharedFocusState,
+    refresh_rx: Receiver<()>,
+    excluded_apps: Arc<RwLock<Vec<String>>>,
+    poll_interval: Duration,
+    quitting: &AtomicBool,
+    mut send_ui: impl FnMut(AppEvent),
+) where
+    F: FnMut(&mut os_context::PlatformState) -> os_context::FocusContext,
+{
+    let mut last_app_id: Option<String> = None;
+    let mut last_paused_reason: Option<String> = None;
+
+    let mut publish = |focus: os_context::FocusContext| {
+        if focus
+            .app_id
+            .as_deref()
+            .is_some_and(os_context::is_self_app)
+        {
+            return;
+        }
+        shared_focus.update(focus.clone());
+        let paused_reason = {
+            let list = excluded_apps.read().unwrap_or_else(|e| e.into_inner());
+            paused_reason_for_focus(&focus, &list)
+        };
+        if focus.app_id != last_app_id || paused_reason != last_paused_reason {
+            last_app_id = focus.app_id.clone();
+            last_paused_reason = paused_reason.clone();
+            send_ui(AppEvent::FocusChanged {
+                app_id: focus.app_id.clone(),
+                display_name: focus.app_display_name(),
+                paused_reason,
+            });
+        }
+    };
+
+    // Seed SharedFocusState immediately before entering the event-driven poll loop.
+    if !quitting.load(Ordering::SeqCst) {
+        publish(focus_cache.get());
+    }
+
+    while !quitting.load(Ordering::SeqCst) {
+        match refresh_rx.recv_timeout(poll_interval) {
+            Ok(()) => {
+                if quitting.load(Ordering::SeqCst) {
+                    break;
+                }
+                focus_cache.invalidate();
+                publish(focus_cache.get());
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                if quitting.load(Ordering::SeqCst) {
+                    break;
+                }
+                publish(focus_cache.get());
+            }
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+}
+
 fn spawn_focus_watcher(
+    shared_focus: os_context::SharedFocusState,
+    refresh_rx: Receiver<()>,
     excluded_apps: Arc<RwLock<Vec<String>>>,
     proxy: EventLoopProxy<AppEvent>,
 ) {
     let _ = std::thread::Builder::new()
         .name("tlm-focus-watch".into())
         .spawn(move || {
-            let mut focus_cache = os_context::FocusCache::with_ttl(Duration::from_millis(200));
-            let mut last_app_id: Option<String> = None;
-            let mut last_paused_reason: Option<String> = None;
-
-            while !QUITTING.load(Ordering::SeqCst) {
-                std::thread::sleep(FOCUS_POLL_INTERVAL);
-                if QUITTING.load(Ordering::SeqCst) {
-                    break;
-                }
-                let focus = focus_cache.get();
-                if focus
-                    .app_id
-                    .as_deref()
-                    .is_some_and(os_context::is_self_app)
-                {
-                    continue;
-                }
-                let paused_reason = {
-                    let list = excluded_apps.read().unwrap_or_else(|e| e.into_inner());
-                    paused_reason_for_focus(&focus, &list)
-                };
-                if focus.app_id != last_app_id || paused_reason != last_paused_reason {
-                    last_app_id = focus.app_id.clone();
-                    last_paused_reason = paused_reason.clone();
-                    let _ = proxy.send_event(AppEvent::FocusChanged {
-                        app_id: focus.app_id.clone(),
-                        display_name: focus.app_display_name(),
-                        paused_reason,
-                    });
-                }
-            }
+            let focus_cache = os_context::FocusCache::with_ttl(Duration::from_millis(200));
+            run_focus_watcher_loop(
+                focus_cache,
+                shared_focus,
+                refresh_rx,
+                excluded_apps,
+                FOCUS_POLL_INTERVAL,
+                &QUITTING,
+                |ev| {
+                    let _ = proxy.send_event(ev);
+                },
+            );
         });
 }
 
@@ -1582,28 +1628,23 @@ fn dispatch_hotkey(
     }
 }
 
-struct ListenerState<F = fn(&mut os_context::PlatformState) -> os_context::FocusContext> {
+struct ListenerState {
     mod_tracker: ModifierTracker,
     guard: InputGuard,
-    focus_cache: os_context::FocusCache<F>,
+    shared_focus: os_context::SharedFocusState,
     suppressed_keys: Vec<Key>,
 }
 
 impl ListenerState {
-    fn new() -> Self {
+    fn new(shared_focus: os_context::SharedFocusState) -> Self {
         Self {
             mod_tracker: ModifierTracker::default(),
             guard: InputGuard::default(),
-            focus_cache: os_context::FocusCache::new(),
+            shared_focus,
             suppressed_keys: Vec::with_capacity(4),
         }
     }
-}
 
-impl<F> ListenerState<F>
-where
-    F: FnMut(&mut os_context::PlatformState) -> os_context::FocusContext,
-{
     fn mark_suppressed(&mut self, k: Key) {
         if !self.suppressed_keys.contains(&k) {
             self.suppressed_keys.push(k);
@@ -1647,7 +1688,7 @@ where
         }
         if reset_buf.swap(false, Ordering::SeqCst) {
             self.guard.reset_buffers();
-            self.focus_cache.invalidate();
+            self.shared_focus.request_refresh();
             live.lock().unwrap().clear();
             grab.release_all();
             send_ui(AppEvent::HidePopup);
@@ -1664,12 +1705,12 @@ where
                         return KeyDecision::Pass;
                     }
                 }
-                self.focus_cache.invalidate();
+                self.shared_focus.request_refresh();
                 self.guard.reset_buffers();
                 live.lock().unwrap().clear();
                 grab.release_all();
                 send_ui(AppEvent::HidePopup);
-                let focus = self.focus_cache.get();
+                let focus = self.shared_focus.snapshot();
                 let (paused_reason, focus_changed) = {
                     let list = excluded_apps.read().unwrap_or_else(|e| e.into_inner());
                     self.guard.update_focus(&focus, &list)
@@ -1711,9 +1752,9 @@ where
                 }
 
                 if ctrl || alt || meta || matches!(k, Key::Tab | Key::Return | Key::KpReturn) {
-                    self.focus_cache.invalidate();
+                    self.shared_focus.request_refresh();
                 }
-                let focus = self.focus_cache.get();
+                let focus = self.shared_focus.snapshot();
                 let (paused_reason, focus_changed) = {
                     let list = excluded_apps.read().unwrap_or_else(|e| e.into_inner());
                     self.guard.update_focus(&focus, &list)
@@ -1941,6 +1982,7 @@ fn spawn_listener(
     reset_buf: Arc<AtomicBool>,
     commit_picked: Arc<AtomicBool>,
     excluded_apps: Arc<RwLock<Vec<String>>>,
+    shared_focus: os_context::SharedFocusState,
     hotkeys: Arc<RwLock<Hotkeys>>,
     recording_hotkeys: Arc<AtomicBool>,
     live: Arc<Mutex<LiveState>>,
@@ -1954,7 +1996,7 @@ fn spawn_listener(
         return;
     }
     let _ = std::thread::Builder::new().name("tlm-listener".into()).spawn(move || {
-        let mut listener_state = ListenerState::new();
+        let mut listener_state = ListenerState::new(shared_focus);
         let cb_proxy = proxy.clone();
         let cb_grab = grab.clone();
         let result = key_hook::run_grabber(move |event| {
@@ -2174,6 +2216,8 @@ fn main() {
             .expect("spawn worker thread"),
     );
 
+    let (shared_focus, focus_refresh_rx) = os_context::SharedFocusState::new();
+
     // Run the active conditional key grabber on a dedicated thread so the main thread runs the native UI event loop.
     spawn_listener(
         tx.clone(),
@@ -2182,6 +2226,7 @@ fn main() {
         reset_buf.clone(),
         commit_picked.clone(),
         excluded_apps.clone(),
+        shared_focus.clone(),
         hotkeys_shared.clone(),
         recording_hotkeys.clone(),
         live_state.clone(),
@@ -2191,8 +2236,13 @@ fn main() {
         proxy.clone(),
         listener_running.clone(),
     );
-    // Lightweight periodic focus watcher so window switches (mouse/Alt+Tab) update tray state immediately.
-    spawn_focus_watcher(excluded_apps.clone(), proxy.clone());
+    // Dedicated focus watcher owns all OS focus IPC and shares snapshots with ListenerState.
+    spawn_focus_watcher(
+        shared_focus.clone(),
+        focus_refresh_rx,
+        excluded_apps.clone(),
+        proxy.clone(),
+    );
 
     let mut tray_icon: Option<TrayIcon> = None;
     let mut handles: Option<TrayMenuHandles> = None;
@@ -2591,6 +2641,7 @@ fn main() {
                                     reset_buf.clone(),
                                     commit_picked.clone(),
                                     excluded_apps.clone(),
+                                    shared_focus.clone(),
                                     hotkeys_shared.clone(),
                                     recording_hotkeys.clone(),
                                     live_state.clone(),
@@ -2890,6 +2941,7 @@ fn main() {
                         );
                     } else if ev.id == h.quit_id {
                         QUITTING.store(true, Ordering::SeqCst);
+                        shared_focus.request_refresh();
                         recording_hotkeys.store(false, Ordering::Release);
                         grab_controller.release_all();
                         if let Some(tx) = job_tx.take() {
@@ -3709,20 +3761,14 @@ mod tests {
         let grab = GrabController::new();
         let mut ui_events = Vec::new();
 
-        let focus_state = Arc::new(Mutex::new(os_context::FocusContext {
-            app_id: Some("slack".into()),
-            display_name: Some("Slack".into()),
-            is_password_field: false,
-        }));
-        let focus_clone = focus_state.clone();
-        let mut listener = ListenerState {
-            mod_tracker: ModifierTracker::default(),
-            guard: InputGuard::default(),
-            focus_cache: os_context::FocusCache::with_query(Duration::from_millis(0), move |_| {
-                focus_clone.lock().unwrap().clone()
-            }),
-            suppressed_keys: Vec::new(),
-        };
+        let (shared_focus, _focus_rx) = os_context::SharedFocusState::with_initial(
+            os_context::FocusContext {
+                app_id: Some("slack".into()),
+                display_name: Some("Slack".into()),
+                is_password_field: false,
+            },
+        );
+        let mut listener = ListenerState::new(shared_focus.clone());
 
         macro_rules! feed {
             ($ev:expr) => {
@@ -3913,7 +3959,186 @@ mod tests {
         enabled.store(false, Ordering::SeqCst);
         assert_eq!(feed!(InputEvent::KeyPress(Key::Escape)), KeyDecision::Pass);
         enabled.store(true, Ordering::SeqCst);
-        focus_state.lock().unwrap().is_password_field = true;
+        shared_focus.update(os_context::FocusContext {
+            app_id: Some("slack".into()),
+            display_name: Some("Slack".into()),
+            is_password_field: true,
+        });
         assert_eq!(feed!(InputEvent::KeyPress(Key::DownArrow)), KeyDecision::Pass);
+    }
+
+    #[test]
+    fn handle_event_is_nonblocking_with_slow_focus_watcher_and_coalesces_refreshes() {
+        QUITTING.store(false, Ordering::SeqCst);
+        INJECTING.store(false, Ordering::SeqCst);
+
+        let (tx, _rx) = channel::<Job>();
+        let enabled = AtomicBool::new(true);
+        let preeti = AtomicBool::new(false);
+        let reset_buf = AtomicBool::new(false);
+        let commit_picked = AtomicBool::new(false);
+        let excluded = Arc::new(RwLock::new(config::default_excluded_apps()));
+        let hotkeys = RwLock::new(Hotkeys::from_preset(HotkeyPreset::CtrlAlt));
+        let recording = AtomicBool::new(false);
+        let live = Mutex::new(LiveState::default());
+        let popup_bounds: SharedPopupBounds = Arc::new(Mutex::new(None));
+        let grab = GrabController::new();
+        let mut ui_events = Vec::new();
+
+        let (shared_focus, refresh_rx) = os_context::SharedFocusState::new();
+        let mut listener = ListenerState::new(shared_focus.clone());
+
+        let query_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let next_focus = Arc::new(Mutex::new(os_context::FocusContext {
+            app_id: Some("slack".into()),
+            display_name: Some("Slack".into()),
+            is_password_field: false,
+        }));
+        let watcher_quitting = Arc::new(AtomicBool::new(false));
+        let watcher_events = Arc::new(Mutex::new(Vec::<AppEvent>::new()));
+
+        let watcher_handle = {
+            let shared_focus = shared_focus.clone();
+            let excluded = excluded.clone();
+            let query_calls = query_calls.clone();
+            let next_focus = next_focus.clone();
+            let watcher_quitting = watcher_quitting.clone();
+            let watcher_events = watcher_events.clone();
+            std::thread::spawn(move || {
+                let focus_cache =
+                    os_context::FocusCache::with_query(Duration::from_millis(200), move |_| {
+                        query_calls.fetch_add(1, Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(50));
+                        next_focus.lock().unwrap().clone()
+                    });
+                run_focus_watcher_loop(
+                    focus_cache,
+                    shared_focus,
+                    refresh_rx,
+                    excluded,
+                    Duration::from_secs(5),
+                    &watcher_quitting,
+                    |ev| watcher_events.lock().unwrap().push(ev),
+                );
+            })
+        };
+
+        // Wait for the initial seed query (50 ms) to complete.
+        let seed_deadline = Instant::now() + Duration::from_secs(2);
+        while shared_focus.snapshot().app_id.as_deref() != Some("slack") {
+            assert!(
+                Instant::now() < seed_deadline,
+                "timed out waiting for initial focus seed"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(query_calls.load(Ordering::SeqCst), 1);
+
+        // Prepare a new focus target (excluded app) for the next refresh.
+        *next_focus.lock().unwrap() = os_context::FocusContext {
+            app_id: Some("code".into()),
+            display_name: Some("VS Code".into()),
+            is_password_field: false,
+        };
+
+        // Fire a burst of focus-refresh-triggering events through ListenerState::handle_event.
+        // Every single callback must return well under 1 ms despite the 50 ms query delay.
+        let burst_events = [
+            InputEvent::ButtonPress(Some((10.0, 10.0))),
+            InputEvent::KeyPress(Key::Tab),
+            InputEvent::KeyPress(Key::Return),
+            InputEvent::KeyPress(Key::KpReturn),
+            InputEvent::KeyPress(Key::ControlLeft),
+            InputEvent::KeyPress(Key::Tab),
+            InputEvent::KeyRelease(Key::ControlLeft),
+            InputEvent::ButtonPress(Some((20.0, 20.0))),
+            InputEvent::KeyPress(Key::Tab),
+            InputEvent::KeyPress(Key::Return),
+        ];
+        reset_buf.store(true, Ordering::SeqCst);
+        let excluded_ref = excluded.as_ref();
+        for ev in burst_events {
+            let started = Instant::now();
+            let _ = listener.handle_event(
+                ev,
+                &tx,
+                &enabled,
+                &preeti,
+                &reset_buf,
+                &commit_picked,
+                excluded_ref,
+                &hotkeys,
+                &recording,
+                &live,
+                &popup_bounds,
+                &grab,
+                &mut |ui_ev| ui_events.push(ui_ev),
+            );
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed < Duration::from_millis(1),
+                "handle_event took {elapsed:?} for {ev:?}, expected < 1 ms"
+            );
+        }
+
+        // Wait for the background watcher to finish refreshing and update SharedFocusState.
+        let update_deadline = Instant::now() + Duration::from_secs(2);
+        while shared_focus.snapshot().app_id.as_deref() != Some("code") {
+            assert!(
+                Instant::now() < update_deadline,
+                "timed out waiting for async focus refresh"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Allow any single coalesced follow-up refresh to settle.
+        std::thread::sleep(Duration::from_millis(75));
+
+        // 10+ refresh triggers must coalesce into at most 2 background queries (+1 initial seed).
+        let total_calls = query_calls.load(Ordering::SeqCst);
+        assert!(
+            total_calls <= 3,
+            "expected refresh signals to coalesce (<= 3 queries including seed), got {total_calls}"
+        );
+
+        // Self-app focus must not overwrite SharedFocusState.
+        *next_focus.lock().unwrap() = os_context::FocusContext {
+            app_id: Some("tlm-desktop".into()),
+            display_name: Some("tlm-desktop".into()),
+            is_password_field: false,
+        };
+        shared_focus.request_refresh();
+        let before_self_calls = query_calls.load(Ordering::SeqCst);
+        let self_deadline = Instant::now() + Duration::from_secs(2);
+        while query_calls.load(Ordering::SeqCst) == before_self_calls {
+            assert!(
+                Instant::now() < self_deadline,
+                "timed out waiting for self-app refresh"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(60));
+        assert_eq!(
+            shared_focus.snapshot().app_id.as_deref(),
+            Some("code"),
+            "is_self_app focus must not overwrite shared snapshot"
+        );
+
+        // Clean shutdown via quitting flag + refresh wake-up.
+        watcher_quitting.store(true, Ordering::SeqCst);
+        shared_focus.request_refresh();
+        watcher_handle.join().expect("focus watcher exited cleanly");
+
+        let events = watcher_events.lock().unwrap();
+        assert!(
+            events.iter().any(|ev| matches!(
+                ev,
+                AppEvent::FocusChanged {
+                    app_id: Some(id),
+                    paused_reason: Some(_),
+                    ..
+                } if id == "code"
+            )),
+            "expected FocusChanged event for excluded app 'code'"
+        );
     }
 }
