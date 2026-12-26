@@ -1,5 +1,5 @@
 // Write view: caret-anchored IME. Context-aware candidates, learned choices, backspace-to-roman, autosave.
-import { JOIN_DEFAULT } from '../tlm.js';
+import { JOIN_DEFAULT, DEVA_RE, contextWordsBefore, analyzedCandidates, mergeContextCandidates, shouldAutoJoin } from './compose-context.js';
 import { core, whenReady, onStatus, registerCommand, $, MOD } from './core.js';
 import { S, set, prefs, library, onChange } from './store.js';
 import { h, icon, seg, toast, copyText, download, openMenu, closeMenu, openContext, openDialog, closeDialog, mountRecoveryBanner } from './ui.js';
@@ -10,7 +10,7 @@ import { spanBefore, isGuardedSpan, isSchemePrefix, isWwwPrefix } from './guard.
 import { mountVirtualKeyboard } from './keyboard.js';
 
 const JOIN = new Set(JOIN_DEFAULT);
-const DEVA = /[\u0900-\u097F]/;
+const DEVA = DEVA_RE;
 const DIG = '०१२३४५६७८९';
 const ta = $('ime'), mirror = $('mirror'), hit = $('hit'), box = $('cands'), editor = $('editor');
 const origMap = new Map();
@@ -46,16 +46,11 @@ function counts() {
 async function ctxCands(t, plain, beforeText = ta.value.slice(0, t.start)) {
   const T = core.T, lang = S.lang;
   if (!S.ctx || lang !== 'ne') return null;
-  const before = beforeText;
-  if (before && !/\s$/.test(before)) return null;
-  const words = before.split(/[।?!\n]/).pop().trim().split(/\s+/).filter((w) => DEVA.test(w)).slice(-6);
+  const words = contextWordsBefore(beforeText, 6);
   if (!words.length) return null;
   try {
     const segs = await T.analyze(words.join(' ') + ' ' + t.tok, { lang, mode: 'byakaran', _ch: 'ime-ctx' });
-    if (!segs || !segs.length) return null;
-    const l = segs[segs.length - 1];
-    if (!l || !l.word || l.src !== t.tok || !l.alts?.length) return null;
-    return [...new Set([l.out, ...l.alts, ...plain])].slice(0, 5);
+    return mergeContextCandidates(analyzedCandidates(segs, t.tok), plain, 5);
   } catch (e) {
     if (e?.canceled || e?.name === 'AbortError' || /cancel|supersed/i.test(String(e?.message || e))) return null;
     console.warn('context ranking failed', e);
@@ -194,7 +189,7 @@ function learn(tok, word, i) {
 function commit(i, suffix) {
   const t = getTok(); if (!t || !cands.length || candsFor !== t.tok) return false;
   const w = cands[i] ?? cands[0]; let start = t.start;
-  if (S.autojoin && S.lang === 'ne' && JOIN.has(w) && DEVA.test(ta.value[start - 2] || '') && ta.value[start - 1] === ' ') start -= 1;
+  if (S.autojoin && shouldAutoJoin(ta.value.slice(0, start), w, S.lang)) start -= 1;
   const orig = ta.value.slice(start, t.end), out = w + suffix;
   learn(t.tok, w, i); if (w !== t.tok && DEVA.test(w)) origMap.set(w, t.tok);
   replace(start, t.end, out);
@@ -572,7 +567,7 @@ async function openWriteMenu(e) {
     const [s, t] = found.r, w = v.slice(s, t), isDeva = X.DEVA.test(w), roman = isDeva ? romanOf(w) : w;
     ta.setSelectionRange(s, t); mark(s, t);
     const pinned = prefs.get(S.lang, roman) === w, before = v.slice(0, s);
-    const joinable = S.lang === 'ne' && JOIN.has(w) && X.DEVA.test(v[s - 2] || '') && v[s - 1] === ' ';
+    const joinable = shouldAutoJoin(before, w, S.lang);
     const h1 = openContext({ ...pos, onClose, chips: 'loading',
       header: isDeva ? h('div', { class: 'ctx-head' }, h('span', { class: 'ch-r' }, roman), h('span', { class: 'ch-r' }, `${X.romanizeWord(w) === roman ? '' : 'learned'}`)) : null,
       items: [
