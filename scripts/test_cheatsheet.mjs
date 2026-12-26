@@ -51,9 +51,9 @@ test('extension/popup.html has no hardcoded guide cells/rows and loads popup.js 
   const html = fs.readFileSync(path.join(root, 'extension/popup.html'), 'utf8');
   assert.doesNotMatch(html, /<div class="g-cell">/);
   assert.doesNotMatch(html, /<div class="g-row">/);
-  assert.match(html, /<div class="g-panel on" id="g-vowels" role="tabpanel"><\/div>/);
-  assert.match(html, /<div class="g-panel" id="g-consonants" role="tabpanel"><\/div>/);
-  assert.match(html, /<div class="g-panel" id="g-specials" role="tabpanel"><\/div>/);
+  assert.match(html, /<div class="g-panel on" id="g-vowels" role="tabpanel"[^>]*><\/div>/);
+  assert.match(html, /<div class="g-panel" id="g-consonants" role="tabpanel"[^>]*><\/div>/);
+  assert.match(html, /<div class="g-panel" id="g-specials" role="tabpanel"[^>]*><\/div>/);
   assert.match(html, /<script src="content\.js"><\/script>/);
   assert.match(html, /<script type="module" src="popup\.js"><\/script>/);
 });
