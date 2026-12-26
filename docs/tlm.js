@@ -9,26 +9,54 @@ export const JOIN_DEFAULT = ['ले', 'लाई', 'मा', 'बाट', 'द�
 // (ye->ya, te->tya, v->bh) so the model can score words typed the way people really text.
 export const normRoman = (w) => w.replace(/([a-zA-Z])\1{2,}/g, '$1');
 const ALT_EY_RE = /([bcdfghjklmnpqrstvwxz])ey(?=$|[bcdfghjklmnpqrstvwxz])/g;
+const ALT_AY_AE_RE = /([bcdfghjklmnpqrstvwxz])(?:ay|ae)$/;
 const ALT_CONS_W_RE = /([bcdfghjklmnpqrstvxz])w$/;
-const NEPALI_6_RE = /^[A-Za-z]*6[aeiouAEIOU][A-Za-z']*$/;
-const NEPALI_NUM_SUF_RE = /^[1-9](?:tai|ta|ota|otai|jana|janai)$/i;
+const NEPALI_6_RE = /^(?:[A-Za-z]*6[aeiouAEIOUnN][A-Za-z']*|[A-Za-z]{2,}6)$/;
+const NEPALI_6_EXCL = new Set(['6am', 'ipv6']);
+const NEPALI_NUM_SUF_RE = /^[1-9][0-9]?(?:tai|ta|ota|otai|wata|watai|wota|wotai|jana|janai|din|baje)$/i;
+const NEPALI_NUM_WORD_RE = /^([1-9])(tai|ta|ota|otai|wata|watai|wota|wotai|jana|janai)$/i;
+const NEPALI_NUM_SPLIT_RE = /^([1-9][0-9]?)(din|baje)$|^([1-9][0-9])(tai|ta|ota|otai|wata|watai|wota|wotai|jana|janai)$/i;
 const NEPALI_NUM_WORDS = { 1: 'ek', 2: 'dui', 3: 'tin', 4: 'char', 5: 'panch', 6: 'chha', 7: 'sat', 8: 'aath', 9: 'nau' };
+const NEPALI_NUM_SPLIT_MAP = {
+  ta: 'टा', tai: 'टै',
+  ota: 'ओटा', otai: 'ओटै',
+  wata: 'वटा', watai: 'वटै',
+  wota: 'वटा', wotai: 'वटै',
+  jana: 'जना', janai: 'जनै',
+  din: 'दिन', baje: 'बजे',
+};
+function splitNepaliNumSuf(w) {
+  const m = NEPALI_NUM_SPLIT_RE.exec(w);
+  if (!m) return null;
+  return m[1] ? [m[1], m[2].toLowerCase()] : [m[3], m[4].toLowerCase()];
+}
 export function altRoman(w) {
   let a = w;
-  if (NEPALI_NUM_SUF_RE.test(a)) return NEPALI_NUM_WORDS[a[0]] + a.slice(1);
-  if (a.includes('6') && /[a-z]/.test(a)) a = a.replace(/6(?=[aeiou])/g, 'chh');
+  const m = NEPALI_NUM_WORD_RE.exec(a);
+  if (m) {
+    let suf = m[2].toLowerCase();
+    if (suf === 'wota') suf = 'wata';
+    else if (suf === 'wotai') suf = 'watai';
+    return NEPALI_NUM_WORDS[m[1]] + suf;
+  }
+  if (NEPALI_6_EXCL.has(a.toLowerCase())) return a;
+  if (a.includes('6') && /[a-zA-Z]/.test(a)) {
+    a = a.replace(/6(?=[aeiou])/g, 'chh').replace(/6(?=[nN])/g, 'chha').replace(/([A-Za-z]{2,})6$/, '$1chha');
+  }
   if (a.length >= 4) {
     a = a.replace(/^ye(?=[a-z]{2})/, 'ya').replace(/^te(?=[sht])/, 'tya').replace(/vh?/g, 'bh').replace(/irakhe/, 'irahe').replaceAll('eo', 'yo');
   }
   if (a.length >= 3) {
     a = a.replace(ALT_EY_RE, '$1e');
+    a = a.replace(ALT_AY_AE_RE, '$1e');
     if (/[aeiou]/.test(a)) a = a.replace(ALT_CONS_W_RE, '$1a');
   }
   return a;
 }
 const WHO_NEXT = new Set(['हो', 'हुन्', 'हुनुहुन्छ', 'होइन', 'छ', 'छन्', 'हुन्छ']);
 const PRONOUN = new Set(['तपाईं', 'तिमी', 'ऊ', 'यो', 'त्यो', 'उनी', 'को']);
-export const TOKEN_RE = /https?:\/\/\S+|www\.\S+|[\p{L}\p{N}_.+-]+@[\p{L}\p{N}_-]+\.[\p{L}\p{N}_.-]+|[#@][\p{L}\p{N}_]+|(?:[0-9]+(?=[A-Za-z])|[A-Za-z])[A-Za-z0-9_]*(?:['\u2019]+[A-Za-z0-9_]+)*|\d+(?:[.,]\d+)*|\s+|[\s\S]/gu;
+export const TOKEN_RE = /https?:\/\/\S+|www\.\S+|[\p{L}\p{N}_.+-]+@[\p{L}\p{N}_-]+\.[\p{L}\p{N}_.-]+|[#@][\p{L}\p{N}_]+|(?:[0-9]+(?=[A-Za-z])|[A-Za-z])[A-Za-z0-9_]*(?:(?:['\u2019]+|-)[A-Za-z0-9_]+)*|\d+(?:[.,]\d+)*|\s+|[\s\S]/gu;
+const HYPHEN_WORD_RE = /^(?:[0-9]+(?=[A-Za-z])|[A-Za-z])[A-Za-z0-9_]*(?:(?:['\u2019]+|-)[A-Za-z0-9_]+)*$/;
 const SENT_SPLIT_RE = /([Hh][Tt][Tt][Pp][Ss]?:\/\/\S+|[Ww][Ww][Ww]\.\S+|[\p{L}\p{M}\p{N}_.+-]+@[\p{L}\p{M}\p{N}_-]+\.[\p{L}\p{M}\p{N}_.-]+)|([।?!])|(\.)|([^\S\n]*\n\s*)/gu;
 const NL_LOOKAHEAD_PREV_RE = /^(?:ko+|co|ma|khana|pani|par+a+|ki+|kee)$/i;
 const NL_LOOKAHEAD_NEXT_RE = /^ma$/i;
@@ -58,7 +86,7 @@ const KI_VERB = ['यो', 'छ', 'छन्', 'हो', 'भो', 'थियो
 const PAR = new Set(['पर्छ', 'पर्दैन', 'पर्‍यो', 'पर्यो', 'पर्ने', 'पर्नेछ']);
 const HON = new Set(['हुन्छ', 'भयो', 'भएको', 'हुनुभयो', 'हुनुहोस्', 'हुनुहुन्छ', 'भएन', 'हुनेछ', 'हुँदैन', 'हुनुहुन्न', 'पर्छ', 'पर्दैन', 'पर्‍यो', 'पर्ने', 'पर्नेछ']);
 const DEV_DIGITS = '०१२३४५६७८९';
-const SUF_DEFAULT = { haru: 'हरू', haroo: 'हरू', harulai: 'हरूलाई', haruma: 'हरूमा', haruko: 'हरूको', haruka: 'हरूका', haruki: 'हरूकी', harule: 'हरूले', harubata: 'हरूबाट', harusanga: 'हरूसँग', harusita: 'हरूसित', harudekhi: 'हरूदेखि', harusamma: 'हरूसम्म', haruprati: 'हरूप्रति', lai: 'लाई', laai: 'लाई', ma: 'मा', maa: 'मा', bata: 'बाट', baata: 'बाट', ko: 'को', ka: 'का', ki: 'की', le: 'ले', sanga: 'सँग', sita: 'सित', dekhi: 'देखि', samma: 'सम्म', bhanda: 'भन्दा', prati: 'प्रति', bare: 'बारे', tira: 'तिर', ntira: 'न्तिर', jasto: 'जस्तो' };
+const SUF_DEFAULT = { haru: 'हरू', haroo: 'हरू', harulai: 'हरूलाई', haruma: 'हरूमा', haruko: 'हरूको', haruka: 'हरूका', haruki: 'हरूकी', harule: 'हरूले', harubata: 'हरूबाट', harusanga: 'हरूसँग', harusita: 'हरूसित', harudekhi: 'हरूदेखि', harusamma: 'हरूसम्म', haruprati: 'हरूप्रति', hru: 'हरू', hrule: 'हरूले', hrulai: 'हरूलाई', hruko: 'हरूको', hruma: 'हरूमा', hrubata: 'हरूबाट', lai: 'लाई', laai: 'लाई', ma: 'मा', maa: 'मा', mai: 'मै', bata: 'बाट', baata: 'बाट', bta: 'बाट', ko: 'को', ka: 'का', ki: 'की', le: 'ले', sanga: 'सँग', snga: 'सँग', sita: 'सित', dekhi: 'देखि', samma: 'सम्म', bhanda: 'भन्दा', vanda: 'भन्दा', prati: 'प्रति', bare: 'बारे', tira: 'तिर', ntira: 'न्तिर', jasto: 'जस्तो', tarfa: 'तर्फ', madhye: 'मध्ये', bhitra: 'भित्र', bahira: 'बाहिर', pachhi: 'पछि', pachi: 'पछि', aghi: 'अघि', dwara: 'द्वारा', bina: 'बिना', mathi: 'माथि', tala: 'तल', warga: 'वर्ग', wargale: 'वर्गले', wargako: 'वर्गको', wargalai: 'वर्गलाई', harumadhye: 'हरूमध्ये', harubhitra: 'हरूभित्र', harupachhi: 'हरूपछि', harubina: 'हरूबिना' };
 
 // ---------------------------------------------------------------- phonetic skeleton keys
 const DC = { 'क': 'k', 'ख': 'K', 'ग': 'g', 'घ': 'G', 'ङ': 'n', 'च': 'C', 'छ': 'C', 'ज': 'j', 'झ': 'Z', 'ञ': 'n', 'ट': 't', 'ठ': 'T', 'ड': 'd', 'ढ': 'D', 'ण': 'n', 'त': 't', 'थ': 'T', 'द': 'd', 'ध': 'D', 'न': 'n', 'प': 'p', 'फ': 'P', 'ब': 'b', 'भ': 'B', 'म': 'm', 'य': 'y', 'र': 'r', 'ल': 'l', 'व': 'b', 'श': 's', 'ष': 's', 'स': 's', 'ह': 'h', 'ळ': 'l' };
@@ -331,42 +359,60 @@ export class Transliterator {
     this.definitive = new Set(); this.cache = new Map(); this.fastCache = new Map(); this.sentenceCache = new Map(); this._cacheVersion = 0; this.stats = { beam: 0, words: 0 };
   }
   /** loader(name) -> Uint8Array | string ; defaults to fetch(base + '/' + name) */
-  static async create({ ort, gguf = null, base = './model', loader, sessionOptions = { executionProviders: ['wasm'], graphOptimizationLevel: 'all' }, quant = 'int8', useCtx = true, chatKeep = true }) {
+  static async create({ ort, gguf = null, backend = 'auto', wasmOpts = undefined, base = './model', loader, sessionOptions = { executionProviders: ['wasm'], graphOptimizationLevel: 'all' }, quant = 'int8', useCtx = true, chatKeep = true }) {
+    if (backend !== 'auto' && backend !== 'gguf' && backend !== 'onnx') {
+      throw new Error(`Transliterator: invalid backend "${backend}" (use 'auto' | 'gguf' | 'onnx')`);
+    }
+    const resolveLazy = async (m) => (typeof m === 'function' ? await m() : (m && typeof m.then === 'function' ? await m : m));
     const L = loader || (async (n) => { const r = await fetch(`${base}/${n}`); if (!r.ok) throw new Error(n); return (n.endsWith('.onnx') || n.endsWith('.gguf')) ? new Uint8Array(await r.arrayBuffer()) : await r.text(); });
     const S = (x) => (typeof x === 'string' ? x : new TextDecoder().decode(x)), J = (x) => JSON.parse(S(x));
+    const wantGguf = backend === 'gguf' || (backend === 'auto' && (Boolean(gguf) || !ort));
+    const allowFallback = backend === 'auto' && Boolean(ort);
+    let useGguf = false;
+    let resolvedGguf = null;
+    let resolvedOrt = null;
     let vocab, cfg, lne, lhi, dne, primary;
-    if (gguf) {
-      let modelB;
-      [modelB, vocab, cfg, lne, lhi, dne] = await Promise.all([L('model.q8_0.gguf'), L('vocab.json'), L('config.json'), L('lex_ne.tsv'), L('lex_hi.tsv'), L('direct_ne.tsv')]);
-      primary = await gguf.GgufSeq2Seq.create(modelB, J(vocab), J(cfg));
-    } else {
+    if (wantGguf) {
+      try {
+        resolvedGguf = gguf ? await resolveLazy(gguf) : await import('./js/gguf-session.js').catch(() => import('./gguf-session.js'));
+        let modelB;
+        [modelB, vocab, cfg, lne, lhi, dne] = await Promise.all([L('model.q8_0.gguf'), L('vocab.json'), L('config.json'), L('lex_ne.tsv'), L('lex_hi.tsv'), L('direct_ne.tsv')]);
+        primary = await resolvedGguf.GgufSeq2Seq.create(modelB, J(vocab), J(cfg), wasmOpts);
+        useGguf = true;
+      } catch (e) {
+        if (!allowFallback) throw e;
+        useGguf = false;
+      }
+    }
+    if (!useGguf) {
+      resolvedOrt = await resolveLazy(ort);
       let encB, decB;
       [encB, decB, vocab, cfg, lne, lhi, dne] = await Promise.all([L(`encoder.${quant}.onnx`), L(`decoder.${quant}.onnx`), L('vocab.json'), L('config.json'), L('lex_ne.tsv'), L('lex_hi.tsv'), L('direct_ne.tsv')]);
-      const enc = await ort.InferenceSession.create(encB, sessionOptions), dec = await ort.InferenceSession.create(decB, sessionOptions);
-      primary = new Seq2Seq(ort, enc, dec, J(vocab), J(cfg));
+      const enc = await resolvedOrt.InferenceSession.create(encB, sessionOptions), dec = await resolvedOrt.InferenceSession.create(decB, sessionOptions);
+      primary = new Seq2Seq(resolvedOrt, enc, dec, J(vocab), J(cfg));
     }
     const direct = new Map(), definitive = new Set(); for (const l of S(dne).split('\n')) { const p = l.split('\t'); if (p.length >= 2) { const v = p.slice(1); if (v[0].startsWith('!')) { v[0] = v[0].slice(1); definitive.add(p[0]); } direct.set(p[0], v); } }   // '!' = definitive entry (Stage 2 never overrides it)
     const cfgo = J(cfg), members = [primary];
     for (const sub of cfgo.ensemble || []) {   // extra ensemble members live in <base>/<sub>/ (own vocab); score = mean log-prob
-      if (gguf) {
+      if (useGguf) {
         const [mB, vB, cB] = await Promise.all([L(`${sub}/model.q8_0.gguf`), L(`${sub}/vocab.json`), L(`${sub}/config.json`)]);
-        members.push(await gguf.GgufSeq2Seq.create(mB, J(vB), J(cB)));
+        members.push(await resolvedGguf.GgufSeq2Seq.create(mB, J(vB), J(cB), wasmOpts));
       } else {
         const [eB, dB, vB, cB] = await Promise.all([L(`${sub}/encoder.${quant}.onnx`), L(`${sub}/decoder.${quant}.onnx`), L(`${sub}/vocab.json`), L(`${sub}/config.json`)]);
-        members.push(new Seq2Seq(ort, await ort.InferenceSession.create(eB, sessionOptions), await ort.InferenceSession.create(dB, sessionOptions), J(vB), J(cB)));
+        members.push(new Seq2Seq(resolvedOrt, await resolvedOrt.InferenceSession.create(eB, sessionOptions), await resolvedOrt.InferenceSession.create(dB, sessionOptions), J(vB), J(cB)));
       }
     }
-    const T = new Transliterator(ort, members, cfgo, { ne: new Lexicon(S(lne)), hi: new Lexicon(S(lhi)) }, direct, { chatKeep });
-    T.backend = gguf ? 'gguf' : 'onnx';
+    const T = new Transliterator(resolvedOrt, members, cfgo, { ne: new Lexicon(S(lne)), hi: new Lexicon(S(lhi)) }, direct, { chatKeep });
+    T.backend = useGguf ? 'gguf' : 'onnx';
     T.definitive = definitive;
     if (cfgo.rerank) { T.rr = J(await L('rerank.json')); T.P.beam_thr = T.rr.beam_thr; }
     if (cfgo.ctx && useCtx) {
-      if (gguf) {
+      if (useGguf) {
         const [cb, cv] = await Promise.all([L('ctx.q8_0.gguf'), L('ctx_vocab.txt')]);
-        T.cx = await gguf.GgufCtxScorer.create(cb, S(cv).split('\n'));
+        T.cx = await resolvedGguf.GgufCtxScorer.create(cb, S(cv).split('\n'), wasmOpts);
       } else {
         const [cb, cv] = await Promise.all([L(`ctx.${quant}.onnx`), L('ctx_vocab.txt')]);
-        T.cx = new CtxScorer(ort, await ort.InferenceSession.create(cb, sessionOptions), S(cv).split('\n'));
+        T.cx = new CtxScorer(resolvedOrt, await resolvedOrt.InferenceSession.create(cb, sessionOptions), S(cv).split('\n'));
       }
     }
     if (cfgo.lm_file) { try { T.lm = new CompactLM(S(await L(cfgo.lm_file))); } catch (e) { T.lm = null; } }
@@ -412,11 +458,35 @@ export class Transliterator {
   async topkWord(word, lang = 'ne', K = 5) { const es = await this._encode(word, lang); try { return await this._beam(es, K); } finally { this._disposeEnc(es); } }
 
   // ------------------------------------------------------------ layer 1: lexicon + morphology candidates
+  keepStemSplit(roman) {
+    const rl = roman.toLowerCase().replace(/[^a-z0-9]/g, '');
+    if (rl.length < 5 || this.direct.has(rl)) return null;
+    const L = this.lex.ne;
+    const topLex = L?.full.get(rkey(rl));
+    if (topLex && topLex.length && (L.freq.get(topLex[0]) || 0) >= 500) return null;
+    let best = null;
+    for (const [sr, sd] of this.suf) {
+      if (rl.endsWith(sr) && rl.length - sr.length >= 3) {
+        const stemR = rl.slice(0, -sr.length);
+        if (this.keep.has(stemR) && !this.direct.has(stemR)) {
+          if (!best || sr.length > best[0].length) best = [sr, stemR, sd];
+        }
+      }
+    }
+    return best ? [best[1], best[2]] : null;
+  }
   lexCands(roman) {
     const P = this.P, L = this.lex.ne, out = new Map(), k = rkey(roman);
-    for (const w of (L.full.get(k) || []).slice(0, P.n_full)) out.set(w, ['lex', L.freq.get(w)]);
-    for (const w of (L.nn.get(nokey(k)) || []).slice(0, P.n_nn)) if (!out.has(w)) out.set(w, ['lex_nn', L.freq.get(w)]);
     const rl = roman.toLowerCase().replace(/[^a-z]/g, '');
+    const keys = [k];
+    if (rl.includes('gy') && k.includes('J')) keys.push(k.replaceAll('J', 'gy'));
+    if (rl.endsWith('oo') && !rl.endsWith('ooo') && k.endsWith('u')) {
+      for (const x of [...keys]) if (x.endsWith('u')) keys.push(x.slice(0, -1) + 'o');
+    }
+    for (const kk of keys) {
+      for (const w of (L.full.get(kk) || []).slice(0, P.n_full)) if (!out.has(w)) out.set(w, ['lex', L.freq.get(w)]);
+      for (const w of (L.nn.get(nokey(kk)) || []).slice(0, P.n_nn)) if (!out.has(w)) out.set(w, ['lex_nn', L.freq.get(w)]);
+    }
     for (const [sr, sd] of this.suf) {
       if (rl.endsWith(sr) && rl.length - sr.length >= 2) {
         const sk = rkey(rl.slice(0, -sr.length)); if (!sk) continue;
@@ -432,6 +502,8 @@ export class Transliterator {
         }
       }
     }
+    const ks = this.keepStemSplit(roman);
+    if (ks) out.set(ks[0] + ks[1], ['keep_comp', 0]);
     return out;
   }
   comp2Cands(roman) {
@@ -445,6 +517,7 @@ export class Transliterator {
     return out;
   }
   canon(n, kind, w = '', lp = -99) {
+    if (kind === 'keep_comp') return n;
     if (kind === 'direct') return n;   // s21: Pragya chandrabindu forms are canonical
     if (n === 'गरो') return 'गाह्रो';
     { const mr = /^(.*िरहे)(छ|छु|छौ|छौं|छौँ)$/u.exec(n); if (mr && /irahe(chh|x)/.test(w)) return mr[1] + 'को ' + mr[2]; }   // s14: lagirahechha -> लागिरहेको छ
@@ -475,6 +548,7 @@ export class Transliterator {
     if (kind === 'lex') return this._b(f);
     if (kind === 'lex_nn') return this._b(f) - P.nn_pen;
     if (kind === 'comp') return L.freq.has(w) ? this._b(L.freq.get(w)) : this._b(f) - P.comp_pen;
+    if (kind === 'keep_comp') return P.direct;
     return 0;
   }
   /** neural-agreement gate: lexicon/morphology candidates far below the model's best log-prob cannot ride on their frequency boost */
@@ -540,8 +614,22 @@ export class Transliterator {
     return T.some((x) => w.endsWith(x)) ? ENS.cap_dial : ENS.cap;
   }
   /** ranked candidates [[devanagari, score, kind]] best first for ONE roman word */
-  async rankWord(roman, { lang = 'ne', topn = 5, alwaysBeam = false, sent = false } = {}) {
+  async rankWord(roman, { lang = 'ne', topn = 5, alwaysBeam = false, sent = false, devanagariDigits = true } = {}) {
     const w = normRoman(roman.toLowerCase()), ck = `${lang}|${alwaysBeam ? 1 : 0}|${sent ? 1 : 0}|${w}`;
+    if (lang === 'ne') {
+      const sp = splitNepaliNumSuf(w);
+      if (sp) {
+        const [digits, suf] = sp;
+        const prefix = devanagariDigits ? digits.replace(/\d/g, (d) => DEV_DIGITS[+d]) : digits;
+        const mapped = NEPALI_NUM_SPLIT_MAP[suf];
+        if (mapped) return [[prefix + mapped, 0, 'direct']];
+        const sub = await this.rankWord(suf, { lang, topn, alwaysBeam, sent, devanagariDigits });
+        return sub.map(([cand, sc, kind]) => [prefix + cand, sc, kind]);
+      }
+      if (NEPALI_NUM_WORD_RE.test(w) && !this.direct.has(w)) {
+        return this.rankWord(altRoman(w), { lang, topn, alwaysBeam, sent, devanagariDigits });
+      }
+    }
     let res = this.cache.get(ck);
     if (!res) {
       const P = this.P, e = await this._encode(w, lang), pool = new Map();
@@ -549,19 +637,19 @@ export class Transliterator {
       try {
       const isCom = lang === 'ne' && this._capCommon(w), capOn = ENS.cap !== null && sent && lang === 'ne' && !isCom; e.cap = capOn; e.capv = capOn ? this._capVal(w) : null; e.swc = !sent && isCom;   // s38/s41 multi-word cap gate + single-word common protection
       if (lang === 'ne') {
-        for (const [n, [kind, f]] of this.lexCands(w)) pool.set(n, [kind, f, null]);
+        for (const [n, [kind, f]] of this.lexCands(w)) pool.set(n, [kind, f, kind === 'keep_comp' ? 0 : null]);
         (this.direct.get(w) || []).forEach((n, pos) => { if (pool.has(n)) { pool.get(n)[0] = 'direct'; pool.get(n)[1] = pos; } else pool.set(n, ['direct', pos, null]); });
-        const names = [...pool.keys()];
+        const names = [...pool.keys()].filter((n) => pool.get(n)[2] === null);
         if (names.length) (await this._score(e, names)).forEach((s, i) => { pool.get(names[i])[2] = s; });
       }
       // s14: informal-typing view (v->bh, ye->ya, te->tya, -Co->-Cyo): candidates from both views, lp = max(lp(w), lp(alt) - alt_pen)
       if (lang === 'ne') { const a = altRoman(w); if (a !== w) { alt = a; ea = await this._encode(a, lang); ea.cap = capOn; ea.capv = e.capv; ea.swc = e.swc; } }
       if (alt) {
-        for (const [n, [kind, f]] of this.lexCands(alt)) if (!pool.has(n)) pool.set(n, [kind, f, null]);
+        for (const [n, [kind, f]] of this.lexCands(alt)) if (!pool.has(n)) pool.set(n, [kind, f, kind === 'keep_comp' ? 0 : null]);
         const nul = [...pool.keys()].filter((n) => pool.get(n)[2] === null);
         if (nul.length) (await this._score(e, nul)).forEach((s, i) => { pool.get(nul[i])[2] = s; });
-        const all = [...pool.keys()];
-        (await this._score(ea, all)).forEach((s, i) => { const v = pool.get(all[i]); v[2] = Math.max(v[2], s - P.alt_pen); });
+        const all = [...pool.keys()].filter((n) => pool.get(n)[0] !== 'keep_comp');
+        if (all.length) (await this._score(ea, all)).forEach((s, i) => { const v = pool.get(all[i]); v[2] = Math.max(v[2], s - P.alt_pen); });
       }
       let mx = -1e9; for (const v of pool.values()) mx = Math.max(mx, v[2]);
       if (alwaysBeam || lang !== 'ne' || !pool.size || (!sent && pool.size < 3) || mx < ((sent && P.sh_beam != null) ? Math.max(P.beam_thr, P.sh_beam) : P.beam_thr)) {
@@ -632,6 +720,7 @@ export class Transliterator {
     if (next !== this._chatKeep) {
       this._chatKeep = next;
       this.keep = this._chatKeep && this.keepTiers.chat ? new Set([...this.baseKeep, ...this.keepTiers.chat]) : new Set(this.baseKeep);
+      this.cache.clear();
       this._cacheVersion++;
       if (this.sentenceCache) this.sentenceCache.clear();
     }
@@ -639,13 +728,35 @@ export class Transliterator {
   }
   keepsLatin(t) {
     const k = t.replaceAll('\u2019', "'").toLowerCase().replace(/'+$/, '');
-    return this.keep.has(k) || (k.includes("'") && EN_CONTRACTION_RE.test(k)) || (t.length >= 2 && t === t.toUpperCase());
+    if (this.keep.has(k)) return true;
+    if (k.includes('-')) {
+      const stripped = k.replaceAll('-', '');
+      if (stripped && this.keep.has(stripped)) return true;
+    }
+    return (k.includes("'") && EN_CONTRACTION_RE.test(k)) || (t.length >= 2 && t === t.toUpperCase());
+  }
+
+  _expandTokens(toks) {
+    const out = [];
+    for (const t of toks) {
+      if (t.includes('-') && HYPHEN_WORD_RE.test(t) && !this.keepsLatin(t)) {
+        const parts = t.split('-');
+        for (let j = 0; j < parts.length; j++) {
+          if (j > 0) out.push('-');
+          out.push(parts[j]);
+        }
+      } else {
+        out.push(t);
+      }
+    }
+    return out;
   }
 
   isWord(t) {
     if (!/^(?:[0-9]+(?=[A-Za-z])|[A-Za-z])[A-Za-z0-9_'\u2019]*$/.test(t)) return false;
-    if (/\d/.test(t) && !((NEPALI_6_RE.test(t) && t.toLowerCase() !== '6am') || NEPALI_NUM_SUF_RE.test(t))) return false;
+    const norm = t.replaceAll('\u2019', "'");
     if (this.keepsLatin(t)) return false;
+    if (/\d/.test(norm) && !((NEPALI_6_RE.test(norm) && !NEPALI_6_EXCL.has(norm.toLowerCase())) || NEPALI_NUM_SUF_RE.test(norm) || this.keepStemSplit(t) !== null)) return false;
     return true;
   }
 
@@ -667,10 +778,10 @@ export class Transliterator {
 
   // ------------------------------------------------------------ layer 3: sentence
   _hasTwoWords(text) {
-    TOKEN_RE.lastIndex = 0;
-    let count = 0, m;
-    while ((m = TOKEN_RE.exec(text)) !== null) {
-      if (this.isWord(m[0]) && ++count >= 2) return true;
+    const toks = this._expandTokens(text.match(TOKEN_RE) || []);
+    let count = 0;
+    for (const t of toks) {
+      if (this.isWord(t) && ++count >= 2) return true;
     }
     return false;
   }
@@ -740,15 +851,28 @@ export class Transliterator {
     if (start < text.length) rawChunks.push(text.slice(start));
     return rawChunks;
   }
-  async _analyzeUnit(text, { lang, mode, sent }) {
-    const toks = text.match(TOKEN_RE) || [], segs = [], ranked = new Map();
+  async _analyzeUnit(text, { lang, mode, sent, devanagariDigits = true }) {
+    const toks = this._expandTokens(text.match(TOKEN_RE) || []), segs = [], ranked = new Map();
     let wordCount = 0;
     for (let i = 0; i < toks.length; i++) {
       const t = toks[i];
       if (this.isWord(t)) {
         let alts, out;
-        if (mode === 'fast') { out = await this._fastWord(t, lang, t); alts = [out]; }
-        else { const r = await this.rankWord(t, { lang, topn: 5, sent }); ranked.set(segs.length, r); out = this._pick(r) || t; alts = r.map((x) => x[0]); if (!alts.includes(out)) alts.unshift(out); alts = [out, ...alts.filter((a) => a !== out)]; }
+        if (mode === 'fast') {
+          const sp = lang === 'ne' ? splitNepaliNumSuf(t.toLowerCase()) : null;
+          if (sp) {
+            const [digits, suf] = sp;
+            const prefix = devanagariDigits ? digits.replace(/\d/g, (d) => DEV_DIGITS[+d]) : digits;
+            const mapped = NEPALI_NUM_SPLIT_MAP[suf];
+            if (mapped) { out = prefix + mapped; }
+            else { out = prefix + await this._fastWord(suf, lang, suf); }
+            alts = [out];
+          } else {
+            out = await this._fastWord(t, lang, t);
+            alts = [out];
+          }
+        }
+        else { const r = await this.rankWord(t, { lang, topn: 5, sent, devanagariDigits }); ranked.set(segs.length, r); out = this._pick(r) || t; alts = r.map((x) => x[0]); if (!alts.includes(out)) alts.unshift(out); alts = [out, ...alts.filter((a) => a !== out)]; }
         wordCount++;
         this.stats.words++;
         segs.push({ src: t, out, word: true, alts, low: mode !== 'fast' && !this.lex[lang].freq.has(out) });
@@ -764,17 +888,17 @@ export class Transliterator {
     return { res: this._join(segs, false).res, wordCount };
   }
   /** per-token analysis for UIs: [{src,out,word,alts,low}] (vibhakti already joined in byakaran mode) */
-  async analyze(text, { lang = 'ne', mode = 'byakaran' } = {}) {
+  async analyze(text, { lang = 'ne', mode = 'byakaran', devanagariDigits = true } = {}) {
     if (!text) return [];
     const byakaran = mode === 'byakaran' && lang === 'ne';
     const sent = mode !== 'fast' && this._hasTwoWords(text);
     const scache = this.sentenceCache;
-    if (!scache) return (await this._analyzeUnit(text, { lang, mode, sent })).res;
+    if (!scache) return (await this._analyzeUnit(text, { lang, mode, sent, devanagariDigits })).res;
     const units = this._splitSentences(text, { byakaran });
     const out = [];
     const modelFlags = (this.cx ? 1 : 0) | (this.lm ? 2 : 0);
     const ver = this._cacheVersion;
-    const keyPrefix = `${ver}:${modelFlags}\0${lang}\0${mode}\0${sent ? 1 : 0}\0${this._chatKeep ? 1 : 0}\0`;
+    const keyPrefix = `${ver}:${modelFlags}\0${lang}\0${mode}\0${sent ? 1 : 0}\0${this._chatKeep ? 1 : 0}\0${devanagariDigits ? 1 : 0}\0`;
 
     for (let u = 0; u < units.length; u++) {
       const unit = units[u];
@@ -792,12 +916,12 @@ export class Transliterator {
         }
         continue;
       }
-      const { res, wordCount } = await this._analyzeUnit(unit, { lang, mode, sent });
+      const { res, wordCount } = await this._analyzeUnit(unit, { lang, mode, sent, devanagariDigits });
       // Safety net: if a candidate '.' split did not convert to '।', merge with next unit and evaluate uncached.
       if (byakaran && u + 1 < units.length && unit.endsWith('.') && res.length && res[res.length - 1].src === '.' && res[res.length - 1].out !== '।') {
         const merged = unit + units[++u];
         this.stats.words -= wordCount;
-        const mres = await this._analyzeUnit(merged, { lang, mode, sent });
+        const mres = await this._analyzeUnit(merged, { lang, mode, sent, devanagariDigits });
         for (let i = 0; i < mres.res.length; i++) out.push(mres.res[i]);
         continue;
       }

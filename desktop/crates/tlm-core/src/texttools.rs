@@ -271,23 +271,7 @@ fn norm(s: &str) -> String {
 }
 
 pub fn hdkey(w: &str) -> String {
-    let m: String = norm(w)
-        .chars()
-        .map(|c| match c { 'ी' => 'ि', 'ू' => 'ु', 'ई' => 'इ', 'ऊ' => 'उ', 'ँ' => 'ं', 'श' | 'ष' => 'स', x => x })
-        .collect();
-    let mut out = String::with_capacity(m.len());
-    let cs: Vec<char> = m.chars().collect();
-    let mut i = 0;
-    while i < cs.len() {
-        if i + 1 < cs.len() && matches!(cs[i], 'ङ' | 'ञ' | 'ण' | 'न') && cs[i + 1] == '्' {
-            out.push('ं');
-            i += 2;
-        } else {
-            out.push(cs[i]);
-            i += 1;
-        }
-    }
-    out
+    crate::keys::hdkey(&norm(w))
 }
 
 pub fn fixkey(w: &str) -> String {

@@ -98,9 +98,9 @@ pub fn caret_anchor() -> Option<CaretAnchor> {
 #[cfg(target_os = "windows")]
 mod windows_impl {
     use super::{CaretAnchor, MonitorMetrics, WorkArea};
+    use crate::platform_ffi::windows::{HWND, RECT};
     use std::ffi::c_void;
 
-    type HWND = *mut c_void;
     type HMONITOR = *mut c_void;
     type HMODULE = *mut c_void;
     type DWORD = u32;
@@ -115,15 +115,6 @@ mod windows_impl {
     struct POINT {
         x: i32,
         y: i32,
-    }
-
-    #[repr(C)]
-    #[derive(Default, Clone, Copy)]
-    struct RECT {
-        left: i32,
-        top: i32,
-        right: i32,
-        bottom: i32,
     }
 
     #[repr(C)]

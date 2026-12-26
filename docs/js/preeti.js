@@ -121,16 +121,16 @@ function normalizeDecomposedVowels(text) {
     .replace(/([क-ह])्ा/g, '$1');
 }
 
-export function preetiToUnicode(text) {
+function convertWithTables(text, multiMap, maxMulti, charMap) {
   if (!text) return '';
   let out = '';
   const n = text.length;
   for (let i = 0; i < n;) {
     let matched = false;
-    for (let len = P2U_MAX_MULTI; len >= 2; len--) {
+    for (let len = maxMulti; len >= 2; len--) {
       if (i + len <= n) {
         const sub = text.slice(i, i + len);
-        const mapped = P2U_MULTI_MAP.get(sub);
+        const mapped = multiMap.get(sub);
         if (mapped !== undefined) {
           out += mapped;
           i += len;
@@ -141,7 +141,7 @@ export function preetiToUnicode(text) {
     }
     if (!matched) {
       const ch = text[i];
-      out += P2U_CHAR[ch] !== undefined ? P2U_CHAR[ch] : ch;
+      out += charMap[ch] !== undefined ? charMap[ch] : ch;
       i++;
     }
   }
@@ -154,6 +154,224 @@ export function preetiToUnicode(text) {
 
   return normalizeDecomposedVowels(out);
 }
+
+export function preetiToUnicode(text) {
+  return convertWithTables(text, P2U_MULTI_MAP, P2U_MAX_MULTI, P2U_CHAR);
+}
+
+/* ---------- Pluggable legacy font registry ---------- */
+
+const LEGACY_FONTS = [];
+const LEGACY_FONTS_BY_ID = new Map();
+
+function buildFontMatcher(match) {
+  if (typeof match === 'function') return match;
+  if (match instanceof RegExp) {
+    return (name) => {
+      match.lastIndex = 0;
+      return match.test(name);
+    };
+  }
+  throw new TypeError('registerLegacyFont: match must be a RegExp or function');
+}
+
+/**
+ * Register a legacy Nepali TTF font over the shared Preeti base tables and Devanagari reordering pipeline.
+ * @param {{
+ *   id: string,
+ *   label: string,
+ *   match: RegExp | ((fontName: string) => boolean),
+ *   multiOverrides?: Array<[string, string]> | Record<string, string>,
+ *   charOverrides?: Record<string, string>,
+ * }} def
+ */
+export function registerLegacyFont(def) {
+  if (!def || typeof def.id !== 'string' || !def.id.trim()) {
+    throw new TypeError('registerLegacyFont: id is required');
+  }
+  const id = def.id.trim();
+  const label = (def.label || id).trim();
+  const matcher = buildFontMatcher(def.match);
+
+  const hasMultiOverrides = def.multiOverrides && (Array.isArray(def.multiOverrides)
+    ? def.multiOverrides.length > 0
+    : Object.keys(def.multiOverrides).length > 0);
+  const hasCharOverrides = def.charOverrides && Object.keys(def.charOverrides).length > 0;
+
+  let multiMap = P2U_MULTI_MAP;
+  let maxMulti = P2U_MAX_MULTI;
+  if (hasMultiOverrides) {
+    const entries = Array.isArray(def.multiOverrides)
+      ? def.multiOverrides
+      : Object.entries(def.multiOverrides);
+    multiMap = new Map(P2U_MULTI);
+    for (const [k, v] of entries) {
+      if (v == null) {
+        multiMap.delete(k);
+      } else {
+        multiMap.set(k, v);
+        if (k.length > maxMulti) maxMulti = k.length;
+      }
+    }
+  }
+
+  const charMap = hasCharOverrides ? { ...P2U_CHAR, ...def.charOverrides } : P2U_CHAR;
+  const toUnicode = (!hasMultiOverrides && !hasCharOverrides)
+    ? preetiToUnicode
+    : (text) => convertWithTables(text, multiMap, maxMulti, charMap);
+
+  const entry = {
+    id,
+    label,
+    match: matcher,
+    toUnicode,
+  };
+
+  const existingIdx = LEGACY_FONTS.findIndex((f) => f.id === id);
+  if (existingIdx >= 0) {
+    LEGACY_FONTS[existingIdx] = entry;
+  } else {
+    LEGACY_FONTS.push(entry);
+  }
+  LEGACY_FONTS_BY_ID.set(id, entry);
+  return entry;
+}
+
+export function getLegacyFonts() {
+  return LEGACY_FONTS.slice();
+}
+
+export function getLegacyFont(id) {
+  if (typeof id !== 'string') return null;
+  return LEGACY_FONTS_BY_ID.get(id.trim()) || null;
+}
+
+export function matchLegacyFont(fontName) {
+  if (typeof fontName !== 'string') return null;
+  const trimmed = fontName.trim();
+  if (!trimmed) return null;
+  for (let i = 0; i < LEGACY_FONTS.length; i++) {
+    if (LEGACY_FONTS[i].match(trimmed)) return LEGACY_FONTS[i];
+  }
+  return null;
+}
+
+export function isLegacyFont(fontName) {
+  return matchLegacyFont(fontName) !== null;
+}
+
+export function legacyToUnicode(text, fontId = 'preeti') {
+  if (!text) return '';
+  if (!fontId || fontId === 'auto' || fontId === 'preeti') {
+    return preetiToUnicode(text);
+  }
+  const font = getLegacyFont(fontId);
+  return font ? font.toUnicode(text) : preetiToUnicode(text);
+}
+
+// Built-in Nepali legacy TTF font registrations
+registerLegacyFont({
+  id: 'preeti',
+  label: 'Preeti',
+  match: /^preeti(?:\b|[\s_-]|bold|italic|regular|normal)/i,
+});
+
+registerLegacyFont({
+  id: 'kantipur',
+  label: 'Kantipur',
+  match: /^kantipur(?:\b|[\s_-]|bold|italic|regular|normal)/i,
+  multiOverrides: [
+    ['k|m', 'फ्र'],
+    ['´f', 'झ'],
+  ],
+  charOverrides: {
+    '¬': 'ॐ',
+    '¤': 'घ',
+    '´': 'झ्',
+    'æ': '“',
+    'Æ': '”',
+    'Ú': '’',
+    'Ö': '=',
+    '×': '×',
+  },
+});
+
+registerLegacyFont({
+  id: 'pcs_nepali',
+  label: 'PCS Nepali',
+  match: /^pcs[\s_-]*nepali(?:\b|[\s_-]|bold|italic|regular|normal)/i,
+  multiOverrides: [
+    ['k|m', 'फ्र'],
+    ['´f', 'झ'],
+  ],
+  charOverrides: {
+    '¢': 'द्व',
+    '¤': 'द्ध',
+    '²': 'द्म',
+    '³': 'हृ',
+    '´': 'झ्',
+    '¶': 'क्र',
+    '¹': 'ह्म',
+    'æ': '“',
+    'Æ': '”',
+    'Ö': '=',
+  },
+});
+
+registerLegacyFont({
+  id: 'fontasy_himali',
+  label: 'Fontasy Himali',
+  match: /^(?:fontasy[\s_-]*himali|himali)(?:\b|[\s_-]|bold|italic|regular|normal)/i,
+  multiOverrides: [
+    ['k|m', 'फ्र'],
+    ['´f', 'झ'],
+  ],
+  charOverrides: {
+    '¬': 'ॐ',
+    '´': 'झ्',
+    '¶': 'क्र',
+    'À': 'ह्य',
+    'Á': 'ह्म',
+    'Â': 'ह्ल',
+    'Ã': 'ह्व',
+    'Ä': 'द्म',
+    'Å': 'द्व',
+    'É': 'ट्ट',
+    'Ê': 'ट्ठ',
+    'Ë': 'ड्ड',
+    'Ì': 'ड्ढ',
+    'Ò': 'क्त',
+    'Ó': 'क्क',
+    'Ô': 'क्र',
+    'Ö': '=',
+    'æ': '“',
+    'Æ': '”',
+    'Ú': '’',
+  },
+});
+
+registerLegacyFont({
+  id: 'sagarmatha',
+  label: 'Sagarmatha',
+  match: /^sagarmatha(?:\b|[\s_-]|bold|italic|regular|normal)/i,
+  multiOverrides: [
+    ['k|m', 'फ्र'],
+    ['´f', 'झ'],
+  ],
+  charOverrides: {
+    '¬': 'ॐ',
+    '´': 'झ्',
+    '¶': 'क्र',
+    'À': 'ह्य',
+    'Á': 'ह्म',
+    'Å': 'द्व',
+    'Ò': 'क्त',
+    'Ö': '=',
+    'æ': '“',
+    'Æ': '”',
+    'Ú': '’',
+  },
+});
 
 /* ---------- Unicode -> Preeti ---------- */
 

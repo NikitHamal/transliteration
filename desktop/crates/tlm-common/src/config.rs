@@ -3,12 +3,44 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// Output encoding for committed Nepali text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputFormat {
+    Unicode,
+    Preeti,
+}
+
+impl OutputFormat {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unicode => "unicode",
+            Self::Preeti => "preeti",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        if s.eq_ignore_ascii_case("preeti") {
+            Self::Preeti
+        } else {
+            Self::Unicode
+        }
+    }
+
+    pub fn is_preeti(self) -> bool {
+        matches!(self, Self::Preeti)
+    }
+}
+
 /// Default idle timeout in seconds before model memory is reclaimed.
 pub const DEFAULT_IDLE_SECS: u64 = 30;
 /// Minimum allowed idle timeout in seconds.
 pub const MIN_IDLE_SECS: u64 = 5;
 /// Maximum allowed idle timeout in seconds.
 pub const MAX_IDLE_SECS: u64 = 3600;
+/// Shared config key for converting ASCII digits to Devanagari numerals (`०`-`९`).
+pub const KEY_NEPALI_DIGITS: &str = "nepali_digits";
+/// Default value for `nepali_digits` (off by default).
+pub const DEFAULT_NEPALI_DIGITS: bool = false;
 
 /// Resolves the shared `tlm` configuration directory:
 /// `$XDG_CONFIG_HOME/tlm`, `$APPDATA/tlm` (Windows), `$HOME/.config/tlm`, or `./tlm`.
@@ -123,6 +155,15 @@ pub fn clear_user_to(p: &Path, list: &mut Vec<(String, String)>) -> usize {
     count
 }
 
+/// Normalizes `roman` to ASCII lowercase, removes case-insensitive duplicates from `user`,
+/// appends the updated `(key, word)` entry, and returns the normalized key.
+pub fn record_learned_word(user: &mut Vec<(String, String)>, roman: &str, word: &str) -> String {
+    let key = roman.to_ascii_lowercase();
+    user.retain(|(r, _)| r.to_ascii_lowercase() != key);
+    user.push((key.clone(), word.to_string()));
+    key
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -189,6 +230,8 @@ mod tests {
 
     #[test]
     fn parse_bool_matches_truthy_literals_only() {
+        assert_eq!(KEY_NEPALI_DIGITS, "nepali_digits");
+        assert!(!DEFAULT_NEPALI_DIGITS);
         for truthy in ["1", "true", "on", "yes"] {
             assert!(parse_bool(truthy), "expected {truthy} to be true");
         }
@@ -279,5 +322,39 @@ mod tests {
         assert_eq!(fs::read_to_string(&file).unwrap(), "");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn output_format_parses_formats_and_detects_preeti() {
+        assert_eq!(OutputFormat::Unicode.as_str(), "unicode");
+        assert_eq!(OutputFormat::Preeti.as_str(), "preeti");
+        assert!(!OutputFormat::Unicode.is_preeti());
+        assert!(OutputFormat::Preeti.is_preeti());
+
+        for s in ["preeti", "PREETI", "Preeti", "pReEtI"] {
+            assert_eq!(OutputFormat::from_str(s), OutputFormat::Preeti);
+        }
+        for s in ["unicode", "UNICODE", "", "unknown", "preeti "] {
+            assert_eq!(OutputFormat::from_str(s), OutputFormat::Unicode);
+        }
+    }
+
+    #[test]
+    fn learned_words_deduplicate_case_insensitively() {
+        let mut user: Vec<(String, String)> = Vec::new();
+        assert_eq!(record_learned_word(&mut user, "Nepal", "नेपाल"), "nepal");
+        assert_eq!(user, vec![("nepal".into(), "नेपाल".into())]);
+
+        assert_eq!(record_learned_word(&mut user, "nepal", "नेपाल्"), "nepal");
+        assert_eq!(user, vec![("nepal".into(), "नेपाल्".into())]);
+
+        assert_eq!(record_learned_word(&mut user, "NEPAL", "नेपाल"), "nepal");
+        assert_eq!(user.len(), 1);
+        assert_eq!(user[0], ("nepal".into(), "नेपाल".into()));
+
+        // Also cleans up legacy mixed-case entries loaded from disk
+        let mut legacy = vec![("Nepal".to_string(), "नेपाल".to_string())];
+        record_learned_word(&mut legacy, "nepal", "नेपाल्");
+        assert_eq!(legacy, vec![("nepal".into(), "नेपाल्".into())]);
     }
 }

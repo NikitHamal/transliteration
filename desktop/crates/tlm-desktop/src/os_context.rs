@@ -198,21 +198,14 @@ pub struct PlatformState;
 
 #[cfg(target_os = "macos")]
 fn query_platform_focus(_state: &mut PlatformState) -> FocusContext {
-    use std::ffi::{c_char, c_void, CStr};
+    use crate::platform_ffi::macos::{
+        msg_id, objc_autoreleasePoolPop, objc_autoreleasePoolPush, objc_getClass, sel_registerName,
+    };
+    use std::ffi::{c_char, CStr};
 
     #[link(name = "Carbon", kind = "framework")]
     extern "C" {
         fn IsSecureEventInputEnabled() -> u8;
-    }
-
-    #[link(name = "AppKit", kind = "framework")]
-    #[link(name = "objc")]
-    extern "C" {
-        fn objc_getClass(name: *const c_char) -> *mut c_void;
-        fn sel_registerName(name: *const c_char) -> *mut c_void;
-        fn objc_msgSend();
-        fn objc_autoreleasePoolPush() -> *mut c_void;
-        fn objc_autoreleasePoolPop(pool: *mut c_void);
     }
 
     // SAFETY: IsSecureEventInputEnabled is a thread-safe C function returning Boolean (u8).
@@ -220,25 +213,23 @@ fn query_platform_focus(_state: &mut PlatformState) -> FocusContext {
 
     let (app_id, native_name) = unsafe {
         let pool = objc_autoreleasePoolPush();
-        let send0: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
-            std::mem::transmute(objc_msgSend as *const ());
 
         let mut bundle_result = None;
         let mut name_result = None;
         let cls = objc_getClass(b"NSWorkspace\0".as_ptr().cast());
         if !cls.is_null() {
             let sel_shared = sel_registerName(b"sharedWorkspace\0".as_ptr().cast());
-            let ws = send0(cls, sel_shared);
+            let ws = msg_id(cls, sel_shared);
             if !ws.is_null() {
                 let sel_front = sel_registerName(b"frontmostApplication\0".as_ptr().cast());
-                let app = send0(ws, sel_front);
+                let app = msg_id(ws, sel_front);
                 if !app.is_null() {
                     let sel_utf8 = sel_registerName(b"UTF8String\0".as_ptr().cast());
 
                     let sel_bundle = sel_registerName(b"bundleIdentifier\0".as_ptr().cast());
-                    let ns_str = send0(app, sel_bundle);
+                    let ns_str = msg_id(app, sel_bundle);
                     if !ns_str.is_null() {
-                        let c_ptr = send0(ns_str, sel_utf8) as *const c_char;
+                        let c_ptr = msg_id(ns_str, sel_utf8) as *const c_char;
                         if !c_ptr.is_null() {
                             if let Ok(s) = CStr::from_ptr(c_ptr).to_str() {
                                 let norm = normalize_app_id(s);
@@ -250,9 +241,9 @@ fn query_platform_focus(_state: &mut PlatformState) -> FocusContext {
                     }
 
                     let sel_name = sel_registerName(b"localizedName\0".as_ptr().cast());
-                    let ns_name = send0(app, sel_name);
+                    let ns_name = msg_id(app, sel_name);
                     if !ns_name.is_null() {
-                        let c_ptr = send0(ns_name, sel_utf8) as *const c_char;
+                        let c_ptr = msg_id(ns_name, sel_utf8) as *const c_char;
                         if !c_ptr.is_null() {
                             if let Ok(s) = CStr::from_ptr(c_ptr).to_str() {
                                 let trimmed = s.trim();

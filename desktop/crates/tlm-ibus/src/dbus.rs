@@ -641,8 +641,8 @@ pub fn run_ibus_daemon() -> Result<(), String> {
 
     let shared_engine = Arc::new(SharedEngine::new(
         dir,
-        config::config_path(),
-        config::learned_path(),
+        tlm_common::config::config_path(),
+        tlm_common::config::learned_path(),
         cfg,
     ));
 
@@ -742,7 +742,7 @@ mod tests {
                 .call(|reply| ContextRequest::PanelProperties { reply })
                 .await
                 .unwrap();
-            assert_eq!(props.len(), 4);
+            assert_eq!(props.len(), 5);
 
             let destroy_actions = ctx1.call_destroy().await;
             assert!(destroy_actions.contains(&Action::HidePreedit));

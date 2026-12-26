@@ -1,5 +1,12 @@
 // Zero-dependency client-side ZIP + OOXML (.docx) converter and HTML helpers.
-import { preetiToUnicode, unicodeToPreeti } from './preeti.js';
+import {
+  unicodeToPreeti,
+  matchLegacyFont,
+  isLegacyFont,
+  getLegacyFont,
+} from './preeti.js';
+
+export { matchLegacyFont, isLegacyFont };
 
 export const MAX_DOCX_BYTES = 25 * 1024 * 1024; // 25 MB safety limit
 export const DOCX_MIME = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
@@ -268,6 +275,25 @@ export function isPreetiFont(name) {
   return typeof name === 'string' && PREETI_FONT_RE.test(name.trim());
 }
 
+const COMMON_NON_LEGACY_FONT_RE = /^(?:calibri(?:\s+light)?|cambria(?:\s+math)?|arial(?:\s+(?:narrow|black|unicode\s+ms))?|times\s+new\s+roman|segoe\s+ui|georgia|verdana|tahoma|trebuchet\s+ms|courier\s+new|consolas|garamond|helvetica(?:\s+neue)?|aptos(?:\s+(?:display|narrow|mono|serif))?|symbol|wingdings\d?|webdings|noto\s+sans(?:\s+devanagari)?|noto\s+serif(?:\s+devanagari)?|mangal|kokila|utsaah|aparajita|kalimati|nirmala\s+ui|devanagari\s+mt|kohinoor\s+devanagari|mukta|poppins|inter|roboto|open\s+sans|lato|figtree|jetbrains\s+mono)$/i;
+
+export function isCommonNonLegacyFont(name) {
+  return typeof name === 'string' && COMMON_NON_LEGACY_FONT_RE.test(name.trim());
+}
+
+export function formatFontSummary(fontSummary) {
+  if (!fontSummary) return '';
+  const convertedNames = Object.keys(fontSummary.converted || {});
+  if (convertedNames.length) {
+    return convertedNames.join(', ');
+  }
+  const skipped = fontSummary.skipped || [];
+  if (skipped.length) {
+    return `Skipped: ${skipped.join(', ')}`;
+  }
+  return '';
+}
+
 function directChild(el, localName) {
   if (!el) return null;
   for (let c = el.firstElementChild; c; c = c.nextElementSibling) {
@@ -450,7 +476,7 @@ function parseXml(xmlText, DOMParserCtor, partName) {
  * Convert a .docx ArrayBuffer/Uint8Array client-side.
  * @param {ArrayBuffer|Uint8Array} buffer
  * @param {'preeti2uni'|'uni2preeti'} direction
- * @param {{ DOMParser?: typeof DOMParser, XMLSerializer?: typeof XMLSerializer, unicodeFont?: string }} [opts]
+ * @param {{ DOMParser?: typeof DOMParser, XMLSerializer?: typeof XMLSerializer, unicodeFont?: string, legacyFont?: string }} [opts]
  */
 export async function convertDocx(buffer, direction = 'preeti2uni', opts = {}) {
   const u8 = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
@@ -458,7 +484,7 @@ export async function convertDocx(buffer, direction = 'preeti2uni', opts = {}) {
     throw new Error(`File exceeds the 25 MB browser limit (${(u8.byteLength / (1024 * 1024)).toFixed(1)} MB).`);
   }
   if (direction !== 'preeti2uni' && direction !== 'uni2preeti') {
-    throw new Error('Select Preeti → अ or अ → Preeti to convert .docx files.');
+    throw new Error('Select Legacy → अ or अ → Preeti to convert .docx files.');
   }
 
   const DOMParserCtor = opts.DOMParser || globalThis.DOMParser;
@@ -467,6 +493,9 @@ export async function convertDocx(buffer, direction = 'preeti2uni', opts = {}) {
     throw new Error('XML parser is unavailable in this environment.');
   }
   const unicodeFont = opts.unicodeFont || 'Noto Sans Devanagari';
+  const overrideLegacy = opts.legacyFont && opts.legacyFont !== 'auto'
+    ? getLegacyFont(opts.legacyFont)
+    : null;
 
   const entries = unzipEntries(u8);
   const byName = new Map(entries.map((e) => [e.name, e]));
@@ -489,6 +518,10 @@ export async function convertDocx(buffer, direction = 'preeti2uni', opts = {}) {
   let partsModified = 0;
   let sourceText = '';
   let outputText = '';
+  const convertedFontCounts = {};
+  const convertedFontIds = {};
+  const skippedFontCounts = {};
+  const skippedFontOrder = [];
 
   for (const entry of entries) {
     if (!TARGET_XML_RE.test(entry.name)) continue;
@@ -510,18 +543,30 @@ export async function convertDocx(buffer, direction = 'preeti2uni', opts = {}) {
       if (direction === 'preeti2uni') {
         const paraEl = findParentParagraph(runEl);
         const font = resolveRunFont(runEl, paraEl, styleInfo);
-        if (!isPreetiFont(font)) continue;
+        const matched = matchLegacyFont(font);
+        if (!matched) {
+          const combined = tEls.map((t) => t.textContent || '').join('');
+          const trimmedFont = typeof font === 'string' ? font.trim() : '';
+          if (trimmedFont && /\S/.test(combined)) {
+            if (!skippedFontCounts[trimmedFont]) skippedFontOrder.push(trimmedFont);
+            skippedFontCounts[trimmedFont] = (skippedFontCounts[trimmedFont] || 0) + 1;
+          }
+          continue;
+        }
 
+        const converter = overrideLegacy || matched;
         let runHasText = false;
         for (const tEl of tEls) {
           const orig = tEl.textContent || '';
           if (!orig) continue;
           runHasText = true;
-          setTextPreservingSpace(tEl, preetiToUnicode(orig));
+          setTextPreservingSpace(tEl, converter.toUnicode(orig));
         }
         if (runHasText) {
           setRunFont(xmlDoc, runEl, unicodeFont);
           convertedRuns++;
+          convertedFontCounts[converter.label] = (convertedFontCounts[converter.label] || 0) + 1;
+          convertedFontIds[converter.id] = (convertedFontIds[converter.id] || 0) + 1;
           partChanged = true;
         }
       } else {
@@ -574,6 +619,7 @@ export async function convertDocx(buffer, direction = 'preeti2uni', opts = {}) {
 
   const zipBytes = await zipEntries(entries);
   const blob = typeof Blob !== 'undefined' ? new Blob([zipBytes], { type: DOCX_MIME }) : null;
+  const unrecognizedSkipped = skippedFontOrder.filter((f) => !isCommonNonLegacyFont(f));
 
   return {
     blob,
@@ -584,6 +630,13 @@ export async function convertDocx(buffer, direction = 'preeti2uni', opts = {}) {
     partsModified,
     sourceText,
     outputText,
+    fontSummary: {
+      converted: convertedFontCounts,
+      convertedById: convertedFontIds,
+      skipped: skippedFontOrder,
+      skippedCounts: skippedFontCounts,
+      unrecognizedSkipped,
+    },
   };
 }
 

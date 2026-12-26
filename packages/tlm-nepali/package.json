@@ -9,7 +9,7 @@
     "./engine": "./src/tlm.js",
     "./model/*": "./model/*"
   },
-  "files": ["src", "model", "README.md"],
+  "files": ["src", "wasm", "model", "README.md"],
   "keywords": ["nepali", "transliteration", "devanagari", "onnx", "keyboard", "ime"],
   "license": "MIT",
   "peerDependencies": {
