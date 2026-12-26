@@ -10,13 +10,38 @@ export const JOIN_DEFAULT = ['ले', 'लाई', 'मा', 'बाट', 'द�
 export const normRoman = (w) => w.replace(/([a-zA-Z])\1{2,}/g, '$1');
 const ALT_EY_RE = /([bcdfghjklmnpqrstvwxz])ey(?=$|[bcdfghjklmnpqrstvwxz])/g;
 const ALT_CONS_W_RE = /([bcdfghjklmnpqrstvxz])w$/;
-const NEPALI_6_RE = /^[A-Za-z]*6[aeiouAEIOU][A-Za-z']*$/;
-const NEPALI_NUM_SUF_RE = /^[1-9](?:tai|ta|ota|otai|jana|janai)$/i;
+const NEPALI_6_RE = /^(?:[A-Za-z]*6[aeiouAEIOUnN][A-Za-z']*|[A-Za-z]{2,}6)$/;
+const NEPALI_6_EXCL = new Set(['6am', 'ipv6']);
+const NEPALI_NUM_SUF_RE = /^[1-9][0-9]?(?:tai|ta|ota|otai|wata|watai|wota|wotai|jana|janai|din|baje)$/i;
+const NEPALI_NUM_WORD_RE = /^([1-9])(tai|ta|ota|otai|wata|watai|wota|wotai|jana|janai)$/i;
+const NEPALI_NUM_SPLIT_RE = /^([1-9][0-9]?)(din|baje)$|^([1-9][0-9])(tai|ta|ota|otai|wata|watai|wota|wotai|jana|janai)$/i;
 const NEPALI_NUM_WORDS = { 1: 'ek', 2: 'dui', 3: 'tin', 4: 'char', 5: 'panch', 6: 'chha', 7: 'sat', 8: 'aath', 9: 'nau' };
+const NEPALI_NUM_SPLIT_MAP = {
+  ta: 'टा', tai: 'टै',
+  ota: 'ओटा', otai: 'ओटै',
+  wata: 'वटा', watai: 'वटै',
+  wota: 'वटा', wotai: 'वटै',
+  jana: 'जना', janai: 'जनै',
+  din: 'दिन', baje: 'बजे',
+};
+function splitNepaliNumSuf(w) {
+  const m = NEPALI_NUM_SPLIT_RE.exec(w);
+  if (!m) return null;
+  return m[1] ? [m[1], m[2].toLowerCase()] : [m[3], m[4].toLowerCase()];
+}
 export function altRoman(w) {
   let a = w;
-  if (NEPALI_NUM_SUF_RE.test(a)) return NEPALI_NUM_WORDS[a[0]] + a.slice(1);
-  if (a.includes('6') && /[a-z]/.test(a)) a = a.replace(/6(?=[aeiou])/g, 'chh');
+  const m = NEPALI_NUM_WORD_RE.exec(a);
+  if (m) {
+    let suf = m[2].toLowerCase();
+    if (suf === 'wota') suf = 'wata';
+    else if (suf === 'wotai') suf = 'watai';
+    return NEPALI_NUM_WORDS[m[1]] + suf;
+  }
+  if (NEPALI_6_EXCL.has(a.toLowerCase())) return a;
+  if (a.includes('6') && /[a-zA-Z]/.test(a)) {
+    a = a.replace(/6(?=[aeiou])/g, 'chh').replace(/6(?=[nN])/g, 'chha').replace(/([A-Za-z]{2,})6$/, '$1chha');
+  }
   if (a.length >= 4) {
     a = a.replace(/^ye(?=[a-z]{2})/, 'ya').replace(/^te(?=[sht])/, 'tya').replace(/vh?/g, 'bh').replace(/irakhe/, 'irahe').replaceAll('eo', 'yo');
   }
@@ -28,7 +53,8 @@ export function altRoman(w) {
 }
 const WHO_NEXT = new Set(['हो', 'हुन्', 'हुनुहुन्छ', 'होइन', 'छ', 'छन्', 'हुन्छ']);
 const PRONOUN = new Set(['तपाईं', 'तिमी', 'ऊ', 'यो', 'त्यो', 'उनी', 'को']);
-export const TOKEN_RE = /https?:\/\/\S+|www\.\S+|[\p{L}\p{N}_.+-]+@[\p{L}\p{N}_-]+\.[\p{L}\p{N}_.-]+|[#@][\p{L}\p{N}_]+|(?:[0-9]+(?=[A-Za-z])|[A-Za-z])[A-Za-z0-9_]*(?:['\u2019]+[A-Za-z0-9_]+)*|\d+(?:[.,]\d+)*|\s+|[\s\S]/gu;
+export const TOKEN_RE = /https?:\/\/\S+|www\.\S+|[\p{L}\p{N}_.+-]+@[\p{L}\p{N}_-]+\.[\p{L}\p{N}_.-]+|[#@][\p{L}\p{N}_]+|(?:[0-9]+(?=[A-Za-z])|[A-Za-z])[A-Za-z0-9_]*(?:(?:['\u2019]+|-)[A-Za-z0-9_]+)*|\d+(?:[.,]\d+)*|\s+|[\s\S]/gu;
+const HYPHEN_WORD_RE = /^(?:[0-9]+(?=[A-Za-z])|[A-Za-z])[A-Za-z0-9_]*(?:(?:['\u2019]+|-)[A-Za-z0-9_]+)*$/;
 const SENT_SPLIT_RE = /([Hh][Tt][Tt][Pp][Ss]?:\/\/\S+|[Ww][Ww][Ww]\.\S+|[\p{L}\p{M}\p{N}_.+-]+@[\p{L}\p{M}\p{N}_-]+\.[\p{L}\p{M}\p{N}_.-]+)|([।?!])|(\.)|([^\S\n]*\n\s*)/gu;
 const NL_LOOKAHEAD_PREV_RE = /^(?:ko+|co|ma|khana|pani|par+a+|ki+|kee)$/i;
 const NL_LOOKAHEAD_NEXT_RE = /^ma$/i;
@@ -540,8 +566,22 @@ export class Transliterator {
     return T.some((x) => w.endsWith(x)) ? ENS.cap_dial : ENS.cap;
   }
   /** ranked candidates [[devanagari, score, kind]] best first for ONE roman word */
-  async rankWord(roman, { lang = 'ne', topn = 5, alwaysBeam = false, sent = false } = {}) {
+  async rankWord(roman, { lang = 'ne', topn = 5, alwaysBeam = false, sent = false, devanagariDigits = true } = {}) {
     const w = normRoman(roman.toLowerCase()), ck = `${lang}|${alwaysBeam ? 1 : 0}|${sent ? 1 : 0}|${w}`;
+    if (lang === 'ne') {
+      const sp = splitNepaliNumSuf(w);
+      if (sp) {
+        const [digits, suf] = sp;
+        const prefix = devanagariDigits ? digits.replace(/\d/g, (d) => DEV_DIGITS[+d]) : digits;
+        const mapped = NEPALI_NUM_SPLIT_MAP[suf];
+        if (mapped) return [[prefix + mapped, 0, 'direct']];
+        const sub = await this.rankWord(suf, { lang, topn, alwaysBeam, sent, devanagariDigits });
+        return sub.map(([cand, sc, kind]) => [prefix + cand, sc, kind]);
+      }
+      if (NEPALI_NUM_WORD_RE.test(w) && !this.direct.has(w)) {
+        return this.rankWord(altRoman(w), { lang, topn, alwaysBeam, sent, devanagariDigits });
+      }
+    }
     let res = this.cache.get(ck);
     if (!res) {
       const P = this.P, e = await this._encode(w, lang), pool = new Map();
@@ -639,12 +679,34 @@ export class Transliterator {
   }
   keepsLatin(t) {
     const k = t.replaceAll('\u2019', "'").toLowerCase().replace(/'+$/, '');
-    return this.keep.has(k) || (k.includes("'") && EN_CONTRACTION_RE.test(k)) || (t.length >= 2 && t === t.toUpperCase());
+    if (this.keep.has(k)) return true;
+    if (k.includes('-')) {
+      const stripped = k.replaceAll('-', '');
+      if (stripped && this.keep.has(stripped)) return true;
+    }
+    return (k.includes("'") && EN_CONTRACTION_RE.test(k)) || (t.length >= 2 && t === t.toUpperCase());
+  }
+
+  _expandTokens(toks) {
+    const out = [];
+    for (const t of toks) {
+      if (t.includes('-') && HYPHEN_WORD_RE.test(t) && !this.keepsLatin(t)) {
+        const parts = t.split('-');
+        for (let j = 0; j < parts.length; j++) {
+          if (j > 0) out.push('-');
+          out.push(parts[j]);
+        }
+      } else {
+        out.push(t);
+      }
+    }
+    return out;
   }
 
   isWord(t) {
     if (!/^(?:[0-9]+(?=[A-Za-z])|[A-Za-z])[A-Za-z0-9_'\u2019]*$/.test(t)) return false;
-    if (/\d/.test(t) && !((NEPALI_6_RE.test(t) && t.toLowerCase() !== '6am') || NEPALI_NUM_SUF_RE.test(t))) return false;
+    const norm = t.replaceAll('\u2019', "'");
+    if (/\d/.test(norm) && !((NEPALI_6_RE.test(norm) && !NEPALI_6_EXCL.has(norm.toLowerCase())) || NEPALI_NUM_SUF_RE.test(norm))) return false;
     if (this.keepsLatin(t)) return false;
     return true;
   }
@@ -667,10 +729,10 @@ export class Transliterator {
 
   // ------------------------------------------------------------ layer 3: sentence
   _hasTwoWords(text) {
-    TOKEN_RE.lastIndex = 0;
-    let count = 0, m;
-    while ((m = TOKEN_RE.exec(text)) !== null) {
-      if (this.isWord(m[0]) && ++count >= 2) return true;
+    const toks = this._expandTokens(text.match(TOKEN_RE) || []);
+    let count = 0;
+    for (const t of toks) {
+      if (this.isWord(t) && ++count >= 2) return true;
     }
     return false;
   }
@@ -740,15 +802,28 @@ export class Transliterator {
     if (start < text.length) rawChunks.push(text.slice(start));
     return rawChunks;
   }
-  async _analyzeUnit(text, { lang, mode, sent }) {
-    const toks = text.match(TOKEN_RE) || [], segs = [], ranked = new Map();
+  async _analyzeUnit(text, { lang, mode, sent, devanagariDigits = true }) {
+    const toks = this._expandTokens(text.match(TOKEN_RE) || []), segs = [], ranked = new Map();
     let wordCount = 0;
     for (let i = 0; i < toks.length; i++) {
       const t = toks[i];
       if (this.isWord(t)) {
         let alts, out;
-        if (mode === 'fast') { out = await this._fastWord(t, lang, t); alts = [out]; }
-        else { const r = await this.rankWord(t, { lang, topn: 5, sent }); ranked.set(segs.length, r); out = this._pick(r) || t; alts = r.map((x) => x[0]); if (!alts.includes(out)) alts.unshift(out); alts = [out, ...alts.filter((a) => a !== out)]; }
+        if (mode === 'fast') {
+          const sp = lang === 'ne' ? splitNepaliNumSuf(t.toLowerCase()) : null;
+          if (sp) {
+            const [digits, suf] = sp;
+            const prefix = devanagariDigits ? digits.replace(/\d/g, (d) => DEV_DIGITS[+d]) : digits;
+            const mapped = NEPALI_NUM_SPLIT_MAP[suf];
+            if (mapped) { out = prefix + mapped; }
+            else { out = prefix + await this._fastWord(suf, lang, suf); }
+            alts = [out];
+          } else {
+            out = await this._fastWord(t, lang, t);
+            alts = [out];
+          }
+        }
+        else { const r = await this.rankWord(t, { lang, topn: 5, sent, devanagariDigits }); ranked.set(segs.length, r); out = this._pick(r) || t; alts = r.map((x) => x[0]); if (!alts.includes(out)) alts.unshift(out); alts = [out, ...alts.filter((a) => a !== out)]; }
         wordCount++;
         this.stats.words++;
         segs.push({ src: t, out, word: true, alts, low: mode !== 'fast' && !this.lex[lang].freq.has(out) });
@@ -764,17 +839,17 @@ export class Transliterator {
     return { res: this._join(segs, false).res, wordCount };
   }
   /** per-token analysis for UIs: [{src,out,word,alts,low}] (vibhakti already joined in byakaran mode) */
-  async analyze(text, { lang = 'ne', mode = 'byakaran' } = {}) {
+  async analyze(text, { lang = 'ne', mode = 'byakaran', devanagariDigits = true } = {}) {
     if (!text) return [];
     const byakaran = mode === 'byakaran' && lang === 'ne';
     const sent = mode !== 'fast' && this._hasTwoWords(text);
     const scache = this.sentenceCache;
-    if (!scache) return (await this._analyzeUnit(text, { lang, mode, sent })).res;
+    if (!scache) return (await this._analyzeUnit(text, { lang, mode, sent, devanagariDigits })).res;
     const units = this._splitSentences(text, { byakaran });
     const out = [];
     const modelFlags = (this.cx ? 1 : 0) | (this.lm ? 2 : 0);
     const ver = this._cacheVersion;
-    const keyPrefix = `${ver}:${modelFlags}\0${lang}\0${mode}\0${sent ? 1 : 0}\0${this._chatKeep ? 1 : 0}\0`;
+    const keyPrefix = `${ver}:${modelFlags}\0${lang}\0${mode}\0${sent ? 1 : 0}\0${this._chatKeep ? 1 : 0}\0${devanagariDigits ? 1 : 0}\0`;
 
     for (let u = 0; u < units.length; u++) {
       const unit = units[u];
@@ -792,12 +867,12 @@ export class Transliterator {
         }
         continue;
       }
-      const { res, wordCount } = await this._analyzeUnit(unit, { lang, mode, sent });
+      const { res, wordCount } = await this._analyzeUnit(unit, { lang, mode, sent, devanagariDigits });
       // Safety net: if a candidate '.' split did not convert to '।', merge with next unit and evaluate uncached.
       if (byakaran && u + 1 < units.length && unit.endsWith('.') && res.length && res[res.length - 1].src === '.' && res[res.length - 1].out !== '।') {
         const merged = unit + units[++u];
         this.stats.words -= wordCount;
-        const mres = await this._analyzeUnit(merged, { lang, mode, sent });
+        const mres = await this._analyzeUnit(merged, { lang, mode, sent, devanagariDigits });
         for (let i = 0; i < mres.res.length; i++) out.push(mres.res[i]);
         continue;
       }

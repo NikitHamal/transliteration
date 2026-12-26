@@ -2,7 +2,7 @@
 //! orthography rules settles spelling variants. This follows the reference implementation used by the web
 //! playground and the browser extension, so the three give the same answers.
 
-use crate::keys::{alt_roman, dkey, hdkey, is_nepali_6, is_nepali_num_suf, nokey, norm_roman, rkey};
+use crate::keys::{alt_roman, dkey, hdkey, is_nepali_6, is_nepali_num_suf, nepali_num_split_map, nokey, norm_roman, rkey, split_nepali_num_suf};
 use crate::lex::Lex;
 use crate::lm::CompactLM;
 use crate::net::{Seq2Seq, Weights};
@@ -660,6 +660,29 @@ impl Hybrid {
     /// Ranked candidates for one roman word, best first (at most 12 are kept).
     pub fn rank(&self, roman: &str, sent: bool) -> Vec<Ranked> {
         let w = norm_roman(&roman.to_lowercase());
+        if let Some((digits, suf)) = split_nepali_num_suf(&w) {
+            let prefix: String = digits
+                .chars()
+                .map(|c| if c.is_ascii_digit() { crate::DEV_DIGITS[(c as u8 - b'0') as usize] } else { c })
+                .collect();
+            if let Some(mapped) = nepali_num_split_map(&suf) {
+                return vec![Ranked { word: format!("{prefix}{mapped}"), score: 0.0, kind: Kind::Direct }];
+            }
+            return self
+                .rank(&suf, sent)
+                .into_iter()
+                .map(|mut r| {
+                    r.word = format!("{prefix}{}", r.word);
+                    r
+                })
+                .collect();
+        }
+        if is_nepali_num_suf(&w) && !self.direct.contains_key(&w) {
+            let expanded = alt_roman(&w);
+            if expanded != w {
+                return self.rank(&expanded, sent);
+            }
+        }
         let ck = format!("{}|{}", sent as u8, w);
         if let Some(r) = self.cache.lock().unwrap().get(&ck) {
             return r.clone();
@@ -726,22 +749,29 @@ impl Hybrid {
         self.fill_scores(&mut pool, &e);
         let a = alt_roman(w);
         let alt = a != w;
-        let ea = if alt { Some(self.encode(&a)) } else { None };
-        if let Some(ea) = &ea {
+        if alt {
             for (n, kind, f) in self.lex_cands(&a) {
                 if !pool.has(&n) {
                     pool.push(n, kind, f, None);
                 }
             }
             self.fill_scores(&mut pool, &e);
+        }
+        let mut mx = pool.items.iter().map(|i| i.lp.unwrap_or(-1e9)).fold(-1e9, f64::max);
+        let ea = if alt && (pool.items.is_empty() || mx < -p.alt_pen) {
+            Some(self.encode(&a))
+        } else {
+            None
+        };
+        if let Some(ea) = &ea {
             let names: Vec<String> = pool.items.iter().map(|i| i.n.clone()).collect();
             for (s, it) in self.score(ea, &names).into_iter().zip(pool.items.iter_mut()) {
                 it.lp = Some(it.lp.unwrap_or(-1e9).max(s - p.alt_pen));
             }
+            mx = pool.items.iter().map(|i| i.lp.unwrap_or(-1e9)).fold(-1e9, f64::max);
         }
-        let mx = pool.items.iter().map(|i| i.lp.unwrap_or(-1e9)).fold(-1e9, f64::max);
         let thr = if sent { p.beam_thr.max(p.sh_beam) } else { p.beam_thr };
-        if pool.items.is_empty() || (!sent && pool.items.len() < 3) || mx < thr {
+        if pool.items.is_empty() || mx < thr {
             let c2: Vec<(String, f64)> = self.comp2_cands(w).into_iter().filter(|(n, _)| !pool.has(n)).collect();
             for (n, f) in c2 {
                 pool.push(n, Kind::Comp2, f, None);
@@ -751,7 +781,7 @@ impl Hybrid {
             for (n, lp) in self.beam(&e, p.k) {
                 if let Some(&i) = pool.idx.get(&n) {
                     let cur = pool.items[i].lp.unwrap_or(-1e9);
-                    pool.items[i].lp = Some(if alt { cur.max(lp) } else { lp });
+                    pool.items[i].lp = Some(if ea.is_some() { cur.max(lp) } else { lp });
                 } else if fsm_ok(&n) {
                     pool.push(n.clone(), Kind::Beam, 0.0, Some(lp));
                     add_w.push(n);
@@ -899,10 +929,17 @@ impl Hybrid {
     pub fn keeps_latin(&self, t: &str) -> bool {
         let lower = t.replace('\u{2019}', "'").to_lowercase();
         let k = lower.trim_end_matches('\'');
-        if self.keep.contains(k)
-            || (self.chat_keep() && self.chat_keep_words.contains(k))
-            || is_english_contraction(k)
-        {
+        let in_active = |s: &str| self.keep.contains(s) || (self.chat_keep() && self.chat_keep_words.contains(s));
+        if in_active(k) {
+            return true;
+        }
+        if k.contains('-') {
+            let stripped = k.replace('-', "");
+            if !stripped.is_empty() && in_active(&stripped) {
+                return true;
+            }
+        }
+        if is_english_contraction(k) {
             return true;
         }
         t.chars().count() >= 2 && t == t.to_uppercase()
@@ -973,13 +1010,13 @@ mod tests {
             }
             _ => false,
         };
-        if !starts_ok || !t.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '\'') {
+        if !starts_ok || !t.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '\'' || c == '\u{2019}') {
             return false;
         }
         if t.chars().any(|c| c.is_ascii_digit()) && !(is_nepali_6(t) || is_nepali_num_suf(t)) {
             return false;
         }
-        let lower = t.to_lowercase();
+        let lower = t.replace('\u{2019}', "'").to_lowercase();
         let k = lower.trim_end_matches('\'');
         if m.keep.contains(k) || (chat_keep_enabled && m.chat_keep.contains(k)) || is_english_contraction(k) {
             return false;
@@ -1124,6 +1161,81 @@ mod tests {
             .map(|(t, _)| t)
             .collect();
         assert_eq!(toks, vec!["6a", " ", "garey", " ", "bro", " ", "lol", " ", "6", " ", "60", " ", "2080", " ", "6am"]);
+    }
+
+    #[test]
+    fn hyphenated_keep_compounds_and_nepali_reduplications() {
+        let base = ["gen-z", "wi-fi", "wifi", "t-shirt", "pre-payment", "check-in", "e-commerce", "x-ray"];
+        let chat = ["e-sewa", "esewa"];
+        let meta = parse_meta(&make_stub_meta(true, &base, &chat)).expect("valid meta");
+
+        let keeps = |m: &Meta, chat_on: bool, t: &str| -> bool {
+            let lower = t.replace('\u{2019}', "'").to_lowercase();
+            let k = lower.trim_end_matches('\'');
+            let in_active = |s: &str| m.keep.contains(s) || (chat_on && m.chat_keep.contains(s));
+            if in_active(k) {
+                return true;
+            }
+            if k.contains('-') {
+                let stripped = k.replace('-', "");
+                if !stripped.is_empty() && in_active(&stripped) {
+                    return true;
+                }
+            }
+            is_english_contraction(k) || (t.chars().count() >= 2 && t == t.to_uppercase())
+        };
+
+        // Single internal hyphens stay intact in tokenize_text; leading, trailing, and double hyphens split
+        let toks = |s: &str| -> Vec<String> { Engine::tokenize_text(s).into_iter().map(|(t, _)| t).collect() };
+        assert_eq!(toks("gen-z e-sewa wi-fi t-shirt pre-payment check-in e-commerce x-ray"), vec![
+            "gen-z", " ", "e-sewa", " ", "wi-fi", " ", "t-shirt", " ",
+            "pre-payment", " ", "check-in", " ", "e-commerce", " ", "x-ray",
+        ]);
+        assert_eq!(toks("-ghar"), vec!["-", "ghar"]);
+        assert_eq!(toks("ghar-"), vec!["ghar", "-"]);
+        assert_eq!(toks("a--b"), vec!["a", "-", "-", "b"]);
+
+        // Kept compounds (including case variants) stay intact after expansion
+        for tok in ["gen-z", "e-sewa", "wi-fi", "t-shirt", "pre-payment", "check-in", "e-commerce", "x-ray", "Gen-Z", "E-Sewa", "Wi-Fi", "X-Ray"] {
+            assert!(keeps(&meta, true, tok), "expected keeps({tok:?}) == true");
+            let expanded: Vec<String> = Engine::expand_tokens_with(Engine::tokenize_text(tok), |t| keeps(&meta, true, t))
+                .into_iter()
+                .map(|(t, _)| t)
+                .collect();
+            assert_eq!(expanded, vec![tok]);
+        }
+
+        // Nepali reduplications are not kept and expand back into [part, "-", part]
+        for (inp, exp) in [
+            ("ram-ram", vec!["ram", "-", "ram"]),
+            ("ghar-ghar", vec!["ghar", "-", "ghar"]),
+            ("sano-sano", vec!["sano", "-", "sano"]),
+            ("aaja-bholi", vec!["aaja", "-", "bholi"]),
+        ] {
+            assert!(!keeps(&meta, true, inp), "expected keeps({inp:?}) == false");
+            let expanded: Vec<String> = Engine::expand_tokens_with(Engine::tokenize_text(inp), |t| keeps(&meta, true, t))
+                .into_iter()
+                .map(|(t, _)| t)
+                .collect();
+            assert_eq!(expanded, exp);
+        }
+
+        // Hyphen-stripped fallback matches wifi / esewa even without hyphenated entries in meta
+        let stripped_meta = parse_meta(&make_stub_meta(true, &["wifi"], &["esewa"])).expect("valid meta");
+        assert!(keeps(&stripped_meta, true, "wi-fi"));
+        assert!(keeps(&stripped_meta, true, "Wi-Fi"));
+        assert!(keeps(&stripped_meta, true, "e-sewa"));
+        assert!(keeps(&stripped_meta, true, "E-Sewa"));
+
+        // When chat_keep is off, e-sewa splits while base keep compounds stay intact
+        assert!(keeps(&meta, false, "gen-z"));
+        assert!(keeps(&meta, false, "wi-fi"));
+        assert!(!keeps(&meta, false, "e-sewa"));
+        let expanded_off: Vec<String> = Engine::expand_tokens_with(Engine::tokenize_text("e-sewa"), |t| keeps(&meta, false, t))
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect();
+        assert_eq!(expanded_off, vec!["e", "-", "sewa"]);
     }
 }
 
