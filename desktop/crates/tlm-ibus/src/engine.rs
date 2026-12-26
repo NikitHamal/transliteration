@@ -39,20 +39,24 @@ pub const MOD_MOD1_MASK: u32 = 1 << 3; // Alt
 pub const MOD_SUPER_MASK: u32 = 1 << 26;
 pub const MOD_RELEASE_MASK: u32 = 1 << 30;
 
-/// IBus panel property keys and states.
+/// IBus panel property keys, types, and states.
 pub const PROP_PREETI: &str = "tlm.preeti";
 pub const PROP_DANDA: &str = "tlm.danda";
 pub const PROP_NEPALI_DIGITS: &str = "tlm.nepali_digits";
 pub const PROP_CHAT_KEEP: &str = "tlm.chat_keep";
+pub const PROP_CLEAR_LEARNED: &str = "tlm.clear_learned";
+pub const PROP_TYPE_NORMAL: u32 = 0;
+pub const PROP_TYPE_TOGGLE: u32 = 1;
 pub const PROP_STATE_UNCHECKED: u32 = 0;
 pub const PROP_STATE_CHECKED: u32 = 1;
 
 pub const MAX_CANDIDATES: usize = 5;
 
-/// Descriptor for an IBus panel toggle property.
+/// Descriptor for an IBus panel property (toggle or normal action).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PanelProperty {
     pub key: &'static str,
+    pub prop_type: u32,
     pub label: &'static str,
     pub tooltip: &'static str,
     pub checked: bool,
@@ -146,6 +150,22 @@ impl EngineBackend {
         }
     }
 
+    fn forget(&mut self, roman: &str) {
+        match self {
+            Self::Real(e) => e.forget(roman),
+            #[cfg(test)]
+            Self::Mock(m) => m.forget(roman),
+        }
+    }
+
+    fn clear_learned(&mut self) {
+        match self {
+            Self::Real(e) => e.clear_learned(),
+            #[cfg(test)]
+            Self::Mock(m) => m.clear_learned(),
+        }
+    }
+
     fn set_chat_keep(&mut self, enabled: bool) {
         match self {
             Self::Real(e) => e.set_chat_keep(enabled),
@@ -153,6 +173,12 @@ impl EngineBackend {
             Self::Mock(m) => m.set_chat_keep(enabled),
         }
     }
+}
+
+enum PendingUserOp {
+    Learn(String, String),
+    Forget(String),
+    Clear,
 }
 
 enum PersistMsg {
@@ -250,7 +276,7 @@ struct SharedEngineInner {
     config_path: PathBuf,
     learned_path: PathBuf,
     user: Vec<(String, String)>,
-    pending_picks: Vec<(String, String)>,
+    pending_user_ops: Vec<PendingUserOp>,
     config: Config,
     last_used: Instant,
     active_preedits: usize,
@@ -285,7 +311,7 @@ impl Drop for LoadGuard<'_> {
         if self.active {
             if let Ok(mut inner) = self.shared.inner.lock() {
                 inner.loading = false;
-                inner.pending_picks.clear();
+                inner.pending_user_ops.clear();
             }
             self.shared.load_cv.notify_all();
         }
@@ -363,7 +389,7 @@ impl SharedEngine {
                 config_path,
                 learned_path,
                 user,
-                pending_picks: Vec::new(),
+                pending_user_ops: Vec::new(),
                 config: cfg,
                 last_used: Instant::now(),
                 active_preedits: 0,
@@ -414,7 +440,7 @@ impl SharedEngine {
                 config_path,
                 learned_path,
                 user,
-                pending_picks: Vec::new(),
+                pending_user_ops: Vec::new(),
                 config: cfg,
                 last_used: Instant::now(),
                 active_preedits: 0,
@@ -448,7 +474,7 @@ impl SharedEngine {
                 config_path,
                 learned_path,
                 user,
-                pending_picks: Vec::new(),
+                pending_user_ops: Vec::new(),
                 config: cfg,
                 last_used: Instant::now(),
                 active_preedits: 0,
@@ -529,7 +555,7 @@ impl SharedEngine {
                 }
 
                 inner.loading = true;
-                inner.pending_picks.clear();
+                inner.pending_user_ops.clear();
                 let user_snapshot = inner.user.clone();
                 drop(inner);
 
@@ -573,15 +599,19 @@ impl SharedEngine {
                 match loaded_backend {
                     Ok(mut backend) => {
                         backend.set_chat_keep(inner.config.chat_keep);
-                        for (r, w) in inner.pending_picks.drain(..) {
-                            backend.learn(&r, &w);
+                        for op in inner.pending_user_ops.drain(..) {
+                            match op {
+                                PendingUserOp::Learn(r, w) => backend.learn(&r, &w),
+                                PendingUserOp::Forget(r) => backend.forget(&r),
+                                PendingUserOp::Clear => backend.clear_learned(),
+                            }
                         }
                         inner.backend = Some(backend);
                         inner.model_error_notified = false;
                         self.load_cv.notify_all();
                     }
                     Err(err) => {
-                        inner.pending_picks.clear();
+                        inner.pending_user_ops.clear();
                         eprintln!("tlm-ibus: failed to load model from {err}");
                         let load_err = if !inner.model_error_notified {
                             inner.model_error_notified = true;
@@ -609,7 +639,9 @@ impl SharedEngine {
         if let Some(e) = inner.backend.as_mut() {
             e.learn(roman, chosen);
         } else if inner.loading {
-            inner.pending_picks.push((key, chosen.to_string()));
+            inner
+                .pending_user_ops
+                .push(PendingUserOp::Learn(key, chosen.to_string()));
         }
         inner.user_dirty = true;
         if let Some(tx) = inner.persist_tx.as_ref() {
@@ -618,6 +650,62 @@ impl SharedEngine {
                 entries: inner.user.clone(),
             });
         }
+    }
+
+    fn forget_locked(inner: &mut SharedEngineInner, roman: &str) -> bool {
+        let key = roman.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            return false;
+        }
+        let before = inner.user.len();
+        inner.user.retain(|(r, _)| r.to_ascii_lowercase() != key);
+        let removed = inner.user.len() != before;
+        if let Some(e) = inner.backend.as_mut() {
+            e.forget(&key);
+        } else if inner.loading {
+            inner.pending_user_ops.push(PendingUserOp::Forget(key));
+        }
+        if removed {
+            inner.user_dirty = true;
+            if let Some(tx) = inner.persist_tx.as_ref() {
+                let _ = tx.send(PersistMsg::SaveUser {
+                    path: inner.learned_path.clone(),
+                    entries: inner.user.clone(),
+                });
+            }
+        }
+        removed
+    }
+
+    fn clear_learned_locked(inner: &mut SharedEngineInner) -> usize {
+        let cleared = inner.user.len();
+        inner.user.clear();
+        if let Some(e) = inner.backend.as_mut() {
+            e.clear_learned();
+        } else if inner.loading {
+            inner.pending_user_ops.clear();
+            inner.pending_user_ops.push(PendingUserOp::Clear);
+        }
+        inner.user_dirty = true;
+        if let Some(tx) = inner.persist_tx.as_ref() {
+            let _ = tx.send(PersistMsg::SaveUser {
+                path: inner.learned_path.clone(),
+                entries: Vec::new(),
+            });
+        }
+        cleared
+    }
+
+    #[allow(dead_code)]
+    pub fn forget(&self, roman: &str) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        Self::forget_locked(&mut inner, roman)
+    }
+
+    #[allow(dead_code)]
+    pub fn clear_learned(&self) -> usize {
+        let mut inner = self.inner.lock().unwrap();
+        Self::clear_learned_locked(&mut inner)
     }
 
     #[cfg(test)]
@@ -658,27 +746,38 @@ impl SharedEngine {
         vec![
             PanelProperty {
                 key: PROP_PREETI,
+                prop_type: PROP_TYPE_TOGGLE,
                 label: "Preeti Output",
                 tooltip: "Output Nepali text in Preeti encoding instead of Unicode",
                 checked: cfg.output_format.is_preeti(),
             },
             PanelProperty {
                 key: PROP_DANDA,
+                prop_type: PROP_TYPE_TOGGLE,
                 label: "Convert '.' to Danda (।)",
                 tooltip: "Convert period to Nepali danda after Devanagari words",
                 checked: cfg.danda,
             },
             PanelProperty {
                 key: PROP_CHAT_KEEP,
+                prop_type: PROP_TYPE_TOGGLE,
                 label: "Keep English Chat Slang",
                 tooltip: "Keep common English chat words like lol, ok, bro in English",
                 checked: cfg.chat_keep,
             },
             PanelProperty {
                 key: PROP_NEPALI_DIGITS,
+                prop_type: PROP_TYPE_TOGGLE,
                 label: "Nepali Numerals (०-९)",
                 tooltip: "Type Devanagari numerals (०-९) instead of ASCII digits in Unicode mode",
                 checked: cfg.nepali_digits,
+            },
+            PanelProperty {
+                key: PROP_CLEAR_LEARNED,
+                prop_type: PROP_TYPE_NORMAL,
+                label: "Clear Learned Words",
+                tooltip: "Forget all learned Nepali word choices",
+                checked: false,
             },
         ]
     }
@@ -688,7 +787,11 @@ impl SharedEngine {
         Self::panel_properties_from_config(&inner.config)
     }
 
-    pub fn activate_property(&self, prop_name: &str, prop_state: u32) -> Option<PanelProperty> {
+    pub fn activate_property(
+        &self,
+        prop_name: &str,
+        prop_state: u32,
+    ) -> (Option<PanelProperty>, Vec<Action>) {
         let checked = prop_state == PROP_STATE_CHECKED;
         let mut inner = self.inner.lock().unwrap();
         match prop_name {
@@ -711,7 +814,24 @@ impl SharedEngine {
             PROP_NEPALI_DIGITS => {
                 inner.config.nepali_digits = checked;
             }
-            _ => return None,
+            PROP_CLEAR_LEARNED => {
+                let cleared = Self::clear_learned_locked(&mut inner);
+                let body = if cleared == 0 {
+                    "No learned words were saved.".to_string()
+                } else if cleared == 1 {
+                    "Removed 1 learned word.".to_string()
+                } else {
+                    format!("Removed {cleared} learned words.")
+                };
+                return (
+                    None,
+                    vec![Action::Notify {
+                        title: "Learned words cleared".to_string(),
+                        body,
+                    }],
+                );
+            }
+            _ => return (None, Vec::new()),
         }
         inner.config_dirty = true;
         if let Some(tx) = inner.persist_tx.as_ref() {
@@ -720,9 +840,10 @@ impl SharedEngine {
                 config: inner.config.clone(),
             });
         }
-        Self::panel_properties_from_config(&inner.config)
+        let updated = Self::panel_properties_from_config(&inner.config)
             .into_iter()
-            .find(|p| p.key == prop_name)
+            .find(|p| p.key == prop_name);
+        (updated, Vec::new())
     }
 
     #[cfg(test)]
@@ -740,7 +861,6 @@ impl SharedEngine {
         }
     }
 
-    #[cfg(test)]
     pub fn config(&self) -> Config {
         self.inner.lock().unwrap().config.clone()
     }
@@ -808,7 +928,11 @@ impl IbusEngineState {
         self.shared.panel_properties()
     }
 
-    pub fn activate_property(&self, prop_name: &str, prop_state: u32) -> Option<PanelProperty> {
+    pub fn activate_property(
+        &self,
+        prop_name: &str,
+        prop_state: u32,
+    ) -> (Option<PanelProperty>, Vec<Action>) {
         self.shared.activate_property(prop_name, prop_state)
     }
 
@@ -1267,6 +1391,14 @@ mod tests {
             self.learned.insert(roman.to_ascii_lowercase(), word.to_string());
         }
 
+        pub(super) fn forget(&mut self, roman: &str) {
+            self.learned.remove(&roman.to_ascii_lowercase());
+        }
+
+        pub(super) fn clear_learned(&mut self) {
+            self.learned.clear();
+        }
+
         pub(super) fn set_chat_keep(&mut self, enabled: bool) {
             self.chat_keep = enabled;
         }
@@ -1501,36 +1633,43 @@ mod tests {
         let mut st = IbusEngineState::new(Arc::clone(&shared));
 
         let props = st.panel_properties();
-        assert_eq!(props.len(), 4);
+        assert_eq!(props.len(), 5);
+        assert_eq!(props[0].prop_type, PROP_TYPE_TOGGLE);
         assert!(!props[0].checked); // Preeti off
+        assert_eq!(props[1].prop_type, PROP_TYPE_TOGGLE);
         assert!(props[1].checked); // Danda on
-        assert!(props[2].checked); // Chat keep on
         assert_eq!(props[2].key, PROP_CHAT_KEEP);
-        assert!(!props[3].checked); // Nepali Numerals off
+        assert_eq!(props[2].prop_type, PROP_TYPE_TOGGLE);
+        assert!(props[2].checked); // Chat keep on
         assert_eq!(props[3].key, PROP_NEPALI_DIGITS);
+        assert_eq!(props[3].prop_type, PROP_TYPE_TOGGLE);
+        assert!(!props[3].checked); // Nepali Numerals off
+        assert_eq!(props[4].key, PROP_CLEAR_LEARNED);
+        assert_eq!(props[4].prop_type, PROP_TYPE_NORMAL);
+        assert!(!props[4].checked);
 
         // With chat_keep enabled (default), chat slang stays Latin
         assert_eq!(type_str(&mut st, "lol "), "lol ");
 
         // Enable Preeti via PropertyActivate
-        let updated = st
-            .activate_property(PROP_PREETI, PROP_STATE_CHECKED)
-            .expect("preeti property should update");
+        let (updated, actions) = st.activate_property(PROP_PREETI, PROP_STATE_CHECKED);
+        let updated = updated.expect("preeti property should update");
         assert!(updated.checked);
+        assert!(actions.is_empty());
         assert_eq!(shared.config().output_format, OutputFormat::Preeti);
 
         // Disable Danda via PropertyActivate
-        let updated = st
-            .activate_property(PROP_DANDA, PROP_STATE_UNCHECKED)
-            .expect("danda property should update");
+        let (updated, actions) = st.activate_property(PROP_DANDA, PROP_STATE_UNCHECKED);
+        let updated = updated.expect("danda property should update");
         assert!(!updated.checked);
+        assert!(actions.is_empty());
         assert!(!shared.config().danda);
 
         // Disable Chat Keep via PropertyActivate and verify live backend updates immediately
-        let updated = st
-            .activate_property(PROP_CHAT_KEEP, PROP_STATE_UNCHECKED)
-            .expect("chat_keep property should update");
+        let (updated, actions) = st.activate_property(PROP_CHAT_KEEP, PROP_STATE_UNCHECKED);
+        let updated = updated.expect("chat_keep property should update");
         assert!(!updated.checked);
+        assert!(actions.is_empty());
         assert!(!shared.config().chat_keep);
         // Switch back to Unicode to check Devanagari conversion of "lol"
         st.activate_property(PROP_PREETI, PROP_STATE_UNCHECKED);
@@ -1538,10 +1677,10 @@ mod tests {
         st.activate_property(PROP_PREETI, PROP_STATE_CHECKED);
 
         // Enable Nepali Numerals via PropertyActivate
-        let updated = st
-            .activate_property(PROP_NEPALI_DIGITS, PROP_STATE_CHECKED)
-            .expect("nepali_digits property should update");
+        let (updated, actions) = st.activate_property(PROP_NEPALI_DIGITS, PROP_STATE_CHECKED);
+        let updated = updated.expect("nepali_digits property should update");
         assert!(updated.checked);
+        assert!(actions.is_empty());
         assert!(shared.config().nepali_digits);
 
         // Persisted to config file
@@ -1559,6 +1698,101 @@ mod tests {
                 assert!(!p.tooltip.contains(forbidden));
             }
         }
+
+        let _ = std::fs::remove_file(&cp);
+        let _ = std::fs::remove_file(&lp);
+    }
+
+    #[test]
+    fn clear_learned_property_resets_loaded_engine_disk_and_notifies() {
+        let (shared, cp, lp) = mock_shared("clear-loaded", Config::default());
+        let mut st = IbusEngineState::new(Arc::clone(&shared));
+
+        // Learn candidate #3 ("कम्") for "kam"
+        for ch in "kam".chars() {
+            st.process_key_event(ch as u32, 0);
+        }
+        assert_eq!(st.candidates()[0], "काम");
+        let third = st.candidates()[2].clone();
+        let (handled, _) = st.process_key_event('3' as u32, 0);
+        assert!(handled);
+
+        // Confirm it is promoted in memory and persisted on disk
+        for ch in "kam".chars() {
+            st.process_key_event(ch as u32, 0);
+        }
+        assert_eq!(st.candidates()[0], third);
+        st.reset();
+        shared.flush_persistence();
+        assert_eq!(tlm_common::config::load_user_from(&lp), vec![("kam".into(), third.clone())]);
+
+        // Activate "Clear Learned Words" from the IBus panel
+        let (updated, actions) = st.activate_property(PROP_CLEAR_LEARNED, PROP_STATE_UNCHECKED);
+        assert!(updated.is_none());
+        assert_eq!(actions.len(), 1);
+        match &actions[0] {
+            Action::Notify { title, body } => {
+                assert_eq!(title, "Learned words cleared");
+                assert!(body.contains("1"));
+                for forbidden in ["tlm-ibus", "learned.tsv", "TransliterationLM"] {
+                    assert!(!title.contains(forbidden) && !body.contains(forbidden));
+                }
+            }
+            other => panic!("expected Notify action, got {other:?}"),
+        }
+
+        // Disk and in-memory engine are both cleared; default ranking is restored
+        shared.flush_persistence();
+        assert!(tlm_common::config::load_user_from(&lp).is_empty());
+        for ch in "kam".chars() {
+            st.process_key_event(ch as u32, 0);
+        }
+        assert_eq!(st.candidates()[0], "काम");
+
+        let _ = std::fs::remove_file(&cp);
+        let _ = std::fs::remove_file(&lp);
+    }
+
+    #[test]
+    fn forget_and_clear_learned_work_while_backend_is_unloaded() {
+        let cp = temp_path("clear-unloaded", "cfg");
+        let lp = temp_path("clear-unloaded", "tsv");
+        let _ = std::fs::remove_file(&cp);
+        let _ = std::fs::remove_file(&lp);
+
+        tlm_common::config::save_user_to(
+            &lp,
+            &[
+                ("kam".to_string(), "कम".to_string()),
+                ("nepal".to_string(), "नेपाल्".to_string()),
+            ],
+        );
+
+        let shared = Arc::new(SharedEngine::new(
+            None,
+            cp.clone(),
+            lp.clone(),
+            Config::default(),
+        ));
+        assert!(!shared.is_loaded());
+
+        // Single-word forget updates memory and disk without loading the backend
+        assert!(shared.forget("KAM"));
+        assert!(!shared.is_loaded());
+        shared.flush_persistence();
+        assert_eq!(
+            tlm_common::config::load_user_from(&lp),
+            vec![("nepal".to_string(), "नेपाल्".to_string())]
+        );
+
+        // Panel Clear Learned Words clears remaining entries without loading the backend
+        let st = IbusEngineState::new(Arc::clone(&shared));
+        let (updated, actions) = st.activate_property(PROP_CLEAR_LEARNED, PROP_STATE_UNCHECKED);
+        assert!(updated.is_none());
+        assert_eq!(actions.len(), 1);
+        assert!(!shared.is_loaded());
+        shared.flush_persistence();
+        assert!(tlm_common::config::load_user_from(&lp).is_empty());
 
         let _ = std::fs::remove_file(&cp);
         let _ = std::fs::remove_file(&lp);
@@ -1681,6 +1915,7 @@ mod tests {
 
         // Enable via panel property
         st.activate_property(PROP_NEPALI_DIGITS, PROP_STATE_CHECKED)
+            .0
             .expect("PROP_NEPALI_DIGITS should activate");
 
         // Standalone digits, Nepali dates, decimals, and thousand separators convert without danda
@@ -1723,6 +1958,7 @@ mod tests {
 
         // In Preeti mode, digits stay ASCII because Preeti font maps ASCII digits to ०-९
         st.activate_property(PROP_PREETI, PROP_STATE_CHECKED)
+            .0
             .expect("PROP_PREETI should activate");
         assert_eq!(type_str(&mut st, "2082 "), "2082 ");
 
@@ -1894,7 +2130,7 @@ mod tests {
         // 1. panel_properties() must return immediately without waiting for load_dir
         let t_props = Instant::now();
         let props = shared.panel_properties();
-        assert_eq!(props.len(), 4);
+        assert_eq!(props.len(), 5);
         assert!(
             t_props.elapsed() < Duration::from_millis(50),
             "panel_properties must not block during model reload"
@@ -2117,7 +2353,7 @@ mod tests {
         let props_start = Instant::now();
         let props = reload_shared.panel_properties();
         let props_elapsed = props_start.elapsed();
-        assert_eq!(props.len(), 4);
+        assert_eq!(props.len(), 5);
         assert!(
             props_elapsed < Duration::from_millis(25),
             "panel_properties during 150ms reload must not block on loader (took {props_elapsed:?})"
