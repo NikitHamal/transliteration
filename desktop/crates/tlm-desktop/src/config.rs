@@ -315,6 +315,8 @@ pub struct Config {
     pub output_format: OutputFormat,
     /// Normalized lowercase app identifiers where Nepali conversion is automatically paused.
     pub excluded_apps: Vec<String>,
+    /// Remember Nepali/English input mode separately per focused app during a session.
+    pub remember_per_app: bool,
     /// Active shortcut preset (`ctrl_alt`, `ctrl_shift`, `alt_shift`, or `custom`).
     pub hotkey_preset: HotkeyPreset,
     /// Per-action global shortcut bindings.
@@ -330,6 +332,7 @@ impl Default for Config {
             idle_secs: tlm_common::config::DEFAULT_IDLE_SECS,
             output_format: OutputFormat::Unicode,
             excluded_apps: default_excluded_apps(),
+            remember_per_app: true,
             hotkey_preset,
             hotkeys: Hotkeys::from_preset(hotkey_preset),
         }
@@ -389,6 +392,7 @@ pub fn load_from(p: &Path) -> Config {
                 "idle_secs" => c.idle_secs = tlm_common::config::parse_idle_secs(val),
                 "output_format" => c.output_format = OutputFormat::from_str(val),
                 "excluded_apps" => c.excluded_apps = parse_excluded_apps(val),
+                "remember_per_app" => c.remember_per_app = tlm_common::config::parse_bool(val),
                 "hotkey_preset" => {
                     if let Some(preset) = HotkeyPreset::from_str(val) {
                         parsed_preset = Some(preset);
@@ -469,12 +473,13 @@ pub fn save_to(p: &Path, cfg: &Config) -> io::Result<()> {
         .collect::<Vec<_>>()
         .join(",");
     let mut text = format!(
-        "enabled={}\ndanda={}\nidle_secs={}\noutput_format={}\nexcluded_apps={}\nhotkey_preset={}\n",
+        "enabled={}\ndanda={}\nidle_secs={}\noutput_format={}\nexcluded_apps={}\nremember_per_app={}\nhotkey_preset={}\n",
         if cfg.enabled { 1 } else { 0 },
         if cfg.danda { 1 } else { 0 },
         tlm_common::config::clamp_idle_secs(cfg.idle_secs),
         cfg.output_format.as_str(),
         excluded,
+        if cfg.remember_per_app { 1 } else { 0 },
         cfg.hotkey_preset.as_str(),
     );
     for action in HotkeyAction::ALL {
@@ -523,10 +528,16 @@ mod tests {
             idle_secs: 300,
             output_format: OutputFormat::Preeti,
             excluded_apps: vec!["com.apple.terminal".into(), "my.custom.tool".into()],
+            remember_per_app: false,
             hotkey_preset: HotkeyPreset::Custom,
             hotkeys: custom_hotkeys,
         };
         save_to(&file, &custom).expect("save_to should succeed");
+        let raw = fs::read_to_string(&file).expect("config file should be readable");
+        assert!(
+            raw.lines().any(|line| line == "remember_per_app=0"),
+            "expected remember_per_app=0 in saved config:\n{raw}"
+        );
         assert_eq!(load_from(&file), custom);
 
         let clamped = Config {
@@ -535,6 +546,7 @@ mod tests {
             idle_secs: 99999,
             output_format: OutputFormat::Unicode,
             excluded_apps: Vec::new(),
+            remember_per_app: true,
             hotkey_preset: HotkeyPreset::CtrlShift,
             hotkeys: Hotkeys::from_preset(HotkeyPreset::CtrlShift),
         };
@@ -543,6 +555,7 @@ mod tests {
         assert_eq!(loaded.idle_secs, 3600);
         assert_eq!(loaded.output_format, OutputFormat::Unicode);
         assert!(loaded.excluded_apps.is_empty(), "explicit empty excluded_apps must round-trip");
+        assert!(loaded.remember_per_app);
         assert_eq!(loaded.hotkey_preset, HotkeyPreset::CtrlShift);
         assert_eq!(loaded.hotkeys, Hotkeys::from_preset(HotkeyPreset::CtrlShift));
 
@@ -567,6 +580,7 @@ mod tests {
         assert_eq!(loaded.idle_secs, 60);
         assert_eq!(loaded.output_format, OutputFormat::Preeti);
         assert_eq!(loaded.excluded_apps, default_excluded_apps());
+        assert!(loaded.remember_per_app, "legacy config without remember_per_app should default to true");
         assert_eq!(loaded.hotkey_preset, HotkeyPreset::platform_default());
         assert_eq!(loaded.hotkeys, Hotkeys::from_preset(HotkeyPreset::platform_default()));
         assert!(loaded.is_app_excluded("com.apple.Terminal"));
