@@ -23,6 +23,18 @@ chrome.runtime.onMessage.addListener((m, _s, send) => {
         return send({ ok: true, chatKeep: T.chatKeep });
       }
       if (m.t === 'off:cands') return send({ word: m.word, cands: T.isWord && !T.isWord(m.word) ? [] : await T.candidates(m.word, { lang: m.lang || 'ne', n: m.n || 5 }) });
+      if (m.t === 'off:ctxcands') {
+        const lang = m.lang || 'ne';
+        const word = typeof m.word === 'string' ? m.word : '';
+        const context = typeof m.context === 'string' ? m.context.trim() : '';
+        if (!word || !context || lang !== 'ne' || (T.isWord && !T.isWord(word))) return send({ word, context, cands: [] });
+        const segs = await T.analyze(context + ' ' + word, { lang, mode: 'byakaran' });
+        const last = segs && segs.length ? segs[segs.length - 1] : null;
+        const cands = last && last.word && last.src === word && Array.isArray(last.alts) && last.alts.length
+          ? [...new Set([last.out, ...last.alts])].filter(Boolean).slice(0, m.n || 5)
+          : [];
+        return send({ word, context, cands });
+      }
       if (m.t === 'off:texttool') {
         tools ||= await createTextTools({ base: chrome.runtime.getURL('model/'), transliterator: T });
         return send({ out: tools.run(m.tool, m.text) });
