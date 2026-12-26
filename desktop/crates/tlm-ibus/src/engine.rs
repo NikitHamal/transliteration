@@ -5,11 +5,12 @@
 //! Preeti output conversion, panel property toggles, previous-word context scoring,
 //! per-context state isolation, and `learned.tsv` persistence.
 
-use crate::config::{self, Config, OutputFormat};
+use crate::config::{self, Config};
 use std::path::PathBuf;
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+use tlm_common::config::OutputFormat;
 use tlm_core::span::{is_guarded_span, SpanBuffer};
 use tlm_core::Engine;
 
@@ -202,7 +203,7 @@ fn spawn_persistence_worker(
                     if let Some(ref hook) = write_hook {
                         hook();
                     }
-                    config::save_user_to(&path, &entries);
+                    tlm_common::config::save_user_to(&path, &entries);
                 }
                 if let Some((path, cfg)) = pending_config.take() {
                     #[cfg(test)]
@@ -313,7 +314,7 @@ impl Drop for SharedEngine {
 
         if !worker_ok {
             if user_dirty {
-                config::save_user_to(&learned_path, &user);
+                tlm_common::config::save_user_to(&learned_path, &user);
             }
             if config_dirty {
                 let _ = config::save_to(&config_path, &cfg);
@@ -329,7 +330,7 @@ impl SharedEngine {
         learned_path: PathBuf,
         cfg: Config,
     ) -> Self {
-        let user = config::load_user_from(&learned_path);
+        let user = tlm_common::config::load_user_from(&learned_path);
         let (tx, rx) = mpsc::channel();
         let handle = spawn_persistence_worker(
             rx,
@@ -379,7 +380,7 @@ impl SharedEngine {
         cfg: Config,
         write_hook: Option<TestWriteHook>,
     ) -> Self {
-        let user = config::load_user_from(&learned_path);
+        let user = tlm_common::config::load_user_from(&learned_path);
         let mut backend = backend;
         backend.set_chat_keep(cfg.chat_keep);
         for (r, w) in &user {
@@ -418,7 +419,7 @@ impl SharedEngine {
         learned_path: PathBuf,
         cfg: Config,
     ) -> Self {
-        let user = config::load_user_from(&learned_path);
+        let user = tlm_common::config::load_user_from(&learned_path);
         let (tx, rx) = mpsc::channel();
         let handle = spawn_persistence_worker(rx, None);
         let persist_tx = handle.as_ref().map(|_| tx);
@@ -587,9 +588,7 @@ impl SharedEngine {
     }
 
     fn record_pick_locked(inner: &mut SharedEngineInner, roman: &str, chosen: &str) {
-        let key = roman.to_ascii_lowercase();
-        inner.user.retain(|(r, _)| r.to_ascii_lowercase() != key);
-        inner.user.push((key.clone(), chosen.to_string()));
+        let key = tlm_common::config::record_learned_word(&mut inner.user, roman, chosen);
         if let Some(e) = inner.backend.as_mut() {
             e.learn(roman, chosen);
         } else if inner.loading {
@@ -1698,7 +1697,7 @@ mod tests {
             "rapid picks should coalesce on the worker, got {total_writes} writes"
         );
 
-        let persisted = config::load_user_from(&lp);
+        let persisted = tlm_common::config::load_user_from(&lp);
         assert!(persisted.iter().any(|(r, w)| r == "kam" && w == "कम्"));
         assert!(persisted.iter().any(|(r, _)| r == "word19"));
 
@@ -1922,7 +1921,7 @@ mod tests {
             shared.activate_property(PROP_PREETI, PROP_STATE_CHECKED);
         }
 
-        let persisted_user = config::load_user_from(&lp);
+        let persisted_user = tlm_common::config::load_user_from(&lp);
         assert!(persisted_user.iter().any(|(r, w)| r == "kam" && w == "कम्"));
         let persisted_cfg = config::load_from(&cp);
         assert_eq!(persisted_cfg.output_format, OutputFormat::Preeti);
@@ -1943,7 +1942,7 @@ mod tests {
         for i in 0..5_000 {
             large_entries.push((format!("word{i:04}"), format!("शब्द{i:04}")));
         }
-        config::save_user_to(&lp, &large_entries);
+        tlm_common::config::save_user_to(&lp, &large_entries);
 
         let shared = Arc::new(SharedEngine::with_backend(
             EngineBackend::Mock(MockEngine::new()),
