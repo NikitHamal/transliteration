@@ -8,6 +8,7 @@ import { preetiToUnicode, unicodeToPreeti } from './preeti.js';
 import { buildDocxFromText, DOCX_MIME } from './docx.js';
 import { spanBefore, isGuardedSpan, isSchemePrefix, isWwwPrefix } from './guard.js';
 import { mountVirtualKeyboard } from './keyboard.js';
+import { createVoiceController, voiceLangForTyping, voiceLabelForTyping, UNSUPPORTED_VOICE_MSG } from './voice.js';
 
 const JOIN = new Set(JOIN_DEFAULT);
 const DEVA = DEVA_RE;
@@ -260,7 +261,7 @@ if (window.visualViewport) {
 const typing = seg($('typing-seg'), [
   { value: 'ne', label: 'अ', ariaLabel: 'Nepali typing' },
   { value: 'en', label: 'A', ariaLabel: 'English typing' },
-], S.typing, (v) => { set({ typing: v }); cands = []; paint(null); ta.focus(); });
+], S.typing, (v) => { set({ typing: v }); cands = []; paint(null); syncVoiceLang(); ta.focus(); });
 $('typing-seg').querySelector('[data-v="ne"]').setAttribute('data-tip', `Nepali  ${MOD}+Space`);
 $('typing-seg').querySelector('[data-v="en"]').setAttribute('data-tip', 'English');
 const applyFs = () => { document.documentElement.style.setProperty('--fs', S.fs + 'px'); fit(); };
@@ -303,6 +304,7 @@ export function clearDoc() {
 }
 export function appendToDoc(text) { const v = ta.value; ta.value = v && !/\s$/.test(v) ? v + '\n' + text : v + text; sync(); }
 function loadDoc(d) {
+  stopVoice();
   library.setText(ta.value); ta.value = d.text; last = null; cands = []; F.ranges = []; invalidateMirror(); sync(); ta.focus({ preventScroll: true });
 }
 function newDoc() { library.setText(ta.value); loadDoc(library.create()); }
@@ -612,7 +614,7 @@ function openDocs() {
       list.append(h('div', { class: 'doc-row' + (d.id === act.id ? ' on' : '') },
         h('button', { class: 'doc-main', type: 'button', onclick: () => { if (d.id !== act.id) loadDoc(library.open(d.id)); closeDialog(); } },
           h('span', { class: 'dt' }, first || 'Untitled'), h('span', { class: 'dm' }, `${wc} ${wc === 1 ? 'word' : 'words'}  ${X.ago(d.t)}`)),
-        h('button', { class: 'icon-btn', type: 'button', 'aria-label': 'Delete', onclick: () => { const was = d.id === library.active().id; const next = library.remove(d.id); if (was) { ta.value = next.text; last = null; sync(); } draw(); } }, icon('trash'))));
+        h('button', { class: 'icon-btn', type: 'button', 'aria-label': 'Delete', onclick: () => { const was = d.id === library.active().id; if (was) stopVoice(); const next = library.remove(d.id); if (was) { ta.value = next.text; last = null; sync(); } draw(); } }, icon('trash'))));
     });
   };
   draw();
@@ -681,6 +683,77 @@ export function toggleVkb(force) {
 }
 if (vkbBtn) vkbBtn.onclick = () => toggleVkb();
 
+/* ---------- voice typing ---------- */
+const micBtn = $('ime-mic'), voiceBar = $('voice-bar'), voiceLabel = $('voice-label'), voiceInterim = $('voice-interim'), voiceStopBtn = $('voice-stop');
+const syncVoiceUi = (listening) => {
+  if (micBtn) {
+    micBtn.setAttribute('aria-pressed', String(listening));
+    micBtn.setAttribute('aria-label', listening ? 'Stop voice typing' : 'Voice typing');
+    if (!micBtn.disabled) micBtn.setAttribute('data-tip', listening ? 'Stop voice typing' : 'Voice typing');
+  }
+  if (voiceLabel) voiceLabel.textContent = `Listening (${voiceLabelForTyping(S.typing)})`;
+  if (voiceBar) {
+    voiceBar.hidden = !listening;
+    voiceBar.setAttribute('lang', S.typing === 'en' ? 'en' : 'ne');
+  }
+  if (!listening && voiceInterim) voiceInterim.textContent = '';
+};
+function insertFinalSpeech(text) {
+  const clean = String(text || '').trim();
+  if (!clean) return;
+  flushPendingForVkb();
+  const start = ta.selectionStart, end = ta.selectionEnd;
+  const before = start > 0 ? ta.value[start - 1] : '';
+  const after = end < ta.value.length ? ta.value[end] : '';
+  const needLead = before && !/[\s([{'"“‘]/.test(before) && !/^[।,?!.;:)\]}"”’]/.test(clean);
+  const needTrail = after && !/[\s।,?!.;:)\]}"”’]/.test(after);
+  replace(start, end, (needLead ? ' ' : '') + clean + (needTrail ? ' ' : ''));
+}
+const voice = createVoiceController({
+  getLang: () => voiceLangForTyping(S.typing),
+  onStateChange: (listening) => syncVoiceUi(listening),
+  onInterim: (text) => { if (voiceInterim) voiceInterim.textContent = text; },
+  onFinal: insertFinalSpeech,
+  onError: (_code, msg) => toast(msg, { ms: 4200 }),
+});
+function syncVoiceLang() {
+  if (voiceLabel) voiceLabel.textContent = `Listening (${voiceLabelForTyping(S.typing)})`;
+  if (voiceBar) voiceBar.setAttribute('lang', S.typing === 'en' ? 'en' : 'ne');
+  voice.restartIfListening();
+}
+export function stopVoice() { return voice.stop(); }
+export function toggleVoice(force) {
+  if (!voice.isSupported()) {
+    toast(UNSUPPORTED_VOICE_MSG, { ms: 4200 });
+    return false;
+  }
+  if (typeof force === 'boolean') return force ? voice.start() : (voice.stop(), false);
+  return voice.toggle();
+}
+if (micBtn) {
+  if (!voice.isSupported()) {
+    micBtn.disabled = true;
+    micBtn.setAttribute('aria-pressed', 'false');
+    micBtn.setAttribute('data-tip', UNSUPPORTED_VOICE_MSG);
+    micBtn.setAttribute('title', UNSUPPORTED_VOICE_MSG);
+  } else {
+    micBtn.onclick = () => toggleVoice();
+  }
+}
+if (voiceStopBtn) {
+  voiceStopBtn.addEventListener('mousedown', (e) => e.preventDefault());
+  voiceStopBtn.onclick = () => { stopVoice(); ta.focus({ preventScroll: true }); };
+}
+document.addEventListener('tlm:viewchange', (e) => { if (e.detail !== 'write') stopVoice(); });
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && !e.defaultPrevented && voice.isListening()) {
+    e.preventDefault();
+    stopVoice();
+  }
+});
+addEventListener('pagehide', () => stopVoice());
+addEventListener('beforeunload', () => stopVoice());
+
 $('ime-copy').onclick = copyDoc;
 const dlBtn = $('ime-dl');
 dlBtn.onclick = () => {
@@ -738,6 +811,7 @@ C('share-email', 'Share via Email', 'share', shareEmail);
 C('clear', 'Clear editor', 'trash', clearDoc);
 C('larger', 'Larger text', 'plus', () => bump(2)); C('smaller', 'Smaller text', 'minus', () => bump(-2));
 C('typing', 'Toggle Nepali / English typing', 'keyboard', () => typing.set(S.typing === 'ne' ? 'en' : 'ne', true), [MOD, 'Space']);
+C('voice', 'Voice typing', 'mic', () => { document.dispatchEvent(new CustomEvent('tlm:view', { detail: 'write' })); toggleVoice(); });
 C('vkb', 'Toggle virtual keyboard', 'keyboard', () => { document.dispatchEvent(new CustomEvent('tlm:view', { detail: 'write' })); toggleVkb(); });
 C('find', 'Find and replace', 'find', () => { document.dispatchEvent(new CustomEvent('tlm:view', { detail: 'write' })); openFind(); }, [MOD, 'F']);
 C('docs', 'Documents', 'file', openDocs); C('newdoc', 'New document', 'plus', newDoc); C('stats', 'Statistics', 'chart', openStats);

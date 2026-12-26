@@ -673,6 +673,10 @@ kbd { font-size: 10.5px; padding: 3px 5px; border-radius: 6px; }
 .grp > .icon-btn:hover { background: var(--s4); }
 .tools > .icon-btn, .tools > .icon-btn:hover { background: transparent; border-radius: 9px; }
 .tools > .icon-btn:hover { background: var(--s3); }
+.tools > .icon-btn:disabled { opacity: .4; cursor: not-allowed; background: transparent; color: var(--on-var); }
+.tools > .icon-btn:disabled::before { display: none; }
+.tools > .icon-btn.tg[aria-pressed="true"], .tools > .icon-btn.tg[aria-pressed="true"]:hover { background: var(--pri); color: var(--on-pri); border-radius: 16px; }
+#ime-mic[aria-pressed="true"], #ime-mic[aria-pressed="true"]:hover { border-radius: 999px; box-shadow: 0 0 0 3px color-mix(in srgb, var(--pri) 20%, transparent); }
 .findbar .grp > .icon-btn { background: transparent; }
 .foot .btn { height: 30px; }
 .editor:focus-within, .pane:focus-within { border-color: color-mix(in srgb, var(--pri) 55%, var(--line)); box-shadow: 0 0 0 3px color-mix(in srgb, var(--pri) 14%, transparent); }
@@ -708,7 +712,7 @@ kbd { font-size: 10.5px; padding: 3px 5px; border-radius: 6px; }
 
 @media print {
   html, body { background: #fff !important; color: #000 !important; }
-  .rail, .top, .tools, .findbar, .recovery-host, .cands, .vkb, .foot, #layer, #hit, #ime { display: none !important; }
+  .rail, .top, .tools, .findbar, .recovery-host, .cands, .vkb, .voice-bar, .foot, #layer, #hit, #ime { display: none !important; }
   .app { display: block !important; min-height: 0 !important; padding: 0 !important; }
   .stage { max-width: none !important; margin: 0 !important; padding: 0 !important; }
   .card, .editor { border: 0 !important; box-shadow: none !important; background: transparent !important; border-radius: 0 !important; }
@@ -765,5 +769,91 @@ kbd { font-size: 10.5px; padding: 3px 5px; border-radius: 6px; }
   .vkb-dev { font-size: 14px; }
   .vkb-hint { display: none; }
   .vkb-act { height: 30px; padding: 0 10px; font-size: 11px; }
+}
+
+/* ---------- voice typing listening bar ---------- */
+.voice-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 0 14px 8px;
+  padding: 7px 12px;
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--pri-c) 58%, var(--s1));
+  border: 1px solid color-mix(in srgb, var(--pri) 22%, var(--line));
+  color: var(--on);
+  min-width: 0;
+}
+.voice-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+}
+.voice-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: #e11d48;
+  box-shadow: 0 0 0 0 rgb(225 29 72 / .45);
+  animation: voice-pulse 1.6s ease-in-out infinite;
+  flex: none;
+}
+[data-theme="dark"] .voice-dot {
+  background: #fb7185;
+  box-shadow: 0 0 0 0 rgb(251 113 133 / .45);
+}
+@keyframes voice-pulse {
+  0%, 100% { transform: scale(1); box-shadow: 0 0 0 0 rgb(225 29 72 / .45); }
+  50% { transform: scale(1.08); box-shadow: 0 0 0 5px rgb(225 29 72 / 0); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .voice-dot { animation: none; }
+}
+.voice-label {
+  font: 700 12px/1.2 var(--font-ui);
+  color: var(--on);
+  white-space: nowrap;
+}
+.voice-interim {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: center;
+  font: 400 12.5px/1.35 var(--font-dev);
+  color: var(--on-var);
+}
+.voice-interim:empty::before {
+  content: attr(data-ph);
+  opacity: .65;
+  font-family: var(--font-ui);
+}
+.voice-stop {
+  flex: none;
+  height: 26px;
+  padding: 0 12px;
+  border-radius: 999px;
+  background: var(--s1);
+  border: 1px solid var(--line);
+  font: 600 11.5px/1 var(--font-ui);
+  color: var(--on);
+  transition: background-color .15s, border-color .15s;
+}
+.voice-stop:hover {
+  background: var(--s2);
+  border-color: var(--outline);
+}
+@media (max-width: 839px) {
+  .voice-bar { margin: 0 10px 6px; padding: 6px 10px; gap: 8px; }
+}
+@media (max-width: 480px) {
+  .tools { gap: 4px; padding: 8px 8px 4px; }
+  .tools > .icon-btn { width: 28px; height: 28px; }
+  .voice-label { font-size: 11px; }
+  .voice-interim { font-size: 12px; text-align: left; }
+  .voice-stop { height: 24px; padding: 0 10px; font-size: 11px; }
 }
 

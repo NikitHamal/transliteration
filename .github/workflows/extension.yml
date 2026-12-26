@@ -22,8 +22,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: ./scripts/fetch-models.sh
-      - run: npm i --no-save --prefix /tmp/ort onnxruntime-web@1.20.1
-      - run: ORT_DIR=/tmp/ort node scripts/build_extension.mjs
+      - run: node scripts/build_extension.mjs
       - run: node scripts/build_package.mjs && cd packages/tlm-nepali && npm pack
       - uses: actions/upload-artifact@v4
         with:

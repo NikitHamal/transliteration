@@ -77,6 +77,7 @@
   <symbol id="i-sentence" viewBox="0 0 24 24"><path d="M4 12h12M4 6h16M4 18h8"/><path d="M19 17v2"/></symbol>
   <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7z"/><circle cx="12" cy="12" r="3"/></symbol>
   <symbol id="i-print" viewBox="0 0 24 24"><path d="M6 9V4h12v5"/><path d="M6 18H4a2 2 0 01-2-2v-5a2 2 0 012-2h16a2 2 0 012 2v5a2 2 0 01-2 2h-2"/><rect x="6" y="14" width="12" height="7" rx="1"/></symbol>
+  <symbol id="i-mic" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0014 0M12 18v3M9 21h6"/></symbol>
 </svg>
 
 <div class="app">
@@ -128,6 +129,7 @@
             </div>
             <button class="icon-btn" id="ime-docs" type="button" data-tip="Documents" aria-label="Documents"><svg class="ic"><use href="#i-file"/></svg></button>
             <button class="icon-btn" id="ime-tools" type="button" data-tip="Tools" aria-label="Tools" aria-haspopup="menu"><svg class="ic"><use href="#i-wand"/></svg></button>
+            <button class="icon-btn tg" id="ime-mic" type="button" data-tip="Voice typing" aria-label="Voice typing" aria-pressed="false" aria-controls="voice-bar"><svg class="ic"><use href="#i-mic"/></svg></button>
             <button class="icon-btn tg" id="ime-vkb" type="button" data-tip="Virtual keyboard" aria-label="Toggle virtual keyboard" aria-pressed="false" aria-controls="vkb"><svg class="ic"><use href="#i-keyboard"/></svg></button>
           </div>
           <div class="findbar" id="findbar" hidden>
@@ -154,6 +156,14 @@
           </div>
           <div class="cands" id="cands" lang="ne" aria-live="polite"></div>
           <div class="vkb" id="vkb" lang="ne" hidden></div>
+          <div class="voice-bar" id="voice-bar" role="status" aria-live="polite" hidden>
+            <div class="voice-state">
+              <span class="voice-dot" aria-hidden="true"></span>
+              <span class="voice-label" id="voice-label">Listening (नेपाली)</span>
+            </div>
+            <span class="voice-interim" id="voice-interim" data-ph="Speak now…"></span>
+            <button class="voice-stop" id="voice-stop" type="button">Stop</button>
+          </div>
           <div class="foot">
             <button class="count" id="ime-count" type="button" aria-label="Text statistics">0 words</button>
             <span id="ime-stat"></span>
