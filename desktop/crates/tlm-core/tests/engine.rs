@@ -70,14 +70,19 @@ fn sentence_grammar_and_padayog_parity() {
 }
 
 #[test]
-fn v8_model_and_context_scoring() {
+fn v11_model_and_context_scoring() {
     let e = Engine::bundled();
     assert!(
-        e.model_name().is_some_and(|m| m.starts_with("v8")),
-        "expected v8 model, got {:?}",
+        e.model_name().is_some_and(|m| m.starts_with("v11")),
+        "expected v11 model, got {:?}",
         e.model_name()
     );
-    assert!(e.has_context_lm(), "expected bundled v8 CompactLM");
+    assert!(e.has_context_lm(), "expected bundled v11 CompactLM");
+    assert!(e.has_freq_tab(), "expected bundled v11 freq_ne.bin");
+    assert_eq!(top(&e, "ali"), "अलि");
+    assert_eq!(top(&e, "baje"), "बजे");
+    assert_eq!(top(&e, "ki"), "कि");
+    assert_eq!(e.convert_text("6:30 baje"), "६:३० बजे");
 
     // Previous-word context scoring returns valid bounded candidates
     let with_ctx = e.suggest_with_context("pani", Some("तातो"), 5);

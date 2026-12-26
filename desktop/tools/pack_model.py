@@ -92,6 +92,13 @@ def main(src, out):
         shutil.copy(lm_src, lm_dst)
     elif not os.path.isfile(lm_dst):
         open(lm_dst, "w", encoding="utf-8").write("")
+    ft_name = (cfg.get("hybrid") or {}).get("freq_tab") or "freq_ne.bin"
+    ft_src = os.path.join(parent, ft_name)
+    ft_dst = os.path.join(out, "freq_ne.bin")
+    if os.path.isfile(ft_src):
+        shutil.copy(ft_src, ft_dst)
+    elif not os.path.isfile(ft_dst):
+        open(ft_dst, "wb").write(b"")
     print(f"packed {cfg.get('model_name', 'model')}: s2s.tlmw {n} bytes")
 
 

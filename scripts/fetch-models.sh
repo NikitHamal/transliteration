@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Downloads the Transliteration LM model files (including v8_compact, v8_pro, v7_ultra_tiny) from Hugging Face into docs/model.
+# Downloads the Transliteration LM model files (including v11, v11_tiny, and freq_ne.bin) from Hugging Face into docs/model.
 set -euo pipefail
 
 HF_REPO="${HF_REPO:-NikitHamal/transliteration-lm}"
@@ -9,11 +9,9 @@ OUT="$(cd "$(dirname "$0")/.." && pwd)/docs/model"
 
 FILES=(
   config.json ctx.int8.onnx ctx_vocab.txt decoder.int8.onnx direct_ne.tsv
-  encoder.int8.onnx lex_hi.tsv lex_ne.tsv subword_lm.tsv vocab.json
-  v8_compact/config.json v8_compact/decoder.int8.onnx v8_compact/encoder.int8.onnx v8_compact/vocab.json
-  v8_pro/config.json
-  v7_ultra_tiny/config.json v7_ultra_tiny/decoder.int8.onnx v7_ultra_tiny/encoder.int8.onnx v7_ultra_tiny/vocab.json
-  m2/config.json m2/decoder.int8.onnx m2/encoder.int8.onnx m2/vocab.json
+  encoder.int8.onnx freq_ne.bin lex_hi.tsv lex_ne.tsv subword_lm.tsv vocab.json
+  v11/config.json v11/decoder.int8.onnx v11/encoder.int8.onnx v11/vocab.json
+  v11_tiny/config.json v11_tiny/decoder.int8.onnx v11_tiny/encoder.int8.onnx v11_tiny/vocab.json
 )
 
 for rel in "${FILES[@]}"; do

@@ -31,8 +31,8 @@ const LITE_FILES = ['encoder.int8.onnx', 'decoder.int8.onnx', 'vocab.json', 'con
 const PRO_FILES = ['encoder.int8.onnx', 'decoder.int8.onnx', 'vocab.json', 'config.json'];
 
 export const PROFILES = {
-  pro: { useCtx: true, strip: false, sub: 'v8_compact' },
-  lite: { useCtx: false, strip: true, sub: 'v7_ultra_tiny' },
+  pro: { useCtx: true, strip: false, sub: 'v11' },
+  lite: { useCtx: false, strip: true, sub: 'v11_tiny' },
   full: { useCtx: true, strip: false },
   balanced: { useCtx: true, strip: 'ensemble' },   // base model + context scorer + subword LM, no ensemble members
   legacy: { useCtx: false, strip: true },
@@ -43,6 +43,7 @@ export function profileFiles(profile = 'pro', cfg = null) {
   const sub = PROFILES[profile]?.sub;
   if (sub) {
     const f = LITE_FILES.map((n) => (PRO_FILES.includes(n) ? `${sub}/${n}` : n));
+    f.push('freq_ne.bin');
     return PROFILES[profile].useCtx ? f.concat(['ctx.int8.onnx', 'ctx_vocab.txt']) : f;
   }
   if (profile === 'legacy') return LITE_FILES.slice();
@@ -64,10 +65,10 @@ async function defaultLoader(base) {
     const path = await import('node:path');
     const { fileURLToPath } = await import('node:url');
     const dir = base.startsWith('file:') ? fileURLToPath(base) : base;
-    return async (n) => { const b = await fs.readFile(path.join(dir, n)); return n.endsWith('.onnx') ? new Uint8Array(b) : b.toString('utf8'); };
+    return async (n) => { const b = await fs.readFile(path.join(dir, n)); return (n.endsWith('.onnx') || n.endsWith('.bin')) ? new Uint8Array(b) : b.toString('utf8'); };
   }
   const root = base.endsWith('/') ? base : base + '/';
-  return async (n) => { const r = await fetch(root + n); if (!r.ok) throw new Error(`tlm-nepali: cannot load ${n} (${r.status})`); return n.endsWith('.onnx') ? new Uint8Array(await r.arrayBuffer()) : r.text(); };
+  return async (n) => { const r = await fetch(root + n); if (!r.ok) throw new Error(`tlm-nepali: cannot load ${n} (${r.status})`); return (n.endsWith('.onnx') || n.endsWith('.bin')) ? new Uint8Array(await r.arrayBuffer()) : r.text(); };
 }
 
 export async function createTransliterator({ profile = 'pro', ort, base, loader, sessionOptions, onProgress, chatKeep = true } = {}) {

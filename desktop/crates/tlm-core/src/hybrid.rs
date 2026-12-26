@@ -2,6 +2,7 @@
 //! orthography rules settles spelling variants. This follows the reference implementation used by the web
 //! playground and the browser extension, so the three give the same answers.
 
+use crate::freqtab::FreqTab;
 use crate::keys::{alt_roman, dkey, hdkey, is_nepali_6, is_nepali_num_suf, nokey, norm_roman, rkey};
 use crate::lex::Lex;
 use crate::lm::CompactLM;
@@ -32,6 +33,7 @@ struct Params {
     lam: f64,
     mu: f64,
     direct: f64,
+    direct_sent: f64,
     direct_step: f64,
     snap_ratio: f64,
     comp2_pen: f64,
@@ -61,15 +63,25 @@ struct Params {
     lm_mu: f64,
     lm_lam: f64,
     lm_margin: f64,
+    ft_lam: f64,
+    ft_unk: f64,
+    ft_cmp: f64,
+    ft_cmin: f64,
+    ft_lex: f64,
+    ft_off: f64,
+    ft_gate: f64,
+    ft_gap: f64,
 }
 
 impl Params {
     fn from(m: &HashMap<String, f64>) -> Params {
         let g = |k: &str, d: f64| m.get(k).copied().unwrap_or(d);
+        let direct = g("direct", 8.0);
         Params {
             lam: g("lam", 0.5),
             mu: g("mu", 2.0),
-            direct: g("direct", 8.0),
+            direct,
+            direct_sent: g("direct_sent", direct),
             direct_step: g("direct_step", 3.0),
             snap_ratio: g("snap_ratio", 0.1),
             comp2_pen: g("comp2_pen", 2.5),
@@ -99,6 +111,14 @@ impl Params {
             lm_mu: g("lm_mu", 0.3),
             lm_lam: g("lm_lam", 0.85),
             lm_margin: g("lm_margin", 4.0),
+            ft_lam: g("ft_lam", 0.6),
+            ft_unk: g("ft_unk", -1.5),
+            ft_cmp: g("ft_cmp", -1.5),
+            ft_cmin: g("ft_cmin", 500.0),
+            ft_lex: g("ft_lex", 0.0),
+            ft_off: g("ft_off", 0.0),
+            ft_gate: g("ft_gate", 0.0),
+            ft_gap: g("ft_gap", 1.5),
         }
     }
 }
@@ -257,6 +277,7 @@ pub struct Hybrid {
     model_name: Option<String>,
     lex: Arc<Lex>,
     lm: Option<CompactLM>,
+    freq_tab: Option<FreqTab>,
     direct: HashMap<String, Vec<String>>,
     definitive: HashSet<String>,
     net: Seq2Seq,
@@ -312,6 +333,7 @@ impl Hybrid {
             model_name: m.model_name,
             lex,
             lm: None,
+            freq_tab: None,
             direct,
             definitive,
             net,
@@ -334,12 +356,21 @@ impl Hybrid {
         self
     }
 
+    pub fn with_freq_tab(mut self, freq_tab: Option<FreqTab>) -> Self {
+        self.freq_tab = freq_tab;
+        self
+    }
+
     pub fn model_name(&self) -> Option<&str> {
         self.model_name.as_deref()
     }
 
     pub fn has_lm(&self) -> bool {
         self.lm.is_some()
+    }
+
+    pub fn has_freq_tab(&self) -> bool {
+        self.freq_tab.is_some()
     }
 
     pub fn word_count(&self) -> usize {
@@ -832,8 +863,16 @@ impl Hybrid {
             let lp = it.lp.unwrap_or(-1e9);
             let m = self.canon(&it.n, it.kind, w, lp);
             let f_eff = if w == "pani" && it.n == "पानी" && it.kind == Kind::Direct && it.f == 0.0 { 1.0 } else { it.f };
-            let pr = self.prior(&it.n, it.kind, f_eff, lp, &rk_w, strong);
-            let mut sc = lp + self.shield(it, f_eff, pr, lp, gmx, sent) - self.gate(it, lp, gmx, &gbk, &rk_w, strong);
+            let mut sc = if let (Some(ft), true) = (self.freq_tab.as_ref(), it.kind != Kind::Direct) {
+                let unseen = if it.kind == Kind::Comp && f_eff >= self.p.ft_cmin { self.p.ft_cmp } else { self.p.ft_unk };
+                let ft_val = ft.logf(&it.n).map_or(unseen, |lf| self.p.ft_lam * lf);
+                let lex_bonus = if self.lex.freq(&it.n).is_some() { self.p.ft_lex } else { 0.0 };
+                lp + self.p.ft_off + ft_val + lex_bonus - self.p.ft_gate * (gmx - lp - self.p.ft_gap).max(0.0)
+            } else {
+                let pr = self.prior(&it.n, it.kind, f_eff, lp, &rk_w, strong)
+                    + if sent && it.kind == Kind::Direct { self.p.direct_sent - self.p.direct } else { 0.0 };
+                lp + self.shield(it, f_eff, pr, lp, gmx, sent) - self.gate(it, lp, gmx, &gbk, &rk_w, strong)
+            };
             if short_nasal && it.n.contains("ाँ") {
                 sc -= 1.2;
             }

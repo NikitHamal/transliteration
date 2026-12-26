@@ -1,7 +1,7 @@
 export const ORT_URL = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/';
 export const MODEL_BASE_URL = 'https://huggingface.co/NikitHamal/transliteration-lm/resolve/main/';
 // Model files are immutable per release. Bump MODEL_VERSION when they change.
-export const MODEL_VERSION = 'models-v1.1';
+export const MODEL_VERSION = 'models-v1.2';
 export const MODEL_CACHE = `tlm-${MODEL_VERSION}`;
 
 const DEFAULT_THROTTLE_MS = 100;
@@ -129,7 +129,7 @@ export async function fetchModelAsset(name, {
   onChunk,
 } = {}) {
   const url = new URL(name, baseUrl).href;
-  const bin = name.endsWith('.onnx') || name.endsWith('.gguf');
+  const bin = name.endsWith('.onnx') || name.endsWith('.gguf') || name.endsWith('.bin');
   const read = async (r) => (bin ? new Uint8Array(await r.arrayBuffer()) : await r.text());
 
   const cache = customCachePromise !== undefined
@@ -319,7 +319,7 @@ export async function loadModelProfile({
 
   emitProgress('Loading', true);
 
-  const singleSub = profile === 'v7_ultra_tiny' ? 'v7_ultra_tiny' : 'v8_compact';
+  const singleSub = profile === 'v11_tiny' ? 'v11_tiny' : 'v11';
   let subCfgObj = null;
 
   // Try GGUF v3 WASM SIMD128 first (skips 11.28 MB ORT Web download); fall back cleanly to ONNX if unavailable.

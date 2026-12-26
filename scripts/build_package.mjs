@@ -33,8 +33,8 @@ fs.writeFileSync(path.join(ext, 'engine/keyboard-data.js'), kbdClassic);
 cp(path.join(root, 'docs/js/cheatsheet-data.js'), path.join(ext, 'engine/cheatsheet-data.js'));
 cp(path.join(root, 'docs/texttools.json'), path.join(ext, 'model/texttools.json'));
 const keepLite = process.argv.includes('--lite-ext');
-// the pro profile reads the v8 Compact seq2seq from v8_compact/, the lexicons and the sentence-context scorer from the model root
-const LITE = new Set(['lex_ne.tsv', 'lex_hi.tsv', 'direct_ne.tsv', 'ctx.int8.onnx', 'ctx_vocab.txt', ...['encoder.int8.onnx', 'decoder.int8.onnx', 'vocab.json', 'config.json'].map((n) => 'v8_compact/' + n)]);
+// the pro profile reads the v11 seq2seq from v11/, the lexicons, frequency table, and sentence-context scorer from the model root
+const LITE = new Set(['lex_ne.tsv', 'lex_hi.tsv', 'direct_ne.tsv', 'freq_ne.bin', 'ctx.int8.onnx', 'ctx_vocab.txt', ...['encoder.int8.onnx', 'decoder.int8.onnx', 'vocab.json', 'config.json'].map((n) => 'v11/' + n)]);
 for (const f of walk(mdir)) {
   const rel = path.relative(mdir, f);
   if (keepLite && !LITE.has(rel)) continue;
