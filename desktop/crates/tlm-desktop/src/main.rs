@@ -1393,7 +1393,7 @@ struct TrayMenuHandles {
     chat_keep_item: CheckMenuItem,
     autostart_item: CheckMenuItem,
     idle_items: Vec<(u64, CheckMenuItem)>,
-    text_tool_items: Vec<(&'static str, MenuId)>,
+    text_tool_items: Vec<(&'static str, MenuItem)>,
     shortcut_items: [MenuItem; 8],
     preset_items: Vec<(HotkeyPreset, CheckMenuItem)>,
     reset_hotkeys_item: MenuItem,
@@ -1547,8 +1547,8 @@ fn build_tray_menu(
             let _ = text_tools_submenu.append(&PredefinedMenuItem::separator());
         }
         let item = MenuItem::new(label, true, None);
-        text_tool_items.push((tool_key, item.id().clone()));
         let _ = text_tools_submenu.append(&item);
+        text_tool_items.push((tool_key, item));
     }
 
     let labels = shortcut_menu_labels(&cfg.hotkeys, is_macos);
@@ -1711,6 +1711,11 @@ fn update_tray_ui(
         #[cfg(target_os = "macos")]
         h.accessibility_item.set_enabled(errors.has_permission_error());
         h.toggle_item.set_text(toggle_menu_label_for(hotkeys, is_macos));
+        for (tool_key, label) in text_tool_menu_items(hotkeys, is_macos) {
+            if let Some((_, item)) = h.text_tool_items.iter().find(|(k, _)| *k == tool_key) {
+                item.set_text(label);
+            }
+        }
         let labels = shortcut_menu_labels(hotkeys, is_macos);
         for (item, label) in h.shortcut_items.iter().zip(labels.iter()) {
             item.set_text(label);
@@ -1966,7 +1971,8 @@ impl ListenerState {
                     grab.release_all();
                     send_ui(AppEvent::HidePopup);
                     send_ui(AppEvent::RecorderKeyCaptured { mods, key: k });
-                    return KeyDecision::Pass;
+                    self.mark_suppressed(k);
+                    return KeyDecision::Suppress;
                 }
 
                 if ctrl || alt || meta || matches!(k, Key::Tab | Key::Return | Key::KpReturn) {
@@ -2611,6 +2617,13 @@ fn main() {
                                 let _ = proxy.send_event(AppEvent::EditorCommand(cmd));
                             }
                         }
+                        WindowEvent::ScaleFactorChanged { .. } => {
+                            if let Some(ref mut ed) = shortcut_editor {
+                                if ed.is_visible() {
+                                    ed.refresh(&editor_state);
+                                }
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -2618,7 +2631,7 @@ fn main() {
             Event::RedrawRequested(window_id) => {
                 if let Some(ref mut ed) = shortcut_editor {
                     if ed.window_id() == window_id && ed.is_visible() {
-                        ed.refresh(&editor_state);
+                        ed.on_redraw(&editor_state);
                     }
                 }
             }
@@ -3147,9 +3160,10 @@ fn main() {
                             h.autostart_item.set_checked(!want);
                             notify::notify_autostart_error(&err);
                         }
-                    } else if let Some(&(tool, _)) =
-                        h.text_tool_items.iter().find(|(_, id)| ev.id == *id)
+                    } else if let Some((tool, _)) =
+                        h.text_tool_items.iter().find(|(_, item)| ev.id == *item.id())
                     {
+                        let tool = *tool;
                         reset_buf.store(true, Ordering::SeqCst);
                         live_state.lock().unwrap().clear();
                         if let Some(ref mut p) = candidate_popup {
@@ -4305,6 +4319,126 @@ mod tests {
                 _ => panic!("expected Job::CommitPick"),
             }
         }
+    }
+
+    #[test]
+    fn recording_hotkeys_suppresses_press_and_release_and_emits_capture_event() {
+        QUITTING.store(false, Ordering::SeqCst);
+        INJECTING.store(false, Ordering::SeqCst);
+
+        let (tx, _rx) = channel::<Job>();
+        let enabled = AtomicBool::new(true);
+        let preeti = AtomicBool::new(false);
+        let nepali_digits = AtomicBool::new(false);
+        let reset_buf = AtomicBool::new(false);
+        let commit_picked = AtomicBool::new(false);
+        let excluded = RwLock::new(config::default_excluded_apps());
+        let hotkeys = RwLock::new(Hotkeys::from_preset(HotkeyPreset::CtrlAlt));
+        let recording = AtomicBool::new(true);
+        let live = Mutex::new(LiveState::default());
+        let popup_bounds: SharedPopupBounds = Arc::new(Mutex::new(None));
+        let grab = GrabController::new();
+        let mut ui_events = Vec::new();
+
+        let (shared_focus, _refresh_rx) = os_context::SharedFocusState::new();
+        shared_focus.update(os_context::FocusContext {
+            app_id: Some("firefox".into()),
+            display_name: Some("Firefox".into()),
+            is_password_field: false,
+        });
+        let mut listener = ListenerState::new(shared_focus);
+
+        macro_rules! feed {
+            ($ev:expr) => {
+                listener.handle_event(
+                    $ev,
+                    &tx,
+                    &enabled,
+                    &preeti,
+                    &nepali_digits,
+                    &reset_buf,
+                    &commit_picked,
+                    &excluded,
+                    &hotkeys,
+                    &recording,
+                    &live,
+                    &popup_bounds,
+                    &grab,
+                    &mut |ev| ui_events.push(ev),
+                )
+            };
+        }
+
+        // Pressing Cmd+W while recording: Meta passes through to keep OS modifier state clean,
+        // while W press + release are both suppressed and captured.
+        assert_eq!(feed!(InputEvent::KeyPress(Key::MetaLeft)), KeyDecision::Pass);
+        assert_eq!(feed!(InputEvent::KeyPress(Key::KeyW)), KeyDecision::Suppress);
+        assert_eq!(feed!(InputEvent::KeyRelease(Key::KeyW)), KeyDecision::Suppress);
+        assert_eq!(feed!(InputEvent::KeyRelease(Key::MetaLeft)), KeyDecision::Pass);
+
+        assert!(ui_events.iter().any(|ev| matches!(
+            ev,
+            AppEvent::RecorderKeyCaptured {
+                mods,
+                key: Key::KeyW
+            } if mods.meta && !mods.ctrl && !mods.alt && !mods.shift
+        )));
+
+        // Pressing Ctrl+Shift+Q while recording: Q press + release are both suppressed.
+        ui_events.clear();
+        assert_eq!(feed!(InputEvent::KeyPress(Key::ControlLeft)), KeyDecision::Pass);
+        assert_eq!(feed!(InputEvent::KeyPress(Key::ShiftLeft)), KeyDecision::Pass);
+        assert_eq!(feed!(InputEvent::KeyPress(Key::KeyQ)), KeyDecision::Suppress);
+        assert_eq!(feed!(InputEvent::KeyRelease(Key::KeyQ)), KeyDecision::Suppress);
+        assert_eq!(feed!(InputEvent::KeyRelease(Key::ShiftLeft)), KeyDecision::Pass);
+        assert_eq!(feed!(InputEvent::KeyRelease(Key::ControlLeft)), KeyDecision::Pass);
+
+        assert!(ui_events.iter().any(|ev| matches!(
+            ev,
+            AppEvent::RecorderKeyCaptured {
+                mods,
+                key: Key::KeyQ
+            } if mods.ctrl && mods.shift && !mods.alt && !mods.meta
+        )));
+
+        // Once recording ends, keys pass through normally again.
+        recording.store(false, Ordering::Release);
+        assert_eq!(feed!(InputEvent::KeyPress(Key::KeyW)), KeyDecision::Pass);
+        assert_eq!(feed!(InputEvent::KeyRelease(Key::KeyW)), KeyDecision::Pass);
+    }
+
+    #[test]
+    fn text_tool_menu_items_reflect_preset_switches_and_custom_edits() {
+        let mut hk = Hotkeys::from_preset(HotkeyPreset::CtrlAlt);
+        let initial = text_tool_menu_items(&hk, false);
+        assert!(initial[0].1.contains("Ctrl+Alt+F"));
+        assert!(initial[1].1.contains("Ctrl+Alt+U"));
+        assert!(initial[2].1.contains("Ctrl+Alt+P"));
+
+        // Switch preset to Ctrl+Shift
+        hk = Hotkeys::from_preset(HotkeyPreset::CtrlShift);
+        let switched = text_tool_menu_items(&hk, false);
+        assert!(switched[0].1.contains("Ctrl+Shift+F"));
+        assert!(switched[1].1.contains("Ctrl+Shift+U"));
+        assert!(switched[2].1.contains("Ctrl+Shift+P"));
+
+        // Edit one binding and clear another
+        hk.set(
+            HotkeyAction::Fix,
+            Some(HotkeyChord::new(HotkeyModifiers::ALT_SHIFT, Key::KeyK)),
+        )
+        .unwrap();
+        hk.set(HotkeyAction::Uni2Preeti, None).unwrap();
+
+        let edited_lin = text_tool_menu_items(&hk, false);
+        assert!(edited_lin[0].1.contains("Alt+Shift+K"));
+        assert!(edited_lin[1].1.contains("Ctrl+Shift+U"));
+        assert!(edited_lin[2].1.contains("Unassigned"));
+
+        let edited_mac = text_tool_menu_items(&hk, true);
+        assert!(edited_mac[0].1.contains("⌥⇧K"));
+        assert!(edited_mac[1].1.contains("⌃⇧U"));
+        assert!(edited_mac[2].1.contains("Unassigned"));
     }
 
     #[test]
