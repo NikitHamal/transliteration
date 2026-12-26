@@ -236,6 +236,7 @@ struct WorkerState {
     dir: Option<PathBuf>,
     errors: Arc<ErrorGate>,
     proxy: Option<EventLoopProxy<AppEvent>>,
+    chat_keep: Arc<AtomicBool>,
 }
 
 impl WorkerState {
@@ -244,6 +245,7 @@ impl WorkerState {
         dir: Option<PathBuf>,
         errors: Arc<ErrorGate>,
         proxy: Option<EventLoopProxy<AppEvent>>,
+        chat_keep: Arc<AtomicBool>,
     ) -> Self {
         Self {
             engine: None,
@@ -254,6 +256,7 @@ impl WorkerState {
             dir,
             errors,
             proxy,
+            chat_keep,
         }
     }
 
@@ -300,6 +303,7 @@ impl WorkerState {
             };
             match loaded {
                 Ok(mut e) => {
+                    e.set_chat_keep(self.chat_keep.load(Ordering::SeqCst));
                     for (r, w) in &self.user {
                         e.learn(r, w);
                     }
@@ -365,6 +369,7 @@ enum Job {
     Tool(&'static str),
     RetrySetup,
     IdleUpdated,
+    SetChatKeep(bool),
     Quit,
 }
 
@@ -797,6 +802,12 @@ fn worker_with_deps<I, FInit, FFind>(
         let use_preeti = preeti.load(Ordering::SeqCst);
         match job {
             Job::IdleUpdated => {}
+            Job::SetChatKeep(enabled) => {
+                state.chat_keep.store(enabled, Ordering::SeqCst);
+                if let Some(ref e) = state.engine {
+                    e.set_chat_keep(enabled);
+                }
+            }
             Job::Quit => break,
             Job::Warm => {
                 let _ = state.engine();
@@ -1206,6 +1217,7 @@ struct TrayMenuHandles {
     open_config_id: MenuId,
     preeti_item: CheckMenuItem,
     danda_item: CheckMenuItem,
+    chat_keep_item: CheckMenuItem,
     autostart_item: CheckMenuItem,
     idle_items: Vec<(u64, CheckMenuItem)>,
     text_tool_items: Vec<(&'static str, MenuId)>,
@@ -1306,6 +1318,7 @@ fn build_tray_menu(
 
     let preeti_item = CheckMenuItem::new("Preeti Output", true, is_preeti, None);
     let danda_item = CheckMenuItem::new("Convert '.' to Danda (।)", true, cfg.danda, None);
+    let chat_keep_item = CheckMenuItem::new("Keep English Chat Slang", true, cfg.chat_keep, None);
     let autostart_item = CheckMenuItem::new("Start at Login", true, autostart::is_installed(), None);
 
     let idle_submenu = Submenu::new(IDLE_SUBMENU_TITLE, true);
@@ -1379,6 +1392,7 @@ fn build_tray_menu(
         &PredefinedMenuItem::separator(),
         &preeti_item,
         &danda_item,
+        &chat_keep_item,
         &autostart_item,
         &idle_submenu,
         &PredefinedMenuItem::separator(),
@@ -1403,6 +1417,7 @@ fn build_tray_menu(
         open_config_id: MenuId::new("open-config"),
         preeti_item,
         danda_item,
+        chat_keep_item,
         autostart_item,
         idle_items,
         text_tool_items,
@@ -2127,6 +2142,7 @@ fn main() {
     let enabled_flag = Arc::new(AtomicBool::new(cfg.enabled));
     let preeti_flag = Arc::new(AtomicBool::new(cfg.output_format.is_preeti()));
     let danda_flag = Arc::new(AtomicBool::new(cfg.danda));
+    let chat_keep_flag = Arc::new(AtomicBool::new(cfg.chat_keep));
     let idle_secs_flag = Arc::new(AtomicU64::new(cfg.idle_secs));
     let reset_buf = Arc::new(AtomicBool::new(false));
     let commit_picked = Arc::new(AtomicBool::new(false));
@@ -2138,7 +2154,13 @@ fn main() {
     let popup_bounds: SharedPopupBounds = Arc::new(Mutex::new(None));
     let grab_controller = GrabController::new();
 
-    let state = WorkerState::new(config::load_user(), dir, errors.clone(), Some(proxy.clone()));
+    let state = WorkerState::new(
+        config::load_user(),
+        dir,
+        errors.clone(),
+        Some(proxy.clone()),
+        chat_keep_flag.clone(),
+    );
     let (tx, rx) = channel::<Job>();
 
     let w_danda = danda_flag.clone();
@@ -2783,6 +2805,14 @@ fn main() {
                         danda_flag.store(next, Ordering::SeqCst);
                         cfg.danda = next;
                         let _ = config::save(&cfg);
+                    } else if ev.id == *h.chat_keep_item.id() {
+                        let next = h.chat_keep_item.is_checked();
+                        chat_keep_flag.store(next, Ordering::SeqCst);
+                        cfg.chat_keep = next;
+                        let _ = config::save(&cfg);
+                        if let Some(ref tx) = job_tx {
+                            let _ = tx.send(Job::SetChatKeep(next));
+                        }
                     } else if ev.id == *h.autostart_item.id() {
                         let want = h.autostart_item.is_checked();
                         let res = if want { autostart::install() } else { autostart::uninstall() };
@@ -3146,6 +3176,7 @@ mod tests {
             Some(tmp.clone()),
             Arc::new(ErrorGate::new()),
             None,
+            Arc::new(AtomicBool::new(true)),
         );
         assert_eq!(state.engine().expect("engine loads").best("kam"), "कम");
         assert!(ENGINE_LOADED.load(Ordering::Acquire));
@@ -3177,6 +3208,7 @@ mod tests {
             Some(tmp.clone()),
             Arc::new(ErrorGate::new()),
             None,
+            Arc::new(AtomicBool::new(true)),
         );
         assert!(state2.tools().is_some());
         std::fs::remove_file(tmp.join("lex_ne.tsv")).unwrap();
@@ -3202,7 +3234,13 @@ mod tests {
     #[test]
     fn preeti_clipboard_tools_never_load_engine_or_lex() {
         std::env::set_var("TLM_NO_NOTIFY", "1");
-        let mut state = WorkerState::new(Vec::new(), None, Arc::new(ErrorGate::new()), None);
+        let mut state = WorkerState::new(
+            Vec::new(),
+            None,
+            Arc::new(ErrorGate::new()),
+            None,
+            Arc::new(AtomicBool::new(true)),
+        );
         assert!(!state.is_loaded());
 
         assert_eq!(
@@ -3375,7 +3413,13 @@ mod tests {
 
         let (tx, rx) = channel::<Job>();
         let errors = Arc::new(ErrorGate::new());
-        let state = WorkerState::new(Vec::new(), None, errors.clone(), None);
+        let state = WorkerState::new(
+            Vec::new(),
+            None,
+            errors.clone(),
+            None,
+            Arc::new(AtomicBool::new(true)),
+        );
         let live = Arc::new(Mutex::new(LiveState::default()));
         let danda = Arc::new(AtomicBool::new(true));
         let preeti = Arc::new(AtomicBool::new(false));
