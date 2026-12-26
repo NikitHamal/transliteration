@@ -1,14 +1,15 @@
-// Hosts the on-device GGUF WASM transliteration engine and sentence-context scorer in an offscreen document; answers off:* messages.
-import * as gguf from './engine/gguf-session.js';
+// Hosts the engine (GGUF WASM SIMD128 + pro model with the context scorer) in an extension page; answers off:* messages.
 import { createTransliterator, createTextTools } from './engine/index.js';
 
 let T = null, err = null, tools = null;
-const ready = (async () => {
-  await gguf.initTlmWasm({ locateFile: (f) => chrome.runtime.getURL('wasm/' + f) });
-  const t = await createTransliterator({ profile: 'pro', gguf, base: chrome.runtime.getURL('model/') });
-  T = t;
-  for (let i = 0; i < 3; i++) await t.candidates('namaste', { n: 5 });   // JIT warm-up
-})().catch((e) => { err = String(e && e.message || e); console.error('tlm engine failed', e); });
+const ready = createTransliterator({
+  profile: 'pro',
+  backend: 'gguf',
+  base: chrome.runtime.getURL('model/'),
+  wasmOpts: { locateFile: (f) => chrome.runtime.getURL(`wasm/${f}`) },
+})
+  .then(async (t) => { T = t; for (let i = 0; i < 3; i++) await t.candidates('namaste', { n: 5 }); })   // JIT warm-up
+  .catch((e) => { err = String(e && e.message || e); console.error('tlm engine failed', e); });
 
 chrome.runtime.onMessage.addListener((m, _s, send) => {
   if (!m || typeof m.t !== 'string' || !m.t.startsWith('off:')) return;
@@ -21,21 +22,18 @@ chrome.runtime.onMessage.addListener((m, _s, send) => {
         T.setChatKeep(Boolean(m.enabled));
         return send({ ok: true, chatKeep: T.chatKeep });
       }
-      if (m.t === 'off:cands') {
+      if (m.t === 'off:cands') return send({ word: m.word, cands: T.isWord && !T.isWord(m.word) ? [] : await T.candidates(m.word, { lang: m.lang || 'ne', n: m.n || 5 }) });
+      if (m.t === 'off:ctxcands') {
         const lang = m.lang || 'ne';
-        const n = m.n || 5;
-        if (T.isWord && !T.isWord(m.word)) return send({ word: m.word, cands: [] });
-        let cands = await T.candidates(m.word, { lang, n });
-        if (m.ctx !== false && lang === 'ne' && Array.isArray(m.prev) && m.prev.length && cands.length && typeof T.analyze === 'function') {
-          try {
-            const segs = await T.analyze(m.prev.slice(-6).join(' ') + ' ' + m.word, { lang, mode: 'byakaran' });
-            const last = segs && segs.length ? segs[segs.length - 1] : null;
-            if (last && last.word && last.src === m.word && Array.isArray(last.alts) && last.alts.length) {
-              cands = [...new Set([last.out, ...last.alts, ...cands])].slice(0, n);
-            }
-          } catch { /* fall back to plain candidates */ }
-        }
-        return send({ word: m.word, cands });
+        const word = typeof m.word === 'string' ? m.word : '';
+        const context = typeof m.context === 'string' ? m.context.trim() : '';
+        if (!word || !context || lang !== 'ne' || (T.isWord && !T.isWord(word))) return send({ word, context, cands: [] });
+        const segs = await T.analyze(context + ' ' + word, { lang, mode: 'byakaran' });
+        const last = segs && segs.length ? segs[segs.length - 1] : null;
+        const cands = last && last.word && last.src === word && Array.isArray(last.alts) && last.alts.length
+          ? [...new Set([last.out, ...last.alts])].filter(Boolean).slice(0, m.n || 5)
+          : [];
+        return send({ word, context, cands });
       }
       if (m.t === 'off:texttool') {
         tools ||= await createTextTools({ base: chrome.runtime.getURL('model/'), transliterator: T });

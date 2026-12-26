@@ -454,7 +454,7 @@ test('context menu click injects engine/guard.js and content.js into target fram
   assert.deepEqual(sendCalls[0], { api: 'tabs.sendMessage', tabId: 12, msg: { t: 'content:textTool', tool: 'fix' }, opts: { frameId: 5 } });
   assert.deepEqual(sendCalls[1], { api: 'tabs.sendMessage', tabId: 12, msg: { t: 'content:textTool', tool: 'fix' }, opts: { frameId: 5 } });
   assert.equal(injectCalls.length, 1);
-  assert.deepEqual(injectCalls[0].spec, { target: { tabId: 12, frameIds: [5] }, files: ['engine/guard.js', 'engine/keyboard-data.js', 'content.js'] });
+  assert.deepEqual(injectCalls[0].spec, { target: { tabId: 12, frameIds: [5] }, files: ['engine/guard.js', 'engine/keyboard-data.js', 'engine/compose-context.js', 'content.js'] });
   assert.equal(h.getBadge().badgeText, '', 'successful retry must not flash error badge');
   assert.equal(h.getScheduledTimers().length, 0);
 });
@@ -543,7 +543,7 @@ test('bg:toast relays iframe toast requests to top frame (frameId 0) with inject
   assert.deepEqual(res2, { ok: true });
   assert.deepEqual(
     h2.calls.filter((c) => c.api === 'scripting.executeScript')[0].spec,
-    { target: { tabId: 55, frameIds: [0] }, files: ['engine/guard.js', 'engine/keyboard-data.js', 'content.js'] },
+    { target: { tabId: 55, frameIds: [0] }, files: ['engine/guard.js', 'engine/keyboard-data.js', 'engine/compose-context.js', 'content.js'] },
   );
 
   // Top frame uninjectable -> flashes error badge with message
@@ -570,8 +570,72 @@ test('injectAll injects engine/guard.js and content.js into all frames of open s
 
   const injectCalls = h.calls.filter((c) => c.api === 'scripting.executeScript');
   assert.equal(injectCalls.length, 2);
-  assert.deepEqual(injectCalls[0].spec, { target: { tabId: 101, allFrames: true }, files: ['engine/guard.js', 'engine/keyboard-data.js', 'content.js'] });
-  assert.deepEqual(injectCalls[1].spec, { target: { tabId: 202, allFrames: true }, files: ['engine/guard.js', 'engine/keyboard-data.js', 'content.js'] });
+  assert.deepEqual(injectCalls[0].spec, { target: { tabId: 101, allFrames: true }, files: ['engine/guard.js', 'engine/keyboard-data.js', 'engine/compose-context.js', 'content.js'] });
+  assert.deepEqual(injectCalls[1].spec, { target: { tabId: 202, allFrames: true }, files: ['engine/guard.js', 'engine/keyboard-data.js', 'engine/compose-context.js', 'content.js'] });
+});
+
+test('bg:vkbFocus forwards subframe frameId to top frame (frameId 0) and ignores invalid/top senders without error badge', async () => {
+  const h = createHarness({ manualTimers: true });
+
+  const res = await h.dispatch({ t: 'bg:vkbFocus' }, { tab: { id: 42 }, frameId: 7 });
+  assert.deepEqual(res, { ok: true });
+  const sendCalls = h.calls.filter((c) => c.api === 'tabs.sendMessage');
+  assert.equal(sendCalls.length, 1);
+  assert.deepEqual(sendCalls[0], {
+    api: 'tabs.sendMessage',
+    tabId: 42,
+    msg: { t: 'content:vkbTargetFrame', frameId: 7 },
+    opts: { frameId: 0 },
+  });
+
+  // Top frame sender (frameId 0) or missing tabId is rejected quietly
+  h.resetCalls();
+  assert.deepEqual(await h.dispatch({ t: 'bg:vkbFocus' }, { tab: { id: 42 }, frameId: 0 }), { ok: false });
+  assert.deepEqual(await h.dispatch({ t: 'bg:vkbFocus' }, { frameId: 7 }), { ok: false });
+  assert.equal(h.calls.filter((c) => c.api === 'tabs.sendMessage').length, 0);
+
+  // Top frame unreachable does not flash error badge
+  h.setTabsSendMessageHandler(async () => { throw new Error('Receiving end does not exist.'); });
+  assert.deepEqual(await h.dispatch({ t: 'bg:vkbFocus' }, { tab: { id: 42 }, frameId: 9 }), { ok: false });
+  assert.equal(h.getBadge().badgeText, '');
+  assert.equal(h.getScheduledTimers().length, 0);
+});
+
+test('bg:vkbAction relays action to target subframe and returns stale without flashing error badge when frame is gone', async () => {
+  const h = createHarness({
+    manualTimers: true,
+    tabsSendMessage: async (_tabId, msg, opts) => {
+      if (opts && opts.frameId === 7 && msg.t === 'content:vkbAction') return { ok: true };
+      throw new Error('Receiving end does not exist.');
+    },
+  });
+
+  const okRes = await h.dispatch(
+    { t: 'bg:vkbAction', frameId: 7, action: 'insert', text: 'क' },
+    { tab: { id: 42 }, frameId: 0 },
+  );
+  assert.deepEqual(okRes, { ok: true });
+  const sendCalls = h.calls.filter((c) => c.api === 'tabs.sendMessage');
+  assert.equal(sendCalls.length, 1);
+  assert.deepEqual(sendCalls[0], {
+    api: 'tabs.sendMessage',
+    tabId: 42,
+    msg: { t: 'content:vkbAction', action: 'insert', text: 'क' },
+    opts: { frameId: 7 },
+  });
+
+  // Detached/navigated subframe returns { ok: false, stale: true } without flashing error badge
+  const staleRes = await h.dispatch(
+    { t: 'bg:vkbAction', frameId: 99, action: 'backspace' },
+    { tab: { id: 42 }, frameId: 0 },
+  );
+  assert.deepEqual(staleRes, { ok: false, stale: true });
+  assert.equal(h.getBadge().badgeText, '');
+  assert.equal(h.getScheduledTimers().length, 0);
+
+  // Invalid frameId or missing action is rejected
+  assert.deepEqual(await h.dispatch({ t: 'bg:vkbAction', frameId: 0, action: 'space' }, { tab: { id: 42 }, frameId: 0 }), { ok: false });
+  assert.deepEqual(await h.dispatch({ t: 'bg:vkbAction', frameId: 7 }, { tab: { id: 42 }, frameId: 0 }), { ok: false });
 });
 
 test('ensureEngine syncs stored chatKeep to offscreen on cold start and after restart, and forwards tlm:setChatKeep', async () => {

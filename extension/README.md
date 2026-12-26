@@ -10,7 +10,7 @@ Type Romanized Nepali in any text field and get Devanagari as you type. The on-d
 - The popup has the language (Nepali or Hinglish), a per-site switch and a switch for the candidate bar.
 - Password, email, URL and number fields, and code editors (Monaco, CodeMirror, Ace), are left alone.
 
-Text goes in through `execCommand('insertText')`, so the page sees ordinary input events and undo keeps working. Rich editors that keep their own model (WhatsApp Web, ProseMirror, Slate) take that path as well. Draft.js (X, Facebook) gets a synthetic paste, which it always applies cleanly. Canvas editors such as Google Docs are not supported directly — on Google Docs, the popup shows a notice with a Copy button on the scratchpad and a link to the Web Writer.
+Text goes in through `execCommand('insertText')`, so the page sees ordinary input events and undo keeps working. Rich editors that keep their own model (WhatsApp Web, ProseMirror, Slate) take that path as well. Draft.js (X, Facebook) gets a synthetic paste, which it always applies cleanly. Canvas editors such as Google Docs, Sheets, Slides, and Drawings are not supported directly — on Google Workspace editors, the popup shows a notice with an auto-saved multi-line scratchpad, a Copy button and Clear button, and a link to the Web Writer.
 
 ## Install
 

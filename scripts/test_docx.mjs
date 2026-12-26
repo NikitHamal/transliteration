@@ -8,6 +8,9 @@ import {
   convertDocx,
   buildDocxFromText,
   isPreetiFont,
+  isLegacyFont,
+  matchLegacyFont,
+  formatFontSummary,
   stripHtmlTags,
   convertPreservingHtml,
   buildHtmlDocument,
@@ -174,4 +177,294 @@ test('buildDocxFromText falls back to uncompressed ZIP storage when CompressionS
   } finally {
     globalThis.CompressionStream = orig;
   }
+});
+
+/* ---------- Minimal zero-dependency XML DOM shim for Node convertDocx tests ---------- */
+
+const W_NS = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
+const XML_NS = 'http://www.w3.org/XML/1998/namespace';
+
+function decodeXmlEntities(s) {
+  return s
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&amp;/g, '&');
+}
+
+function encodeXmlEntities(s) {
+  return String(s)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+class MiniText {
+  constructor(text) {
+    this.nodeType = 3;
+    this.textContent = text;
+    this.parentNode = null;
+  }
+  cloneNode() { return new MiniText(this.textContent); }
+}
+
+class MiniElement {
+  constructor(tagName, ns = null) {
+    this.nodeType = 1;
+    this.tagName = tagName;
+    const colon = tagName.indexOf(':');
+    this.prefix = colon >= 0 ? tagName.slice(0, colon) : null;
+    this.localName = colon >= 0 ? tagName.slice(colon + 1) : tagName;
+    this.namespaceURI = ns || (this.prefix === 'w' ? W_NS : null);
+    this.attrs = new Map();
+    this.childNodes = [];
+    this.parentNode = null;
+  }
+  get firstChild() { return this.childNodes[0] || null; }
+  get firstElementChild() { return this.childNodes.find((c) => c.nodeType === 1) || null; }
+  get nextElementSibling() {
+    if (!this.parentNode) return null;
+    const sibs = this.parentNode.childNodes;
+    const idx = sibs.indexOf(this);
+    for (let i = idx + 1; i < sibs.length; i++) {
+      if (sibs[i].nodeType === 1) return sibs[i];
+    }
+    return null;
+  }
+  get textContent() {
+    return this.childNodes.map((c) => c.textContent || '').join('');
+  }
+  set textContent(val) {
+    this.childNodes = [];
+    if (val !== '' && val != null) this.appendChild(new MiniText(String(val)));
+  }
+  appendChild(node) {
+    node.parentNode = this;
+    this.childNodes.push(node);
+    return node;
+  }
+  insertBefore(node, ref) {
+    node.parentNode = this;
+    if (!ref) {
+      this.childNodes.push(node);
+      return node;
+    }
+    const idx = this.childNodes.indexOf(ref);
+    if (idx < 0) this.childNodes.push(node);
+    else this.childNodes.splice(idx, 0, node);
+    return node;
+  }
+  removeChild(node) {
+    const idx = this.childNodes.indexOf(node);
+    if (idx >= 0) {
+      this.childNodes.splice(idx, 1);
+      node.parentNode = null;
+    }
+    return node;
+  }
+  getAttribute(name) {
+    return this.attrs.has(name) ? this.attrs.get(name) : null;
+  }
+  getAttributeNS(ns, local) {
+    const prefix = ns === W_NS ? 'w:' : ns === XML_NS ? 'xml:' : '';
+    if (prefix && this.attrs.has(prefix + local)) return this.attrs.get(prefix + local);
+    return this.attrs.has(local) ? this.attrs.get(local) : null;
+  }
+  setAttribute(name, val) {
+    this.attrs.set(name, String(val));
+  }
+  setAttributeNS(_ns, qname, val) {
+    this.attrs.set(qname, String(val));
+  }
+  removeAttribute(name) {
+    this.attrs.delete(name);
+  }
+  removeAttributeNS(ns, local) {
+    const prefix = ns === W_NS ? 'w:' : ns === XML_NS ? 'xml:' : '';
+    if (prefix) this.attrs.delete(prefix + local);
+    this.attrs.delete(local);
+  }
+  getElementsByTagName(name) {
+    const out = [];
+    const walk = (el) => {
+      for (const c of el.childNodes) {
+        if (c.nodeType === 1) {
+          if (c.tagName === name || name === '*') out.push(c);
+          walk(c);
+        }
+      }
+    };
+    walk(this);
+    return out;
+  }
+  getElementsByTagNameNS(ns, local) {
+    const out = [];
+    const walk = (el) => {
+      for (const c of el.childNodes) {
+        if (c.nodeType === 1) {
+          if (c.localName === local && (!ns || c.namespaceURI === ns)) out.push(c);
+          walk(c);
+        }
+      }
+    };
+    walk(this);
+    return out;
+  }
+  cloneNode(deep = false) {
+    const copy = new MiniElement(this.tagName, this.namespaceURI);
+    for (const [k, v] of this.attrs.entries()) copy.attrs.set(k, v);
+    if (deep) {
+      for (const c of this.childNodes) copy.appendChild(c.cloneNode(true));
+    }
+    return copy;
+  }
+}
+
+class MiniDocument extends MiniElement {
+  constructor() { super('#document', null); this.nodeType = 9; }
+  createElementNS(ns, qname) { return new MiniElement(qname, ns); }
+}
+
+class MiniDOMParser {
+  parseFromString(xml) {
+    const doc = new MiniDocument();
+    const stack = [doc];
+    const tokenRe = /<\?[\s\S]*?\?>|<!--[\s\S]*?-->|<\/([A-Za-z0-9_:-]+)\s*>|<([A-Za-z0-9_:-]+)((?:\s+[^<>]*?)?)\s*(\/?)>|([^<]+)/g;
+    let m;
+    while ((m = tokenRe.exec(xml)) !== null) {
+      if (m[1]) {
+        stack.pop();
+      } else if (m[2]) {
+        const el = new MiniElement(m[2]);
+        const attrStr = m[3] || '';
+        const attrRe = /([A-Za-z0-9_:-]+)\s*=\s*"([^"]*)"/g;
+        let am;
+        while ((am = attrRe.exec(attrStr)) !== null) {
+          el.setAttribute(am[1], decodeXmlEntities(am[2]));
+        }
+        stack[stack.length - 1].appendChild(el);
+        if (!m[4]) stack.push(el);
+      } else if (m[5] !== undefined) {
+        stack[stack.length - 1].appendChild(new MiniText(decodeXmlEntities(m[5])));
+      }
+    }
+    return doc;
+  }
+}
+
+class MiniXMLSerializer {
+  serializeToString(node) {
+    if (node.nodeType === 3) return encodeXmlEntities(node.textContent);
+    if (node.nodeType === 9) {
+      return '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+        + node.childNodes.map((c) => this.serializeToString(c)).join('');
+    }
+    let attrs = '';
+    for (const [k, v] of node.attrs.entries()) {
+      attrs += ` ${k}="${encodeXmlEntities(v)}"`;
+    }
+    if (!node.childNodes.length) return `<${node.tagName}${attrs}/>`;
+    const inner = node.childNodes.map((c) => this.serializeToString(c)).join('');
+    return `<${node.tagName}${attrs}>${inner}</${node.tagName}>`;
+  }
+}
+
+async function makeDocxFixture(bodyXml, stylesXml = null) {
+  const docXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="${W_NS}"><w:body>${bodyXml}</w:body></w:document>`;
+  const entries = [
+    { name: 'word/document.xml', modified: true, uncompressed: enc.encode(docXml), flags: 0 },
+  ];
+  if (stylesXml) {
+    entries.push({ name: 'word/styles.xml', modified: true, uncompressed: enc.encode(stylesXml), flags: 0 });
+  }
+  return zipEntries(entries);
+}
+
+test('convertDocx converts Preeti, Kantipur, PCS Nepali, Fontasy Himali, and Sagarmatha fixtures', async () => {
+  const fixtures = [
+    { font: 'Preeti', label: 'Preeti', input: 'g]kfn', expected: 'नेपाल' },
+    { font: 'Kantipur', label: 'Kantipur', input: '¬ ¤/ k|m', expected: 'ॐ घर फ्र' },
+    { font: 'PCS Nepali', label: 'PCS Nepali', input: '¢f/f ¶d', expected: 'द्वारा क्रम' },
+    { font: 'Fontasy Himali', label: 'Fontasy Himali', input: 'Åf/f Ò', expected: 'द्वारा क्त' },
+    { font: 'Sagarmatha', label: 'Sagarmatha', input: 'Åf/f ¬', expected: 'द्वारा ॐ' },
+  ];
+
+  for (const fx of fixtures) {
+    const docxBytes = await buildDocxFromText(fx.input, { font: fx.font });
+    const res = await convertDocx(docxBytes, 'preeti2uni', {
+      DOMParser: MiniDOMParser,
+      XMLSerializer: MiniXMLSerializer,
+    });
+    assert.equal(res.convertedRuns, 1, `convertedRuns for ${fx.font}`);
+    assert.equal(res.outputText, fx.expected, `outputText for ${fx.font}`);
+    assert.deepEqual(res.fontSummary.converted, { [fx.label]: 1 });
+    assert.deepEqual(res.fontSummary.skipped, []);
+
+    const outEntries = unzipEntries(res.bytes);
+    const outDocXml = dec.decode(await readEntryBytes(outEntries.find((e) => e.name === 'word/document.xml')));
+    assert.match(outDocXml, /Noto Sans Devanagari/, `font rewritten to Noto Sans Devanagari for ${fx.font}`);
+    assert.ok(outDocXml.includes(fx.expected), `serialized XML contains ${fx.expected}`);
+  }
+});
+
+test('convertDocx handles mixed-font .docx (Kantipur style + Preeti run + Calibri English)', async () => {
+  const stylesXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:styles xmlns:w="${W_NS}">
+  <w:style w:type="paragraph" w:styleId="Heading1">
+    <w:rPr><w:rFonts w:ascii="Kantipur" w:hAnsi="Kantipur"/></w:rPr>
+  </w:style>
+</w:styles>`;
+  const bodyXml = `
+    <w:p>
+      <w:pPr><w:pStyle w:val="Heading1"/></w:pPr>
+      <w:r><w:t>¬ ¤/</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:r><w:rPr><w:rFonts w:ascii="Preeti"/></w:rPr><w:t>g]kfn</w:t></w:r>
+      <w:r><w:rPr><w:rFonts w:ascii="Calibri"/></w:rPr><w:t> Section 12</w:t></w:r>
+    </w:p>`;
+  const bytes = await makeDocxFixture(bodyXml, stylesXml);
+  const res = await convertDocx(bytes, 'preeti2uni', {
+    DOMParser: MiniDOMParser,
+    XMLSerializer: MiniXMLSerializer,
+  });
+
+  assert.equal(res.convertedRuns, 2);
+  assert.equal(res.totalRuns, 3);
+  assert.equal(res.untouchedRuns, 1);
+  assert.equal(res.outputText, 'ॐ घर\nनेपाल Section 12');
+  assert.deepEqual(res.fontSummary.converted, { Kantipur: 1, Preeti: 1 });
+  assert.deepEqual(res.fontSummary.skipped, ['Calibri']);
+  assert.deepEqual(res.fontSummary.unrecognizedSkipped, []);
+  assert.equal(formatFontSummary(res.fontSummary), 'Kantipur, Preeti');
+});
+
+test('convertDocx reports zero converted blocks and skipped font names for unsupported fonts', async () => {
+  const bodyXml = `
+    <w:p><w:r><w:rPr><w:rFonts w:ascii="Ananda"/></w:rPr><w:t>g]kfn</w:t></w:r></w:p>
+    <w:p><w:r><w:rPr><w:rFonts w:ascii="Surya"/></w:rPr><w:t>gd:t]</w:t></w:r></w:p>`;
+  const bytes = await makeDocxFixture(bodyXml);
+  const res = await convertDocx(bytes, 'preeti2uni', {
+    DOMParser: MiniDOMParser,
+    XMLSerializer: MiniXMLSerializer,
+  });
+
+  assert.equal(res.convertedRuns, 0);
+  assert.equal(res.totalRuns, 2);
+  assert.equal(res.untouchedRuns, 2);
+  assert.deepEqual(res.fontSummary.converted, {});
+  assert.deepEqual(res.fontSummary.skipped, ['Ananda', 'Surya']);
+  assert.deepEqual(res.fontSummary.unrecognizedSkipped, ['Ananda', 'Surya']);
+  assert.equal(formatFontSummary(res.fontSummary), 'Skipped: Ananda, Surya');
+});
+
+test('isLegacyFont and matchLegacyFont re-exports match all supported legacy fonts', () => {
+  assert.equal(isLegacyFont('Kantipur Bold'), true);
+  assert.equal(isLegacyFont('PCS Nepali'), true);
+  assert.equal(matchLegacyFont('Fontasy Himali')?.id, 'fontasy_himali');
+  assert.equal(matchLegacyFont('Sagarmatha')?.id, 'sagarmatha');
+  assert.equal(isLegacyFont('Ananda'), false);
 });

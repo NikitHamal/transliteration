@@ -9,8 +9,10 @@ const el = (tag, cls, text) => {
 };
 function syncCopyBtn() {
   const copyBtn = $('copyTry');
+  const clearBtn = $('clearTry');
   const input = $('try');
   if (copyBtn && input) copyBtn.disabled = !String(input.value || '').trim();
+  if (clearBtn && input) clearBtn.disabled = !input.value;
 }
 function insertIntoTry(text) {
   const input = $('try');
@@ -199,15 +201,27 @@ function renderShortcut(el, shortcut) {
   });
 }
 const WEB_WRITER_URL = 'https://nikithamal.github.io/transliteration/';
+const SCRATCHPAD_STORAGE_KEY = 'scratchpadDraft';
+const DRAFT_SAVE_DEBOUNCE_MS = 200;
 
-export function isGoogleDocsCanvasUrl(url) {
-  if (!url || typeof url !== 'string') return false;
+export function googleWorkspaceCanvasApp(url) {
+  if (!url || typeof url !== 'string') return null;
   try {
     const u = new URL(url);
-    return u.hostname === 'docs.google.com' && (u.pathname === '/document' || u.pathname.startsWith('/document/'));
+    if (u.hostname !== 'docs.google.com') return null;
+    const p = u.pathname || '';
+    if (p === '/document' || p.startsWith('/document/')) return 'Google Docs';
+    if (p === '/spreadsheets' || p.startsWith('/spreadsheets/')) return 'Google Sheets';
+    if (p === '/presentation' || p.startsWith('/presentation/')) return 'Google Slides';
+    if (p === '/drawings' || p.startsWith('/drawings/')) return 'Google Drawings';
+    return null;
   } catch {
-    return false;
+    return null;
   }
+}
+
+export function isGoogleDocsCanvasUrl(url) {
+  return googleWorkspaceCanvasApp(url) !== null;
 }
 
 const LANG_COPY = {
@@ -216,7 +230,7 @@ const LANG_COPY = {
 };
 (async () => {
   $('ver').textContent = 'v' + chrome.runtime.getManifest().version + ' · no network · no tracking';
-  const v = await chrome.storage.local.get(['enabled', 'lang', 'danda', 'bar', 'vkb', 'chatKeep', 'digits', 'autojoin', 'learn', 'ctx', 'disabledHosts', 'pref', 'enWords']);
+  const v = await chrome.storage.local.get(['enabled', 'lang', 'danda', 'bar', 'vkb', 'chatKeep', 'digits', 'autojoin', 'learn', 'ctx', 'disabledHosts', 'pref', 'enWords', SCRATCHPAD_STORAGE_KEY]);
   const paintLearned = (p, e) => {
     const prefCount = Object.keys(p || {}).length;
     const enCount = Object.keys(e || {}).length;
@@ -256,9 +270,15 @@ const LANG_COPY = {
   const allowFileAccess = tabUrl.toLowerCase().startsWith('file:') ? await isAllowedFileAccess() : false;
   const pageStatus = classifyTabUrl(tabUrl, { allowFileAccess });
   const host = pageStatus.restricted ? '' : pageStatus.host;
-  const isGoogleDocs = !pageStatus.restricted && isGoogleDocsCanvasUrl(tabUrl);
+  const workspaceApp = !pageStatus.restricted ? googleWorkspaceCanvasApp(tabUrl) : null;
   const canvasBanner = $('canvasBanner');
-  if (canvasBanner) canvasBanner.hidden = !isGoogleDocs;
+  if (canvasBanner) {
+    canvasBanner.hidden = !workspaceApp;
+    const bannerTitle = $('canvasBannerTitle');
+    if (bannerTitle && workspaceApp) bannerTitle.textContent = `${workspaceApp} uses a canvas editor`;
+  }
+  const statusChip = $('statusChip');
+  if (statusChip && statusChip.classList) statusChip.classList.toggle('warn', !!workspaceApp);
   const off = new Set(v.disabledHosts || []);
   let lang = v.lang || 'ne';
   $('enabled').checked = v.enabled !== false;
@@ -297,7 +317,7 @@ const LANG_COPY = {
     document.title = c.title;
     $('mark').textContent = c.mark;
     $('title').textContent = c.title;
-    $('tryLabel').textContent = c.tryLabel;
+    $('tryLabel').textContent = workspaceApp ? 'Scratchpad · auto-saved' : c.tryLabel;
     $('dandaHint').textContent = c.dandaHint;
   };
   paintLang();
@@ -331,9 +351,9 @@ const LANG_COPY = {
     } else if ($('siteoff').checked) {
       $('dot').className = 'dot warn';
       $('stat').textContent = host ? `Paused on ${host}` : 'Paused on this site';
-    } else if (isGoogleDocs) {
+    } else if (workspaceApp) {
       $('dot').className = 'dot warn';
-      $('stat').textContent = 'Limited on Google Docs';
+      $('stat').textContent = `Limited on ${workspaceApp}`;
     } else {
       $('dot').className = 'dot ok';
       $('stat').textContent = 'Ready';
@@ -387,13 +407,70 @@ const LANG_COPY = {
     });
   });
   let copyTimer = 0;
+  let draftTimer = 0;
+  let draftDirty = false;
+  const tryEl = $('try');
   const copyBtn = $('copyTry');
-  const tryInput = $('try');
-  if (tryInput) tryInput.addEventListener('input', syncCopyBtn);
-  syncCopyBtn();
+  const clearBtn = $('clearTry');
+  const draftStatus = $('draftStatus');
+  const syncScratchpadActions = () => {
+    const hasValue = !!(tryEl && tryEl.value);
+    const hasNonWhitespace = !!(tryEl && String(tryEl.value || '').trim());
+    if (copyBtn) copyBtn.disabled = !hasNonWhitespace;
+    if (clearBtn) clearBtn.disabled = !hasValue;
+  };
+  const saveDraftNow = async () => {
+    if (!tryEl) return;
+    draftDirty = false;
+    const text = tryEl.value || '';
+    try { await chrome.storage.local.set({ [SCRATCHPAD_STORAGE_KEY]: text }); } catch { /* ignore */ }
+    if (draftStatus) draftStatus.textContent = text ? 'Draft saved locally' : '';
+  };
+  const flushDraft = () => {
+    if (!draftDirty) return;
+    clearTimeout(draftTimer);
+    draftTimer = 0;
+    saveDraftNow();
+  };
+  if (tryEl) {
+    const restored = typeof v[SCRATCHPAD_STORAGE_KEY] === 'string' ? v[SCRATCHPAD_STORAGE_KEY] : '';
+    tryEl.value = restored;
+    syncScratchpadActions();
+    if (draftStatus) draftStatus.textContent = restored ? 'Draft saved locally' : '';
+    tryEl.addEventListener('input', () => {
+      syncScratchpadActions();
+      draftDirty = true;
+      clearTimeout(draftTimer);
+      draftTimer = setTimeout(() => {
+        draftTimer = 0;
+        saveDraftNow();
+      }, DRAFT_SAVE_DEBOUNCE_MS);
+    });
+  }
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('pagehide', flushDraft);
+  }
+  if (typeof document.addEventListener === 'function') {
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') flushDraft();
+    });
+  }
+  if (clearBtn) {
+    clearBtn.addEventListener('click', async () => {
+      if (!tryEl) return;
+      clearTimeout(draftTimer);
+      draftTimer = 0;
+      draftDirty = false;
+      tryEl.value = '';
+      syncScratchpadActions();
+      try { await chrome.storage.local.set({ [SCRATCHPAD_STORAGE_KEY]: '' }); } catch { /* ignore */ }
+      if (draftStatus) draftStatus.textContent = 'Draft cleared';
+      tryEl.focus();
+    });
+  }
   if (copyBtn) {
     copyBtn.addEventListener('click', async () => {
-      const text = $('try').value;
+      const text = tryEl ? tryEl.value : '';
       if (!text) return;
       try {
         await navigator.clipboard.writeText(text);
@@ -412,6 +489,7 @@ const LANG_COPY = {
       else window.open(WEB_WRITER_URL, '_blank', 'noopener');
     });
   }
+
 
   async function health() {   // lightweight readiness ping through service worker -> engine -> back
     engineState = 'starting';

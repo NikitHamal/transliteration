@@ -12,7 +12,7 @@ FILES=(
   encoder.int8.onnx lex_hi.tsv lex_ne.tsv subword_lm.tsv vocab.json
   v8_compact/config.json v8_compact/decoder.int8.onnx v8_compact/encoder.int8.onnx v8_compact/model.q8_0.gguf v8_compact/vocab.json
   v8_pro/config.json
-  v7_ultra_tiny/config.json v7_ultra_tiny/decoder.int8.onnx v7_ultra_tiny/encoder.int8.onnx v7_ultra_tiny/vocab.json
+  v7_ultra_tiny/config.json v7_ultra_tiny/decoder.int8.onnx v7_ultra_tiny/encoder.int8.onnx v7_ultra_tiny/model.q8_0.gguf v7_ultra_tiny/vocab.json
   m2/config.json m2/decoder.int8.onnx m2/encoder.int8.onnx m2/vocab.json
 )
 

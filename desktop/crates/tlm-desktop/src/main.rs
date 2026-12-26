@@ -27,6 +27,7 @@ mod icons;
 mod key_hook;
 mod notify;
 mod os_context;
+mod platform_ffi;
 mod popup;
 mod span;
 
@@ -363,6 +364,7 @@ enum Job {
     Preview { roman: String, seq: u64 },
     Convert { roman: String, delimiter: char, selected: usize, typed: Arc<Mutex<Typed>> },
     CommitPick { roman: String, idx: usize, extra_erase: usize },
+    Numeral(char),
     Cycle,
     Revert,
     Warm,
@@ -406,6 +408,25 @@ fn letter(k: Key, shift: bool) -> Option<char> {
         _ => return None,
     };
     Some(if shift { c.to_ascii_uppercase() } else { c })
+}
+
+fn digit(k: Key, shift: bool) -> Option<char> {
+    if shift {
+        return None;
+    }
+    Some(match k {
+        Key::Num0 | Key::Kp0 => '0',
+        Key::Num1 | Key::Kp1 => '1',
+        Key::Num2 | Key::Kp2 => '2',
+        Key::Num3 | Key::Kp3 => '3',
+        Key::Num4 | Key::Kp4 => '4',
+        Key::Num5 | Key::Kp5 => '5',
+        Key::Num6 | Key::Kp6 => '6',
+        Key::Num7 | Key::Kp7 => '7',
+        Key::Num8 | Key::Kp8 => '8',
+        Key::Num9 | Key::Kp9 => '9',
+        _ => return None,
+    })
 }
 
 /// Punctuation that ends a word, as the character the app receives on a US layout.
@@ -548,16 +569,17 @@ fn format_committed_word(word: &str, delimiter: Option<char>, danda: bool, preet
 
 fn record_learned(state: &mut WorkerState, roman: &str, word: &str) {
     state.used = Instant::now();
-    let key = record_learned_word(&mut state.user, roman, word);
+    let key = tlm_common::config::record_learned_word(&mut state.user, roman, word);
     if let Some(e) = state.engine.as_mut() {
         e.learn(&key, word);
     }
-    config::save_user(&state.user);
+    tlm_common::config::save_user(&state.user);
 }
 
 enum KeyAction {
     None,
     Warm,
+    Numeral(char),
     Convert {
         roman: String,
         delimiter: char,
@@ -625,6 +647,7 @@ impl InputGuard {
         (paused_reason, app_changed || pause_changed)
     }
 
+    #[cfg(test)]
     fn handle_key_press(
         &mut self,
         k: Key,
@@ -632,6 +655,18 @@ impl InputGuard {
         ctrl: bool,
         alt: bool,
         meta: bool,
+    ) -> KeyAction {
+        self.handle_key_press_with_digits(k, shift, ctrl, alt, meta, false)
+    }
+
+    fn handle_key_press_with_digits(
+        &mut self,
+        k: Key,
+        shift: bool,
+        ctrl: bool,
+        alt: bool,
+        meta: bool,
+        convert_digits: bool,
     ) -> KeyAction {
         if ctrl || alt || meta {
             self.reset_buffers();
@@ -671,6 +706,18 @@ impl InputGuard {
         }
         if span::is_navigation_or_boundary_key(k) {
             self.reset_buffers();
+            return KeyAction::None;
+        }
+        if let Some(d) = digit(k, shift) {
+            let skip = self.span.should_skip_numeral_conversion();
+            self.buf.clear();
+            self.span.push(d);
+            self.fresh = false;
+            if convert_digits && !skip {
+                if let Some(dev) = tlm_core::ascii_digit_to_devanagari(d) {
+                    return KeyAction::Numeral(dev);
+                }
+            }
             return KeyAction::None;
         }
         if let Some(c) = span::key_to_span_char(k, shift) {
@@ -720,13 +767,6 @@ fn recv_job_with_idle<F: Fn() -> Duration>(
             }
         }
     }
-}
-
-fn record_learned_word(user: &mut Vec<(String, String)>, roman: &str, word: &str) -> String {
-    let key = roman.to_ascii_lowercase();
-    user.retain(|(r, _)| r.to_ascii_lowercase() != key);
-    user.push((key.clone(), word.to_string()));
-    key
 }
 
 fn ensure_injector<'a, I, FInit>(
@@ -857,6 +897,16 @@ fn worker_with_deps<I, FInit, FFind>(
                     PopupModel::new(roman, cands, 0, use_preeti)
                 };
                 state.send_event(AppEvent::ShowPopup(model));
+            }
+            Job::Numeral(ch) => {
+                last = None;
+                prev_word = None;
+                if use_preeti {
+                    continue;
+                }
+                let Some(inj) = ensure_injector(&mut enigo, &mut init_injector, &state) else { continue };
+                let mut buf = [0u8; 4];
+                inj.replace(1, ch.encode_utf8(&mut buf));
             }
             Job::CommitPick { roman, idx, extra_erase } => {
                 last = None;
@@ -995,7 +1045,7 @@ fn help_text_for(hotkeys: &Hotkeys, is_macos: bool) -> String {
     format!(
         "tlm-desktop {}\nType roman Nepali anywhere with inline candidate suggestions.\n\n  1-5 / Arrows      pick a candidate from the popup\n  Space / Esc       commit selected candidate / keep raw Roman text\n  {toggle:<16}  turn on or off\n  {cycle:<16}  next candidate for the last word\n  {revert:<16}  undo the last conversion\n\n  On selected Nepali text:\n  {fix:<16}  fix spelling and spacing\n  {preeti2uni:<16}  convert Preeti to Unicode\n  {uni2preeti:<16}  convert Unicode to Preeti\n\n  --install         start at login\n  --uninstall       do not start at login\n\nConfig: {}",
         env!("CARGO_PKG_VERSION"),
-        config::path().display()
+        tlm_common::config::config_path().display()
     )
 }
 
@@ -1145,7 +1195,7 @@ fn paused_submenu_entries(
 }
 
 fn open_config_file(cfg: &config::Config) {
-    let path = config::path();
+    let path = tlm_common::config::config_path();
     if !path.exists() {
         let _ = config::save(cfg);
     }
@@ -1217,6 +1267,7 @@ struct TrayMenuHandles {
     open_config_id: MenuId,
     preeti_item: CheckMenuItem,
     danda_item: CheckMenuItem,
+    nepali_digits_item: CheckMenuItem,
     chat_keep_item: CheckMenuItem,
     autostart_item: CheckMenuItem,
     idle_items: Vec<(u64, CheckMenuItem)>,
@@ -1318,6 +1369,8 @@ fn build_tray_menu(
 
     let preeti_item = CheckMenuItem::new("Preeti Output", true, is_preeti, None);
     let danda_item = CheckMenuItem::new("Convert '.' to Danda (।)", true, cfg.danda, None);
+    let nepali_digits_item =
+        CheckMenuItem::new("Nepali Numerals (०-९)", true, cfg.nepali_digits, None);
     let chat_keep_item = CheckMenuItem::new("Keep English Chat Slang", true, cfg.chat_keep, None);
     let autostart_item = CheckMenuItem::new("Start at Login", true, autostart::is_installed(), None);
 
@@ -1392,6 +1445,7 @@ fn build_tray_menu(
         &PredefinedMenuItem::separator(),
         &preeti_item,
         &danda_item,
+        &nepali_digits_item,
         &chat_keep_item,
         &autostart_item,
         &idle_submenu,
@@ -1417,6 +1471,7 @@ fn build_tray_menu(
         open_config_id: MenuId::new("open-config"),
         preeti_item,
         danda_item,
+        nepali_digits_item,
         chat_keep_item,
         autostart_item,
         idle_items,
@@ -1667,6 +1722,7 @@ impl ListenerState {
         tx: &Sender<Job>,
         enabled: &AtomicBool,
         preeti: &AtomicBool,
+        nepali_digits: &AtomicBool,
         reset_buf: &AtomicBool,
         commit_picked: &AtomicBool,
         excluded_apps: &RwLock<Vec<String>>,
@@ -1918,7 +1974,12 @@ impl ListenerState {
                         }
                     }
                 }
-                match self.guard.handle_key_press(k, shift, ctrl, alt, meta) {
+                let convert_digits =
+                    nepali_digits.load(Ordering::SeqCst) && !preeti.load(Ordering::SeqCst);
+                match self
+                    .guard
+                    .handle_key_press_with_digits(k, shift, ctrl, alt, meta, convert_digits)
+                {
                     KeyAction::Warm => {
                         if should_queue_warm(&ENGINE_LOADED, &WARM_PENDING) {
                             let _ = tx.send(Job::Warm);
@@ -1931,6 +1992,19 @@ impl ListenerState {
                             };
                             let _ = tx.send(Job::Preview { roman: self.guard.buf.clone(), seq });
                         }
+                    }
+                    KeyAction::Numeral(ch) => {
+                        let had_live = {
+                            let mut st = live.lock().unwrap();
+                            let had = !st.roman.is_empty() || !st.candidates.is_empty();
+                            st.clear();
+                            had
+                        };
+                        if had_live {
+                            grab.release_all();
+                            send_ui(AppEvent::HidePopup);
+                        }
+                        let _ = tx.send(Job::Numeral(ch));
                     }
                     KeyAction::Convert { roman, delimiter, typed } => {
                         let selected = {
@@ -1979,6 +2053,7 @@ fn spawn_listener(
     tx: Sender<Job>,
     enabled: Arc<AtomicBool>,
     preeti: Arc<AtomicBool>,
+    nepali_digits: Arc<AtomicBool>,
     reset_buf: Arc<AtomicBool>,
     commit_picked: Arc<AtomicBool>,
     excluded_apps: Arc<RwLock<Vec<String>>>,
@@ -2005,6 +2080,7 @@ fn spawn_listener(
                 &tx,
                 &enabled,
                 &preeti,
+                &nepali_digits,
                 &reset_buf,
                 &commit_picked,
                 &excluded_apps,
@@ -2184,6 +2260,7 @@ fn main() {
     let enabled_flag = Arc::new(AtomicBool::new(cfg.enabled));
     let preeti_flag = Arc::new(AtomicBool::new(cfg.output_format.is_preeti()));
     let danda_flag = Arc::new(AtomicBool::new(cfg.danda));
+    let nepali_digits_flag = Arc::new(AtomicBool::new(cfg.nepali_digits));
     let chat_keep_flag = Arc::new(AtomicBool::new(cfg.chat_keep));
     let idle_secs_flag = Arc::new(AtomicU64::new(cfg.idle_secs));
     let reset_buf = Arc::new(AtomicBool::new(false));
@@ -2197,7 +2274,7 @@ fn main() {
     let grab_controller = GrabController::new();
 
     let state = WorkerState::new(
-        config::load_user(),
+        tlm_common::config::load_user(),
         dir,
         errors.clone(),
         Some(proxy.clone()),
@@ -2223,6 +2300,7 @@ fn main() {
         tx.clone(),
         enabled_flag.clone(),
         preeti_flag.clone(),
+        nepali_digits_flag.clone(),
         reset_buf.clone(),
         commit_picked.clone(),
         excluded_apps.clone(),
@@ -2638,6 +2716,7 @@ fn main() {
                                     tx.clone(),
                                     enabled_flag.clone(),
                                     preeti_flag.clone(),
+                                    nepali_digits_flag.clone(),
                                     reset_buf.clone(),
                                     commit_picked.clone(),
                                     excluded_apps.clone(),
@@ -2831,9 +2910,9 @@ fn main() {
                         let next = h.preeti_item.is_checked();
                         preeti_flag.store(next, Ordering::SeqCst);
                         cfg.output_format = if next {
-                            config::OutputFormat::Preeti
+                            tlm_common::config::OutputFormat::Preeti
                         } else {
-                            config::OutputFormat::Unicode
+                            tlm_common::config::OutputFormat::Unicode
                         };
                         let _ = config::save(&cfg);
                         update_tray_ui(
@@ -2855,6 +2934,11 @@ fn main() {
                         let next = h.danda_item.is_checked();
                         danda_flag.store(next, Ordering::SeqCst);
                         cfg.danda = next;
+                        let _ = config::save(&cfg);
+                    } else if ev.id == *h.nepali_digits_item.id() {
+                        let next = h.nepali_digits_item.is_checked();
+                        nepali_digits_flag.store(next, Ordering::SeqCst);
+                        cfg.nepali_digits = next;
                         let _ = config::save(&cfg);
                     } else if ev.id == *h.chat_keep_item.id() {
                         let next = h.chat_keep_item.is_checked();
@@ -3419,25 +3503,6 @@ mod tests {
         assert_eq!(errs.summary_for(true), None);
     }
 
-    #[test]
-    fn learned_words_deduplicate_case_insensitively() {
-        let mut user: Vec<(String, String)> = Vec::new();
-        assert_eq!(record_learned_word(&mut user, "Nepal", "नेपाल"), "nepal");
-        assert_eq!(user, vec![("nepal".into(), "नेपाल".into())]);
-
-        assert_eq!(record_learned_word(&mut user, "nepal", "नेपाल्"), "nepal");
-        assert_eq!(user, vec![("nepal".into(), "नेपाल्".into())]);
-
-        assert_eq!(record_learned_word(&mut user, "NEPAL", "नेपाल"), "nepal");
-        assert_eq!(user.len(), 1);
-        assert_eq!(user[0], ("nepal".into(), "नेपाल".into()));
-
-        // Also cleans up legacy mixed-case entries loaded from disk
-        let mut legacy = vec![("Nepal".to_string(), "नेपाल".to_string())];
-        record_learned_word(&mut legacy, "nepal", "नेपाल्");
-        assert_eq!(legacy, vec![("nepal".into(), "नेपाल्".into())]);
-    }
-
     struct MockInjector {
         replaced: Arc<Mutex<Vec<(usize, String)>>>,
     }
@@ -3751,6 +3816,7 @@ mod tests {
         let (tx, rx) = channel::<Job>();
         let enabled = AtomicBool::new(true);
         let preeti = AtomicBool::new(false);
+        let nepali_digits = AtomicBool::new(false);
         let reset_buf = AtomicBool::new(false);
         let commit_picked = AtomicBool::new(false);
         let excluded = RwLock::new(config::default_excluded_apps());
@@ -3777,6 +3843,7 @@ mod tests {
                     &tx,
                     &enabled,
                     &preeti,
+                    &nepali_digits,
                     &reset_buf,
                     &commit_picked,
                     &excluded,
@@ -3968,6 +4035,190 @@ mod tests {
     }
 
     #[test]
+    fn nepali_digits_input_guard_listener_and_worker_behave_correctly() {
+        QUITTING.store(false, Ordering::SeqCst);
+        INJECTING.store(false, Ordering::SeqCst);
+
+        // 1. InputGuard: unshifted top-row & numpad digits emit KeyAction::Numeral when enabled,
+        //    keep Nepali dates and decimals working, and skip guarded / alphanumeric spans.
+        let mut guard = InputGuard::default();
+        assert!(matches!(
+            guard.handle_key_press_with_digits(Key::Num2, false, false, false, false, true),
+            KeyAction::Numeral('२')
+        ));
+        assert!(matches!(
+            guard.handle_key_press_with_digits(Key::Kp0, false, false, false, false, true),
+            KeyAction::Numeral('०')
+        ));
+        assert!(matches!(
+            guard.handle_key_press_with_digits(Key::Slash, false, false, false, false, true),
+            KeyAction::None
+        ));
+        assert!(matches!(
+            guard.handle_key_press_with_digits(Key::Num1, false, false, false, false, true),
+            KeyAction::Numeral('१')
+        ));
+        // Decimal point after digits does not trigger Convert (no danda) and next digit converts.
+        guard.handle_key_press_with_digits(Key::Space, false, false, false, false, true);
+        assert!(matches!(
+            guard.handle_key_press_with_digits(Key::Num1, false, false, false, false, true),
+            KeyAction::Numeral('१')
+        ));
+        assert!(matches!(
+            guard.handle_key_press_with_digits(Key::Dot, false, false, false, false, true),
+            KeyAction::None
+        ));
+        assert!(matches!(
+            guard.handle_key_press_with_digits(Key::Num5, false, false, false, false, true),
+            KeyAction::Numeral('५')
+        ));
+        // Shifted digit ('@') never converts and guards following digits in an email/handle.
+        guard.handle_key_press_with_digits(Key::Space, false, false, false, false, true);
+        assert!(matches!(
+            guard.handle_key_press_with_digits(Key::Num2, true, false, false, false, true),
+            KeyAction::None
+        ));
+        assert!(matches!(
+            guard.handle_key_press_with_digits(Key::Num9, false, false, false, false, true),
+            KeyAction::None
+        ));
+        // Alphanumeric identifier `v2` and `abc123` keep ASCII digits.
+        guard.handle_key_press_with_digits(Key::Space, false, false, false, false, true);
+        guard.handle_key_press_with_digits(Key::KeyV, false, false, false, false, true);
+        assert!(matches!(
+            guard.handle_key_press_with_digits(Key::Num2, false, false, false, false, true),
+            KeyAction::None
+        ));
+        // Filesystem path `/2082` keeps ASCII digits.
+        guard.handle_key_press_with_digits(Key::Space, false, false, false, false, true);
+        guard.handle_key_press_with_digits(Key::Slash, false, false, false, false, true);
+        assert!(matches!(
+            guard.handle_key_press_with_digits(Key::Num2, false, false, false, false, true),
+            KeyAction::None
+        ));
+
+        // 2. ListenerState: respects nepali_digits flag, Preeti mode, password/excluded apps,
+        //    and candidate selection precedence.
+        let (tx, rx) = channel::<Job>();
+        let enabled = AtomicBool::new(true);
+        let preeti = AtomicBool::new(false);
+        let nepali_digits = AtomicBool::new(true);
+        let reset_buf = AtomicBool::new(false);
+        let commit_picked = AtomicBool::new(false);
+        let excluded = RwLock::new(config::default_excluded_apps());
+        let hotkeys = RwLock::new(Hotkeys::from_preset(HotkeyPreset::CtrlAlt));
+        let recording = AtomicBool::new(false);
+        let live = Mutex::new(LiveState::default());
+        let popup_bounds: SharedPopupBounds = Arc::new(Mutex::new(None));
+        let grab = GrabController::new();
+        let mut ui_events = Vec::new();
+
+        let (shared_focus, _refresh_rx) = os_context::SharedFocusState::new();
+        shared_focus.update(os_context::FocusContext {
+            app_id: Some("slack".into()),
+            display_name: Some("Slack".into()),
+            is_password_field: false,
+        });
+        let mut listener = ListenerState::new(shared_focus.clone());
+
+        macro_rules! feed {
+            ($ev:expr) => {
+                listener.handle_event(
+                    $ev,
+                    &tx,
+                    &enabled,
+                    &preeti,
+                    &nepali_digits,
+                    &reset_buf,
+                    &commit_picked,
+                    &excluded,
+                    &hotkeys,
+                    &recording,
+                    &live,
+                    &popup_bounds,
+                    &grab,
+                    &mut |ev| ui_events.push(ev),
+                )
+            };
+        }
+
+        // Unicode mode + nepali_digits enabled -> queues Job::Numeral('८')
+        assert_eq!(feed!(InputEvent::KeyPress(Key::Num8)), KeyDecision::Pass);
+        assert!(matches!(rx.try_recv(), Ok(Job::Numeral('८'))));
+
+        // Preeti mode -> stays ASCII (no Job::Numeral)
+        preeti.store(true, Ordering::SeqCst);
+        assert_eq!(feed!(InputEvent::KeyPress(Key::Num8)), KeyDecision::Pass);
+        assert!(rx.try_recv().is_err());
+        preeti.store(false, Ordering::SeqCst);
+
+        // Password field -> stays ASCII
+        shared_focus.update(os_context::FocusContext {
+            app_id: Some("slack".into()),
+            display_name: Some("Slack".into()),
+            is_password_field: true,
+        });
+        assert_eq!(feed!(InputEvent::KeyPress(Key::Num8)), KeyDecision::Pass);
+        assert!(rx.try_recv().is_err());
+        shared_focus.update(os_context::FocusContext {
+            app_id: Some("slack".into()),
+            display_name: Some("Slack".into()),
+            is_password_field: false,
+        });
+
+        // Visible candidate popup: pressing '2' selects candidate #2 instead of inserting '२'
+        for k in [Key::KeyK, Key::KeyA, Key::KeyM] {
+            let _ = feed!(InputEvent::KeyPress(k));
+        }
+        {
+            let mut st = live.lock().unwrap();
+            st.roman = "kam".into();
+            st.candidates = vec!["काम".into(), "कम".into()];
+            st.selected = 0;
+        }
+        while rx.try_recv().is_ok() {}
+        assert_eq!(feed!(InputEvent::KeyPress(Key::Num2)), KeyDecision::Suppress);
+        assert!(matches!(rx.try_recv(), Ok(Job::CommitPick { idx: 1, .. })));
+
+        // 3. Worker: Job::Numeral replaces 1 ASCII char with the Devanagari numeral in Unicode mode,
+        //    skips in Preeti mode, and never loads the ML model.
+        let (w_tx, w_rx) = channel::<Job>();
+        let replaced = Arc::new(Mutex::new(Vec::new()));
+        let replaced_w = replaced.clone();
+        let w_preeti = Arc::new(AtomicBool::new(false));
+        let w_preeti_thread = w_preeti.clone();
+        let state = WorkerState::new(
+            Vec::new(),
+            None,
+            Arc::new(ErrorGate::new()),
+            None,
+            Arc::new(AtomicBool::new(true)),
+        );
+        let handle = std::thread::spawn(move || {
+            worker_with_deps(
+                w_rx,
+                state,
+                Arc::new(Mutex::new(LiveState::default())),
+                Arc::new(AtomicBool::new(true)),
+                w_preeti_thread,
+                Arc::new(AtomicU64::new(60)),
+                move || Ok(MockInjector { replaced: replaced_w.clone() }),
+                || None,
+            );
+        });
+        w_tx.send(Job::Numeral('२')).unwrap();
+        w_tx.send(Job::Numeral('०')).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        w_preeti.store(true, Ordering::SeqCst);
+        w_tx.send(Job::Numeral('८')).unwrap();
+        w_tx.send(Job::Quit).unwrap();
+        handle.join().unwrap();
+
+        let calls = replaced.lock().unwrap();
+        assert_eq!(*calls, vec![(1, "२".to_string()), (1, "०".to_string())]);
+    }
+
+    #[test]
     fn handle_event_is_nonblocking_with_slow_focus_watcher_and_coalesces_refreshes() {
         QUITTING.store(false, Ordering::SeqCst);
         INJECTING.store(false, Ordering::SeqCst);
@@ -3975,6 +4226,7 @@ mod tests {
         let (tx, _rx) = channel::<Job>();
         let enabled = AtomicBool::new(true);
         let preeti = AtomicBool::new(false);
+        let nepali_digits = AtomicBool::new(false);
         let reset_buf = AtomicBool::new(false);
         let commit_picked = AtomicBool::new(false);
         let excluded = Arc::new(RwLock::new(config::default_excluded_apps()));
@@ -4064,6 +4316,7 @@ mod tests {
                 &tx,
                 &enabled,
                 &preeti,
+                &nepali_digits,
                 &reset_buf,
                 &commit_picked,
                 excluded_ref,

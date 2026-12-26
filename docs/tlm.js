@@ -9,6 +9,7 @@ export const JOIN_DEFAULT = ['ले', 'लाई', 'मा', 'बाट', 'द�
 // (ye->ya, te->tya, v->bh) so the model can score words typed the way people really text.
 export const normRoman = (w) => w.replace(/([a-zA-Z])\1{2,}/g, '$1');
 const ALT_EY_RE = /([bcdfghjklmnpqrstvwxz])ey(?=$|[bcdfghjklmnpqrstvwxz])/g;
+const ALT_AY_AE_RE = /([bcdfghjklmnpqrstvwxz])(?:ay|ae)$/;
 const ALT_CONS_W_RE = /([bcdfghjklmnpqrstvxz])w$/;
 const NEPALI_6_RE = /^(?:[A-Za-z]*6[aeiouAEIOUnN][A-Za-z']*|[A-Za-z]{2,}6)$/;
 const NEPALI_6_EXCL = new Set(['6am', 'ipv6']);
@@ -47,6 +48,7 @@ export function altRoman(w) {
   }
   if (a.length >= 3) {
     a = a.replace(ALT_EY_RE, '$1e');
+    a = a.replace(ALT_AY_AE_RE, '$1e');
     if (/[aeiou]/.test(a)) a = a.replace(ALT_CONS_W_RE, '$1a');
   }
   return a;
@@ -357,42 +359,60 @@ export class Transliterator {
     this.definitive = new Set(); this.cache = new Map(); this.fastCache = new Map(); this.sentenceCache = new Map(); this._cacheVersion = 0; this.stats = { beam: 0, words: 0 };
   }
   /** loader(name) -> Uint8Array | string ; defaults to fetch(base + '/' + name) */
-  static async create({ ort, gguf = null, base = './model', loader, sessionOptions = { executionProviders: ['wasm'], graphOptimizationLevel: 'all' }, quant = 'int8', useCtx = true, chatKeep = true }) {
+  static async create({ ort, gguf = null, backend = 'auto', wasmOpts = undefined, base = './model', loader, sessionOptions = { executionProviders: ['wasm'], graphOptimizationLevel: 'all' }, quant = 'int8', useCtx = true, chatKeep = true }) {
+    if (backend !== 'auto' && backend !== 'gguf' && backend !== 'onnx') {
+      throw new Error(`Transliterator: invalid backend "${backend}" (use 'auto' | 'gguf' | 'onnx')`);
+    }
+    const resolveLazy = async (m) => (typeof m === 'function' ? await m() : (m && typeof m.then === 'function' ? await m : m));
     const L = loader || (async (n) => { const r = await fetch(`${base}/${n}`); if (!r.ok) throw new Error(n); return (n.endsWith('.onnx') || n.endsWith('.gguf')) ? new Uint8Array(await r.arrayBuffer()) : await r.text(); });
     const S = (x) => (typeof x === 'string' ? x : new TextDecoder().decode(x)), J = (x) => JSON.parse(S(x));
+    const wantGguf = backend === 'gguf' || (backend === 'auto' && (Boolean(gguf) || !ort));
+    const allowFallback = backend === 'auto' && Boolean(ort);
+    let useGguf = false;
+    let resolvedGguf = null;
+    let resolvedOrt = null;
     let vocab, cfg, lne, lhi, dne, primary;
-    if (gguf) {
-      let modelB;
-      [modelB, vocab, cfg, lne, lhi, dne] = await Promise.all([L('model.q8_0.gguf'), L('vocab.json'), L('config.json'), L('lex_ne.tsv'), L('lex_hi.tsv'), L('direct_ne.tsv')]);
-      primary = await gguf.GgufSeq2Seq.create(modelB, J(vocab), J(cfg));
-    } else {
+    if (wantGguf) {
+      try {
+        resolvedGguf = gguf ? await resolveLazy(gguf) : await import('./js/gguf-session.js').catch(() => import('./gguf-session.js'));
+        let modelB;
+        [modelB, vocab, cfg, lne, lhi, dne] = await Promise.all([L('model.q8_0.gguf'), L('vocab.json'), L('config.json'), L('lex_ne.tsv'), L('lex_hi.tsv'), L('direct_ne.tsv')]);
+        primary = await resolvedGguf.GgufSeq2Seq.create(modelB, J(vocab), J(cfg), wasmOpts);
+        useGguf = true;
+      } catch (e) {
+        if (!allowFallback) throw e;
+        useGguf = false;
+      }
+    }
+    if (!useGguf) {
+      resolvedOrt = await resolveLazy(ort);
       let encB, decB;
       [encB, decB, vocab, cfg, lne, lhi, dne] = await Promise.all([L(`encoder.${quant}.onnx`), L(`decoder.${quant}.onnx`), L('vocab.json'), L('config.json'), L('lex_ne.tsv'), L('lex_hi.tsv'), L('direct_ne.tsv')]);
-      const enc = await ort.InferenceSession.create(encB, sessionOptions), dec = await ort.InferenceSession.create(decB, sessionOptions);
-      primary = new Seq2Seq(ort, enc, dec, J(vocab), J(cfg));
+      const enc = await resolvedOrt.InferenceSession.create(encB, sessionOptions), dec = await resolvedOrt.InferenceSession.create(decB, sessionOptions);
+      primary = new Seq2Seq(resolvedOrt, enc, dec, J(vocab), J(cfg));
     }
     const direct = new Map(), definitive = new Set(); for (const l of S(dne).split('\n')) { const p = l.split('\t'); if (p.length >= 2) { const v = p.slice(1); if (v[0].startsWith('!')) { v[0] = v[0].slice(1); definitive.add(p[0]); } direct.set(p[0], v); } }   // '!' = definitive entry (Stage 2 never overrides it)
     const cfgo = J(cfg), members = [primary];
     for (const sub of cfgo.ensemble || []) {   // extra ensemble members live in <base>/<sub>/ (own vocab); score = mean log-prob
-      if (gguf) {
+      if (useGguf) {
         const [mB, vB, cB] = await Promise.all([L(`${sub}/model.q8_0.gguf`), L(`${sub}/vocab.json`), L(`${sub}/config.json`)]);
-        members.push(await gguf.GgufSeq2Seq.create(mB, J(vB), J(cB)));
+        members.push(await resolvedGguf.GgufSeq2Seq.create(mB, J(vB), J(cB), wasmOpts));
       } else {
         const [eB, dB, vB, cB] = await Promise.all([L(`${sub}/encoder.${quant}.onnx`), L(`${sub}/decoder.${quant}.onnx`), L(`${sub}/vocab.json`), L(`${sub}/config.json`)]);
-        members.push(new Seq2Seq(ort, await ort.InferenceSession.create(eB, sessionOptions), await ort.InferenceSession.create(dB, sessionOptions), J(vB), J(cB)));
+        members.push(new Seq2Seq(resolvedOrt, await resolvedOrt.InferenceSession.create(eB, sessionOptions), await resolvedOrt.InferenceSession.create(dB, sessionOptions), J(vB), J(cB)));
       }
     }
-    const T = new Transliterator(ort, members, cfgo, { ne: new Lexicon(S(lne)), hi: new Lexicon(S(lhi)) }, direct, { chatKeep });
-    T.backend = gguf ? 'gguf' : 'onnx';
+    const T = new Transliterator(resolvedOrt, members, cfgo, { ne: new Lexicon(S(lne)), hi: new Lexicon(S(lhi)) }, direct, { chatKeep });
+    T.backend = useGguf ? 'gguf' : 'onnx';
     T.definitive = definitive;
     if (cfgo.rerank) { T.rr = J(await L('rerank.json')); T.P.beam_thr = T.rr.beam_thr; }
     if (cfgo.ctx && useCtx) {
-      if (gguf) {
+      if (useGguf) {
         const [cb, cv] = await Promise.all([L('ctx.q8_0.gguf'), L('ctx_vocab.txt')]);
-        T.cx = await gguf.GgufCtxScorer.create(cb, S(cv).split('\n'));
+        T.cx = await resolvedGguf.GgufCtxScorer.create(cb, S(cv).split('\n'), wasmOpts);
       } else {
         const [cb, cv] = await Promise.all([L(`ctx.${quant}.onnx`), L('ctx_vocab.txt')]);
-        T.cx = new CtxScorer(ort, await ort.InferenceSession.create(cb, sessionOptions), S(cv).split('\n'));
+        T.cx = new CtxScorer(resolvedOrt, await resolvedOrt.InferenceSession.create(cb, sessionOptions), S(cv).split('\n'));
       }
     }
     if (cfgo.lm_file) { try { T.lm = new CompactLM(S(await L(cfgo.lm_file))); } catch (e) { T.lm = null; } }
@@ -457,9 +477,16 @@ export class Transliterator {
   }
   lexCands(roman) {
     const P = this.P, L = this.lex.ne, out = new Map(), k = rkey(roman);
-    for (const w of (L.full.get(k) || []).slice(0, P.n_full)) out.set(w, ['lex', L.freq.get(w)]);
-    for (const w of (L.nn.get(nokey(k)) || []).slice(0, P.n_nn)) if (!out.has(w)) out.set(w, ['lex_nn', L.freq.get(w)]);
     const rl = roman.toLowerCase().replace(/[^a-z]/g, '');
+    const keys = [k];
+    if (rl.includes('gy') && k.includes('J')) keys.push(k.replaceAll('J', 'gy'));
+    if (rl.endsWith('oo') && !rl.endsWith('ooo') && k.endsWith('u')) {
+      for (const x of [...keys]) if (x.endsWith('u')) keys.push(x.slice(0, -1) + 'o');
+    }
+    for (const kk of keys) {
+      for (const w of (L.full.get(kk) || []).slice(0, P.n_full)) if (!out.has(w)) out.set(w, ['lex', L.freq.get(w)]);
+      for (const w of (L.nn.get(nokey(kk)) || []).slice(0, P.n_nn)) if (!out.has(w)) out.set(w, ['lex_nn', L.freq.get(w)]);
+    }
     for (const [sr, sd] of this.suf) {
       if (rl.endsWith(sr) && rl.length - sr.length >= 2) {
         const sk = rkey(rl.slice(0, -sr.length)); if (!sk) continue;

@@ -6,6 +6,7 @@ import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 import { VOWELS, CONSONANTS, SPECIALS } from '../docs/js/cheatsheet-data.js';
 import * as guardMod from '../docs/js/guard.js';
+import * as composeContextMod from '../docs/js/compose-context.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const popupHtml = fs.readFileSync(path.join(ROOT, 'extension/popup.html'), 'utf8');
@@ -259,7 +260,7 @@ function createPopupEnv({ tabUrl = 'https://example.com/page', storage = {}, pin
 
 /* ---------- Requirement 1 & 4: Switch labels, hidden checkmarks, focus-visible & disabled styles, no 60ms focus steal ---------- */
 test('popup.html binds every switch to an accessible label and hides decorative thumbs/tracks', () => {
-  const switchIds = ['enabled', 'bar', 'vkb', 'danda', 'digits', 'autojoin', 'ctx', 'learn', 'siteoff'];
+  const switchIds = ['enabled', 'bar', 'vkb', 'danda', 'chatKeep', 'digits', 'autojoin', 'ctx', 'learn', 'siteoff'];
   for (const id of switchIds) {
     const re = new RegExp(`<input[^>]*id="${id}"[^>]*role="switch"[^>]*>`);
     const match = popupHtml.match(re);
@@ -434,6 +435,8 @@ test('content.js enforces digits, autojoin, learn, and sends preceding sentence 
           if (msg.word === 'ko') cb({ word: 'ko', cands: ['को', 'क'] });
           else if (msg.word === 'k') cb({ word: 'k', cands: ['क', 'के'] });
           else cb({ word: msg.word, cands: ['नेपाल'] });
+        } else if (msg.t === 'tlm:ctxcands') {
+          cb({ word: msg.word, context: msg.context, cands: ['को', 'क'] });
         } else cb({ ok: true });
       },
       onMessage: { addListener: () => {} },
@@ -455,6 +458,7 @@ test('content.js enforces digits, autojoin, learn, and sends preceding sentence 
     InputEvent: class InputEvent { constructor(t) { this.type = t; } },
     chrome,
     __tlmGuard: guardMod,
+    __tlmComposeContext: composeContextMod,
     requestAnimationFrame: (fn) => setTimeout(fn, 0),
     cancelAnimationFrame: (id) => clearTimeout(id),
     getComputedStyle: () => ({ lineHeight: '20px', borderLeftWidth: '0px', borderRightWidth: '0px' }),
@@ -497,20 +501,21 @@ test('content.js enforces digits, autojoin, learn, and sends preceding sentence 
   const d2 = fire('keydown', { key: '5' });
   assert.equal(d2.defaultPrevented, false);
 
-  // 2) Sentence context + autojoin
+  // 2) Sentence context + autojoin (via shared compose-context.js + tlm:ctxcands)
   input.value = 'म नेपाल ko'; input.setSelectionRange(input.value.length, input.value.length);
   fire('input');
   await flush();
   const candsMsg = sentMessages.find((m) => m.t === 'tlm:cands' && m.word === 'ko');
   assert.ok(candsMsg, 'should request candidates for ko');
-  assert.deepEqual(candsMsg.prev, ['म', 'नेपाल'], 'should send preceding Devanagari words');
-  assert.equal(candsMsg.ctx, true);
+  const ctxMsg = sentMessages.find((m) => m.t === 'tlm:ctxcands' && m.word === 'ko');
+  assert.ok(ctxMsg, 'should request context-ranked candidates when ctx is enabled');
+  assert.equal(ctxMsg.context, 'म नेपाल', 'should send preceding Devanagari words');
 
   // Commit with Space -> autojoins 'को' to 'नेपाल' => 'म नेपालको'
   fire('keydown', { key: ' ' });
   assert.equal(input.value, 'म नेपालको');
 
-  // Turn autojoin=false and ctx=false -> no prev words, no autojoin
+  // Turn autojoin=false and ctx=false -> no tlm:ctxcands, no autojoin
   storageState.autojoin = false;
   storageState.ctx = false;
   storageChangedCb();
@@ -519,9 +524,8 @@ test('content.js enforces digits, autojoin, learn, and sends preceding sentence 
   input.value = 'म नेपाल ko'; input.setSelectionRange(input.value.length, input.value.length);
   fire('input');
   await flush();
-  const noCtxMsg = sentMessages.find((m) => m.t === 'tlm:cands' && m.word === 'ko');
-  assert.equal(noCtxMsg.ctx, false);
-  assert.equal(noCtxMsg.prev, undefined);
+  const noCtxMsg = sentMessages.find((m) => m.t === 'tlm:ctxcands' && m.word === 'ko');
+  assert.equal(noCtxMsg, undefined, 'must not request context candidates when ctx is disabled');
   fire('keydown', { key: ' ' });
   assert.equal(input.value, 'म नेपाल को');
 
@@ -542,7 +546,7 @@ test('content.js enforces digits, autojoin, learn, and sends preceding sentence 
 test('offscreen.js and build_extension.mjs use GGUF runtime without ONNX Runtime Web or stale v6 Pro comment', () => {
   assert.doesNotMatch(offscreenJs, /onnxruntime|ort\.wasm|vendor\//i);
   assert.doesNotMatch(offscreenJs, /v6 Pro/i);
-  assert.match(offscreenJs, /gguf-session\.js/);
+  assert.match(offscreenJs, /backend:\s*'gguf'/);
   assert.match(offscreenJs, /T\.analyze\(/);
 
   assert.doesNotMatch(buildExtJs, /onnxruntime-web|ORT_DIR|ort\.wasm/);

@@ -100,3 +100,172 @@ test('web and extension entry points wire keyboard-data.js, keyboard.js, and pop
   assert.match(indexHtml, /id="ime-vkb"/);
   assert.match(indexHtml, /id="vkb"/);
 });
+
+test('every combining mark in SYMBOLS_LAYOUT and TRADITIONAL_LAYOUT.shift has a non-empty ariaLabel', () => {
+  const COMBINING = /[\u0901-\u0903\u093e-\u094d]/;
+  for (const row of SYMBOLS_LAYOUT) {
+    for (const key of row) {
+      assert.ok(typeof key.ariaLabel === 'string' && key.ariaLabel.trim().length > 0, `expected ariaLabel for symbol ${key.dev}`);
+    }
+  }
+  for (const row of TRADITIONAL_LAYOUT.shift) {
+    for (const key of row) {
+      if (COMBINING.test(key.dev)) {
+        assert.ok(typeof key.ariaLabel === 'string' && key.ariaLabel.trim().length > 0, `expected ariaLabel for combining mark ${key.dev}`);
+      }
+    }
+  }
+  for (const m of MATRA_STRIP) {
+    assert.ok(typeof m.label === 'string' && m.label.trim().length > 0, `expected label for matra ${m.dev}`);
+  }
+});
+
+test('mountVirtualKeyboard wires ARIA tabs, roving tabindex, combining-mark aria-labels, Device button, and Escape', async () => {
+  class MiniEl {
+    constructor(tag) {
+      this.tagName = tag.toUpperCase();
+      this.attrs = new Map();
+      this.listeners = new Map();
+      this.children = [];
+      this.dataset = {};
+      this.hidden = false;
+      this.isConnected = true;
+      this._cls = new Set();
+      this.classList = {
+        toggle: (c, f) => {
+          const on = f === undefined ? !this._cls.has(c) : !!f;
+          if (on) this._cls.add(c); else this._cls.delete(c);
+          return on;
+        },
+        contains: (c) => this._cls.has(c),
+      };
+    }
+    set className(v) { this._cls = new Set(String(v || '').split(/\s+/).filter(Boolean)); }
+    get className() { return [...this._cls].join(' '); }
+    setAttribute(k, v) {
+      const s = String(v);
+      this.attrs.set(k, s);
+      if (k === 'id') this.id = s;
+      if (k === 'class') this.className = s;
+      if (k.startsWith('data-')) this.dataset[k.slice(5)] = s;
+    }
+    getAttribute(k) { return this.attrs.has(k) ? this.attrs.get(k) : null; }
+    removeAttribute(k) { this.attrs.delete(k); }
+    addEventListener(t, fn) {
+      if (!this.listeners.has(t)) this.listeners.set(t, []);
+      this.listeners.get(t).push(fn);
+    }
+    dispatchEvent(ev) {
+      if (!ev.target) ev.target = this;
+      ev.currentTarget = this;
+      for (const fn of (this.listeners.get(ev.type) || [])) fn(ev);
+      if (ev.bubbles && this.parentNode && !ev._stopped) this.parentNode.dispatchEvent(ev);
+    }
+    append(...nodes) {
+      for (const n of nodes) {
+        if (n == null || n === false) continue;
+        if (typeof n === 'string') { this.children.push({ text: n }); continue; }
+        n.parentNode = this;
+        this.children.push(n);
+      }
+    }
+    replaceChildren(...nodes) { this.children = []; this.append(...nodes); }
+    focus() { globalThis.document.activeElement = this; this.dispatchEvent({ type: 'focus', target: this }); }
+    querySelectorAll(sel) {
+      const out = [];
+      const walk = (el) => {
+        for (const c of el.children || []) {
+          if (!c.tagName) continue;
+          if (sel.startsWith('.') ? c.classList.contains(sel.slice(1)) : c.tagName === sel.toUpperCase()) out.push(c);
+          walk(c);
+        }
+      };
+      walk(this);
+      return out;
+    }
+    querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+  }
+
+  const prevDoc = globalThis.document;
+  const prevMatchMedia = globalThis.matchMedia;
+  const docListeners = new Map();
+  globalThis.document = {
+    activeElement: null,
+    createElement: (tag) => new MiniEl(tag),
+    createElementNS: (_ns, tag) => new MiniEl(tag),
+    addEventListener: (t, fn) => {
+      if (!docListeners.has(t)) docListeners.set(t, []);
+      docListeners.get(t).push(fn);
+    },
+    removeEventListener: () => {},
+  };
+  globalThis.matchMedia = () => ({ matches: false });
+
+  try {
+    const { mountVirtualKeyboard } = await import('../docs/js/keyboard.js');
+    const host = new MiniEl('div');
+    const events = [];
+    const api = mountVirtualKeyboard(host, {
+      onChar: (ch, opts) => events.push(['char', ch, opts]),
+      onSpace: (opts) => events.push(['space', opts]),
+      onEnter: (opts) => events.push(['enter', opts]),
+      onBackspace: (opts) => events.push(['bksp', opts]),
+      onClose: (opts) => events.push(['close', opts]),
+      onDeviceKeyboard: () => events.push(['device']),
+    });
+
+    const tabs = host.querySelectorAll('.vkb-tab');
+    const panel = host.querySelector('.vkb-rows');
+    assert.equal(tabs.length, 3);
+    assert.equal(panel.getAttribute('role'), 'tabpanel');
+    assert.ok(panel.id);
+    assert.equal(tabs[0].getAttribute('aria-controls'), panel.id);
+    assert.equal(tabs[0].getAttribute('tabindex'), '0');
+    assert.equal(tabs[1].getAttribute('tabindex'), '-1');
+    assert.equal(panel.getAttribute('aria-labelledby'), tabs[0].id);
+
+    // ArrowRight on tab switches to Phonetic and focuses it
+    tabs[0].dispatchEvent({ type: 'keydown', key: 'ArrowRight', preventDefault() {}, stopPropagation() {} });
+    assert.equal(api.getState().tab, 'phonetic');
+    assert.equal(tabs[1].getAttribute('aria-selected'), 'true');
+    assert.equal(tabs[1].getAttribute('tabindex'), '0');
+    assert.equal(tabs[0].getAttribute('tabindex'), '-1');
+    assert.equal(panel.getAttribute('aria-labelledby'), tabs[1].id);
+    assert.equal(globalThis.document.activeElement, tabs[1]);
+
+    // End switches to Symbols; every key has non-empty aria-label
+    tabs[1].dispatchEvent({ type: 'keydown', key: 'End', preventDefault() {}, stopPropagation() {} });
+    assert.equal(api.getState().tab, 'symbols');
+    const symKeys = host.querySelectorAll('.vkb-key');
+    assert.ok(symKeys.length > 0);
+    assert.equal(symKeys[0].getAttribute('tabindex'), '0');
+    assert.equal(symKeys[1].getAttribute('tabindex'), '-1');
+    for (const k of symKeys) {
+      assert.ok(k.getAttribute('aria-label')?.trim(), `missing aria-label on ${k.dataset.dev}`);
+    }
+
+    // Home returns to Traditional
+    tabs[2].dispatchEvent({ type: 'keydown', key: 'Home', preventDefault() {}, stopPropagation() {} });
+    assert.equal(api.getState().tab, 'traditional');
+
+    // Device keyboard button fires callback and is focusable (no tabindex="-1")
+    const deviceBtn = host.querySelector('.vkb-device');
+    assert.ok(deviceBtn);
+    assert.equal(deviceBtn.getAttribute('tabindex'), null);
+    deviceBtn.dispatchEvent({ type: 'click', detail: 1 });
+    assert.deepEqual(events[events.length - 1], ['device']);
+
+    // Close and action buttons are focusable (no tabindex="-1")
+    assert.equal(host.querySelector('.vkb-close').getAttribute('tabindex'), null);
+    for (const act of host.querySelectorAll('.vkb-act')) {
+      assert.equal(act.getAttribute('tabindex'), null);
+    }
+
+    // Escape closes panel with restoreFocus: true
+    host.dispatchEvent({ type: 'keydown', key: 'Escape', preventDefault() {}, stopPropagation() {} });
+    assert.deepEqual(events[events.length - 1], ['close', { restoreFocus: true }]);
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.matchMedia = prevMatchMedia;
+  }
+});

@@ -1,5 +1,5 @@
 // Write view: caret-anchored IME. Context-aware candidates, learned choices, backspace-to-roman, autosave.
-import { JOIN_DEFAULT } from '../tlm.js';
+import { JOIN_DEFAULT, DEVA_RE, contextWordsBefore, analyzedCandidates, mergeContextCandidates, shouldAutoJoin } from './compose-context.js';
 import { core, whenReady, onStatus, registerCommand, $, MOD } from './core.js';
 import { S, set, prefs, library, onChange } from './store.js';
 import { h, icon, seg, toast, copyText, download, openMenu, closeMenu, openContext, openDialog, closeDialog, mountRecoveryBanner } from './ui.js';
@@ -8,9 +8,10 @@ import { preetiToUnicode, unicodeToPreeti } from './preeti.js';
 import { buildDocxFromText, DOCX_MIME } from './docx.js';
 import { spanBefore, isGuardedSpan, isSchemePrefix, isWwwPrefix } from './guard.js';
 import { mountVirtualKeyboard } from './keyboard.js';
+import { createVoiceController, voiceLangForTyping, voiceLabelForTyping, UNSUPPORTED_VOICE_MSG } from './voice.js';
 
 const JOIN = new Set(JOIN_DEFAULT);
-const DEVA = /[\u0900-\u097F]/;
+const DEVA = DEVA_RE;
 const DIG = '०१२३४५६७८९';
 const ta = $('ime'), mirror = $('mirror'), hit = $('hit'), box = $('cands'), editor = $('editor');
 const origMap = new Map();
@@ -35,7 +36,10 @@ function replace(start, end, text) {
   if (!ok) { ta.setRangeText(text, start, end, 'end'); ta.dispatchEvent(new Event('input', { bubbles: true })); }
 }
 function fit() {
-  const y = scrollY; ta.style.height = '0px'; ta.style.height = ta.scrollHeight + 'px'; if (scrollY !== y) scrollTo(scrollX, y);
+  const y = scrollY;
+  ta.style.height = 'auto';
+  if (ta.scrollHeight > ta.clientHeight) ta.style.height = ta.scrollHeight + 'px';
+  if (scrollY !== y) scrollTo(scrollX, y);
 }
 function counts() {
   const w = ta.value.trim() ? ta.value.trim().split(/\s+/).length : 0, c = [...ta.value].length;
@@ -46,16 +50,11 @@ function counts() {
 async function ctxCands(t, plain, beforeText = ta.value.slice(0, t.start)) {
   const T = core.T, lang = S.lang;
   if (!S.ctx || lang !== 'ne') return null;
-  const before = beforeText;
-  if (before && !/\s$/.test(before)) return null;
-  const words = before.split(/[।?!\n]/).pop().trim().split(/\s+/).filter((w) => DEVA.test(w)).slice(-6);
+  const words = contextWordsBefore(beforeText, 6);
   if (!words.length) return null;
   try {
     const segs = await T.analyze(words.join(' ') + ' ' + t.tok, { lang, mode: 'byakaran', _ch: 'ime-ctx' });
-    if (!segs || !segs.length) return null;
-    const l = segs[segs.length - 1];
-    if (!l || !l.word || l.src !== t.tok || !l.alts?.length) return null;
-    return [...new Set([l.out, ...l.alts, ...plain])].slice(0, 5);
+    return mergeContextCandidates(analyzedCandidates(segs, t.tok), plain, 5);
   } catch (e) {
     if (e?.canceled || e?.name === 'AbortError' || /cancel|supersed/i.test(String(e?.message || e))) return null;
     console.warn('context ranking failed', e);
@@ -79,7 +78,15 @@ async function refresh() {
       if (!core.T.isWord || core.T.isWord(t.tok)) {
         plain = await core.T.candidates(t.tok, { lang: S.lang, n: 5 });
       }
-    } catch (e) { console.error(e); }
+    } catch (e) {
+      console.error(e);
+      if (my !== seq) return;
+      cands = []; candsFor = ''; sel = 0;
+      $('ime-stat').textContent = '';
+      syncEngineUi();
+      if (core.status !== 'error' && !core.restarting) paint(null);
+      return;
+    }
     if (my !== seq) return;
     cands = plain.length ? withPrefs(plain, t) : []; candsFor = plain.length ? t.tok : ''; if (sel >= cands.length) sel = 0;
     paint(t);
@@ -124,16 +131,22 @@ function paintMirror(t) {
 }
 function syncEngineUi() {
   const err = core.status === 'error';
+  const restarting = core.restarting;
   const toolsBtn = $('ime-tools');
   if (toolsBtn) {
     toolsBtn.classList.toggle('degraded', err);
     toolsBtn.setAttribute('data-tip', err ? 'Tools (model tools unavailable)' : 'Tools');
   }
-  if (err) {
+  if (err || restarting) {
+    cands = []; candsFor = ''; sel = 0;
+    paintMirror(null);
+    $('ime-stat').textContent = '';
     box.classList.remove('show', 'docked', 'fresh');
     box.style.transform = '';
     box.classList.add('notice');
-    box.textContent = 'Devanagari suggestions are unavailable until the model loads.';
+    box.textContent = err
+      ? 'Devanagari suggestions are unavailable until the model loads.'
+      : 'Restarting typing engine…';
   } else if (box.classList.contains('notice')) {
     box.classList.remove('notice');
     box.replaceChildren();
@@ -141,7 +154,7 @@ function syncEngineUi() {
 }
 
 function paintNow(t) {
-  if (core.status === 'error') {
+  if (core.status === 'error' || core.restarting) {
     paintMirror(null);
     syncEngineUi();
     return;
@@ -194,7 +207,7 @@ function learn(tok, word, i) {
 function commit(i, suffix) {
   const t = getTok(); if (!t || !cands.length || candsFor !== t.tok) return false;
   const w = cands[i] ?? cands[0]; let start = t.start;
-  if (S.autojoin && S.lang === 'ne' && JOIN.has(w) && DEVA.test(ta.value[start - 2] || '') && ta.value[start - 1] === ' ') start -= 1;
+  if (S.autojoin && shouldAutoJoin(ta.value.slice(0, start), w, S.lang)) start -= 1;
   const orig = ta.value.slice(start, t.end), out = w + suffix;
   learn(t.tok, w, i); if (w !== t.tok && DEVA.test(w)) origMap.set(w, t.tok);
   replace(start, t.end, out);
@@ -265,7 +278,7 @@ if (window.visualViewport) {
 const typing = seg($('typing-seg'), [
   { value: 'ne', label: 'अ', ariaLabel: 'Nepali typing' },
   { value: 'en', label: 'A', ariaLabel: 'English typing' },
-], S.typing, (v) => { set({ typing: v }); cands = []; paint(null); ta.focus(); });
+], S.typing, (v) => { set({ typing: v }); cands = []; paint(null); syncVoiceLang(); ta.focus(); });
 $('typing-seg').querySelector('[data-v="ne"]').setAttribute('data-tip', `Nepali  ${MOD}+Space`);
 $('typing-seg').querySelector('[data-v="en"]').setAttribute('data-tip', 'English');
 const applyFs = () => { document.documentElement.style.setProperty('--fs', S.fs + 'px'); fit(); };
@@ -308,6 +321,7 @@ export function clearDoc() {
 }
 export function appendToDoc(text) { const v = ta.value; ta.value = v && !/\s$/.test(v) ? v + '\n' + text : v + text; sync(); }
 function loadDoc(d) {
+  stopVoice();
   library.setText(ta.value); ta.value = d.text; last = null; cands = []; F.ranges = []; invalidateMirror(); sync(); ta.focus({ preventScroll: true });
 }
 function newDoc() { library.setText(ta.value); loadDoc(library.create()); }
@@ -572,7 +586,7 @@ async function openWriteMenu(e) {
     const [s, t] = found.r, w = v.slice(s, t), isDeva = X.DEVA.test(w), roman = isDeva ? romanOf(w) : w;
     ta.setSelectionRange(s, t); mark(s, t);
     const pinned = prefs.get(S.lang, roman) === w, before = v.slice(0, s);
-    const joinable = S.lang === 'ne' && JOIN.has(w) && X.DEVA.test(v[s - 2] || '') && v[s - 1] === ' ';
+    const joinable = shouldAutoJoin(before, w, S.lang);
     const h1 = openContext({ ...pos, onClose, chips: 'loading',
       header: isDeva ? h('div', { class: 'ctx-head' }, h('span', { class: 'ch-r' }, roman), h('span', { class: 'ch-r' }, `${X.romanizeWord(w) === roman ? '' : 'learned'}`)) : null,
       items: [
@@ -617,7 +631,7 @@ function openDocs() {
       list.append(h('div', { class: 'doc-row' + (d.id === act.id ? ' on' : '') },
         h('button', { class: 'doc-main', type: 'button', onclick: () => { if (d.id !== act.id) loadDoc(library.open(d.id)); closeDialog(); } },
           h('span', { class: 'dt' }, first || 'Untitled'), h('span', { class: 'dm' }, `${wc} ${wc === 1 ? 'word' : 'words'}  ${X.ago(d.t)}`)),
-        h('button', { class: 'icon-btn', type: 'button', 'aria-label': 'Delete', onclick: () => { const was = d.id === library.active().id; const next = library.remove(d.id); if (was) { ta.value = next.text; last = null; sync(); } draw(); } }, icon('trash'))));
+        h('button', { class: 'icon-btn', type: 'button', 'aria-label': 'Delete', onclick: () => { const was = d.id === library.active().id; if (was) stopVoice(); const next = library.remove(d.id); if (was) { ta.value = next.text; last = null; sync(); } draw(); } }, icon('trash'))));
     });
   };
   draw();
@@ -635,40 +649,55 @@ function openStats() {
 /* ---------- toolbar ---------- */
 const vkbHost = $('vkb'), vkbBtn = $('ime-vkb');
 let vkbApi = null;
+let savedInputMode = null;
+function runVkbEdit(opts, fn) {
+  const keepBtn = opts?.keyboard && vkbHost?.contains(document.activeElement) ? document.activeElement : null;
+  fn();
+  if (keepBtn && keepBtn.isConnected) keepBtn.focus({ preventScroll: true });
+}
 function flushPendingForVkb() {
   const t = getTok();
   if (!t) return;
   if (cands.length && candsFor === t.tok) { commit(sel, ''); return; }
   cands = []; candsFor = ''; sel = 0; seq++; paint(null);
 }
-function insertVkbChar(ch) {
-  flushPendingForVkb();
-  replace(ta.selectionStart, ta.selectionEnd, ch);
+function insertVkbChar(ch, opts) {
+  runVkbEdit(opts, () => {
+    flushPendingForVkb();
+    replace(ta.selectionStart, ta.selectionEnd, ch);
+  });
 }
-function insertVkbSpace() {
-  const t = getTok();
-  if (t && cands.length && candsFor === t.tok && commit(sel, ' ')) { refresh(); return; }
-  cands = []; candsFor = ''; sel = 0; seq++; paint(null);
-  replace(ta.selectionStart, ta.selectionEnd, ' ');
+function insertVkbSpace(opts) {
+  runVkbEdit(opts, () => {
+    const t = getTok();
+    if (t && cands.length && candsFor === t.tok && commit(sel, ' ')) { refresh(); return; }
+    cands = []; candsFor = ''; sel = 0; seq++; paint(null);
+    replace(ta.selectionStart, ta.selectionEnd, ' ');
+  });
 }
-function insertVkbEnter() {
-  const t = getTok();
-  if (t && cands.length && candsFor === t.tok && commit(sel, '\n')) { refresh(); return; }
-  cands = []; candsFor = ''; sel = 0; seq++; paint(null);
-  replace(ta.selectionStart, ta.selectionEnd, '\n');
+function insertVkbEnter(opts) {
+  runVkbEdit(opts, () => {
+    const t = getTok();
+    if (t && cands.length && candsFor === t.tok && commit(sel, '\n')) { refresh(); return; }
+    cands = []; candsFor = ''; sel = 0; seq++; paint(null);
+    replace(ta.selectionStart, ta.selectionEnd, '\n');
+  });
 }
-function vkbBackspace() {
-  const a = ta.selectionStart, b = ta.selectionEnd;
-  if (a !== b) { replace(a, b, ''); return; }
-  if (revert()) return;
-  if (a > 0) {
-    const chars = [...ta.value.slice(0, a)];
-    const delLen = chars.length ? chars[chars.length - 1].length : 1;
-    replace(a - delLen, a, '');
-  }
+function vkbBackspace(opts) {
+  runVkbEdit(opts, () => {
+    const a = ta.selectionStart, b = ta.selectionEnd;
+    if (a !== b) { replace(a, b, ''); return; }
+    if (revert()) return;
+    if (a > 0) {
+      const chars = [...ta.value.slice(0, a)];
+      const delLen = chars.length ? chars[chars.length - 1].length : 1;
+      replace(a - delLen, a, '');
+    }
+  });
 }
-export function toggleVkb(force) {
+export function toggleVkb(force, { restoreFocus = false } = {}) {
   if (!vkbHost) return false;
+  const wasOpen = !vkbHost.hidden;
   const open = typeof force === 'boolean' ? force : vkbHost.hidden;
   if (open && !vkbApi) {
     vkbApi = mountVirtualKeyboard(vkbHost, {
@@ -676,15 +705,106 @@ export function toggleVkb(force) {
       onBackspace: vkbBackspace,
       onSpace: insertVkbSpace,
       onEnter: insertVkbEnter,
-      onClose: () => toggleVkb(false),
+      onClose: (opts) => toggleVkb(false, opts),
+      onDeviceKeyboard: () => {
+        toggleVkb(false);
+        ta.focus({ preventScroll: true });
+      },
     });
+  }
+  if (open && !wasOpen) {
+    savedInputMode = ta.getAttribute('inputmode');
+    ta.inputMode = 'none';
+    ta.setAttribute('inputmode', 'none');
+  } else if (!open && wasOpen) {
+    if (savedInputMode !== null) {
+      ta.inputMode = savedInputMode;
+      ta.setAttribute('inputmode', savedInputMode);
+    } else {
+      ta.inputMode = '';
+      ta.removeAttribute('inputmode');
+    }
+    savedInputMode = null;
   }
   vkbHost.hidden = !open;
   if (vkbBtn) vkbBtn.setAttribute('aria-pressed', String(open));
   if (editor) editor.classList.toggle('vkb-open', open);
+  fit();
+  if (!open && restoreFocus && vkbBtn) vkbBtn.focus({ preventScroll: true });
   return open;
 }
 if (vkbBtn) vkbBtn.onclick = () => toggleVkb();
+
+/* ---------- voice typing ---------- */
+const micBtn = $('ime-mic'), voiceBar = $('voice-bar'), voiceLabel = $('voice-label'), voiceInterim = $('voice-interim'), voiceStopBtn = $('voice-stop');
+const syncVoiceUi = (listening) => {
+  if (micBtn) {
+    micBtn.setAttribute('aria-pressed', String(listening));
+    micBtn.setAttribute('aria-label', listening ? 'Stop voice typing' : 'Voice typing');
+    if (!micBtn.disabled) micBtn.setAttribute('data-tip', listening ? 'Stop voice typing' : 'Voice typing');
+  }
+  if (voiceLabel) voiceLabel.textContent = `Listening (${voiceLabelForTyping(S.typing)})`;
+  if (voiceBar) {
+    voiceBar.hidden = !listening;
+    voiceBar.setAttribute('lang', S.typing === 'en' ? 'en' : 'ne');
+  }
+  if (!listening && voiceInterim) voiceInterim.textContent = '';
+};
+function insertFinalSpeech(text) {
+  const clean = String(text || '').trim();
+  if (!clean) return;
+  flushPendingForVkb();
+  const start = ta.selectionStart, end = ta.selectionEnd;
+  const before = start > 0 ? ta.value[start - 1] : '';
+  const after = end < ta.value.length ? ta.value[end] : '';
+  const needLead = before && !/[\s([{'"“‘]/.test(before) && !/^[।,?!.;:)\]}"”’]/.test(clean);
+  const needTrail = after && !/[\s।,?!.;:)\]}"”’]/.test(after);
+  replace(start, end, (needLead ? ' ' : '') + clean + (needTrail ? ' ' : ''));
+}
+const voice = createVoiceController({
+  getLang: () => voiceLangForTyping(S.typing),
+  onStateChange: (listening) => syncVoiceUi(listening),
+  onInterim: (text) => { if (voiceInterim) voiceInterim.textContent = text; },
+  onFinal: insertFinalSpeech,
+  onError: (_code, msg) => toast(msg, { ms: 4200 }),
+});
+function syncVoiceLang() {
+  if (voiceLabel) voiceLabel.textContent = `Listening (${voiceLabelForTyping(S.typing)})`;
+  if (voiceBar) voiceBar.setAttribute('lang', S.typing === 'en' ? 'en' : 'ne');
+  voice.restartIfListening();
+}
+export function stopVoice() { return voice.stop(); }
+export function toggleVoice(force) {
+  if (!voice.isSupported()) {
+    toast(UNSUPPORTED_VOICE_MSG, { ms: 4200 });
+    return false;
+  }
+  if (typeof force === 'boolean') return force ? voice.start() : (voice.stop(), false);
+  return voice.toggle();
+}
+if (micBtn) {
+  if (!voice.isSupported()) {
+    micBtn.disabled = true;
+    micBtn.setAttribute('aria-pressed', 'false');
+    micBtn.setAttribute('data-tip', UNSUPPORTED_VOICE_MSG);
+    micBtn.setAttribute('title', UNSUPPORTED_VOICE_MSG);
+  } else {
+    micBtn.onclick = () => toggleVoice();
+  }
+}
+if (voiceStopBtn) {
+  voiceStopBtn.addEventListener('mousedown', (e) => e.preventDefault());
+  voiceStopBtn.onclick = () => { stopVoice(); ta.focus({ preventScroll: true }); };
+}
+document.addEventListener('tlm:viewchange', (e) => { if (e.detail !== 'write') stopVoice(); });
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && !e.defaultPrevented && voice.isListening()) {
+    e.preventDefault();
+    stopVoice();
+  }
+});
+addEventListener('pagehide', () => stopVoice());
+addEventListener('beforeunload', () => stopVoice());
 
 $('ime-copy').onclick = copyDoc;
 const dlBtn = $('ime-dl');
@@ -743,6 +863,7 @@ C('share-email', 'Share via Email', 'share', shareEmail);
 C('clear', 'Clear editor', 'trash', clearDoc);
 C('larger', 'Larger text', 'plus', () => bump(2)); C('smaller', 'Smaller text', 'minus', () => bump(-2));
 C('typing', 'Toggle Nepali / English typing', 'keyboard', () => typing.set(S.typing === 'ne' ? 'en' : 'ne', true), [MOD, 'Space']);
+C('voice', 'Voice typing', 'mic', () => { document.dispatchEvent(new CustomEvent('tlm:view', { detail: 'write' })); toggleVoice(); });
 C('vkb', 'Toggle virtual keyboard', 'keyboard', () => { document.dispatchEvent(new CustomEvent('tlm:view', { detail: 'write' })); toggleVkb(); });
 C('find', 'Find and replace', 'find', () => { document.dispatchEvent(new CustomEvent('tlm:view', { detail: 'write' })); openFind(); }, [MOD, 'F']);
 C('docs', 'Documents', 'file', openDocs); C('newdoc', 'New document', 'plus', newDoc); C('stats', 'Statistics', 'chart', openStats);
@@ -766,11 +887,18 @@ C('copy-roman', 'Copy as Roman', 'roman', () => exportRoman('copy'));
 /* ---------- boot ---------- */
 ta.value = library.active().text;
 applyFs(); counts();
-mountRecoveryBanner($('write-recovery'), { contextHint: 'Plain English typing still works.' });
+mountRecoveryBanner($('write-recovery'), {
+  contextHint: 'Plain English typing and the offline Devanagari virtual keyboard still work.',
+  action: {
+    label: 'Open virtual keyboard',
+    icon: 'keyboard',
+    onClick: () => toggleVkb(true),
+  },
+});
 syncEngineUi();
 onStatus(() => {
   syncEngineUi();
-  if (core.ready) refresh();
+  if (core.ready && core.status === 'ready') refresh();
 });
 whenReady(refresh);
 onChange((p) => { if ('lang' in p || 'ctx' in p) refresh(); if ('fs' in p) applyFs(); });
