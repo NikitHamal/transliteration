@@ -3,34 +3,8 @@ use crate::hotkeys::{
 };
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OutputFormat {
-    Unicode,
-    Preeti,
-}
-
-impl OutputFormat {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Unicode => "unicode",
-            Self::Preeti => "preeti",
-        }
-    }
-
-    pub fn from_str(s: &str) -> Self {
-        if s.eq_ignore_ascii_case("preeti") {
-            Self::Preeti
-        } else {
-            Self::Unicode
-        }
-    }
-
-    pub fn is_preeti(self) -> bool {
-        matches!(self, Self::Preeti)
-    }
-}
+use std::path::Path;
+use tlm_common::config::OutputFormat;
 
 /// Curated default blocklist of common terminals, IDEs/code editors, and password managers
 /// across macOS (bundle IDs), Windows (process names), and Linux X11 (`WM_CLASS`).
@@ -310,6 +284,7 @@ fn parse_excluded_apps(val: &str) -> Vec<String> {
 pub struct Config {
     pub enabled: bool,
     pub danda: bool,
+    pub nepali_digits: bool,
     pub chat_keep: bool,
     /// Seconds without typing before the model is released from memory.
     pub idle_secs: u64,
@@ -330,6 +305,7 @@ impl Default for Config {
         Self {
             enabled: true,
             danda: true,
+            nepali_digits: tlm_common::config::DEFAULT_NEPALI_DIGITS,
             chat_keep: true,
             idle_secs: tlm_common::config::DEFAULT_IDLE_SECS,
             output_format: OutputFormat::Unicode,
@@ -373,13 +349,9 @@ pub fn is_app_in_list(list: &[String], app_id: &str) -> bool {
     !norm.is_empty() && list.iter().any(|a| a.eq_ignore_ascii_case(norm))
 }
 
-pub fn path() -> PathBuf {
-    tlm_common::config::config_path()
-}
-
 /// Plain `key=value` lines. Missing file means defaults.
 pub fn load() -> Config {
-    load_from(&path())
+    load_from(&tlm_common::config::config_path())
 }
 
 pub fn load_from(p: &Path) -> Config {
@@ -391,6 +363,9 @@ pub fn load_from(p: &Path) -> Config {
             match key {
                 "enabled" => c.enabled = tlm_common::config::parse_bool(val),
                 "danda" => c.danda = tlm_common::config::parse_bool(val),
+                tlm_common::config::KEY_NEPALI_DIGITS => {
+                    c.nepali_digits = tlm_common::config::parse_bool(val);
+                }
                 "chat_keep" => c.chat_keep = tlm_common::config::parse_bool(val),
                 "idle_secs" => c.idle_secs = tlm_common::config::parse_idle_secs(val),
                 "output_format" => c.output_format = OutputFormat::from_str(val),
@@ -461,7 +436,7 @@ pub fn load_from(p: &Path) -> Config {
 
 /// Persists settings back to `tlm/config` in plain `key=value` format.
 pub fn save(cfg: &Config) -> io::Result<()> {
-    save_to(&path(), cfg)
+    save_to(&tlm_common::config::config_path(), cfg)
 }
 
 pub fn save_to(p: &Path, cfg: &Config) -> io::Result<()> {
@@ -476,9 +451,11 @@ pub fn save_to(p: &Path, cfg: &Config) -> io::Result<()> {
         .collect::<Vec<_>>()
         .join(",");
     let mut text = format!(
-        "enabled={}\ndanda={}\nchat_keep={}\nidle_secs={}\noutput_format={}\nexcluded_apps={}\nremember_per_app={}\nhotkey_preset={}\n",
+        "enabled={}\ndanda={}\n{}={}\nchat_keep={}\nidle_secs={}\noutput_format={}\nexcluded_apps={}\nremember_per_app={}\nhotkey_preset={}\n",
         if cfg.enabled { 1 } else { 0 },
         if cfg.danda { 1 } else { 0 },
+        tlm_common::config::KEY_NEPALI_DIGITS,
+        if cfg.nepali_digits { 1 } else { 0 },
         if cfg.chat_keep { 1 } else { 0 },
         tlm_common::config::clamp_idle_secs(cfg.idle_secs),
         cfg.output_format.as_str(),
@@ -494,15 +471,6 @@ pub fn save_to(p: &Path, cfg: &Config) -> io::Result<()> {
         ));
     }
     fs::write(p, text)
-}
-
-/// Words the user picked by hand: `roman<TAB>devanagari` per line.
-pub fn load_user() -> Vec<(String, String)> {
-    tlm_common::config::load_user()
-}
-
-pub fn save_user(list: &[(String, String)]) {
-    tlm_common::config::save_user(list);
 }
 
 #[cfg(test)]
@@ -529,6 +497,7 @@ mod tests {
         let custom = Config {
             enabled: false,
             danda: false,
+            nepali_digits: true,
             chat_keep: false,
             idle_secs: 300,
             output_format: OutputFormat::Preeti,
@@ -548,6 +517,7 @@ mod tests {
         let clamped = Config {
             enabled: true,
             danda: true,
+            nepali_digits: false,
             chat_keep: true,
             idle_secs: 99999,
             output_format: OutputFormat::Unicode,
@@ -558,6 +528,7 @@ mod tests {
         };
         save_to(&file, &clamped).expect("save_to should clamp");
         let loaded = load_from(&file);
+        assert!(!loaded.nepali_digits);
         assert!(loaded.chat_keep);
         assert_eq!(loaded.idle_secs, 3600);
         assert_eq!(loaded.output_format, OutputFormat::Unicode);
@@ -584,6 +555,7 @@ mod tests {
         let loaded = load_from(&file);
         assert!(!loaded.enabled);
         assert!(loaded.danda);
+        assert!(!loaded.nepali_digits, "legacy config without nepali_digits defaults to false");
         assert!(loaded.chat_keep, "legacy config without chat_keep must default to true");
         assert_eq!(loaded.idle_secs, 60);
         assert_eq!(loaded.output_format, OutputFormat::Preeti);

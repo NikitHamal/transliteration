@@ -2,24 +2,41 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Transliterator } from '../docs/tlm.js';
 
-function makeEngine() {
+function makeEngine({ chatKeep = true, keep, chatKeepWords } = {}) {
   const cfg = {
-    keep: ["can't", "don't", "won't", "isn't", "wasn't", "doesn't", "i'm", "it's", "there's", "y'all"],
+    keep: keep ?? [
+      "can't", "don't", "won't", "isn't", "wasn't", "doesn't", "i'm", "it's", "there's", "y'all",
+      'gen-z', 'wi-fi', 'wifi', 't-shirt', 'pre-payment', 'check-in', 'e-commerce', 'x-ray',
+    ],
+    keep_tiers: {
+      chat: chatKeepWords ?? ['esewa', 'e-sewa'],
+    },
     hybrid: {},
     suffixes: {},
     join: ['मा'],
   };
-  const lexNe = { freq: new Map([['घर', 1000], ['मा', 1000]]) };
+  const lexNe = {
+    freq: new Map([
+      ['घर', 1000], ['मा', 1000], ['राम', 1000], ['सानो', 1000], ['आज', 1000], ['भोलि', 1000],
+      ['ए', 1000], ['सेवा', 1000],
+    ]),
+  };
   const direct = new Map([
     ['ghar', ['घर']],
     ['ma', ['मा']],
+    ['ram', ['राम']],
+    ['sano', ['सानो']],
+    ['aaja', ['आज']],
+    ['bholi', ['भोलि']],
+    ['e', ['ए']],
+    ['sewa', ['सेवा']],
   ]);
   const stubOrt = null;
-  const T = new Transliterator(stubOrt, [], cfg, { ne: lexNe, hi: { freq: new Map() } }, direct);
+  const T = new Transliterator(stubOrt, [], cfg, { ne: lexNe, hi: { freq: new Map() } }, direct, { chatKeep });
   T.rankWord = async (w) => {
     const k = w.toLowerCase();
-    if (k === 'ghar') return [['घर', 0]];
-    if (k === 'ma') return [['मा', 0]];
+    const mapped = direct.get(k);
+    if (mapped) return [[mapped[0], 0]];
     return [[w, 0]];
   };
   return T;
@@ -46,4 +63,47 @@ test('docs/tlm.js preserves English contractions, possessives, and curly apostro
   assert.equal(asciiQuoted.map((s) => s.out).join(''), "'घर'");
   const curlyQuoted = await T.analyze('\u2018ghar\u2019', { lang: 'ne', mode: 'byakaran' });
   assert.equal(curlyQuoted.map((s) => s.out).join(''), '\u2018घर\u2019');
+});
+
+test('docs/tlm.js preserves hyphenated keep compounds and splits Nepali reduplications', async () => {
+  const T = makeEngine({ chatKeep: true });
+  const baseHyphen = ['gen-z', 'wi-fi', 't-shirt', 'pre-payment', 'check-in', 'e-commerce', 'x-ray'];
+  for (const tok of [...baseHyphen, 'e-sewa', 'Gen-Z', 'E-Sewa', 'Wi-Fi', 'T-Shirt', 'X-Ray']) {
+    assert.equal(T.keepsLatin(tok), true, `expected keepsLatin(${tok}) === true`);
+    const segs = await T.analyze(tok, { lang: 'ne', mode: 'byakaran' });
+    assert.equal(segs.map((s) => s.out).join(''), tok);
+  }
+
+  for (const [rom, dev] of [
+    ['ram-ram', 'राम-राम'],
+    ['ghar-ghar', 'घर-घर'],
+    ['sano-sano', 'सानो-सानो'],
+    ['aaja-bholi', 'आज-भोलि'],
+  ]) {
+    assert.equal(T.keepsLatin(rom), false, `expected keepsLatin(${rom}) === false`);
+    const segs = await T.analyze(rom, { lang: 'ne', mode: 'byakaran' });
+    assert.equal(segs.map((s) => s.out).join(''), dev);
+  }
+
+  // Leading, trailing, and double hyphens remain separate punctuation tokens
+  assert.equal((await T.analyze('-ghar', { lang: 'ne', mode: 'byakaran' })).map((s) => s.out).join(''), '-घर');
+  assert.equal((await T.analyze('ghar-', { lang: 'ne', mode: 'byakaran' })).map((s) => s.out).join(''), 'घर-');
+  assert.equal((await T.analyze('ghar--ghar', { lang: 'ne', mode: 'byakaran' })).map((s) => s.out).join(''), 'घर--घर');
+
+  // Hyphen-stripped fallback matches wifi / esewa even without hyphenated config entries
+  const stripped = makeEngine({ chatKeep: true, keep: ['wifi'], chatKeepWords: ['esewa'] });
+  assert.equal(stripped.keepsLatin('wi-fi'), true);
+  assert.equal(stripped.keepsLatin('Wi-Fi'), true);
+  assert.equal(stripped.keepsLatin('e-sewa'), true);
+  assert.equal((await stripped.analyze('Wi-Fi E-Sewa', { lang: 'ne', mode: 'byakaran' })).map((s) => s.out).join(''), 'Wi-Fi E-Sewa');
+
+  // Disabling chatKeep respects active keep tier for e-sewa while keeping base compounds intact
+  T.setChatKeep(false);
+  for (const tok of baseHyphen) {
+    assert.equal(T.keepsLatin(tok), true, `expected base compound ${tok} to stay Latin when chatKeep is off`);
+    const segs = await T.analyze(tok, { lang: 'ne', mode: 'byakaran' });
+    assert.equal(segs.map((s) => s.out).join(''), tok);
+  }
+  assert.equal(T.keepsLatin('e-sewa'), false);
+  assert.equal((await T.analyze('e-sewa', { lang: 'ne', mode: 'byakaran' })).map((s) => s.out).join(''), 'ए-सेवा');
 });

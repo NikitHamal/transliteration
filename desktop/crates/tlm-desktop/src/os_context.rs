@@ -4,11 +4,14 @@
 //! - Windows: Win32 foreground process name + `ES_PASSWORD` / `EM_GETPASSWORDCHAR` + UI Automation `CurrentIsPassword`.
 //! - Linux: X11 `_NET_ACTIVE_WINDOW` + `WM_CLASS` via `x11rb`; degrades gracefully on Wayland.
 //!
-//! Results are cached with a short TTL (`DEFAULT_CACHE_TTL`) and invalidated on focus-switching
-//! events (mouse clicks, Tab/Return, modifier chords) so keystroke callbacks stay well under 2 ms.
+//! Results are queried on the background `tlm-focus-watch` thread using `FocusCache` and
+//! shared in memory via `SharedFocusState`, so keystroke callbacks stay well under 2 ms.
 
+use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
+#[allow(dead_code)]
 pub const DEFAULT_CACHE_TTL: Duration = Duration::from_millis(120);
 
 /// Snapshot of the currently focused OS application and password-input status.
@@ -53,6 +56,7 @@ pub struct FocusCache<F = fn(&mut PlatformState) -> FocusContext> {
 }
 
 impl FocusCache<fn(&mut PlatformState) -> FocusContext> {
+    #[allow(dead_code)]
     pub fn new() -> Self {
         Self::with_ttl(DEFAULT_CACHE_TTL)
     }
@@ -100,6 +104,58 @@ where
     }
 }
 
+/// Thread-safe shared snapshot of the latest OS `FocusContext`, paired with a bounded
+/// coalescing refresh channel (`capacity = 1`) to wake the background focus watcher
+/// without blocking the OS key hook callback.
+#[derive(Clone)]
+pub struct SharedFocusState {
+    current: Arc<RwLock<FocusContext>>,
+    refresh_tx: SyncSender<()>,
+}
+
+impl SharedFocusState {
+    /// Creates a new `SharedFocusState` initialized with `FocusContext::default()` and
+    /// returns the paired refresh receiver for the background focus watcher.
+    pub fn new() -> (Self, Receiver<()>) {
+        Self::with_initial(FocusContext::default())
+    }
+
+    /// Creates a new `SharedFocusState` seeded with `initial` and returns the paired
+    /// refresh receiver.
+    pub fn with_initial(initial: FocusContext) -> (Self, Receiver<()>) {
+        let (refresh_tx, refresh_rx) = mpsc::sync_channel(1);
+        (
+            Self {
+                current: Arc::new(RwLock::new(initial)),
+                refresh_tx,
+            },
+            refresh_rx,
+        )
+    }
+
+    /// Returns a cloned snapshot of the latest `FocusContext` from memory without OS IPC.
+    pub fn snapshot(&self) -> FocusContext {
+        self.current
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Replaces the cached `FocusContext` snapshot in memory.
+    pub fn update(&self, focus: FocusContext) {
+        let mut guard = self.current.write().unwrap_or_else(|e| e.into_inner());
+        *guard = focus;
+    }
+
+    /// Signals the background focus watcher to refresh immediately.
+    ///
+    /// Never blocks: repeated signals coalesce into the single bounded slot, and
+    /// disconnected channels during shutdown are ignored.
+    pub fn request_refresh(&self) {
+        let _ = self.refresh_tx.try_send(());
+    }
+}
+
 /// One-shot focus query (used e.g. from the UI thread when toggling `Pause in Current App`).
 pub fn query_focus_once() -> FocusContext {
     let mut state = PlatformState::default();
@@ -142,21 +198,14 @@ pub struct PlatformState;
 
 #[cfg(target_os = "macos")]
 fn query_platform_focus(_state: &mut PlatformState) -> FocusContext {
-    use std::ffi::{c_char, c_void, CStr};
+    use crate::platform_ffi::macos::{
+        msg_id, objc_autoreleasePoolPop, objc_autoreleasePoolPush, objc_getClass, sel_registerName,
+    };
+    use std::ffi::{c_char, CStr};
 
     #[link(name = "Carbon", kind = "framework")]
     extern "C" {
         fn IsSecureEventInputEnabled() -> u8;
-    }
-
-    #[link(name = "AppKit", kind = "framework")]
-    #[link(name = "objc")]
-    extern "C" {
-        fn objc_getClass(name: *const c_char) -> *mut c_void;
-        fn sel_registerName(name: *const c_char) -> *mut c_void;
-        fn objc_msgSend();
-        fn objc_autoreleasePoolPush() -> *mut c_void;
-        fn objc_autoreleasePoolPop(pool: *mut c_void);
     }
 
     // SAFETY: IsSecureEventInputEnabled is a thread-safe C function returning Boolean (u8).
@@ -164,25 +213,23 @@ fn query_platform_focus(_state: &mut PlatformState) -> FocusContext {
 
     let (app_id, native_name) = unsafe {
         let pool = objc_autoreleasePoolPush();
-        let send0: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
-            std::mem::transmute(objc_msgSend as *const ());
 
         let mut bundle_result = None;
         let mut name_result = None;
         let cls = objc_getClass(b"NSWorkspace\0".as_ptr().cast());
         if !cls.is_null() {
             let sel_shared = sel_registerName(b"sharedWorkspace\0".as_ptr().cast());
-            let ws = send0(cls, sel_shared);
+            let ws = msg_id(cls, sel_shared);
             if !ws.is_null() {
                 let sel_front = sel_registerName(b"frontmostApplication\0".as_ptr().cast());
-                let app = send0(ws, sel_front);
+                let app = msg_id(ws, sel_front);
                 if !app.is_null() {
                     let sel_utf8 = sel_registerName(b"UTF8String\0".as_ptr().cast());
 
                     let sel_bundle = sel_registerName(b"bundleIdentifier\0".as_ptr().cast());
-                    let ns_str = send0(app, sel_bundle);
+                    let ns_str = msg_id(app, sel_bundle);
                     if !ns_str.is_null() {
-                        let c_ptr = send0(ns_str, sel_utf8) as *const c_char;
+                        let c_ptr = msg_id(ns_str, sel_utf8) as *const c_char;
                         if !c_ptr.is_null() {
                             if let Ok(s) = CStr::from_ptr(c_ptr).to_str() {
                                 let norm = normalize_app_id(s);
@@ -194,9 +241,9 @@ fn query_platform_focus(_state: &mut PlatformState) -> FocusContext {
                     }
 
                     let sel_name = sel_registerName(b"localizedName\0".as_ptr().cast());
-                    let ns_name = send0(app, sel_name);
+                    let ns_name = msg_id(app, sel_name);
                     if !ns_name.is_null() {
-                        let c_ptr = send0(ns_name, sel_utf8) as *const c_char;
+                        let c_ptr = msg_id(ns_name, sel_utf8) as *const c_char;
                         if !c_ptr.is_null() {
                             if let Ok(s) = CStr::from_ptr(c_ptr).to_str() {
                                 let trimmed = s.trim();
@@ -541,5 +588,30 @@ mod tests {
 
         let empty = FocusContext::default();
         assert_eq!(empty.app_display_name(), None);
+    }
+
+    #[test]
+    fn shared_focus_state_snapshot_update_and_coalesced_refresh() {
+        let (shared, rx) = SharedFocusState::new();
+        assert_eq!(shared.snapshot(), FocusContext::default());
+
+        let updated = FocusContext {
+            app_id: Some("slack".into()),
+            display_name: Some("Slack".into()),
+            is_password_field: true,
+        };
+        shared.update(updated.clone());
+        assert_eq!(shared.snapshot(), updated);
+
+        // Multiple rapid refresh requests must not block and must coalesce to 1 signal.
+        for _ in 0..16 {
+            shared.request_refresh();
+        }
+        assert_eq!(rx.try_recv(), Ok(()));
+        assert!(rx.try_recv().is_err());
+
+        // Dropping the receiver must not panic or block subsequent refresh requests.
+        drop(rx);
+        shared.request_refresh();
     }
 }

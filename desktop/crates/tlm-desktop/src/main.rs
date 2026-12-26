@@ -27,6 +27,7 @@ mod icons;
 mod key_hook;
 mod notify;
 mod os_context;
+mod platform_ffi;
 mod popup;
 mod span;
 
@@ -466,6 +467,7 @@ enum Job {
     Preview { roman: String, seq: u64 },
     Convert { roman: String, delimiter: char, selected: usize, typed: Arc<Mutex<Typed>> },
     CommitPick { roman: String, idx: usize, extra_erase: usize },
+    Numeral(char),
     Cycle,
     Revert,
     Warm,
@@ -509,6 +511,25 @@ fn letter(k: Key, shift: bool) -> Option<char> {
         _ => return None,
     };
     Some(if shift { c.to_ascii_uppercase() } else { c })
+}
+
+fn digit(k: Key, shift: bool) -> Option<char> {
+    if shift {
+        return None;
+    }
+    Some(match k {
+        Key::Num0 | Key::Kp0 => '0',
+        Key::Num1 | Key::Kp1 => '1',
+        Key::Num2 | Key::Kp2 => '2',
+        Key::Num3 | Key::Kp3 => '3',
+        Key::Num4 | Key::Kp4 => '4',
+        Key::Num5 | Key::Kp5 => '5',
+        Key::Num6 | Key::Kp6 => '6',
+        Key::Num7 | Key::Kp7 => '7',
+        Key::Num8 | Key::Kp8 => '8',
+        Key::Num9 | Key::Kp9 => '9',
+        _ => return None,
+    })
 }
 
 /// Punctuation that ends a word, as the character the app receives on a US layout.
@@ -651,16 +672,17 @@ fn format_committed_word(word: &str, delimiter: Option<char>, danda: bool, preet
 
 fn record_learned(state: &mut WorkerState, roman: &str, word: &str) {
     state.used = Instant::now();
-    let key = record_learned_word(&mut state.user, roman, word);
+    let key = tlm_common::config::record_learned_word(&mut state.user, roman, word);
     if let Some(e) = state.engine.as_mut() {
         e.learn(&key, word);
     }
-    config::save_user(&state.user);
+    tlm_common::config::save_user(&state.user);
 }
 
 enum KeyAction {
     None,
     Warm,
+    Numeral(char),
     Convert {
         roman: String,
         delimiter: char,
@@ -728,6 +750,7 @@ impl InputGuard {
         (paused_reason, app_changed || pause_changed)
     }
 
+    #[cfg(test)]
     fn handle_key_press(
         &mut self,
         k: Key,
@@ -735,6 +758,18 @@ impl InputGuard {
         ctrl: bool,
         alt: bool,
         meta: bool,
+    ) -> KeyAction {
+        self.handle_key_press_with_digits(k, shift, ctrl, alt, meta, false)
+    }
+
+    fn handle_key_press_with_digits(
+        &mut self,
+        k: Key,
+        shift: bool,
+        ctrl: bool,
+        alt: bool,
+        meta: bool,
+        convert_digits: bool,
     ) -> KeyAction {
         if ctrl || alt || meta {
             self.reset_buffers();
@@ -774,6 +809,18 @@ impl InputGuard {
         }
         if span::is_navigation_or_boundary_key(k) {
             self.reset_buffers();
+            return KeyAction::None;
+        }
+        if let Some(d) = digit(k, shift) {
+            let skip = self.span.should_skip_numeral_conversion();
+            self.buf.clear();
+            self.span.push(d);
+            self.fresh = false;
+            if convert_digits && !skip {
+                if let Some(dev) = tlm_core::ascii_digit_to_devanagari(d) {
+                    return KeyAction::Numeral(dev);
+                }
+            }
             return KeyAction::None;
         }
         if let Some(c) = span::key_to_span_char(k, shift) {
@@ -823,13 +870,6 @@ fn recv_job_with_idle<F: Fn() -> Duration>(
             }
         }
     }
-}
-
-fn record_learned_word(user: &mut Vec<(String, String)>, roman: &str, word: &str) -> String {
-    let key = roman.to_ascii_lowercase();
-    user.retain(|(r, _)| r.to_ascii_lowercase() != key);
-    user.push((key.clone(), word.to_string()));
-    key
 }
 
 fn ensure_injector<'a, I, FInit>(
@@ -960,6 +1000,16 @@ fn worker_with_deps<I, FInit, FFind>(
                     PopupModel::new(roman, cands, 0, use_preeti)
                 };
                 state.send_event(AppEvent::ShowPopup(model));
+            }
+            Job::Numeral(ch) => {
+                last = None;
+                prev_word = None;
+                if use_preeti {
+                    continue;
+                }
+                let Some(inj) = ensure_injector(&mut enigo, &mut init_injector, &state) else { continue };
+                let mut buf = [0u8; 4];
+                inj.replace(1, ch.encode_utf8(&mut buf));
             }
             Job::CommitPick { roman, idx, extra_erase } => {
                 last = None;
@@ -1098,7 +1148,7 @@ fn help_text_for(hotkeys: &Hotkeys, is_macos: bool) -> String {
     format!(
         "tlm-desktop {}\nType roman Nepali anywhere with inline candidate suggestions.\n\n  1-5 / Arrows      pick a candidate from the popup\n  Space / Esc       commit selected candidate / keep raw Roman text\n  {toggle:<16}  turn on or off\n  {cycle:<16}  next candidate for the last word\n  {revert:<16}  undo the last conversion\n\n  On selected Nepali text:\n  {fix:<16}  fix spelling and spacing\n  {preeti2uni:<16}  convert Preeti to Unicode\n  {uni2preeti:<16}  convert Unicode to Preeti\n\n  --install         start at login\n  --uninstall       do not start at login\n\nConfig: {}",
         env!("CARGO_PKG_VERSION"),
-        config::path().display()
+        tlm_common::config::config_path().display()
     )
 }
 
@@ -1248,7 +1298,7 @@ fn paused_submenu_entries(
 }
 
 fn open_config_file(cfg: &config::Config) {
-    let path = config::path();
+    let path = tlm_common::config::config_path();
     if !path.exists() {
         let _ = config::save(cfg);
     }
@@ -1321,6 +1371,7 @@ struct TrayMenuHandles {
     open_config_id: MenuId,
     preeti_item: CheckMenuItem,
     danda_item: CheckMenuItem,
+    nepali_digits_item: CheckMenuItem,
     chat_keep_item: CheckMenuItem,
     autostart_item: CheckMenuItem,
     idle_items: Vec<(u64, CheckMenuItem)>,
@@ -1424,6 +1475,8 @@ fn build_tray_menu(
 
     let preeti_item = CheckMenuItem::new("Preeti Output", true, is_preeti, None);
     let danda_item = CheckMenuItem::new("Convert '.' to Danda (।)", true, cfg.danda, None);
+    let nepali_digits_item =
+        CheckMenuItem::new("Nepali Numerals (०-९)", true, cfg.nepali_digits, None);
     let chat_keep_item = CheckMenuItem::new("Keep English Chat Slang", true, cfg.chat_keep, None);
     let autostart_item = CheckMenuItem::new("Start at Login", true, autostart::is_installed(), None);
 
@@ -1499,6 +1552,7 @@ fn build_tray_menu(
         &PredefinedMenuItem::separator(),
         &preeti_item,
         &danda_item,
+        &nepali_digits_item,
         &chat_keep_item,
         &autostart_item,
         &idle_submenu,
@@ -1525,6 +1579,7 @@ fn build_tray_menu(
         open_config_id: MenuId::new("open-config"),
         preeti_item,
         danda_item,
+        nepali_digits_item,
         chat_keep_item,
         autostart_item,
         idle_items,
@@ -1619,44 +1674,90 @@ fn update_tray_ui(
     let _ = tray.set_tooltip(Some(tooltip));
 }
 
+fn run_focus_watcher_loop<F>(
+    mut focus_cache: os_context::FocusCache<F>,
+    shared_focus: os_context::SharedFocusState,
+    refresh_rx: Receiver<()>,
+    excluded_apps: Arc<RwLock<Vec<String>>>,
+    poll_interval: Duration,
+    quitting: &AtomicBool,
+    mut send_ui: impl FnMut(AppEvent),
+) where
+    F: FnMut(&mut os_context::PlatformState) -> os_context::FocusContext,
+{
+    let mut last_app_id: Option<String> = None;
+    let mut last_paused_reason: Option<String> = None;
+
+    let mut publish = |focus: os_context::FocusContext| {
+        if focus
+            .app_id
+            .as_deref()
+            .is_some_and(os_context::is_self_app)
+        {
+            return;
+        }
+        shared_focus.update(focus.clone());
+        let paused_reason = {
+            let list = excluded_apps.read().unwrap_or_else(|e| e.into_inner());
+            paused_reason_for_focus(&focus, &list)
+        };
+        if focus.app_id != last_app_id || paused_reason != last_paused_reason {
+            last_app_id = focus.app_id.clone();
+            last_paused_reason = paused_reason.clone();
+            send_ui(AppEvent::FocusChanged {
+                app_id: focus.app_id.clone(),
+                display_name: focus.app_display_name(),
+                paused_reason,
+            });
+        }
+    };
+
+    // Seed SharedFocusState immediately before entering the event-driven poll loop.
+    if !quitting.load(Ordering::SeqCst) {
+        publish(focus_cache.get());
+    }
+
+    while !quitting.load(Ordering::SeqCst) {
+        match refresh_rx.recv_timeout(poll_interval) {
+            Ok(()) => {
+                if quitting.load(Ordering::SeqCst) {
+                    break;
+                }
+                focus_cache.invalidate();
+                publish(focus_cache.get());
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                if quitting.load(Ordering::SeqCst) {
+                    break;
+                }
+                publish(focus_cache.get());
+            }
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+}
+
 fn spawn_focus_watcher(
+    shared_focus: os_context::SharedFocusState,
+    refresh_rx: Receiver<()>,
     excluded_apps: Arc<RwLock<Vec<String>>>,
     proxy: EventLoopProxy<AppEvent>,
 ) {
     let _ = std::thread::Builder::new()
         .name("tlm-focus-watch".into())
         .spawn(move || {
-            let mut focus_cache = os_context::FocusCache::with_ttl(Duration::from_millis(200));
-            let mut last_app_id: Option<String> = None;
-            let mut last_paused_reason: Option<String> = None;
-
-            while !QUITTING.load(Ordering::SeqCst) {
-                std::thread::sleep(FOCUS_POLL_INTERVAL);
-                if QUITTING.load(Ordering::SeqCst) {
-                    break;
-                }
-                let focus = focus_cache.get();
-                if focus
-                    .app_id
-                    .as_deref()
-                    .is_some_and(os_context::is_self_app)
-                {
-                    continue;
-                }
-                let paused_reason = {
-                    let list = excluded_apps.read().unwrap_or_else(|e| e.into_inner());
-                    paused_reason_for_focus(&focus, &list)
-                };
-                if focus.app_id != last_app_id || paused_reason != last_paused_reason {
-                    last_app_id = focus.app_id.clone();
-                    last_paused_reason = paused_reason.clone();
-                    let _ = proxy.send_event(AppEvent::FocusChanged {
-                        app_id: focus.app_id.clone(),
-                        display_name: focus.app_display_name(),
-                        paused_reason,
-                    });
-                }
-            }
+            let focus_cache = os_context::FocusCache::with_ttl(Duration::from_millis(200));
+            run_focus_watcher_loop(
+                focus_cache,
+                shared_focus,
+                refresh_rx,
+                excluded_apps,
+                FOCUS_POLL_INTERVAL,
+                &QUITTING,
+                |ev| {
+                    let _ = proxy.send_event(ev);
+                },
+            );
         });
 }
 
@@ -1691,28 +1792,23 @@ fn dispatch_hotkey(
     }
 }
 
-struct ListenerState<F = fn(&mut os_context::PlatformState) -> os_context::FocusContext> {
+struct ListenerState {
     mod_tracker: ModifierTracker,
     guard: InputGuard,
-    focus_cache: os_context::FocusCache<F>,
+    shared_focus: os_context::SharedFocusState,
     suppressed_keys: Vec<Key>,
 }
 
 impl ListenerState {
-    fn new() -> Self {
+    fn new(shared_focus: os_context::SharedFocusState) -> Self {
         Self {
             mod_tracker: ModifierTracker::default(),
             guard: InputGuard::default(),
-            focus_cache: os_context::FocusCache::new(),
+            shared_focus,
             suppressed_keys: Vec::with_capacity(4),
         }
     }
-}
 
-impl<F> ListenerState<F>
-where
-    F: FnMut(&mut os_context::PlatformState) -> os_context::FocusContext,
-{
     fn mark_suppressed(&mut self, k: Key) {
         if !self.suppressed_keys.contains(&k) {
             self.suppressed_keys.push(k);
@@ -1735,6 +1831,7 @@ where
         tx: &Sender<Job>,
         enabled: &AtomicBool,
         preeti: &AtomicBool,
+        nepali_digits: &AtomicBool,
         reset_buf: &AtomicBool,
         commit_picked: &AtomicBool,
         excluded_apps: &RwLock<Vec<String>>,
@@ -1757,7 +1854,7 @@ where
         }
         if reset_buf.swap(false, Ordering::SeqCst) {
             self.guard.reset_buffers();
-            self.focus_cache.invalidate();
+            self.shared_focus.request_refresh();
             live.lock().unwrap().clear();
             grab.release_all();
             send_ui(AppEvent::HidePopup);
@@ -1774,12 +1871,12 @@ where
                         return KeyDecision::Pass;
                     }
                 }
-                self.focus_cache.invalidate();
+                self.shared_focus.request_refresh();
                 self.guard.reset_buffers();
                 live.lock().unwrap().clear();
                 grab.release_all();
                 send_ui(AppEvent::HidePopup);
-                let focus = self.focus_cache.get();
+                let focus = self.shared_focus.snapshot();
                 let (paused_reason, focus_changed) = {
                     let list = excluded_apps.read().unwrap_or_else(|e| e.into_inner());
                     self.guard.update_focus(&focus, &list)
@@ -1823,9 +1920,9 @@ where
                 }
 
                 if ctrl || alt || meta || matches!(k, Key::Tab | Key::Return | Key::KpReturn) {
-                    self.focus_cache.invalidate();
+                    self.shared_focus.request_refresh();
                 }
-                let focus = self.focus_cache.get();
+                let focus = self.shared_focus.snapshot();
                 let (paused_reason, focus_changed) = {
                     let list = excluded_apps.read().unwrap_or_else(|e| e.into_inner());
                     self.guard.update_focus(&focus, &list)
@@ -1998,7 +2095,12 @@ where
                         }
                     }
                 }
-                match self.guard.handle_key_press(k, shift, ctrl, alt, meta) {
+                let convert_digits =
+                    nepali_digits.load(Ordering::SeqCst) && !preeti.load(Ordering::SeqCst);
+                match self
+                    .guard
+                    .handle_key_press_with_digits(k, shift, ctrl, alt, meta, convert_digits)
+                {
                     KeyAction::Warm => {
                         if should_queue_warm(&ENGINE_LOADED, &WARM_PENDING) {
                             let _ = tx.send(Job::Warm);
@@ -2011,6 +2113,19 @@ where
                             };
                             let _ = tx.send(Job::Preview { roman: self.guard.buf.clone(), seq });
                         }
+                    }
+                    KeyAction::Numeral(ch) => {
+                        let had_live = {
+                            let mut st = live.lock().unwrap();
+                            let had = !st.roman.is_empty() || !st.candidates.is_empty();
+                            st.clear();
+                            had
+                        };
+                        if had_live {
+                            grab.release_all();
+                            send_ui(AppEvent::HidePopup);
+                        }
+                        let _ = tx.send(Job::Numeral(ch));
                     }
                     KeyAction::Convert { roman, delimiter, typed } => {
                         let selected = {
@@ -2059,10 +2174,12 @@ fn spawn_listener(
     tx: Sender<Job>,
     enabled: Arc<AtomicBool>,
     preeti: Arc<AtomicBool>,
+    nepali_digits: Arc<AtomicBool>,
     reset_buf: Arc<AtomicBool>,
     commit_picked: Arc<AtomicBool>,
     excluded_apps: Arc<RwLock<Vec<String>>>,
     per_app: Arc<RwLock<PerAppInputState>>,
+    shared_focus: os_context::SharedFocusState,
     hotkeys: Arc<RwLock<Hotkeys>>,
     recording_hotkeys: Arc<AtomicBool>,
     live: Arc<Mutex<LiveState>>,
@@ -2076,7 +2193,7 @@ fn spawn_listener(
         return;
     }
     let _ = std::thread::Builder::new().name("tlm-listener".into()).spawn(move || {
-        let mut listener_state = ListenerState::new();
+        let mut listener_state = ListenerState::new(shared_focus);
         let cb_proxy = proxy.clone();
         let cb_grab = grab.clone();
         let result = key_hook::run_grabber(move |event| {
@@ -2085,6 +2202,7 @@ fn spawn_listener(
                 &tx,
                 &enabled,
                 &preeti,
+                &nepali_digits,
                 &reset_buf,
                 &commit_picked,
                 &excluded_apps,
@@ -2265,6 +2383,7 @@ fn main() {
     let enabled_flag = Arc::new(AtomicBool::new(cfg.enabled));
     let preeti_flag = Arc::new(AtomicBool::new(cfg.output_format.is_preeti()));
     let danda_flag = Arc::new(AtomicBool::new(cfg.danda));
+    let nepali_digits_flag = Arc::new(AtomicBool::new(cfg.nepali_digits));
     let chat_keep_flag = Arc::new(AtomicBool::new(cfg.chat_keep));
     let idle_secs_flag = Arc::new(AtomicU64::new(cfg.idle_secs));
     let reset_buf = Arc::new(AtomicBool::new(false));
@@ -2282,7 +2401,7 @@ fn main() {
     let grab_controller = GrabController::new();
 
     let state = WorkerState::new(
-        config::load_user(),
+        tlm_common::config::load_user(),
         dir,
         errors.clone(),
         Some(proxy.clone()),
@@ -2301,15 +2420,19 @@ fn main() {
             .expect("spawn worker thread"),
     );
 
+    let (shared_focus, focus_refresh_rx) = os_context::SharedFocusState::new();
+
     // Run the active conditional key grabber on a dedicated thread so the main thread runs the native UI event loop.
     spawn_listener(
         tx.clone(),
         enabled_flag.clone(),
         preeti_flag.clone(),
+        nepali_digits_flag.clone(),
         reset_buf.clone(),
         commit_picked.clone(),
         excluded_apps.clone(),
         per_app_state.clone(),
+        shared_focus.clone(),
         hotkeys_shared.clone(),
         recording_hotkeys.clone(),
         live_state.clone(),
@@ -2319,8 +2442,13 @@ fn main() {
         proxy.clone(),
         listener_running.clone(),
     );
-    // Lightweight periodic focus watcher so window switches (mouse/Alt+Tab) update tray state immediately.
-    spawn_focus_watcher(excluded_apps.clone(), proxy.clone());
+    // Dedicated focus watcher owns all OS focus IPC and shares snapshots with ListenerState.
+    spawn_focus_watcher(
+        shared_focus.clone(),
+        focus_refresh_rx,
+        excluded_apps.clone(),
+        proxy.clone(),
+    );
 
     let mut tray_icon: Option<TrayIcon> = None;
     let mut handles: Option<TrayMenuHandles> = None;
@@ -2733,10 +2861,12 @@ fn main() {
                                     tx.clone(),
                                     enabled_flag.clone(),
                                     preeti_flag.clone(),
+                                    nepali_digits_flag.clone(),
                                     reset_buf.clone(),
                                     commit_picked.clone(),
                                     excluded_apps.clone(),
                                     per_app_state.clone(),
+                                    shared_focus.clone(),
                                     hotkeys_shared.clone(),
                                     recording_hotkeys.clone(),
                                     live_state.clone(),
@@ -2957,9 +3087,9 @@ fn main() {
                         let next = h.preeti_item.is_checked();
                         preeti_flag.store(next, Ordering::SeqCst);
                         cfg.output_format = if next {
-                            config::OutputFormat::Preeti
+                            tlm_common::config::OutputFormat::Preeti
                         } else {
-                            config::OutputFormat::Unicode
+                            tlm_common::config::OutputFormat::Unicode
                         };
                         let _ = config::save(&cfg);
                         update_tray_ui(
@@ -2981,6 +3111,11 @@ fn main() {
                         let next = h.danda_item.is_checked();
                         danda_flag.store(next, Ordering::SeqCst);
                         cfg.danda = next;
+                        let _ = config::save(&cfg);
+                    } else if ev.id == *h.nepali_digits_item.id() {
+                        let next = h.nepali_digits_item.is_checked();
+                        nepali_digits_flag.store(next, Ordering::SeqCst);
+                        cfg.nepali_digits = next;
                         let _ = config::save(&cfg);
                     } else if ev.id == *h.chat_keep_item.id() {
                         let next = h.chat_keep_item.is_checked();
@@ -3067,6 +3202,7 @@ fn main() {
                         );
                     } else if ev.id == h.quit_id {
                         QUITTING.store(true, Ordering::SeqCst);
+                        shared_focus.request_refresh();
                         recording_hotkeys.store(false, Ordering::Release);
                         grab_controller.release_all();
                         if let Some(tx) = job_tx.take() {
@@ -3544,25 +3680,6 @@ mod tests {
         assert_eq!(errs.summary_for(true), None);
     }
 
-    #[test]
-    fn learned_words_deduplicate_case_insensitively() {
-        let mut user: Vec<(String, String)> = Vec::new();
-        assert_eq!(record_learned_word(&mut user, "Nepal", "नेपाल"), "nepal");
-        assert_eq!(user, vec![("nepal".into(), "नेपाल".into())]);
-
-        assert_eq!(record_learned_word(&mut user, "nepal", "नेपाल्"), "nepal");
-        assert_eq!(user, vec![("nepal".into(), "नेपाल्".into())]);
-
-        assert_eq!(record_learned_word(&mut user, "NEPAL", "नेपाल"), "nepal");
-        assert_eq!(user.len(), 1);
-        assert_eq!(user[0], ("nepal".into(), "नेपाल".into()));
-
-        // Also cleans up legacy mixed-case entries loaded from disk
-        let mut legacy = vec![("Nepal".to_string(), "नेपाल".to_string())];
-        record_learned_word(&mut legacy, "nepal", "नेपाल्");
-        assert_eq!(legacy, vec![("nepal".into(), "नेपाल्".into())]);
-    }
-
     struct MockInjector {
         replaced: Arc<Mutex<Vec<(usize, String)>>>,
     }
@@ -3876,6 +3993,7 @@ mod tests {
         let (tx, rx) = channel::<Job>();
         let enabled = AtomicBool::new(true);
         let preeti = AtomicBool::new(false);
+        let nepali_digits = AtomicBool::new(false);
         let reset_buf = AtomicBool::new(false);
         let commit_picked = AtomicBool::new(false);
         let excluded = RwLock::new(config::default_excluded_apps());
@@ -3887,20 +4005,14 @@ mod tests {
         let grab = GrabController::new();
         let mut ui_events = Vec::new();
 
-        let focus_state = Arc::new(Mutex::new(os_context::FocusContext {
-            app_id: Some("slack".into()),
-            display_name: Some("Slack".into()),
-            is_password_field: false,
-        }));
-        let focus_clone = focus_state.clone();
-        let mut listener = ListenerState {
-            mod_tracker: ModifierTracker::default(),
-            guard: InputGuard::default(),
-            focus_cache: os_context::FocusCache::with_query(Duration::from_millis(0), move |_| {
-                focus_clone.lock().unwrap().clone()
-            }),
-            suppressed_keys: Vec::new(),
-        };
+        let (shared_focus, _focus_rx) = os_context::SharedFocusState::with_initial(
+            os_context::FocusContext {
+                app_id: Some("slack".into()),
+                display_name: Some("Slack".into()),
+                is_password_field: false,
+            },
+        );
+        let mut listener = ListenerState::new(shared_focus.clone());
 
         macro_rules! feed {
             ($ev:expr) => {
@@ -3909,6 +4021,7 @@ mod tests {
                     &tx,
                     &enabled,
                     &preeti,
+                    &nepali_digits,
                     &reset_buf,
                     &commit_picked,
                     &excluded,
@@ -4092,7 +4205,11 @@ mod tests {
         enabled.store(false, Ordering::SeqCst);
         assert_eq!(feed!(InputEvent::KeyPress(Key::Escape)), KeyDecision::Pass);
         enabled.store(true, Ordering::SeqCst);
-        focus_state.lock().unwrap().is_password_field = true;
+        shared_focus.update(os_context::FocusContext {
+            app_id: Some("slack".into()),
+            display_name: Some("Slack".into()),
+            is_password_field: true,
+        });
         assert_eq!(feed!(InputEvent::KeyPress(Key::DownArrow)), KeyDecision::Pass);
     }
 
@@ -4155,6 +4272,7 @@ mod tests {
         let (tx, _rx) = channel::<Job>();
         let enabled = AtomicBool::new(true);
         let preeti = AtomicBool::new(false);
+        let nepali_digits = AtomicBool::new(false);
         let reset_buf = AtomicBool::new(false);
         let commit_picked = AtomicBool::new(false);
         let excluded = RwLock::new(config::default_excluded_apps());
@@ -4166,20 +4284,13 @@ mod tests {
         let grab = GrabController::new();
         let mut ui_events = Vec::new();
 
-        let focus_state = Arc::new(Mutex::new(os_context::FocusContext {
+        let (shared_focus, _refresh_rx) = os_context::SharedFocusState::new();
+        shared_focus.update(os_context::FocusContext {
             app_id: Some("slack".into()),
             display_name: Some("Slack".into()),
             is_password_field: false,
-        }));
-        let focus_clone = focus_state.clone();
-        let mut listener = ListenerState {
-            mod_tracker: ModifierTracker::default(),
-            guard: InputGuard::default(),
-            focus_cache: os_context::FocusCache::with_query(Duration::from_millis(0), move |_| {
-                focus_clone.lock().unwrap().clone()
-            }),
-            suppressed_keys: Vec::new(),
-        };
+        });
+        let mut listener = ListenerState::new(shared_focus.clone());
 
         macro_rules! feed {
             ($ev:expr) => {
@@ -4188,6 +4299,7 @@ mod tests {
                     &tx,
                     &enabled,
                     &preeti,
+                    &nepali_digits,
                     &reset_buf,
                     &commit_picked,
                     &excluded,
@@ -4208,11 +4320,11 @@ mod tests {
         assert_eq!(listener.guard.buf, "k");
 
         // 2. Switch to App B (Firefox) and toggle OFF via Ctrl+Alt+Space.
-        *focus_state.lock().unwrap() = os_context::FocusContext {
+        shared_focus.update(os_context::FocusContext {
             app_id: Some("firefox".into()),
             display_name: Some("Firefox".into()),
             is_password_field: false,
-        };
+        });
         ui_events.clear();
         assert_eq!(feed!(InputEvent::KeyPress(Key::ControlLeft)), KeyDecision::Pass);
         assert_eq!(feed!(InputEvent::KeyPress(Key::Alt)), KeyDecision::Pass);
@@ -4235,11 +4347,11 @@ mod tests {
         assert!(listener.guard.buf.is_empty());
 
         // 3. Switch back to App A (Slack): the VERY FIRST keystroke restores ON immediately.
-        *focus_state.lock().unwrap() = os_context::FocusContext {
+        shared_focus.update(os_context::FocusContext {
             app_id: Some("slack".into()),
             display_name: Some("Slack".into()),
             is_password_field: false,
-        };
+        });
         ui_events.clear();
         assert_eq!(feed!(InputEvent::KeyPress(Key::KeyN)), KeyDecision::Pass);
         assert!(enabled.load(Ordering::SeqCst));
@@ -4250,49 +4362,53 @@ mod tests {
         )));
 
         // 4. Self-app focus does not overwrite Slack's active state.
-        *focus_state.lock().unwrap() = os_context::FocusContext {
+        shared_focus.update(os_context::FocusContext {
             app_id: Some("tlm-desktop".into()),
             display_name: Some("TLM Desktop".into()),
             is_password_field: false,
-        };
+        });
         ui_events.clear();
         assert_eq!(feed!(InputEvent::ButtonPress(Some((5.0, 5.0)))), KeyDecision::Pass);
         assert!(enabled.load(Ordering::SeqCst));
         assert!(!ui_events.iter().any(|ev| matches!(ev, AppEvent::FocusChanged { .. })));
 
         // 5. Switch back to App B (Firefox): the VERY FIRST keystroke restores OFF immediately.
-        *focus_state.lock().unwrap() = os_context::FocusContext {
+        shared_focus.update(os_context::FocusContext {
             app_id: Some("firefox".into()),
             display_name: Some("Firefox".into()),
             is_password_field: false,
-        };
+        });
         assert_eq!(feed!(InputEvent::KeyPress(Key::KeyE)), KeyDecision::Pass);
         assert!(!enabled.load(Ordering::SeqCst));
         assert!(listener.guard.buf.is_empty());
 
         // 6. Excluded app precedence: Terminal is in excluded_apps, so typing stays paused even if enabled=true.
-        *focus_state.lock().unwrap() = os_context::FocusContext {
+        shared_focus.update(os_context::FocusContext {
             app_id: Some("com.apple.terminal".into()),
             display_name: Some("Terminal".into()),
             is_password_field: false,
-        };
+        });
         assert_eq!(feed!(InputEvent::KeyPress(Key::KeyL)), KeyDecision::Pass);
         assert!(enabled.load(Ordering::SeqCst));
         assert!(listener.guard.buf.is_empty(), "excluded app must override per-app enabled state");
 
         // 7. Password-field precedence: even in App A (enabled=true), password field pauses conversion.
-        *focus_state.lock().unwrap() = os_context::FocusContext {
+        shared_focus.update(os_context::FocusContext {
             app_id: Some("slack".into()),
             display_name: Some("Slack".into()),
             is_password_field: true,
-        };
+        });
         assert_eq!(feed!(InputEvent::KeyPress(Key::KeyP)), KeyDecision::Pass);
         assert!(enabled.load(Ordering::SeqCst));
         assert!(listener.guard.buf.is_empty(), "password field must override per-app enabled state");
 
         // 8. Focus-watcher desync recovery: if UI thread switched active_app to Firefox (OFF)
         // while listener still had last_app_id == Slack, first keystroke in Slack restores ON.
-        focus_state.lock().unwrap().is_password_field = false;
+        shared_focus.update(os_context::FocusContext {
+            app_id: Some("slack".into()),
+            display_name: Some("Slack".into()),
+            is_password_field: false,
+        });
         assert_eq!(sync_enabled_for_focus(&per_app, Some("firefox"), &enabled), Some(false));
         assert!(!enabled.load(Ordering::SeqCst));
         ui_events.clear();
@@ -4305,7 +4421,7 @@ mod tests {
         )));
 
         // 9. Wayland fallback (app_id: None) uses global enabled_flag and records global toggle.
-        *focus_state.lock().unwrap() = os_context::FocusContext::default();
+        shared_focus.update(os_context::FocusContext::default());
         ui_events.clear();
         assert_eq!(feed!(InputEvent::KeyPress(Key::ControlLeft)), KeyDecision::Pass);
         assert_eq!(feed!(InputEvent::KeyPress(Key::Alt)), KeyDecision::Pass);
@@ -4321,5 +4437,370 @@ mod tests {
                 per_app_recorded: false
             }
         )));
+    }
+
+    #[test]
+    fn nepali_digits_input_guard_listener_and_worker_behave_correctly() {
+        QUITTING.store(false, Ordering::SeqCst);
+        INJECTING.store(false, Ordering::SeqCst);
+
+        // 1. InputGuard: unshifted top-row & numpad digits emit KeyAction::Numeral when enabled,
+        //    keep Nepali dates and decimals working, and skip guarded / alphanumeric spans.
+        let mut guard = InputGuard::default();
+        assert!(matches!(
+            guard.handle_key_press_with_digits(Key::Num2, false, false, false, false, true),
+            KeyAction::Numeral('२')
+        ));
+        assert!(matches!(
+            guard.handle_key_press_with_digits(Key::Kp0, false, false, false, false, true),
+            KeyAction::Numeral('०')
+        ));
+        assert!(matches!(
+            guard.handle_key_press_with_digits(Key::Slash, false, false, false, false, true),
+            KeyAction::None
+        ));
+        assert!(matches!(
+            guard.handle_key_press_with_digits(Key::Num1, false, false, false, false, true),
+            KeyAction::Numeral('१')
+        ));
+        // Decimal point after digits does not trigger Convert (no danda) and next digit converts.
+        guard.handle_key_press_with_digits(Key::Space, false, false, false, false, true);
+        assert!(matches!(
+            guard.handle_key_press_with_digits(Key::Num1, false, false, false, false, true),
+            KeyAction::Numeral('१')
+        ));
+        assert!(matches!(
+            guard.handle_key_press_with_digits(Key::Dot, false, false, false, false, true),
+            KeyAction::None
+        ));
+        assert!(matches!(
+            guard.handle_key_press_with_digits(Key::Num5, false, false, false, false, true),
+            KeyAction::Numeral('५')
+        ));
+        // Shifted digit ('@') never converts and guards following digits in an email/handle.
+        guard.handle_key_press_with_digits(Key::Space, false, false, false, false, true);
+        assert!(matches!(
+            guard.handle_key_press_with_digits(Key::Num2, true, false, false, false, true),
+            KeyAction::None
+        ));
+        assert!(matches!(
+            guard.handle_key_press_with_digits(Key::Num9, false, false, false, false, true),
+            KeyAction::None
+        ));
+        // Alphanumeric identifier `v2` and `abc123` keep ASCII digits.
+        guard.handle_key_press_with_digits(Key::Space, false, false, false, false, true);
+        guard.handle_key_press_with_digits(Key::KeyV, false, false, false, false, true);
+        assert!(matches!(
+            guard.handle_key_press_with_digits(Key::Num2, false, false, false, false, true),
+            KeyAction::None
+        ));
+        // Filesystem path `/2082` keeps ASCII digits.
+        guard.handle_key_press_with_digits(Key::Space, false, false, false, false, true);
+        guard.handle_key_press_with_digits(Key::Slash, false, false, false, false, true);
+        assert!(matches!(
+            guard.handle_key_press_with_digits(Key::Num2, false, false, false, false, true),
+            KeyAction::None
+        ));
+
+        // 2. ListenerState: respects nepali_digits flag, Preeti mode, password/excluded apps,
+        //    and candidate selection precedence.
+        let (tx, rx) = channel::<Job>();
+        let enabled = AtomicBool::new(true);
+        let preeti = AtomicBool::new(false);
+        let nepali_digits = AtomicBool::new(true);
+        let reset_buf = AtomicBool::new(false);
+        let commit_picked = AtomicBool::new(false);
+        let excluded = RwLock::new(config::default_excluded_apps());
+        let per_app = RwLock::new(PerAppInputState::new(true, true));
+        let hotkeys = RwLock::new(Hotkeys::from_preset(HotkeyPreset::CtrlAlt));
+        let recording = AtomicBool::new(false);
+        let live = Mutex::new(LiveState::default());
+        let popup_bounds: SharedPopupBounds = Arc::new(Mutex::new(None));
+        let grab = GrabController::new();
+        let mut ui_events = Vec::new();
+
+        let (shared_focus, _refresh_rx) = os_context::SharedFocusState::new();
+        shared_focus.update(os_context::FocusContext {
+            app_id: Some("slack".into()),
+            display_name: Some("Slack".into()),
+            is_password_field: false,
+        });
+        let mut listener = ListenerState::new(shared_focus.clone());
+
+        macro_rules! feed {
+            ($ev:expr) => {
+                listener.handle_event(
+                    $ev,
+                    &tx,
+                    &enabled,
+                    &preeti,
+                    &nepali_digits,
+                    &reset_buf,
+                    &commit_picked,
+                    &excluded,
+                    &per_app,
+                    &hotkeys,
+                    &recording,
+                    &live,
+                    &popup_bounds,
+                    &grab,
+                    &mut |ev| ui_events.push(ev),
+                )
+            };
+        }
+
+        // Unicode mode + nepali_digits enabled -> queues Job::Numeral('८')
+        assert_eq!(feed!(InputEvent::KeyPress(Key::Num8)), KeyDecision::Pass);
+        assert!(matches!(rx.try_recv(), Ok(Job::Numeral('८'))));
+
+        // Preeti mode -> stays ASCII (no Job::Numeral)
+        preeti.store(true, Ordering::SeqCst);
+        assert_eq!(feed!(InputEvent::KeyPress(Key::Num8)), KeyDecision::Pass);
+        assert!(rx.try_recv().is_err());
+        preeti.store(false, Ordering::SeqCst);
+
+        // Password field -> stays ASCII
+        shared_focus.update(os_context::FocusContext {
+            app_id: Some("slack".into()),
+            display_name: Some("Slack".into()),
+            is_password_field: true,
+        });
+        assert_eq!(feed!(InputEvent::KeyPress(Key::Num8)), KeyDecision::Pass);
+        assert!(rx.try_recv().is_err());
+        shared_focus.update(os_context::FocusContext {
+            app_id: Some("slack".into()),
+            display_name: Some("Slack".into()),
+            is_password_field: false,
+        });
+
+        // Visible candidate popup: pressing '2' selects candidate #2 instead of inserting '२'
+        for k in [Key::KeyK, Key::KeyA, Key::KeyM] {
+            let _ = feed!(InputEvent::KeyPress(k));
+        }
+        {
+            let mut st = live.lock().unwrap();
+            st.roman = "kam".into();
+            st.candidates = vec!["काम".into(), "कम".into()];
+            st.selected = 0;
+        }
+        while rx.try_recv().is_ok() {}
+        assert_eq!(feed!(InputEvent::KeyPress(Key::Num2)), KeyDecision::Suppress);
+        assert!(matches!(rx.try_recv(), Ok(Job::CommitPick { idx: 1, .. })));
+
+        // 3. Worker: Job::Numeral replaces 1 ASCII char with the Devanagari numeral in Unicode mode,
+        //    skips in Preeti mode, and never loads the ML model.
+        let (w_tx, w_rx) = channel::<Job>();
+        let replaced = Arc::new(Mutex::new(Vec::new()));
+        let replaced_w = replaced.clone();
+        let w_preeti = Arc::new(AtomicBool::new(false));
+        let w_preeti_thread = w_preeti.clone();
+        let state = WorkerState::new(
+            Vec::new(),
+            None,
+            Arc::new(ErrorGate::new()),
+            None,
+            Arc::new(AtomicBool::new(true)),
+        );
+        let handle = std::thread::spawn(move || {
+            worker_with_deps(
+                w_rx,
+                state,
+                Arc::new(Mutex::new(LiveState::default())),
+                Arc::new(AtomicBool::new(true)),
+                w_preeti_thread,
+                Arc::new(AtomicU64::new(60)),
+                move || Ok(MockInjector { replaced: replaced_w.clone() }),
+                || None,
+            );
+        });
+        w_tx.send(Job::Numeral('२')).unwrap();
+        w_tx.send(Job::Numeral('०')).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        w_preeti.store(true, Ordering::SeqCst);
+        w_tx.send(Job::Numeral('८')).unwrap();
+        w_tx.send(Job::Quit).unwrap();
+        handle.join().unwrap();
+
+        let calls = replaced.lock().unwrap();
+        assert_eq!(*calls, vec![(1, "२".to_string()), (1, "०".to_string())]);
+    }
+
+    #[test]
+    fn handle_event_is_nonblocking_with_slow_focus_watcher_and_coalesces_refreshes() {
+        QUITTING.store(false, Ordering::SeqCst);
+        INJECTING.store(false, Ordering::SeqCst);
+
+        let (tx, _rx) = channel::<Job>();
+        let enabled = AtomicBool::new(true);
+        let preeti = AtomicBool::new(false);
+        let nepali_digits = AtomicBool::new(false);
+        let reset_buf = AtomicBool::new(false);
+        let commit_picked = AtomicBool::new(false);
+        let excluded = Arc::new(RwLock::new(config::default_excluded_apps()));
+        let per_app = RwLock::new(PerAppInputState::new(true, true));
+        let hotkeys = RwLock::new(Hotkeys::from_preset(HotkeyPreset::CtrlAlt));
+        let recording = AtomicBool::new(false);
+        let live = Mutex::new(LiveState::default());
+        let popup_bounds: SharedPopupBounds = Arc::new(Mutex::new(None));
+        let grab = GrabController::new();
+        let mut ui_events = Vec::new();
+
+        let (shared_focus, refresh_rx) = os_context::SharedFocusState::new();
+        let mut listener = ListenerState::new(shared_focus.clone());
+
+        let query_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let next_focus = Arc::new(Mutex::new(os_context::FocusContext {
+            app_id: Some("slack".into()),
+            display_name: Some("Slack".into()),
+            is_password_field: false,
+        }));
+        let watcher_quitting = Arc::new(AtomicBool::new(false));
+        let watcher_events = Arc::new(Mutex::new(Vec::<AppEvent>::new()));
+
+        let watcher_handle = {
+            let shared_focus = shared_focus.clone();
+            let excluded = excluded.clone();
+            let query_calls = query_calls.clone();
+            let next_focus = next_focus.clone();
+            let watcher_quitting = watcher_quitting.clone();
+            let watcher_events = watcher_events.clone();
+            std::thread::spawn(move || {
+                let focus_cache =
+                    os_context::FocusCache::with_query(Duration::from_millis(200), move |_| {
+                        query_calls.fetch_add(1, Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(50));
+                        next_focus.lock().unwrap().clone()
+                    });
+                run_focus_watcher_loop(
+                    focus_cache,
+                    shared_focus,
+                    refresh_rx,
+                    excluded,
+                    Duration::from_secs(5),
+                    &watcher_quitting,
+                    |ev| watcher_events.lock().unwrap().push(ev),
+                );
+            })
+        };
+
+        // Wait for the initial seed query (50 ms) to complete.
+        let seed_deadline = Instant::now() + Duration::from_secs(2);
+        while shared_focus.snapshot().app_id.as_deref() != Some("slack") {
+            assert!(
+                Instant::now() < seed_deadline,
+                "timed out waiting for initial focus seed"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(query_calls.load(Ordering::SeqCst), 1);
+
+        // Prepare a new focus target (excluded app) for the next refresh.
+        *next_focus.lock().unwrap() = os_context::FocusContext {
+            app_id: Some("code".into()),
+            display_name: Some("VS Code".into()),
+            is_password_field: false,
+        };
+
+        // Fire a burst of focus-refresh-triggering events through ListenerState::handle_event.
+        // Every single callback must return well under 1 ms despite the 50 ms query delay.
+        let burst_events = [
+            InputEvent::ButtonPress(Some((10.0, 10.0))),
+            InputEvent::KeyPress(Key::Tab),
+            InputEvent::KeyPress(Key::Return),
+            InputEvent::KeyPress(Key::KpReturn),
+            InputEvent::KeyPress(Key::ControlLeft),
+            InputEvent::KeyPress(Key::Tab),
+            InputEvent::KeyRelease(Key::ControlLeft),
+            InputEvent::ButtonPress(Some((20.0, 20.0))),
+            InputEvent::KeyPress(Key::Tab),
+            InputEvent::KeyPress(Key::Return),
+        ];
+        reset_buf.store(true, Ordering::SeqCst);
+        let excluded_ref = excluded.as_ref();
+        for ev in burst_events {
+            let started = Instant::now();
+            let _ = listener.handle_event(
+                ev,
+                &tx,
+                &enabled,
+                &preeti,
+                &nepali_digits,
+                &reset_buf,
+                &commit_picked,
+                excluded_ref,
+                &per_app,
+                &hotkeys,
+                &recording,
+                &live,
+                &popup_bounds,
+                &grab,
+                &mut |ui_ev| ui_events.push(ui_ev),
+            );
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed < Duration::from_millis(1),
+                "handle_event took {elapsed:?} for {ev:?}, expected < 1 ms"
+            );
+        }
+
+        // Wait for the background watcher to finish refreshing and update SharedFocusState.
+        let update_deadline = Instant::now() + Duration::from_secs(2);
+        while shared_focus.snapshot().app_id.as_deref() != Some("code") {
+            assert!(
+                Instant::now() < update_deadline,
+                "timed out waiting for async focus refresh"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Allow any single coalesced follow-up refresh to settle.
+        std::thread::sleep(Duration::from_millis(75));
+
+        // 10+ refresh triggers must coalesce into at most 2 background queries (+1 initial seed).
+        let total_calls = query_calls.load(Ordering::SeqCst);
+        assert!(
+            total_calls <= 3,
+            "expected refresh signals to coalesce (<= 3 queries including seed), got {total_calls}"
+        );
+
+        // Self-app focus must not overwrite SharedFocusState.
+        *next_focus.lock().unwrap() = os_context::FocusContext {
+            app_id: Some("tlm-desktop".into()),
+            display_name: Some("tlm-desktop".into()),
+            is_password_field: false,
+        };
+        shared_focus.request_refresh();
+        let before_self_calls = query_calls.load(Ordering::SeqCst);
+        let self_deadline = Instant::now() + Duration::from_secs(2);
+        while query_calls.load(Ordering::SeqCst) == before_self_calls {
+            assert!(
+                Instant::now() < self_deadline,
+                "timed out waiting for self-app refresh"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(60));
+        assert_eq!(
+            shared_focus.snapshot().app_id.as_deref(),
+            Some("code"),
+            "is_self_app focus must not overwrite shared snapshot"
+        );
+
+        // Clean shutdown via quitting flag + refresh wake-up.
+        watcher_quitting.store(true, Ordering::SeqCst);
+        shared_focus.request_refresh();
+        watcher_handle.join().expect("focus watcher exited cleanly");
+
+        let events = watcher_events.lock().unwrap();
+        assert!(
+            events.iter().any(|ev| matches!(
+                ev,
+                AppEvent::FocusChanged {
+                    app_id: Some(id),
+                    paused_reason: Some(_),
+                    ..
+                } if id == "code"
+            )),
+            "expected FocusChanged event for excluded app 'code'"
+        );
     }
 }
