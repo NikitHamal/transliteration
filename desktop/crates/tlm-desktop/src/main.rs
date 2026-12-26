@@ -67,6 +67,7 @@ const IDLE_SUBMENU_TITLE: &str = "Save Memory After";
 const FOCUS_POLL_INTERVAL: Duration = Duration::from_millis(350);
 const MAX_RECENT_APPS: usize = 8;
 const MAX_PAUSED_SUBMENU_APPS: usize = 12;
+const MAX_LEARNED_SUBMENU_WORDS: usize = 15;
 
 const IDLE_PRESETS: &[(&str, u64)] = &[
     ("15 seconds", 15),
@@ -169,6 +170,7 @@ enum AppEvent {
     ErrorState(ErrorKind),
     ClearError(ErrorKind),
     ClearDataError,
+    LearnedWordsChanged(Vec<(String, String)>),
     ShowPopup(PopupModel),
     HidePopup,
     PopupClicked(usize),
@@ -233,6 +235,7 @@ struct WorkerState {
     tools: Option<TextTools>,
     used: Instant,
     user: Vec<(String, String)>,
+    learned_path: PathBuf,
     dir: Option<PathBuf>,
     errors: Arc<ErrorGate>,
     proxy: Option<EventLoopProxy<AppEvent>>,
@@ -251,10 +254,17 @@ impl WorkerState {
             tools: None,
             used: Instant::now(),
             user,
+            learned_path: config::learned_path(),
             dir,
             errors,
             proxy,
         }
+    }
+
+    #[cfg(test)]
+    fn with_learned_path(mut self, path: PathBuf) -> Self {
+        self.learned_path = path;
+        self
     }
 
     fn send_event(&self, ev: AppEvent) {
@@ -361,6 +371,8 @@ enum Job {
     CommitPick { roman: String, idx: usize, extra_erase: usize },
     Cycle,
     Revert,
+    ForgetLearned(String),
+    ClearLearned,
     Warm,
     Tool(&'static str),
     RetrySetup,
@@ -374,6 +386,7 @@ struct Last {
     idx: usize,
     delimiter: Option<char>,
     shown: usize,
+    learned: bool,
 }
 
 fn candidate_digit(k: Key, shift: bool) -> Option<usize> {
@@ -547,7 +560,56 @@ fn record_learned(state: &mut WorkerState, roman: &str, word: &str) {
     if let Some(e) = state.engine.as_mut() {
         e.learn(&key, word);
     }
-    config::save_user(&state.user);
+    config::save_user_to(&state.learned_path, &state.user);
+    state.send_event(AppEvent::LearnedWordsChanged(state.user.clone()));
+}
+
+fn forget_learned(state: &mut WorkerState, roman: &str) -> bool {
+    let removed = config::forget_user_to(&state.learned_path, &mut state.user, roman);
+    if let Some(e) = state.engine.as_mut() {
+        e.forget(roman);
+    }
+    if removed {
+        state.send_event(AppEvent::LearnedWordsChanged(state.user.clone()));
+    }
+    removed
+}
+
+fn clear_learned(state: &mut WorkerState) -> usize {
+    let cleared = config::clear_user_to(&state.learned_path, &mut state.user);
+    if let Some(e) = state.engine.as_mut() {
+        e.clear_learned();
+    }
+    state.send_event(AppEvent::LearnedWordsChanged(state.user.clone()));
+    cleared
+}
+
+fn apply_cycle_or_revert<I: TextInjector>(
+    inj: &mut I,
+    state: &mut WorkerState,
+    l: &mut Last,
+    prev_word: &mut Option<String>,
+    cycle: bool,
+    use_danda: bool,
+    use_preeti: bool,
+) {
+    l.idx = if cycle { (l.idx + 1) % (l.cands.len() + 1) } else { l.cands.len() };
+    let is_cand = l.idx < l.cands.len();
+    let word = l.cands.get(l.idx).cloned().unwrap_or_else(|| l.roman.clone());
+    let text = format_committed_word(&word, l.delimiter, use_danda, use_preeti && is_cand);
+    inj.replace(l.shown, &text);
+    l.shown = text.chars().count();
+    if cycle && is_cand {
+        record_learned(state, &l.roman, &word);
+        l.learned = true;
+        *prev_word = Some(word);
+    } else {
+        if !cycle && l.learned {
+            forget_learned(state, &l.roman);
+            l.learned = false;
+        }
+        *prev_word = None;
+    }
 }
 
 enum KeyAction {
@@ -865,7 +927,7 @@ fn worker_with_deps<I, FInit, FFind>(
                 inj.replace(roman.chars().count() + extra_erase, &text);
                 record_learned(&mut state, &roman, &word);
                 prev_word = Some(word);
-                last = Some(Last { roman, cands, idx: picked_idx, delimiter: None, shown });
+                last = Some(Last { roman, cands, idx: picked_idx, delimiter: None, shown, learned: true });
             }
             Job::Convert { roman, delimiter, selected, typed } => {
                 last = None;
@@ -898,7 +960,8 @@ fn worker_with_deps<I, FInit, FFind>(
                     );
                 }
                 inj.replace(roman.chars().count() + 1 + extra.chars().count(), &format!("{text}{extra}"));
-                if picked_idx > 0 {
+                let learned = picked_idx > 0;
+                if learned {
                     record_learned(&mut state, &roman, &word);
                 }
                 prev_word = if matches!(delimiter, '.' | '?' | '!' | ';' | ':') {
@@ -906,23 +969,33 @@ fn worker_with_deps<I, FInit, FFind>(
                 } else {
                     Some(word)
                 };
-                last = Some(Last { roman, cands, idx: picked_idx, delimiter: Some(delimiter), shown });
+                last = Some(Last { roman, cands, idx: picked_idx, delimiter: Some(delimiter), shown, learned });
             }
             Job::Cycle | Job::Revert => {
                 let Some(l) = last.as_mut() else { continue };
                 let Some(inj) = ensure_injector(&mut enigo, &mut init_injector, &state) else { continue };
-                let cycle = matches!(job, Job::Cycle);
-                l.idx = if cycle { (l.idx + 1) % (l.cands.len() + 1) } else { l.cands.len() };
-                let is_cand = l.idx < l.cands.len();
-                let word = l.cands.get(l.idx).cloned().unwrap_or_else(|| l.roman.clone());
-                let text = format_committed_word(&word, l.delimiter, use_danda, use_preeti && is_cand);
-                inj.replace(l.shown, &text);
-                l.shown = text.chars().count();
-                if cycle && is_cand {
-                    record_learned(&mut state, &l.roman, &word);
-                    prev_word = Some(word);
-                } else {
-                    prev_word = None;
+                apply_cycle_or_revert(
+                    inj,
+                    &mut state,
+                    l,
+                    &mut prev_word,
+                    matches!(job, Job::Cycle),
+                    use_danda,
+                    use_preeti,
+                );
+            }
+            Job::ForgetLearned(roman) => {
+                forget_learned(&mut state, &roman);
+                if let Some(ref mut l) = last {
+                    if l.roman.eq_ignore_ascii_case(&roman) {
+                        l.learned = false;
+                    }
+                }
+            }
+            Job::ClearLearned => {
+                clear_learned(&mut state);
+                if let Some(ref mut l) = last {
+                    l.learned = false;
                 }
             }
         }
@@ -1133,19 +1206,47 @@ fn paused_submenu_entries(
     entries
 }
 
-fn open_config_file(cfg: &config::Config) {
-    let path = config::path();
-    if !path.exists() {
-        let _ = config::save(cfg);
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LearnedWordEntry {
+    roman: String,
+    word: String,
+    label: String,
+}
+
+fn learned_submenu_entries(
+    user: &[(String, String)],
+    max_entries: usize,
+) -> Vec<LearnedWordEntry> {
+    let mut entries = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    for (roman, word) in user.iter().rev() {
+        if entries.len() >= max_entries {
+            break;
+        }
+        let key = roman.trim().to_ascii_lowercase();
+        if key.is_empty() || word.is_empty() || seen.contains(&key) {
+            continue;
+        }
+        seen.push(key.clone());
+        let label = format!("{key} → {word}");
+        entries.push(LearnedWordEntry {
+            roman: key,
+            word: word.clone(),
+            label,
+        });
     }
+    entries
+}
+
+fn open_path_in_os(path: &std::path::Path, description: &str) {
     #[cfg(target_os = "macos")]
-    let res = std::process::Command::new("open").arg(&path).spawn();
+    let res = std::process::Command::new("open").arg(path).spawn();
     #[cfg(target_os = "linux")]
-    let res = std::process::Command::new("xdg-open").arg(&path).spawn();
+    let res = std::process::Command::new("xdg-open").arg(path).spawn();
     #[cfg(target_os = "windows")]
     let res = std::process::Command::new("cmd")
         .args(["/C", "start", ""])
-        .arg(&path)
+        .arg(path)
         .spawn();
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     let res: std::io::Result<std::process::Child> = Err(std::io::Error::new(
@@ -1154,8 +1255,24 @@ fn open_config_file(cfg: &config::Config) {
     ));
 
     if let Err(err) = res {
-        eprintln!("tlm-desktop: failed to open config file {}: {err}", path.display());
+        eprintln!("tlm-desktop: failed to open {description} {}: {err}", path.display());
     }
+}
+
+fn open_config_file(cfg: &config::Config) {
+    let path = config::path();
+    if !path.exists() {
+        let _ = config::save(cfg);
+    }
+    open_path_in_os(&path, "config file");
+}
+
+fn open_learned_words_file() {
+    let path = config::learned_path();
+    if !path.exists() {
+        config::save_user_to(&path, &[]);
+    }
+    open_path_in_os(&path, "learned words file");
 }
 
 fn tray_status_label(
@@ -1204,6 +1321,11 @@ struct TrayMenuHandles {
     paused_app_entries: Vec<PausedAppEntry>,
     reset_paused_apps_id: MenuId,
     open_config_id: MenuId,
+    learned_words_submenu: Submenu,
+    learned_word_items: Vec<(String, MenuItem)>,
+    learned_word_entries: Vec<LearnedWordEntry>,
+    clear_learned_words_id: MenuId,
+    open_learned_file_id: MenuId,
     preeti_item: CheckMenuItem,
     danda_item: CheckMenuItem,
     autostart_item: CheckMenuItem,
@@ -1271,6 +1393,37 @@ impl TrayMenuHandles {
         ]);
         self.paused_app_entries = entries;
     }
+
+    fn rebuild_learned_words_submenu(&mut self, entries: Vec<LearnedWordEntry>) {
+        if self.learned_word_entries == entries && !self.learned_words_submenu.items().is_empty() {
+            return;
+        }
+        while self.learned_words_submenu.remove_at(0).is_some() {}
+        self.learned_word_items.clear();
+
+        if entries.is_empty() {
+            let empty = MenuItem::new("No learned words yet", false, None);
+            let _ = self.learned_words_submenu.append(&empty);
+        } else {
+            for entry in &entries {
+                let item = MenuItem::new(&entry.label, true, None);
+                let _ = self.learned_words_submenu.append(&item);
+                self.learned_word_items.push((entry.roman.clone(), item));
+            }
+        }
+
+        let clear_item = MenuItem::new("Clear All Learned Words", !entries.is_empty(), None);
+        let open_file_item = MenuItem::new("Open Learned Words File", true, None);
+        self.clear_learned_words_id = clear_item.id().clone();
+        self.open_learned_file_id = open_file_item.id().clone();
+
+        let _ = self.learned_words_submenu.append_items(&[
+            &PredefinedMenuItem::separator(),
+            &clear_item,
+            &open_file_item,
+        ]);
+        self.learned_word_entries = entries;
+    }
 }
 
 fn build_tray_menu(
@@ -1280,6 +1433,7 @@ fn build_tray_menu(
     current_app_id: Option<&str>,
     current_display_name: Option<&str>,
     paused_entries: Vec<PausedAppEntry>,
+    learned_entries: Vec<LearnedWordEntry>,
 ) -> TrayMenuHandles {
     let menu = Menu::new();
     let is_preeti = cfg.output_format.is_preeti();
@@ -1303,6 +1457,7 @@ fn build_tray_menu(
     let pause_app_item = CheckMenuItem::new(pause_label, pause_enabled, pause_checked, None);
 
     let paused_apps_submenu = Submenu::new("Paused Apps", true);
+    let learned_words_submenu = Submenu::new("Learned Words", true);
 
     let preeti_item = CheckMenuItem::new("Preeti Output", true, is_preeti, None);
     let danda_item = CheckMenuItem::new("Convert '.' to Danda (।)", true, cfg.danda, None);
@@ -1376,6 +1531,7 @@ fn build_tray_menu(
         &toggle_item,
         &pause_app_item,
         &paused_apps_submenu,
+        &learned_words_submenu,
         &PredefinedMenuItem::separator(),
         &preeti_item,
         &danda_item,
@@ -1401,6 +1557,11 @@ fn build_tray_menu(
         paused_app_entries: Vec::new(),
         reset_paused_apps_id: MenuId::new("reset-paused-apps"),
         open_config_id: MenuId::new("open-config"),
+        learned_words_submenu,
+        learned_word_items: Vec::new(),
+        learned_word_entries: Vec::new(),
+        clear_learned_words_id: MenuId::new("clear-learned-words"),
+        open_learned_file_id: MenuId::new("open-learned-file"),
         preeti_item,
         danda_item,
         autostart_item,
@@ -1413,6 +1574,7 @@ fn build_tray_menu(
         quit_id,
     };
     handles.rebuild_paused_apps_submenu(paused_entries);
+    handles.rebuild_learned_words_submenu(learned_entries);
     handles
 }
 
@@ -2138,7 +2300,8 @@ fn main() {
     let popup_bounds: SharedPopupBounds = Arc::new(Mutex::new(None));
     let grab_controller = GrabController::new();
 
-    let state = WorkerState::new(config::load_user(), dir, errors.clone(), Some(proxy.clone()));
+    let initial_user = config::load_user();
+    let state = WorkerState::new(initial_user.clone(), dir, errors.clone(), Some(proxy.clone()));
     let (tx, rx) = channel::<Job>();
 
     let w_danda = danda_flag.clone();
@@ -2186,6 +2349,7 @@ fn main() {
     let mut current_display_name: Option<String> = None;
     let mut recent_apps: Vec<(String, String)> = Vec::new();
     let mut session_toggled_apps: Vec<(String, String)> = Vec::new();
+    let mut learned_words: Vec<(String, String)> = initial_user;
     let mut paused_reason: Option<String> = None;
     let mut job_tx = Some(tx);
     let mut tcp_lock = Some(tcp_lock);
@@ -2218,6 +2382,8 @@ fn main() {
                     &session_toggled_apps,
                     MAX_PAUSED_SUBMENU_APPS,
                 );
+                let learned_entries =
+                    learned_submenu_entries(&learned_words, MAX_LEARNED_SUBMENU_WORDS);
                 let built = build_tray_menu(
                     &cfg,
                     &active_errors,
@@ -2225,6 +2391,7 @@ fn main() {
                     current_app_id.as_deref(),
                     current_display_name.as_deref(),
                     entries,
+                    learned_entries,
                 );
                 let (state, tooltip) = tray_state_and_tooltip(
                     cfg.enabled,
@@ -2534,6 +2701,14 @@ fn main() {
                         cfg.hotkey_preset,
                     );
                 }
+                AppEvent::LearnedWordsChanged(next_user) => {
+                    learned_words = next_user;
+                    if let Some(ref mut h) = handles {
+                        let entries =
+                            learned_submenu_entries(&learned_words, MAX_LEARNED_SUBMENU_WORDS);
+                        h.rebuild_learned_words_submenu(entries);
+                    }
+                }
                 AppEvent::Menu(ev) => {
                     let Some(ref mut h) = handles else { return };
                     if ev.id == *h.retry_item.id() {
@@ -2703,6 +2878,21 @@ fn main() {
                         );
                     } else if ev.id == h.open_config_id {
                         open_config_file(&cfg);
+                    } else if ev.id == h.clear_learned_words_id {
+                        if let Some(ref tx) = job_tx {
+                            let _ = tx.send(Job::ClearLearned);
+                        }
+                    } else if ev.id == h.open_learned_file_id {
+                        open_learned_words_file();
+                    } else if let Some(roman) = h
+                        .learned_word_items
+                        .iter()
+                        .find(|(_, item)| ev.id == *item.id())
+                        .map(|(r, _)| r.clone())
+                    {
+                        if let Some(ref tx) = job_tx {
+                            let _ = tx.send(Job::ForgetLearned(roman));
+                        }
                     } else if let Some((app_id, want_pause)) = h
                         .paused_app_items
                         .iter()
@@ -3871,5 +4061,168 @@ mod tests {
         enabled.store(true, Ordering::SeqCst);
         focus_state.lock().unwrap().is_password_field = true;
         assert_eq!(feed!(InputEvent::KeyPress(Key::DownArrow)), KeyDecision::Pass);
+    }
+
+    #[test]
+    fn revert_unlearns_newly_learned_commit_and_cycle_but_preserves_prior_learned_mapping() {
+        std::env::set_var("TLM_NO_NOTIFY", "1");
+        let dir = std::env::temp_dir().join(format!("tlm-desktop-revert-{}", std::process::id()));
+        let lp = dir.join("learned.tsv");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let replaced = Arc::new(Mutex::new(Vec::new()));
+        let mut inj = MockInjector { replaced: replaced.clone() };
+
+        // 1. Reverting a newly learned CommitPick / non-default Convert forgets the word
+        let mut state = WorkerState::new(Vec::new(), None, Arc::new(ErrorGate::new()), None)
+            .with_learned_path(lp.clone());
+        record_learned(&mut state, "kam", "कम");
+        assert_eq!(tlm_common::config::load_user_from(&lp), vec![("kam".into(), "कम".into())]);
+
+        let mut prev_word = Some("कम".to_string());
+        let mut last = Last {
+            roman: "kam".into(),
+            cands: vec!["काम".into(), "कम".into(), "कम्".into()],
+            idx: 1,
+            delimiter: Some(' '),
+            shown: "कम ".chars().count(),
+            learned: true,
+        };
+        apply_cycle_or_revert(&mut inj, &mut state, &mut last, &mut prev_word, false, true, false);
+        assert_eq!(replaced.lock().unwrap().last().unwrap().1, "kam ");
+        assert!(prev_word.is_none());
+        assert!(!last.learned);
+        assert!(state.user.is_empty());
+        assert!(tlm_common::config::load_user_from(&lp).is_empty());
+
+        // 2. Reverting a default Convert (learned == false) must NOT erase an earlier learned mapping
+        record_learned(&mut state, "kam", "कम");
+        let mut prev_word = Some("कम".to_string());
+        let mut last_unlearned = Last {
+            roman: "kam".into(),
+            cands: vec!["कम".into(), "काम".into()],
+            idx: 0,
+            delimiter: Some(' '),
+            shown: "कम ".chars().count(),
+            learned: false,
+        };
+        apply_cycle_or_revert(&mut inj, &mut state, &mut last_unlearned, &mut prev_word, false, true, false);
+        assert_eq!(replaced.lock().unwrap().last().unwrap().1, "kam ");
+        assert_eq!(state.user, vec![("kam".into(), "कम".into())]);
+        assert_eq!(tlm_common::config::load_user_from(&lp), vec![("kam".into(), "कम".into())]);
+
+        // 3. Cycling to a candidate learns it, and then reverting forgets it
+        let mut last_cycle = Last {
+            roman: "nepal".into(),
+            cands: vec!["नेपाल".into(), "नेपाल्".into()],
+            idx: 0,
+            delimiter: Some(' '),
+            shown: "नेपाल ".chars().count(),
+            learned: false,
+        };
+        apply_cycle_or_revert(&mut inj, &mut state, &mut last_cycle, &mut prev_word, true, true, false);
+        assert!(last_cycle.learned);
+        assert_eq!(prev_word.as_deref(), Some("नेपाल्"));
+        assert!(tlm_common::config::load_user_from(&lp)
+            .iter()
+            .any(|(r, w)| r == "nepal" && w == "नेपाल्"));
+
+        apply_cycle_or_revert(&mut inj, &mut state, &mut last_cycle, &mut prev_word, false, true, false);
+        assert!(!last_cycle.learned);
+        assert_eq!(replaced.lock().unwrap().last().unwrap().1, "nepal ");
+        assert_eq!(state.user, vec![("kam".into(), "कम".into())]);
+        assert_eq!(tlm_common::config::load_user_from(&lp), vec![("kam".into(), "कम".into())]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn worker_forget_and_clear_learned_preserve_lazy_model_loading() {
+        std::env::set_var("TLM_NO_NOTIFY", "1");
+        QUITTING.store(false, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("tlm-desktop-lazy-forget-{}", std::process::id()));
+        let lp = dir.join("learned.tsv");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let initial = vec![
+            ("kam".to_string(), "कम".to_string()),
+            ("nepal".to_string(), "नेपाल्".to_string()),
+        ];
+        config::save_user_to(&lp, &initial);
+
+        let find_calls = Arc::new(AtomicU64::new(0));
+        let find_calls_w = find_calls.clone();
+        let replaced = Arc::new(Mutex::new(Vec::new()));
+        let replaced_w = replaced.clone();
+
+        let (tx, rx) = channel::<Job>();
+        let state = WorkerState::new(initial, None, Arc::new(ErrorGate::new()), None)
+            .with_learned_path(lp.clone());
+        assert!(!state.is_loaded());
+
+        let live = Arc::new(Mutex::new(LiveState::default()));
+        let danda = Arc::new(AtomicBool::new(true));
+        let preeti = Arc::new(AtomicBool::new(false));
+        let idle_secs = Arc::new(AtomicU64::new(60));
+
+        let handle = std::thread::spawn(move || {
+            worker_with_deps(
+                rx,
+                state,
+                live,
+                danda,
+                preeti,
+                idle_secs,
+                move || Ok(MockInjector { replaced: replaced_w.clone() }),
+                move || {
+                    find_calls_w.fetch_add(1, Ordering::SeqCst);
+                    None
+                },
+            );
+        });
+
+        tx.send(Job::ForgetLearned("KAM".into())).unwrap();
+        // Wait briefly for ForgetLearned to flush to disk
+        for _ in 0..50 {
+            if tlm_common::config::load_user_from(&lp).len() == 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            tlm_common::config::load_user_from(&lp),
+            vec![("nepal".to_string(), "नेपाल्".to_string())]
+        );
+
+        tx.send(Job::ClearLearned).unwrap();
+        tx.send(Job::Quit).unwrap();
+        handle.join().expect("worker joins cleanly");
+
+        assert!(tlm_common::config::load_user_from(&lp).is_empty());
+        assert_eq!(find_calls.load(Ordering::SeqCst), 0, "must not load model data");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn learned_submenu_entries_orders_most_recent_first_deduplicates_and_caps_at_15() {
+        assert!(learned_submenu_entries(&[], MAX_LEARNED_SUBMENU_WORDS).is_empty());
+
+        let mut user = Vec::new();
+        for i in 1..=20 {
+            user.push((format!("word{i}"), format!("शब्द{i}")));
+        }
+        // Add a duplicate of an older word in mixed case as the most recent entry
+        user.push(("Word2".to_string(), "नयाँ२".to_string()));
+
+        let entries = learned_submenu_entries(&user, MAX_LEARNED_SUBMENU_WORDS);
+        assert_eq!(entries.len(), 15);
+        assert_eq!(entries[0].roman, "word2");
+        assert_eq!(entries[0].word, "नयाँ२");
+        assert_eq!(entries[0].label, "word2 → नयाँ२");
+        assert_eq!(entries[1].roman, "word20");
+        assert_eq!(entries[14].roman, "word7");
+        // Ensure no duplicate "word2" appears later in the list
+        assert_eq!(entries.iter().filter(|e| e.roman == "word2").count(), 1);
     }
 }

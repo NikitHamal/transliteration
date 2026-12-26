@@ -34,18 +34,22 @@ pub const MOD_MOD1_MASK: u32 = 1 << 3; // Alt
 pub const MOD_SUPER_MASK: u32 = 1 << 26;
 pub const MOD_RELEASE_MASK: u32 = 1 << 30;
 
-/// IBus panel property keys and states.
+/// IBus panel property keys, types, and states.
 pub const PROP_PREETI: &str = "tlm.preeti";
 pub const PROP_DANDA: &str = "tlm.danda";
+pub const PROP_CLEAR_LEARNED: &str = "tlm.clear_learned";
+pub const PROP_TYPE_NORMAL: u32 = 0;
+pub const PROP_TYPE_TOGGLE: u32 = 1;
 pub const PROP_STATE_UNCHECKED: u32 = 0;
 pub const PROP_STATE_CHECKED: u32 = 1;
 
 pub const MAX_CANDIDATES: usize = 5;
 
-/// Descriptor for an IBus panel toggle property.
+/// Descriptor for an IBus panel property (toggle or normal action).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PanelProperty {
     pub key: &'static str,
+    pub prop_type: u32,
     pub label: &'static str,
     pub tooltip: &'static str,
     pub checked: bool,
@@ -123,6 +127,22 @@ impl EngineBackend {
             Self::Real(e) => e.learn(roman, word),
             #[cfg(test)]
             Self::Mock(m) => m.learn(roman, word),
+        }
+    }
+
+    fn forget(&mut self, roman: &str) {
+        match self {
+            Self::Real(e) => e.forget(roman),
+            #[cfg(test)]
+            Self::Mock(m) => m.forget(roman),
+        }
+    }
+
+    fn clear_learned(&mut self) {
+        match self {
+            Self::Real(e) => e.clear_learned(),
+            #[cfg(test)]
+            Self::Mock(m) => m.clear_learned(),
         }
     }
 }
@@ -244,24 +264,54 @@ impl SharedEngine {
         config::save_user_to(&self.learned_path, &self.user);
     }
 
+    #[allow(dead_code)]
+    pub fn forget(&mut self, roman: &str) -> bool {
+        let removed = config::forget_user_to(&self.learned_path, &mut self.user, roman);
+        if let Some(e) = self.backend.as_mut() {
+            e.forget(roman);
+        }
+        removed
+    }
+
+    pub fn clear_learned(&mut self) -> usize {
+        let cleared = config::clear_user_to(&self.learned_path, &mut self.user);
+        if let Some(e) = self.backend.as_mut() {
+            e.clear_learned();
+        }
+        cleared
+    }
+
     pub fn panel_properties(&self) -> Vec<PanelProperty> {
         vec![
             PanelProperty {
                 key: PROP_PREETI,
+                prop_type: PROP_TYPE_TOGGLE,
                 label: "Preeti Output",
                 tooltip: "Output Nepali text in Preeti encoding instead of Unicode",
                 checked: self.config.output_format.is_preeti(),
             },
             PanelProperty {
                 key: PROP_DANDA,
+                prop_type: PROP_TYPE_TOGGLE,
                 label: "Convert '.' to Danda (।)",
                 tooltip: "Convert period to Nepali danda after Devanagari words",
                 checked: self.config.danda,
             },
+            PanelProperty {
+                key: PROP_CLEAR_LEARNED,
+                prop_type: PROP_TYPE_NORMAL,
+                label: "Clear Learned Words",
+                tooltip: "Forget all learned Nepali word choices",
+                checked: false,
+            },
         ]
     }
 
-    pub fn activate_property(&mut self, prop_name: &str, prop_state: u32) -> Option<PanelProperty> {
+    pub fn activate_property(
+        &mut self,
+        prop_name: &str,
+        prop_state: u32,
+    ) -> (Option<PanelProperty>, Vec<Action>) {
         let checked = prop_state == PROP_STATE_CHECKED;
         match prop_name {
             PROP_PREETI => {
@@ -274,12 +324,31 @@ impl SharedEngine {
             PROP_DANDA => {
                 self.config.danda = checked;
             }
-            _ => return None,
+            PROP_CLEAR_LEARNED => {
+                let cleared = self.clear_learned();
+                let body = if cleared == 0 {
+                    "No learned words were saved.".to_string()
+                } else if cleared == 1 {
+                    "Removed 1 learned word.".to_string()
+                } else {
+                    format!("Removed {cleared} learned words.")
+                };
+                return (
+                    None,
+                    vec![Action::Notify {
+                        title: "Learned words cleared".to_string(),
+                        body,
+                    }],
+                );
+            }
+            _ => return (None, Vec::new()),
         }
         let _ = config::save_to(&self.config_path, &self.config);
-        self.panel_properties()
+        let updated = self
+            .panel_properties()
             .into_iter()
-            .find(|p| p.key == prop_name)
+            .find(|p| p.key == prop_name);
+        (updated, Vec::new())
     }
 
     #[cfg(test)]
@@ -352,7 +421,11 @@ impl IbusEngineState {
         self.shared.lock().unwrap().panel_properties()
     }
 
-    pub fn activate_property(&self, prop_name: &str, prop_state: u32) -> Option<PanelProperty> {
+    pub fn activate_property(
+        &self,
+        prop_name: &str,
+        prop_state: u32,
+    ) -> (Option<PanelProperty>, Vec<Action>) {
         self.shared
             .lock()
             .unwrap()
@@ -809,6 +882,14 @@ mod tests {
         pub(super) fn learn(&mut self, roman: &str, word: &str) {
             self.learned.insert(roman.to_ascii_lowercase(), word.to_string());
         }
+
+        pub(super) fn forget(&mut self, roman: &str) {
+            self.learned.remove(&roman.to_ascii_lowercase());
+        }
+
+        pub(super) fn clear_learned(&mut self) {
+            self.learned.clear();
+        }
     }
 
     fn temp_path(tag: &str, ext: &str) -> PathBuf {
@@ -1037,22 +1118,27 @@ mod tests {
         let st = IbusEngineState::new(Arc::clone(&shared));
 
         let props = st.panel_properties();
-        assert_eq!(props.len(), 2);
+        assert_eq!(props.len(), 3);
+        assert_eq!(props[0].prop_type, PROP_TYPE_TOGGLE);
         assert!(!props[0].checked); // Preeti off
+        assert_eq!(props[1].prop_type, PROP_TYPE_TOGGLE);
         assert!(props[1].checked); // Danda on
+        assert_eq!(props[2].key, PROP_CLEAR_LEARNED);
+        assert_eq!(props[2].prop_type, PROP_TYPE_NORMAL);
+        assert!(!props[2].checked);
 
         // Enable Preeti via PropertyActivate
-        let updated = st
-            .activate_property(PROP_PREETI, PROP_STATE_CHECKED)
-            .expect("preeti property should update");
+        let (updated, actions) = st.activate_property(PROP_PREETI, PROP_STATE_CHECKED);
+        let updated = updated.expect("preeti property should update");
         assert!(updated.checked);
+        assert!(actions.is_empty());
         assert_eq!(shared.lock().unwrap().config().output_format, OutputFormat::Preeti);
 
         // Disable Danda via PropertyActivate
-        let updated = st
-            .activate_property(PROP_DANDA, PROP_STATE_UNCHECKED)
-            .expect("danda property should update");
+        let (updated, actions) = st.activate_property(PROP_DANDA, PROP_STATE_UNCHECKED);
+        let updated = updated.expect("danda property should update");
         assert!(!updated.checked);
+        assert!(actions.is_empty());
         assert!(!shared.lock().unwrap().config().danda);
 
         // Persisted to config file
@@ -1067,6 +1153,97 @@ mod tests {
                 assert!(!p.tooltip.contains(forbidden));
             }
         }
+
+        let _ = std::fs::remove_file(&cp);
+        let _ = std::fs::remove_file(&lp);
+    }
+
+    #[test]
+    fn clear_learned_property_resets_loaded_engine_disk_and_notifies() {
+        let (shared, cp, lp) = mock_shared("clear-loaded", Config::default());
+        let mut st = IbusEngineState::new(Arc::clone(&shared));
+
+        // Learn candidate #3 ("कम्") for "kam"
+        for ch in "kam".chars() {
+            st.process_key_event(ch as u32, 0);
+        }
+        assert_eq!(st.candidates()[0], "काम");
+        let third = st.candidates()[2].clone();
+        let (handled, _) = st.process_key_event('3' as u32, 0);
+        assert!(handled);
+
+        // Confirm it is promoted in memory and persisted on disk
+        for ch in "kam".chars() {
+            st.process_key_event(ch as u32, 0);
+        }
+        assert_eq!(st.candidates()[0], third);
+        st.reset();
+        assert_eq!(config::load_user_from(&lp), vec![("kam".into(), third.clone())]);
+
+        // Activate "Clear Learned Words" from the IBus panel
+        let (updated, actions) = st.activate_property(PROP_CLEAR_LEARNED, PROP_STATE_UNCHECKED);
+        assert!(updated.is_none());
+        assert_eq!(actions.len(), 1);
+        match &actions[0] {
+            Action::Notify { title, body } => {
+                assert_eq!(title, "Learned words cleared");
+                assert!(body.contains("1"));
+                for forbidden in ["tlm-ibus", "learned.tsv", "TransliterationLM"] {
+                    assert!(!title.contains(forbidden) && !body.contains(forbidden));
+                }
+            }
+            other => panic!("expected Notify action, got {other:?}"),
+        }
+
+        // Disk and in-memory engine are both cleared; default ranking is restored
+        assert!(config::load_user_from(&lp).is_empty());
+        for ch in "kam".chars() {
+            st.process_key_event(ch as u32, 0);
+        }
+        assert_eq!(st.candidates()[0], "काम");
+
+        let _ = std::fs::remove_file(&cp);
+        let _ = std::fs::remove_file(&lp);
+    }
+
+    #[test]
+    fn forget_and_clear_learned_work_while_backend_is_unloaded() {
+        let cp = temp_path("clear-unloaded", "cfg");
+        let lp = temp_path("clear-unloaded", "tsv");
+        let _ = std::fs::remove_file(&cp);
+        let _ = std::fs::remove_file(&lp);
+
+        config::save_user_to(
+            &lp,
+            &[
+                ("kam".to_string(), "कम".to_string()),
+                ("nepal".to_string(), "नेपाल्".to_string()),
+            ],
+        );
+
+        let shared = Arc::new(Mutex::new(SharedEngine::new(
+            None,
+            cp.clone(),
+            lp.clone(),
+            Config::default(),
+        )));
+        assert!(!shared.lock().unwrap().is_loaded());
+
+        // Single-word forget updates memory and disk without loading the backend
+        assert!(shared.lock().unwrap().forget("KAM"));
+        assert!(!shared.lock().unwrap().is_loaded());
+        assert_eq!(
+            config::load_user_from(&lp),
+            vec![("nepal".to_string(), "नेपाल्".to_string())]
+        );
+
+        // Panel Clear Learned Words clears remaining entries without loading the backend
+        let st = IbusEngineState::new(Arc::clone(&shared));
+        let (updated, actions) = st.activate_property(PROP_CLEAR_LEARNED, PROP_STATE_UNCHECKED);
+        assert!(updated.is_none());
+        assert_eq!(actions.len(), 1);
+        assert!(!shared.lock().unwrap().is_loaded());
+        assert!(config::load_user_from(&lp).is_empty());
 
         let _ = std::fs::remove_file(&cp);
         let _ = std::fs::remove_file(&lp);

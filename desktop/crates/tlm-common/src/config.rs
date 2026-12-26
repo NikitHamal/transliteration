@@ -88,6 +88,41 @@ pub fn save_user_to(p: &Path, list: &[(String, String)]) {
     let _ = fs::write(p, text);
 }
 
+/// Removes a learned word (case-insensitively) from `list` and updates the default `learned.tsv` if removed.
+pub fn forget_user(list: &mut Vec<(String, String)>, roman: &str) -> bool {
+    forget_user_to(&learned_path(), list, roman)
+}
+
+/// Removes a learned word (case-insensitively) from `list` and writes the updated list to `p` if removed.
+pub fn forget_user_to(p: &Path, list: &mut Vec<(String, String)>, roman: &str) -> bool {
+    let key = roman.trim().to_ascii_lowercase();
+    if key.is_empty() {
+        return false;
+    }
+    let before = list.len();
+    list.retain(|(r, _)| r.to_ascii_lowercase() != key);
+    let removed = list.len() != before;
+    if removed {
+        save_user_to(p, list);
+    }
+    removed
+}
+
+/// Clears all learned words from `list` and empties the default `learned.tsv`.
+/// Returns the number of entries cleared from `list`.
+pub fn clear_user(list: &mut Vec<(String, String)>) -> usize {
+    clear_user_to(&learned_path(), list)
+}
+
+/// Clears all learned words from `list` and writes an empty file to `p`.
+/// Returns the number of entries cleared from `list`.
+pub fn clear_user_to(p: &Path, list: &mut Vec<(String, String)>) -> usize {
+    let count = list.len();
+    list.clear();
+    save_user_to(p, list);
+    count
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -200,6 +235,48 @@ mod tests {
                 ("another".to_string(), "अर्को".to_string()),
             ]
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn forget_and_clear_user_synchronize_memory_and_disk() {
+        let dir = std::env::temp_dir().join(format!("tlm-common-forget-{}", std::process::id()));
+        let file = dir.join("learned.tsv");
+        let _ = fs::remove_dir_all(&dir);
+
+        let mut list = vec![
+            ("Nepal".to_string(), "नेपाल".to_string()),
+            ("kam".to_string(), "कम".to_string()),
+            ("namaste".to_string(), "नमस्ते".to_string()),
+        ];
+        save_user_to(&file, &list);
+
+        // Absent word is a no-op
+        assert!(!forget_user_to(&file, &mut list, "missing"));
+        assert!(!forget_user_to(&file, &mut list, "   "));
+        assert_eq!(list.len(), 3);
+
+        // Case-insensitive removal updates both in-memory list and learned.tsv
+        assert!(forget_user_to(&file, &mut list, "nepal"));
+        assert_eq!(
+            list,
+            vec![
+                ("kam".to_string(), "कम".to_string()),
+                ("namaste".to_string(), "नमस्ते".to_string()),
+            ]
+        );
+        assert_eq!(load_user_from(&file), list);
+
+        // Clear all empties both in-memory list and learned.tsv
+        assert_eq!(clear_user_to(&file, &mut list), 2);
+        assert!(list.is_empty());
+        assert!(load_user_from(&file).is_empty());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "");
+
+        // Clearing an already-empty list returns 0 and keeps file empty
+        assert_eq!(clear_user_to(&file, &mut list), 0);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "");
 
         let _ = fs::remove_dir_all(&dir);
     }

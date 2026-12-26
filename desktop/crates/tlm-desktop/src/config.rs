@@ -488,12 +488,29 @@ pub fn save_to(p: &Path, cfg: &Config) -> io::Result<()> {
 }
 
 /// Words the user picked by hand: `roman<TAB>devanagari` per line.
+pub fn learned_path() -> PathBuf {
+    tlm_common::config::learned_path()
+}
+
 pub fn load_user() -> Vec<(String, String)> {
     tlm_common::config::load_user()
 }
 
+#[allow(dead_code)]
 pub fn save_user(list: &[(String, String)]) {
     tlm_common::config::save_user(list);
+}
+
+pub fn save_user_to(p: &Path, list: &[(String, String)]) {
+    tlm_common::config::save_user_to(p, list);
+}
+
+pub fn forget_user_to(p: &Path, list: &mut Vec<(String, String)>, roman: &str) -> bool {
+    tlm_common::config::forget_user_to(p, list, roman)
+}
+
+pub fn clear_user_to(p: &Path, list: &mut Vec<(String, String)>) -> usize {
+    tlm_common::config::clear_user_to(p, list)
 }
 
 #[cfg(test)]

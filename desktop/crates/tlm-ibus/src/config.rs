@@ -139,6 +139,14 @@ pub fn save_user_to(p: &Path, list: &[(String, String)]) {
     tlm_common::config::save_user_to(p, list);
 }
 
+pub fn forget_user_to(p: &Path, list: &mut Vec<(String, String)>, roman: &str) -> bool {
+    tlm_common::config::forget_user_to(p, list, roman)
+}
+
+pub fn clear_user_to(p: &Path, list: &mut Vec<(String, String)>) -> usize {
+    tlm_common::config::clear_user_to(p, list)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
