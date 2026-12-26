@@ -1,11 +1,12 @@
 // Convert view: whole-sentence conversion with Byakaran, per-word alternatives menu, learned choices, .docx conversion, swap, HTML export, and Preeti preview.
 import { core, whenReady, onStatus, registerCommand, $ } from './core.js';
 import { S, set, prefs, doc, onChange } from './store.js';
-import { h, icon, seg, openMenu, closeMenu, openContext, toast, copyText, download, mountRecoveryBanner } from './ui.js';
+import { h, icon, seg, select, openMenu, closeMenu, openContext, toast, copyText, download, mountRecoveryBanner } from './ui.js';
 import { romanize, WORD_RE } from './tools.js';
-import { preetiToUnicode, unicodeToPreeti } from './preeti.js';
+import { preetiToUnicode, unicodeToPreeti, legacyToUnicode, getLegacyFonts, getLegacyFont } from './preeti.js';
 import {
   convertDocx,
+  formatFontSummary,
   DOCX_MIME,
   MAX_DOCX_BYTES,
   stripHtmlTags,
@@ -17,9 +18,10 @@ const sin = $('sin'), sout = $('sout');
 const dropZone = $('s-drop-zone'), fileIn = $('s-file');
 const fileBar = $('s-file-bar'), fileNameEl = $('s-file-name'), fileMetaEl = $('s-file-meta'), fileRestoreBtn = $('s-file-restore');
 const sinPreview = $('sin-preview'), previewBtn = $('s-preview'), stripHtmlBtn = $('s-strip-html');
+const legacyFontHost = $('legacy-font-host'), legacyTargetBadge = $('legacy-target-badge'), docxNoticeEl = $('s-docx-notice');
 
 let segs = [], timer = 0, rseq = 0, active = false, saveT = 0, flashRaf = 0;
-let docxState = null; // { name, buffer, blob, dir, convertedRuns, totalRuns, untouchedRuns, sourceText, outputText, detached }
+let docxState = null; // { name, buffer, blob, dir, convertedRuns, totalRuns, untouchedRuns, fontSummary, sourceText, outputText, detached }
 
 const outText = () => segs.map((s) => s.out).join('');
 const baseName = () => {
@@ -35,30 +37,105 @@ const baseName = () => {
 };
 const dlName = (ext = 'txt') => `${baseName()}.${ext}`;
 const blocksLabel = (n) => `${n} text block${n === 1 ? '' : 's'}`;
+const supportedFontsText = () => getLegacyFonts().map((f) => f.label).join(', ');
+const activeLegacyFontId = () => (S.legacyFont && S.legacyFont !== 'auto' && getLegacyFont(S.legacyFont) ? S.legacyFont : 'preeti');
+const activeLegacyFontLabel = () => {
+  if (!S.legacyFont || S.legacyFont === 'auto') return 'Legacy Nepali';
+  return getLegacyFont(S.legacyFont)?.label || 'Preeti';
+};
+
+function formatDetailedFontTooltip(summary, dirValue) {
+  if (!summary || dirValue !== 'preeti2uni') return '';
+  const parts = [];
+  const convEntries = Object.entries(summary.converted || {});
+  if (convEntries.length) {
+    parts.push(`Converted: ${convEntries.map(([k, v]) => `${k} (${v})`).join(', ')}`);
+  }
+  const skipEntries = Object.entries(summary.skippedCounts || {});
+  if (skipEntries.length) {
+    parts.push(`Skipped: ${skipEntries.map(([k, v]) => `${k} (${v})`).join(', ')}`);
+  }
+  return parts.join(' · ');
+}
+
+function renderDocxNotice() {
+  if (!docxNoticeEl) return;
+  if (!docxState || docxState.detached || docxState.dir !== 'preeti2uni') {
+    docxNoticeEl.hidden = true;
+    docxNoticeEl.replaceChildren();
+    return;
+  }
+  const unrecognized = docxState.fontSummary?.unrecognizedSkipped || [];
+  if (docxState.convertedRuns > 0 && unrecognized.length > 0) {
+    const label = unrecognized.length === 1 ? 'font' : 'fonts';
+    docxNoticeEl.replaceChildren(
+      icon('alert', 'ic'),
+      h('span', {}, `Skipped unrecognized ${label}: ${unrecognized.join(', ')}. Supported legacy fonts: ${supportedFontsText()}.`),
+    );
+    docxNoticeEl.hidden = false;
+    return;
+  }
+  docxNoticeEl.hidden = true;
+  docxNoticeEl.replaceChildren();
+}
 
 function renderFileBar() {
   if (!docxState) {
     fileBar.hidden = true;
-    fileBar.classList.remove('is-detached');
+    fileBar.classList.remove('is-detached', 'is-warn');
     fileNameEl.textContent = '';
     fileMetaEl.textContent = '';
+    fileMetaEl.removeAttribute('title');
     if (fileRestoreBtn) fileRestoreBtn.hidden = true;
+    renderDocxNotice();
     return;
   }
   fileBar.hidden = false;
+  const summary = docxState.fontSummary;
+  const convertedFonts = Object.keys(summary?.converted || {});
+  const skippedFonts = summary?.skipped || [];
+  const unrecognized = summary?.unrecognizedSkipped || [];
+  const isZeroLegacy = docxState.dir === 'preeti2uni' && docxState.convertedRuns === 0;
+  const hasUnrecognized = docxState.dir === 'preeti2uni' && unrecognized.length > 0;
+
   fileBar.classList.toggle('is-detached', !!docxState.detached);
+  fileBar.classList.toggle('is-warn', !docxState.detached && (isZeroLegacy || hasUnrecognized));
   fileNameEl.textContent = docxState.name;
-  const blocks = `${docxState.convertedRuns}/${docxState.totalRuns} text blocks`;
+
+  const blocks = `${docxState.convertedRuns}/${docxState.totalRuns} blocks`;
+  let meta = blocks;
+  if (docxState.dir === 'preeti2uni') {
+    if (convertedFonts.length) {
+      meta = `${convertedFonts.join(', ')} · ${blocks}`;
+    } else if (skippedFonts.length) {
+      meta = `${blocks} · Skipped: ${skippedFonts.join(', ')}`;
+    }
+  } else {
+    meta = `Target: Preeti · ${blocks}`;
+  }
   fileMetaEl.textContent = docxState.detached
-    ? `Original .docx ready · ${blocks}`
-    : blocks;
+    ? `Original .docx ready · ${meta}`
+    : meta;
+  const tip = formatDetailedFontTooltip(summary, docxState.dir);
+  if (tip) fileMetaEl.title = tip;
+  else fileMetaEl.removeAttribute('title');
   if (fileRestoreBtn) fileRestoreBtn.hidden = !docxState.detached;
+  renderDocxNotice();
 }
 
 function clearDocxState() {
   docxState = null;
   if (fileIn) fileIn.value = '';
   renderFileBar();
+}
+
+function zeroBlocksNoticeMessage(summary) {
+  const detected = summary?.skipped || [];
+  if (detected.length) {
+    const plural = detected.length === 1 ? 'font' : 'fonts';
+    return `0 text blocks converted. Detected skipped ${plural}: ${detected.join(', ')}. Supported legacy fonts: ${supportedFontsText()}. Re-save in a supported font or paste the text and select a font.`;
+  }
+  return `0 text blocks converted. No supported legacy Nepali font runs were found in this document. Supported fonts: ${supportedFontsText()}.`;
 }
 
 function restoreDocxState() {
@@ -72,19 +149,30 @@ function restoreDocxState() {
   sin.value = docxState.sourceText;
   doc.set('convert', docxState.sourceText);
   updateInputPreview();
-  clearNotice();
-  segs = docxState.outputText ? [{ src: docxState.sourceText, out: docxState.outputText, word: false }] : [];
-  paint();
   renderFileBar();
-  const nw = (docxState.outputText.match(WORD_RE) || []).length;
-  $('s-stat').textContent = `${blocksLabel(docxState.convertedRuns)} converted · ${nw} words`;
+  if (docxState.dir === 'preeti2uni' && docxState.convertedRuns === 0) {
+    paintNotice(zeroBlocksNoticeMessage(docxState.fontSummary));
+    const skipped = docxState.fontSummary?.skipped || [];
+    $('s-stat').textContent = skipped.length
+      ? `0 text blocks converted · Skipped: ${skipped.join(', ')}`
+      : '0 text blocks converted';
+  } else {
+    clearNotice();
+    segs = docxState.outputText ? [{ src: docxState.sourceText, out: docxState.outputText, word: false }] : [];
+    paint();
+    const nw = (docxState.outputText.match(WORD_RE) || []).length;
+    const fontTag = docxState.dir === 'preeti2uni' ? formatFontSummary(docxState.fontSummary) : 'Preeti';
+    $('s-stat').textContent = fontTag
+      ? `${blocksLabel(docxState.convertedRuns)} converted (${fontTag}) · ${nw} words`
+      : `${blocksLabel(docxState.convertedRuns)} converted · ${nw} words`;
+  }
   toast(`Restored ${docxState.name}`);
 }
 
 const dir = seg($('dir-seg'), [
   { value: 'fwd', label: 'A → अ' },
   { value: 'rev', label: 'अ → A' },
-  { value: 'preeti2uni', label: 'Preeti → अ' },
+  { value: 'preeti2uni', label: 'Legacy → अ' },
   { value: 'uni2preeti', label: 'अ → Preeti' },
   { value: 'rom2preeti', label: 'Roman → Preeti' },
 ], S.dir || 'fwd', (v) => {
@@ -103,6 +191,28 @@ const dir = seg($('dir-seg'), [
   sin.focus();
 });
 
+const initialLegacyFont = S.legacyFont === 'auto' || getLegacyFont(S.legacyFont) ? S.legacyFont : 'auto';
+if (S.legacyFont !== initialLegacyFont) set({ legacyFont: initialLegacyFont });
+
+const legacyFontSel = legacyFontHost ? select(legacyFontHost, {
+  ic: 'case',
+  label: 'Legacy font',
+  value: initialLegacyFont,
+  items: [
+    { value: 'auto', label: 'Auto' },
+    ...getLegacyFonts().map((f) => ({ value: f.id, label: f.label })),
+  ],
+  onChange: (v) => {
+    set({ legacyFont: v });
+    skin();
+    if (docxState && !docxState.detached && (S.dir || 'fwd') === 'preeti2uni') {
+      processDocxBuffer(docxState.buffer, docxState.name, 'preeti2uni', { legacyFont: v });
+      return;
+    }
+    run();
+  },
+}) : null;
+
 function updateInputPreview() {
   const showInPreview = (S.dir || 'fwd') === 'preeti2uni' && !!S.preetiPreview;
   sinPreview.hidden = !showInPreview;
@@ -110,7 +220,7 @@ function updateInputPreview() {
   if (!showInPreview) return;
   const raw = sin.value;
   const src = S.stripHtml ? stripHtmlTags(raw) : raw;
-  const rendered = src ? preetiToUnicode(src) : '';
+  const rendered = src ? legacyToUnicode(src, activeLegacyFontId()) : '';
   sinPreview.textContent = rendered;
   sinPreview.dataset.ph = 'नेपालमा शिक्षाको विकास';
 }
@@ -125,6 +235,8 @@ function skin() {
   const previewOn = isPreetiMode && !!S.preetiPreview;
 
   $('mode-seg').hidden = d !== 'fwd' && d !== 'rom2preeti';
+  if (legacyFontHost) legacyFontHost.hidden = !preetiIn;
+  if (legacyTargetBadge) legacyTargetBadge.hidden = !preetiOut;
   sin.classList.toggle('rom-in', devaIn);
   sin.classList.toggle('dev-in', !devaIn);
   sin.classList.toggle('preeti-in', preetiIn);
@@ -143,7 +255,7 @@ function skin() {
   } else if (d === 'preeti2uni') {
     sin.placeholder = 'g]kfndf lzIffsf] ljsf;';
     sout.dataset.ph = 'नेपालमा शिक्षाको विकास';
-    sin.setAttribute('aria-label', 'Preeti text');
+    sin.setAttribute('aria-label', `${activeLegacyFontLabel()} text`);
   } else if (d === 'uni2preeti') {
     sin.placeholder = 'नेपालमा शिक्षाको विकास';
     sout.dataset.ph = previewOn ? 'नेपालमा शिक्षाको विकास' : 'g]kfndf lzIffsf] ljsf;';
@@ -321,13 +433,13 @@ function clearNotice() {
   }
 }
 
-async function processDocxBuffer(buffer, name, targetDir, { switchedDir = false } = {}) {
+async function processDocxBuffer(buffer, name, targetDir, { switchedDir = false, legacyFont = 'auto' } = {}) {
   const my = ++rseq;
   const t0 = performance.now();
   clearNotice();
   $('s-stat').textContent = 'Converting .docx…';
   try {
-    const res = await convertDocx(buffer, targetDir);
+    const res = await convertDocx(buffer, targetDir, { legacyFont });
     if (my !== rseq) return;
     docxState = {
       name,
@@ -337,6 +449,7 @@ async function processDocxBuffer(buffer, name, targetDir, { switchedDir = false 
       convertedRuns: res.convertedRuns,
       totalRuns: res.totalRuns,
       untouchedRuns: res.untouchedRuns,
+      fontSummary: res.fontSummary,
       sourceText: res.sourceText,
       outputText: res.outputText,
       detached: false,
@@ -345,13 +458,27 @@ async function processDocxBuffer(buffer, name, targetDir, { switchedDir = false 
     sin.value = res.sourceText;
     doc.set('convert', res.sourceText);
     updateInputPreview();
+    const dt = performance.now() - t0;
+    if (targetDir === 'preeti2uni' && res.convertedRuns === 0) {
+      paintNotice(zeroBlocksNoticeMessage(res.fontSummary));
+      const skipped = res.fontSummary?.skipped || [];
+      $('s-stat').textContent = skipped.length
+        ? `0 text blocks converted · Skipped: ${skipped.join(', ')}  ${dt.toFixed(1)} ms`
+        : `0 text blocks converted  ${dt.toFixed(1)} ms`;
+      toast(skipped.length ? `No supported fonts converted (detected: ${skipped.join(', ')})` : `0 text blocks converted in ${name}`);
+      return;
+    }
     segs = res.outputText ? [{ src: res.sourceText, out: res.outputText, word: false }] : [];
     paint();
-    const dt = performance.now() - t0;
     const nw = (res.outputText.match(WORD_RE) || []).length;
-    $('s-stat').textContent = `${blocksLabel(res.convertedRuns)} converted · ${nw} words  ${dt.toFixed(1)} ms`;
-    const convertedMsg = `Converted ${blocksLabel(res.convertedRuns)} in ${name}`;
-    toast(switchedDir ? `Switched to Preeti → अ · ${convertedMsg}` : convertedMsg);
+    const fontTag = targetDir === 'preeti2uni' ? formatFontSummary(res.fontSummary) : 'Preeti';
+    $('s-stat').textContent = fontTag
+      ? `${blocksLabel(res.convertedRuns)} converted (${fontTag}) · ${nw} words  ${dt.toFixed(1)} ms`
+      : `${blocksLabel(res.convertedRuns)} converted · ${nw} words  ${dt.toFixed(1)} ms`;
+    const convertedMsg = fontTag
+      ? `Converted ${blocksLabel(res.convertedRuns)} (${fontTag}) in ${name}`
+      : `Converted ${blocksLabel(res.convertedRuns)} in ${name}`;
+    toast(switchedDir ? `Switched to Legacy → अ · ${convertedMsg}` : convertedMsg);
   } catch (err) {
     if (my !== rseq) return;
     clearDocxState();
@@ -385,11 +512,11 @@ async function handleFile(file) {
       set({ dir: targetDir });
       dir.set(targetDir, false);
       skin();
-      toast('Switched to Preeti → अ for .docx');
+      toast('Switched to Legacy → अ for .docx');
     }
     try {
       const buffer = await file.arrayBuffer();
-      await processDocxBuffer(buffer, name, targetDir, { switchedDir });
+      await processDocxBuffer(buffer, name, targetDir, { switchedDir, legacyFont: 'auto' });
     } catch (err) {
       clearDocxState();
       paintNotice(err?.message || 'Failed to read .docx file.');
@@ -430,7 +557,7 @@ export function swapDir() {
   skin();
   run();
   if (cur === 'rom2preeti') {
-    toast('Switched to Preeti → अ');
+    toast('Switched to Legacy → अ');
   }
   sin.focus();
 }
@@ -465,7 +592,9 @@ export async function run() {
     const out = S.stripHtml ? romanize(text) : convertPreservingHtml(text, romanize);
     r = [{ src: text, out, word: false }];
   } else if (d === 'preeti2uni') {
-    const out = S.stripHtml ? preetiToUnicode(text) : convertPreservingHtml(text, preetiToUnicode);
+    const fontId = activeLegacyFontId();
+    const conv = (s) => legacyToUnicode(s, fontId);
+    const out = S.stripHtml ? conv(text) : convertPreservingHtml(text, conv);
     r = [{ src: text, out, word: false }];
   } else if (d === 'uni2preeti') {
     const out = S.stripHtml ? unicodeToPreeti(text) : convertPreservingHtml(text, unicodeToPreeti);
@@ -514,6 +643,8 @@ export function activate(on) {
   active = on;
   if (on) {
     dir.set(S.dir || 'fwd', false);
+    if (legacyFontSel) legacyFontSel.set(S.legacyFont || 'auto');
+    skin();
     run();
   }
 }
