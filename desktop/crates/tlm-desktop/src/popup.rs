@@ -6,11 +6,12 @@
 
 use crate::caret::{caret_anchor, clamp_to_work_area, monitor_metrics_for, CaretAnchor, MonitorMetrics, WorkArea};
 use std::sync::{Arc, Mutex};
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "linux")]
 use tao::dpi::{LogicalPosition, LogicalSize};
 #[cfg(target_os = "windows")]
 use tao::dpi::LogicalSize;
 use tao::event_loop::EventLoopWindowTarget;
+#[cfg(not(target_os = "macos"))]
 use tao::window::{Window, WindowBuilder};
 
 pub const POPUP_WINDOW_TITLE: &str = "Nepali Candidates";
@@ -136,6 +137,7 @@ impl PopupModel {
 }
 
 pub struct CandidatePopup {
+    #[cfg(not(target_os = "macos"))]
     window: Window,
     visible: bool,
     bounds: SharedPopupBounds,
@@ -153,6 +155,7 @@ impl CandidatePopup {
         bounds: SharedPopupBounds,
         on_click: ClickCallback,
     ) -> Result<Self, String> {
+        #[cfg(not(target_os = "macos"))]
         let window = WindowBuilder::new()
             .with_title(POPUP_WINDOW_TITLE)
             .with_decorations(false)
@@ -164,16 +167,20 @@ impl CandidatePopup {
             .build(target)
             .map_err(|e| format!("cannot create popup window: {e}"))?;
 
+        #[cfg(target_os = "macos")]
+        let _ = target;
+
         #[cfg(target_os = "windows")]
         let win_state = windows_ui::configure_non_activating(&window, on_click);
 
         #[cfg(target_os = "macos")]
-        let ui = macos_ui::configure_non_activating(&window, on_click);
+        let ui = macos_ui::configure_non_activating(on_click)?;
 
         #[cfg(target_os = "linux")]
         let ui = linux_ui::configure_non_activating(&window, on_click);
 
         Ok(Self {
+            #[cfg(not(target_os = "macos"))]
             window,
             visible: false,
             bounds,
@@ -227,9 +234,7 @@ impl CandidatePopup {
         {
             let (w, h) = model.dimensions();
             let (x, y) = clamp_to_work_area(anchor, w as i32, h as i32, metrics.work_area);
-            self.window.set_inner_size(LogicalSize::new(w as f64, h as f64));
-            self.window.set_outer_position(LogicalPosition::new(x as f64, y as f64));
-            macos_ui::show_and_update(&self.window, &self.ui, model, w as f64, h as f64);
+            macos_ui::show_and_update(&self.ui, model, x as f64, y as f64, w as f64, h as f64);
             self.visible = true;
             if let Ok(mut b) = self.bounds.lock() {
                 *b = Some(PopupBounds {
@@ -274,7 +279,7 @@ impl CandidatePopup {
         #[cfg(target_os = "windows")]
         windows_ui::hide(&self.window);
         #[cfg(target_os = "macos")]
-        macos_ui::hide(&self.window);
+        macos_ui::hide(&self.ui);
         #[cfg(target_os = "linux")]
         linux_ui::hide(&self.window);
     }
@@ -438,13 +443,17 @@ mod linux_ui {
 mod windows_ui {
     use super::{ClickCallback, PopupModel};
     use crate::platform_ffi::windows::{
-        wide, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, FillRect, GetDC, ReleaseDC,
-        SelectObject, SetBkMode, SetTextColor, DT_LEFT, DT_SINGLELINE, DT_VCENTER, HBRUSH, HDC,
-        HWND, RECT, TRANSPARENT,
+        wide, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, FillRect, SelectObject,
+        SetBkMode, SetTextColor, DT_LEFT, DT_SINGLELINE, DT_VCENTER, HBRUSH, HDC, HWND, RECT,
+        TRANSPARENT,
     };
+    use std::ffi::c_void;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::Mutex;
     use tao::platform::windows::WindowExtWindows;
     use tao::window::Window;
+
+    type HBITMAP = *mut c_void;
 
     const GWL_EXSTYLE: i32 = -20;
     const GWLP_WNDPROC: i32 = -4;
@@ -456,17 +465,39 @@ mod windows_ui {
     const SWP_NOACTIVATE: u32 = 0x0010;
     const SWP_SHOWWINDOW: u32 = 0x0040;
     const SW_HIDE: i32 = 0;
+    const SRCCOPY: u32 = 0x00CC_0020;
 
+    const WM_PAINT: u32 = 0x000F;
+    const WM_ERASEBKGND: u32 = 0x0014;
     const WM_MOUSEACTIVATE: u32 = 0x0021;
     const WM_LBUTTONDOWN: u32 = 0x0201;
     const WM_NCDESTROY: u32 = 0x0082;
     const MA_NOACTIVATE: isize = 3;
 
+    #[derive(Clone)]
+    struct CachedPaint {
+        model: Option<PopupModel>,
+        width: i32,
+        height: i32,
+        scale: f64,
+    }
+
     pub struct WinPopupState {
         orig_wnd_proc: isize,
         candidate_count: AtomicUsize,
         scale_bits: AtomicU64,
+        cached: Mutex<CachedPaint>,
         on_click: ClickCallback,
+    }
+
+    #[repr(C)]
+    struct PAINTSTRUCT {
+        hdc: HDC,
+        f_erase: i32,
+        rc_paint: RECT,
+        f_restore: i32,
+        f_inc_update: i32,
+        rgb_reserved: [u8; 32],
     }
 
     #[link(name = "user32")]
@@ -482,7 +513,157 @@ mod windows_ui {
         ) -> isize;
         fn SetWindowPos(hwnd: HWND, after: HWND, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
         fn ShowWindow(hwnd: HWND, cmd: i32) -> i32;
+        fn InvalidateRect(hwnd: HWND, lp_rect: *const RECT, b_erase: i32) -> i32;
+        fn UpdateWindow(hwnd: HWND) -> i32;
+        fn BeginPaint(hwnd: HWND, lp_paint: *mut PAINTSTRUCT) -> HDC;
+        fn EndPaint(hwnd: HWND, lp_paint: *const PAINTSTRUCT) -> i32;
         fn FrameRect(hdc: HDC, lprc: *const RECT, hbr: HBRUSH) -> i32;
+    }
+
+    #[link(name = "gdi32")]
+    extern "system" {
+        fn CreateCompatibleDC(hdc: HDC) -> HDC;
+        fn DeleteDC(hdc: HDC) -> i32;
+        fn CreateCompatibleBitmap(hdc: HDC, cx: i32, cy: i32) -> HBITMAP;
+        fn BitBlt(
+            hdc: HDC,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            hdc_src: HDC,
+            x1: i32,
+            y1: i32,
+            rop: u32,
+        ) -> i32;
+    }
+
+    unsafe fn paint_model_to_dc(hdc: HDC, model: &PopupModel, w: i32, h: i32, scale: f64) {
+        let sf = scale.max(1.0);
+        let px = |logical: i32| ((logical as f64) * sf).round() as i32;
+
+        let bg_brush = CreateSolidBrush(0x003B_291E); // #1e293b (BGR)
+        let border_brush = CreateSolidBrush(0x0069_5547); // #475569 (BGR)
+        let sel_brush = CreateSolidBrush(0x00EB_6325); // #2563eb (BGR)
+        let full = RECT { left: 0, top: 0, right: w, bottom: h };
+        FillRect(hdc, &full, bg_brush);
+        FrameRect(hdc, &full, border_brush);
+
+        let face = wide("Nirmala UI");
+        let hdr_font = CreateFontW(
+            -px(13).max(10),
+            0,
+            0,
+            0,
+            600,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            5,
+            0,
+            face.as_ptr(),
+        );
+        let row_font = CreateFontW(
+            -px(16).max(12),
+            0,
+            0,
+            0,
+            400,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            5,
+            0,
+            face.as_ptr(),
+        );
+        let old_font = SelectObject(hdc, hdr_font);
+        SetBkMode(hdc, TRANSPARENT);
+
+        // Header
+        SetTextColor(hdc, 0x00B8_A394); // #94a3b8 (BGR)
+        let mut hdr_rect = RECT {
+            left: px(10),
+            top: px(4),
+            right: w - px(10),
+            bottom: px(26),
+        };
+        let hdr = wide(&model.windows_header_text());
+        DrawTextW(
+            hdc,
+            hdr.as_ptr(),
+            (hdr.len() - 1) as i32,
+            &mut hdr_rect,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        );
+
+        // Candidate rows
+        SelectObject(hdc, row_font);
+        let row_start = px(28);
+        let row_step = px(28);
+        let row_h = px(26);
+        let pad_x = px(6);
+        for (i, cand) in model.candidates.iter().enumerate() {
+            let top = row_start + (i as i32) * row_step;
+            let mut row = RECT { left: pad_x, top, right: w - pad_x, bottom: top + row_h };
+            if i == model.selected {
+                FillRect(hdc, &row, sel_brush);
+                SetTextColor(hdc, 0x00FF_FFFF);
+            } else {
+                SetTextColor(hdc, 0x00F0_E8E2); // #e2e8f0 (BGR)
+            }
+            row.left += pad_x;
+            let txt = wide(&format!("{}. {cand}", i + 1));
+            DrawTextW(
+                hdc,
+                txt.as_ptr(),
+                (txt.len() - 1) as i32,
+                &mut row,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+            );
+        }
+
+        SelectObject(hdc, old_font);
+        DeleteObject(hdr_font);
+        DeleteObject(row_font);
+        DeleteObject(bg_brush);
+        DeleteObject(border_brush);
+        DeleteObject(sel_brush);
+    }
+
+    unsafe fn paint_window(hwnd: HWND, state: &WinPopupState) {
+        let mut ps: PAINTSTRUCT = std::mem::zeroed();
+        let hdc = BeginPaint(hwnd, &mut ps);
+        if hdc.is_null() {
+            return;
+        }
+        let snapshot = state.cached.lock().ok().map(|g| g.clone());
+        if let Some(CachedPaint { model: Some(model), width, height, scale }) = snapshot {
+            if width > 0 && height > 0 {
+                let mem_dc = CreateCompatibleDC(hdc);
+                if !mem_dc.is_null() {
+                    let bmp = CreateCompatibleBitmap(hdc, width, height);
+                    if !bmp.is_null() {
+                        let old_bmp = SelectObject(mem_dc, bmp);
+                        paint_model_to_dc(mem_dc, &model, width, height, scale);
+                        BitBlt(hdc, 0, 0, width, height, mem_dc, 0, 0, SRCCOPY);
+                        SelectObject(mem_dc, old_bmp);
+                        DeleteObject(bmp);
+                    } else {
+                        paint_model_to_dc(hdc, &model, width, height, scale);
+                    }
+                    DeleteDC(mem_dc);
+                } else {
+                    paint_model_to_dc(hdc, &model, width, height, scale);
+                }
+            }
+        }
+        EndPaint(hwnd, &ps);
     }
 
     unsafe extern "system" fn popup_wnd_proc(
@@ -497,6 +678,11 @@ mod windows_ui {
         }
         let orig = (*state_ptr).orig_wnd_proc;
         match msg {
+            WM_ERASEBKGND => 1,
+            WM_PAINT => {
+                paint_window(hwnd, &*state_ptr);
+                0
+            }
             WM_MOUSEACTIVATE => MA_NOACTIVATE,
             WM_LBUTTONDOWN => {
                 let phys_y = ((lparam >> 16) & 0xFFFF) as i16 as f64;
@@ -529,6 +715,12 @@ mod windows_ui {
                 orig_wnd_proc: orig,
                 candidate_count: AtomicUsize::new(0),
                 scale_bits: AtomicU64::new(1.0f64.to_bits()),
+                cached: Mutex::new(CachedPaint {
+                    model: None,
+                    width: 0,
+                    height: 0,
+                    scale: 1.0,
+                }),
                 on_click,
             }));
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, state as isize);
@@ -550,100 +742,22 @@ mod windows_ui {
     ) {
         let hwnd = window.hwnd() as HWND;
         let sf = scale.max(1.0);
-        let px = |logical: i32| ((logical as f64) * sf).round() as i32;
 
-        // SAFETY: Valid HWND and GDI resources released before returning.
+        // SAFETY: Valid HWND; cached model is painted via WM_PAINT with double-buffered GDI.
         unsafe {
             if !state.is_null() {
                 (*state).candidate_count.store(model.candidates.len(), Ordering::SeqCst);
                 (*state).scale_bits.store(sf.to_bits(), Ordering::SeqCst);
+                if let Ok(mut cached) = (*state).cached.lock() {
+                    cached.model = Some(model.clone());
+                    cached.width = w;
+                    cached.height = h;
+                    cached.scale = sf;
+                }
             }
             SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-            let hdc = GetDC(hwnd);
-            if hdc.is_null() {
-                return;
-            }
-            let bg_brush = CreateSolidBrush(0x003B_291E); // #1e293b (BGR)
-            let border_brush = CreateSolidBrush(0x0069_5547); // #475569 (BGR)
-            let sel_brush = CreateSolidBrush(0x00EB_6325); // #2563eb (BGR)
-            let full = RECT { left: 0, top: 0, right: w, bottom: h };
-            FillRect(hdc, &full, bg_brush);
-            FrameRect(hdc, &full, border_brush);
-
-            let face = wide("Nirmala UI");
-            let hdr_font = CreateFontW(
-                -px(13).max(10),
-                0,
-                0,
-                0,
-                600,
-                0,
-                0,
-                0,
-                1,
-                0,
-                0,
-                5,
-                0,
-                face.as_ptr(),
-            );
-            let row_font = CreateFontW(
-                -px(16).max(12),
-                0,
-                0,
-                0,
-                400,
-                0,
-                0,
-                0,
-                1,
-                0,
-                0,
-                5,
-                0,
-                face.as_ptr(),
-            );
-            let old_font = SelectObject(hdc, hdr_font);
-            SetBkMode(hdc, TRANSPARENT);
-
-            // Header
-            SetTextColor(hdc, 0x00B8_A394); // #94a3b8 (BGR)
-            let mut hdr_rect = RECT {
-                left: px(10),
-                top: px(4),
-                right: w - px(10),
-                bottom: px(26),
-            };
-            let hdr = wide(&model.windows_header_text());
-            DrawTextW(hdc, hdr.as_ptr(), (hdr.len() - 1) as i32, &mut hdr_rect, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-
-            // Candidate rows
-            SelectObject(hdc, row_font);
-            let row_start = px(28);
-            let row_step = px(28);
-            let row_h = px(26);
-            let pad_x = px(6);
-            for (i, cand) in model.candidates.iter().enumerate() {
-                let top = row_start + (i as i32) * row_step;
-                let mut row = RECT { left: pad_x, top, right: w - pad_x, bottom: top + row_h };
-                if i == model.selected {
-                    FillRect(hdc, &row, sel_brush);
-                    SetTextColor(hdc, 0x00FF_FFFF);
-                } else {
-                    SetTextColor(hdc, 0x00F0_E8E2); // #e2e8f0 (BGR)
-                }
-                row.left += pad_x;
-                let txt = wide(&format!("{}. {cand}", i + 1));
-                DrawTextW(hdc, txt.as_ptr(), (txt.len() - 1) as i32, &mut row, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-            }
-
-            SelectObject(hdc, old_font);
-            DeleteObject(hdr_font);
-            DeleteObject(row_font);
-            DeleteObject(bg_brush);
-            DeleteObject(border_brush);
-            DeleteObject(sel_brush);
-            ReleaseDC(hwnd, hdc);
+            InvalidateRect(hwnd, std::ptr::null(), 0);
+            UpdateWindow(hwnd);
         }
     }
 
@@ -661,12 +775,17 @@ mod macos_ui {
     use crate::platform_ffi::macos::{
         cls, msg_convert_point, msg_id, msg_id_f64, msg_id_rect, msg_id_rgba, msg_point, msg_void,
         msg_void_bool, msg_void_f64, msg_void_id, msg_void_isize, msg_void_rect, msg_void_usize,
-        ns_string, sel, Id, NSPoint, NSRect, NSSize, Sel,
+        ns_string, objc_msgSend, sel, Id, NSPoint, NSRect, NSSize, Sel,
     };
     use std::ffi::{c_char, c_void, CString};
     use std::sync::{Mutex, Once};
-    use tao::platform::macos::WindowExtMacOS;
-    use tao::window::Window;
+
+    type CGDirectDisplayID = u32;
+
+    // NSWindowStyleMaskBorderless (0) | NSWindowStyleMaskNonactivatingPanel (1 << 7)
+    const NS_WINDOW_STYLE_MASK_NONACTIVATING_PANEL: usize = 1 << 7;
+    // NSBackingStoreBuffered = 2
+    const NS_BACKING_STORE_BUFFERED: usize = 2;
 
     struct MacClickState {
         candidate_count: usize,
@@ -677,8 +796,27 @@ mod macos_ui {
     static REGISTER_VIEW_CLASS: Once = Once::new();
 
     pub struct MacPopupUi {
+        panel: Id,
         header: Id,
         rows: [(Id, Id); MAX_CANDIDATES],
+    }
+
+    impl Drop for MacPopupUi {
+        fn drop(&mut self) {
+            if !self.panel.is_null() {
+                unsafe {
+                    msg_void_id(self.panel, sel("orderOut:"), std::ptr::null_mut());
+                    msg_void(self.panel, sel("release"));
+                }
+                self.panel = std::ptr::null_mut();
+            }
+        }
+    }
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGMainDisplayID() -> CGDirectDisplayID;
+        fn CGDisplayBounds(display: CGDirectDisplayID) -> NSRect;
     }
 
     #[link(name = "objc")]
@@ -686,6 +824,25 @@ mod macos_ui {
         fn objc_allocateClassPair(superclass: Id, name: *const c_char, extra_bytes: usize) -> Id;
         fn objc_registerClassPair(cls: Id);
         fn class_addMethod(cls: Id, name: Sel, imp: *const c_void, types: *const c_char) -> i8;
+    }
+
+    unsafe fn msg_id_init_panel(
+        obj: Id,
+        s: Sel,
+        r: NSRect,
+        style_mask: usize,
+        backing: usize,
+        defer: bool,
+    ) -> Id {
+        let f: unsafe extern "C" fn(Id, Sel, NSRect, usize, usize, i8) -> Id =
+            std::mem::transmute(objc_msgSend as *const ());
+        f(obj, s, r, style_mask, backing, if defer { 1 } else { 0 })
+    }
+
+    unsafe fn msg_void_rect_bool(obj: Id, s: Sel, r: NSRect, v: bool) {
+        let f: unsafe extern "C" fn(Id, Sel, NSRect, i8) =
+            std::mem::transmute(objc_msgSend as *const ());
+        f(obj, s, r, if v { 1 } else { 0 });
     }
 
     unsafe fn ns_color(r: u8, g: u8, b: u8, a: f64) -> Id {
@@ -777,36 +934,53 @@ mod macos_ui {
         tf
     }
 
-    pub fn configure_non_activating(window: &Window, on_click: ClickCallback) -> MacPopupUi {
+    pub fn configure_non_activating(on_click: ClickCallback) -> Result<MacPopupUi, String> {
         if let Ok(mut guard) = MAC_CLICK_STATE.lock() {
             *guard = Some(MacClickState {
                 candidate_count: 0,
                 on_click,
             });
         }
-        let ns_win = window.ns_window() as Id;
         unsafe {
             register_content_view_class();
-
-            // NSFloatingWindowLevel = 3
-            msg_void_isize(ns_win, sel("setLevel:"), 3);
-            // CanJoinAllSpaces (1 << 0) | FullScreenAuxiliary (1 << 8)
-            msg_void_usize(ns_win, sel("setCollectionBehavior:"), (1 << 0) | (1 << 8));
-            msg_void_bool(ns_win, sel("setIgnoresMouseEvents:"), false);
-            msg_void_bool(ns_win, sel("setOpaque:"), false);
-            msg_void_id(ns_win, sel("setBackgroundColor:"), msg_id(cls("NSColor"), sel("clearColor")));
-            msg_void_bool(ns_win, sel("setHasShadow:"), true);
 
             let content_frame = NSRect {
                 origin: NSPoint { x: 0.0, y: 0.0 },
                 size: NSSize { width: 220.0, height: 170.0 },
             };
+            let panel = msg_id_init_panel(
+                msg_id(cls("NSPanel"), sel("alloc")),
+                sel("initWithContentRect:styleMask:backing:defer:"),
+                content_frame,
+                NS_WINDOW_STYLE_MASK_NONACTIVATING_PANEL,
+                NS_BACKING_STORE_BUFFERED,
+                false,
+            );
+            if panel.is_null() {
+                return Err("cannot create macOS NSPanel popup".into());
+            }
+
+            // Configure non-activating floating NSPanel so mouseDown: in TlmPopupContentView
+            // commits candidates without activating tlm-desktop or stealing keyboard focus.
+            msg_void_bool(panel, sel("setFloatingPanel:"), true);
+            msg_void_bool(panel, sel("setBecomesKeyOnlyIfNeeded:"), true);
+            msg_void_bool(panel, sel("setHidesOnDeactivate:"), false);
+            msg_void_bool(panel, sel("setReleasedWhenClosed:"), false);
+            // NSFloatingWindowLevel = 3
+            msg_void_isize(panel, sel("setLevel:"), 3);
+            // CanJoinAllSpaces (1 << 0) | FullScreenAuxiliary (1 << 8)
+            msg_void_usize(panel, sel("setCollectionBehavior:"), (1 << 0) | (1 << 8));
+            msg_void_bool(panel, sel("setIgnoresMouseEvents:"), false);
+            msg_void_bool(panel, sel("setOpaque:"), false);
+            msg_void_id(panel, sel("setBackgroundColor:"), msg_id(cls("NSColor"), sel("clearColor")));
+            msg_void_bool(panel, sel("setHasShadow:"), true);
+
             let content = msg_id_rect(
                 msg_id(cls("TlmPopupContentView"), sel("alloc")),
                 sel("initWithFrame:"),
                 content_frame,
             );
-            msg_void_id(ns_win, sel("setContentView:"), content);
+            msg_void_id(panel, sel("setContentView:"), content);
 
             // Layer-backed dark rounded container matching GTK3 and Win32 (#1e293b surface, #475569 border).
             msg_void_bool(content, sel("setWantsLayer:"), true);
@@ -850,24 +1024,33 @@ mod macos_ui {
                 *slot = (row_view, label);
             }
 
-            MacPopupUi { header, rows }
+            Ok(MacPopupUi { panel, header, rows })
         }
     }
 
     pub fn show_and_update(
-        window: &Window,
         ui: &MacPopupUi,
         model: &PopupModel,
+        x: f64,
+        y: f64,
         w: f64,
-        _h: f64,
+        h: f64,
     ) {
         if let Ok(mut guard) = MAC_CLICK_STATE.lock() {
             if let Some(ref mut st) = *guard {
                 st.candidate_count = model.candidates.len();
             }
         }
-        let ns_win = window.ns_window() as Id;
         unsafe {
+            // Convert top-left CoreGraphics screen coordinates (x, y) to AppKit bottom-left origin.
+            let primary_h = CGDisplayBounds(CGMainDisplayID()).size.height;
+            let appkit_y = primary_h - y - h;
+            let frame = NSRect {
+                origin: NSPoint { x, y: appkit_y },
+                size: NSSize { width: w, height: h },
+            };
+            msg_void_rect_bool(ui.panel, sel("setFrame:display:"), frame, true);
+
             // TlmPopupContentView is flipped (top-left origin), matching row_at_local_y directly.
             let hdr_frame = NSRect {
                 origin: NSPoint { x: 10.0, y: 5.0 },
@@ -922,15 +1105,14 @@ mod macos_ui {
                 }
             }
 
-            // orderFrontRegardless shows the popup without activating or stealing keyboard focus
-            msg_void(ns_win, sel("orderFrontRegardless"));
+            // orderFrontRegardless shows the panel without activating or stealing keyboard focus
+            msg_void(ui.panel, sel("orderFrontRegardless"));
         }
     }
 
-    pub fn hide(window: &Window) {
-        let ns_win = window.ns_window() as Id;
+    pub fn hide(ui: &MacPopupUi) {
         unsafe {
-            msg_void_id(ns_win, sel("orderOut:"), std::ptr::null_mut());
+            msg_void_id(ui.panel, sel("orderOut:"), std::ptr::null_mut());
         }
     }
 }
