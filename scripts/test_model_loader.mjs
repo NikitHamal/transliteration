@@ -17,6 +17,7 @@ function createMockCacheStorage(initialKeys = [], { putError = null } = {}) {
     stores.set(key, new Map());
   }
   const deleted = [];
+  const deletedUrls = [];
   const putCalls = [];
 
   function makeCache(name) {
@@ -34,12 +35,21 @@ function createMockCacheStorage(initialKeys = [], { putError = null } = {}) {
         const buf = new Uint8Array(await response.arrayBuffer());
         map.set(url, { bytes: buf, headers: Object.fromEntries(response.headers.entries()) });
       },
+      async delete(url) {
+        const key = typeof url === 'string' ? url : url?.url;
+        deletedUrls.push({ name, url: key });
+        return map.delete(key);
+      },
+      async keys() {
+        return [...map.keys()].map((url) => ({ url }));
+      },
     };
   }
 
   return {
     stores,
     deleted,
+    deletedUrls,
     putCalls,
     async open(name) {
       return makeCache(name);
@@ -725,4 +735,145 @@ test('app.js Retry resets fallback state, error copy avoids ONNX/WebAssembly jar
   assert.equal(htmlSrc.includes('<th>ONNX Size</th>'), false, 'Check view table must not label column ONNX Size');
   assert.match(htmlSrc, /<th>Model Size<\/th>/);
   assert.match(htmlSrc, /All models run 100% locally in your browser/);
+});
+
+test('Transliterator.create GGUF OOM or parse failure evicts cached .gguf assets, marks ggufUnavailable, and falls back to ONNX', async () => {
+  const failureCases = [
+    new Error('WASM OOM allocating GGUF buffer'),
+    new Error('GGUF Seq2Seq load failed: corrupt header'),
+    new Error('GGUF CtxScorer load failed: invalid magic'),
+  ];
+
+  for (let i = 0; i < failureCases.length; i++) {
+    resetGgufUnavailable();
+    const failureErr = failureCases[i];
+    const baseUrl = `https://example.test/gguf-oom-${i}/`;
+    const storage = createMockCacheStorage([]);
+    const ggufModelBytes = new Uint8Array(16 * 1024).fill(1);
+    const ggufCtxBytes = new Uint8Array(8 * 1024).fill(2);
+    const encBytes = new Uint8Array(24 * 1024).fill(3);
+    const decBytes = new Uint8Array(20 * 1024).fill(4);
+    const ctxOnnxBytes = new Uint8Array(12 * 1024).fill(5);
+
+    const assets = new Map([
+      ['config.json', new TextEncoder().encode(JSON.stringify({ ctx: true }))],
+      ['lex_ne.tsv', new TextEncoder().encode('a\tअ\n')],
+      ['lex_hi.tsv', new TextEncoder().encode('a\tअ\n')],
+      ['direct_ne.tsv', new TextEncoder().encode('a\tअ\n')],
+      ['ctx_vocab.txt', new TextEncoder().encode('म\nनेपाल\n')],
+      ['ctx.q8_0.gguf', ggufCtxBytes],
+      ['ctx.int8.onnx', ctxOnnxBytes],
+      ['v8_compact/config.json', new TextEncoder().encode(JSON.stringify({ arch: 'seq2seq' }))],
+      ['v8_compact/vocab.json', new TextEncoder().encode('{}')],
+      ['v8_compact/model.q8_0.gguf', ggufModelBytes],
+      ['v8_compact/encoder.int8.onnx', encBytes],
+      ['v8_compact/decoder.int8.onnx', decBytes],
+    ]);
+
+    let ggufCalls = 0;
+    let ortCalls = 0;
+    const createCalls = [];
+
+    const fetchImpl = async (url) => {
+      const name = url.slice(baseUrl.length);
+      const bytes = assets.get(name);
+      if (!bytes) return new Response('Not Found', { status: 404 });
+      return createChunkedResponse([bytes], { headers: { 'content-length': String(bytes.byteLength) } });
+    };
+
+    const Transliterator = {
+      async create({ ort, gguf, loader }) {
+        createCalls.push({ hasGguf: Boolean(gguf), hasOrt: Boolean(ort) });
+        if (gguf) {
+          await loader('model.q8_0.gguf');
+          await loader('ctx.q8_0.gguf');
+          throw failureErr;
+        }
+        const enc = await loader('encoder.int8.onnx');
+        const dec = await loader('decoder.int8.onnx');
+        const ctx = await loader('ctx.int8.onnx');
+        assert.equal(enc.byteLength, encBytes.byteLength);
+        assert.equal(dec.byteLength, decBytes.byteLength);
+        assert.equal(ctx.byteLength, ctxOnnxBytes.byteLength);
+        return { backend: 'onnx' };
+      },
+    };
+
+    const res = await loadModelProfile({
+      profile: 'v8_compact',
+      baseUrl,
+      cacheStorage: storage,
+      getGgufFn: async () => { ggufCalls++; return { runtime: 'gguf' }; },
+      getOrtFn: async () => { ortCalls++; return { runtime: 'ort' }; },
+      Transliterator,
+      fetchImpl,
+    });
+
+    assert.deepEqual(res, { backend: 'onnx' });
+    assert.equal(ggufCalls, 1);
+    assert.equal(ortCalls, 1);
+    assert.deepEqual(createCalls, [
+      { hasGguf: true, hasOrt: false },
+      { hasGguf: false, hasOrt: true },
+    ]);
+
+    // Both cached .gguf entries must be evicted from MODEL_CACHE while non-GGUF assets remain cached
+    const modelCacheMap = storage.stores.get(MODEL_CACHE);
+    assert.equal(modelCacheMap.has(`${baseUrl}v8_compact/model.q8_0.gguf`), false, 'model.q8_0.gguf must be evicted from cache');
+    assert.equal(modelCacheMap.has(`${baseUrl}ctx.q8_0.gguf`), false, 'ctx.q8_0.gguf must be evicted from cache');
+    assert.equal(modelCacheMap.has(`${baseUrl}v8_compact/encoder.int8.onnx`), true, 'ONNX encoder should be cached');
+    assert.equal(modelCacheMap.has(`${baseUrl}lex_ne.tsv`), true, 'lexicon should remain cached');
+
+    // Subsequent load skips GGUF because ggufUnavailable was marked
+    const res2 = await loadModelProfile({
+      profile: 'v8_compact',
+      baseUrl,
+      cacheStorage: storage,
+      getGgufFn: async () => { ggufCalls++; return { runtime: 'gguf' }; },
+      getOrtFn: async () => { ortCalls++; return { runtime: 'ort' }; },
+      Transliterator,
+      fetchImpl,
+    });
+    assert.deepEqual(res2, { backend: 'onnx' });
+    assert.equal(ggufCalls, 1, 'ggufUnavailable must prevent retrying GGUF until reset');
+  }
+  resetGgufUnavailable();
+});
+
+test('Transliterator.create throws tagged wasm error when both GGUF and ONNX fallback fail', async () => {
+  resetGgufUnavailable();
+  const baseUrl = 'https://example.test/both-fail/';
+  const storage = createMockCacheStorage([]);
+  const assets = new Map([
+    ['config.json', new TextEncoder().encode(JSON.stringify({ ctx: false }))],
+    ['lex_ne.tsv', new TextEncoder().encode('a\tअ\n')],
+    ['lex_hi.tsv', new TextEncoder().encode('a\tअ\n')],
+    ['direct_ne.tsv', new TextEncoder().encode('a\tअ\n')],
+    ['v8_compact/config.json', new TextEncoder().encode(JSON.stringify({ arch: 'seq2seq' }))],
+    ['v8_compact/vocab.json', new TextEncoder().encode('{}')],
+    ['v8_compact/model.q8_0.gguf', new Uint8Array([1, 2, 3])],
+    ['v8_compact/encoder.int8.onnx', new Uint8Array([4, 5, 6])],
+    ['v8_compact/decoder.int8.onnx', new Uint8Array([7, 8, 9])],
+  ]);
+
+  await assert.rejects(
+    () => loadModelProfile({
+      profile: 'v8_compact',
+      baseUrl,
+      cacheStorage: storage,
+      getGgufFn: async () => ({ runtime: 'gguf' }),
+      getOrtFn: async () => ({ runtime: 'ort' }),
+      Transliterator: {
+        async create({ gguf }) {
+          throw new Error(gguf ? 'WASM OOM allocating GGUF buffer' : 'ONNX session init failed');
+        },
+      },
+      fetchImpl: async (url) => {
+        const bytes = assets.get(url.slice(baseUrl.length));
+        return createChunkedResponse([bytes], { headers: { 'content-length': String(bytes.byteLength) } });
+      },
+    }),
+    (err) => err.code === 'wasm' && /ONNX session init failed/.test(err.message),
+  );
+  resetGgufUnavailable();
 });
