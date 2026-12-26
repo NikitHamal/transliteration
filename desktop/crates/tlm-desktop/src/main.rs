@@ -548,11 +548,11 @@ fn format_committed_word(word: &str, delimiter: Option<char>, danda: bool, preet
 
 fn record_learned(state: &mut WorkerState, roman: &str, word: &str) {
     state.used = Instant::now();
-    let key = record_learned_word(&mut state.user, roman, word);
+    let key = tlm_common::config::record_learned_word(&mut state.user, roman, word);
     if let Some(e) = state.engine.as_mut() {
         e.learn(&key, word);
     }
-    config::save_user(&state.user);
+    tlm_common::config::save_user(&state.user);
 }
 
 enum KeyAction {
@@ -720,13 +720,6 @@ fn recv_job_with_idle<F: Fn() -> Duration>(
             }
         }
     }
-}
-
-fn record_learned_word(user: &mut Vec<(String, String)>, roman: &str, word: &str) -> String {
-    let key = roman.to_ascii_lowercase();
-    user.retain(|(r, _)| r.to_ascii_lowercase() != key);
-    user.push((key.clone(), word.to_string()));
-    key
 }
 
 fn ensure_injector<'a, I, FInit>(
@@ -995,7 +988,7 @@ fn help_text_for(hotkeys: &Hotkeys, is_macos: bool) -> String {
     format!(
         "tlm-desktop {}\nType roman Nepali anywhere with inline candidate suggestions.\n\n  1-5 / Arrows      pick a candidate from the popup\n  Space / Esc       commit selected candidate / keep raw Roman text\n  {toggle:<16}  turn on or off\n  {cycle:<16}  next candidate for the last word\n  {revert:<16}  undo the last conversion\n\n  On selected Nepali text:\n  {fix:<16}  fix spelling and spacing\n  {preeti2uni:<16}  convert Preeti to Unicode\n  {uni2preeti:<16}  convert Unicode to Preeti\n\n  --install         start at login\n  --uninstall       do not start at login\n\nConfig: {}",
         env!("CARGO_PKG_VERSION"),
-        config::path().display()
+        tlm_common::config::config_path().display()
     )
 }
 
@@ -1145,7 +1138,7 @@ fn paused_submenu_entries(
 }
 
 fn open_config_file(cfg: &config::Config) {
-    let path = config::path();
+    let path = tlm_common::config::config_path();
     if !path.exists() {
         let _ = config::save(cfg);
     }
@@ -2197,7 +2190,7 @@ fn main() {
     let grab_controller = GrabController::new();
 
     let state = WorkerState::new(
-        config::load_user(),
+        tlm_common::config::load_user(),
         dir,
         errors.clone(),
         Some(proxy.clone()),
@@ -2831,9 +2824,9 @@ fn main() {
                         let next = h.preeti_item.is_checked();
                         preeti_flag.store(next, Ordering::SeqCst);
                         cfg.output_format = if next {
-                            config::OutputFormat::Preeti
+                            tlm_common::config::OutputFormat::Preeti
                         } else {
-                            config::OutputFormat::Unicode
+                            tlm_common::config::OutputFormat::Unicode
                         };
                         let _ = config::save(&cfg);
                         update_tray_ui(
@@ -3417,25 +3410,6 @@ mod tests {
         errs.clear(ErrorKind::Injector);
         assert!(!errs.has_any());
         assert_eq!(errs.summary_for(true), None);
-    }
-
-    #[test]
-    fn learned_words_deduplicate_case_insensitively() {
-        let mut user: Vec<(String, String)> = Vec::new();
-        assert_eq!(record_learned_word(&mut user, "Nepal", "नेपाल"), "nepal");
-        assert_eq!(user, vec![("nepal".into(), "नेपाल".into())]);
-
-        assert_eq!(record_learned_word(&mut user, "nepal", "नेपाल्"), "nepal");
-        assert_eq!(user, vec![("nepal".into(), "नेपाल्".into())]);
-
-        assert_eq!(record_learned_word(&mut user, "NEPAL", "नेपाल"), "nepal");
-        assert_eq!(user.len(), 1);
-        assert_eq!(user[0], ("nepal".into(), "नेपाल".into()));
-
-        // Also cleans up legacy mixed-case entries loaded from disk
-        let mut legacy = vec![("Nepal".to_string(), "नेपाल".to_string())];
-        record_learned_word(&mut legacy, "nepal", "नेपाल्");
-        assert_eq!(legacy, vec![("nepal".into(), "नेपाल्".into())]);
     }
 
     struct MockInjector {

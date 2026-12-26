@@ -641,8 +641,8 @@ pub fn run_ibus_daemon() -> Result<(), String> {
 
     let shared_engine = Arc::new(SharedEngine::new(
         dir,
-        config::config_path(),
-        config::learned_path(),
+        tlm_common::config::config_path(),
+        tlm_common::config::learned_path(),
         cfg,
     ));
 
