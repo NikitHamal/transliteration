@@ -338,6 +338,28 @@ class Seq2Seq {
   }
 }
 
+/** v11 spelling-frequency table (model/freqtab.py): ln(count) of about a million spellings in about 2 bytes each */
+export class FreqTab {
+  constructor(u8) {
+    const b = u8.byteOffset % 2 ? u8.slice() : u8, v = new DataView(b.buffer, b.byteOffset, b.byteLength);
+    if (v.byteLength < 28 || v.getUint32(0, true) !== 0x31464c54) throw new Error('not a frequency table');
+    this.seed = v.getUint32(4, true); this.L = v.getUint32(12, true); this.S = v.getUint32(16, true);
+    this.base = v.getFloat32(20, true); this.step = v.getFloat32(24, true);
+    this.t = new Uint16Array(b.buffer, b.byteOffset + 28, (b.byteLength - 28) >> 1);
+    if (this.t.length !== (this.S + 2) * this.L) throw new Error('damaged frequency table');
+  }
+  static _mix(h) { h ^= h >>> 16; h = Math.imul(h, 0x85EBCA6B); h ^= h >>> 13; h = Math.imul(h, 0xC2B2AE35); return (h ^ (h >>> 16)) >>> 0; }
+  /** ln(count), or null when the spelling was never seen */
+  logf(w) {
+    let a = 2166136261 ^ this.seed, b = 0x9E3779B9 ^ this.seed;
+    for (let i = 0; i < w.length; i++) { const c = w.charCodeAt(i); a = Math.imul(a ^ c, 16777619); b = Math.imul(b ^ c, 0x85EBCA6B); b ^= b >>> 13; }
+    const mix = FreqTab._mix, L = this.L, m = L - 1, t = this.t; a = mix(a); b = mix(b);
+    const s = Math.floor(a * this.S / 4294967296);
+    const x = t[s * L + (b & m)] ^ t[(s + 1) * L + (((b >>> 11) ^ a) & m)] ^ t[(s + 2) * L + (mix(a ^ b) & m)];
+    return (x & 15) && (x >>> 4) === (mix((a + b) >>> 0) >>> 20) ? this.base + this.step * ((x & 15) - 1) : null;
+  }
+}
+
 export class Transliterator {
   constructor(ort, members, cfg, lex, direct, { chatKeep = true } = {}) {
     this.ort = ort; this.members = members;
@@ -351,12 +373,17 @@ export class Transliterator {
     this._chatKeep = Boolean(chatKeep);
     this.keep = this._chatKeep && this.keepTiers.chat ? new Set([...this.baseKeep, ...this.keepTiers.chat]) : new Set(this.baseKeep);
     this.lex = lex; this.direct = direct;
-    this.P = Object.assign({ lam: 0.5, mu: 2.0, direct: 8.0, direct_step: 3.0, snap_ratio: 0.1, comp2_pen: 2.5, comp_pen: 3.0, nn_pen: 1.0, n_full: 16, n_nn: 6, n_stem: 4, K: 5, snap_min: 30, beam_thr: -1.5, ctx_beta: 1.0, ctx_margin: 8.0, ctx_unk: 2.0, lm_mu: 0.3, lm_skel: 0.0, lm_margin: 4.0, lm_lam: 0.85, oov: 0.0, oov_conf: 0.0, conf_lp: -0.3, fmin: 0, gate_k: 0, gate_d: 1.0, gate_hm: 1.0, gen_max: 0, gen_pen: 0 }, cfg.hybrid || {});
+    this.P = Object.assign({ lam: 0.5, mu: 2.0, direct: 8.0, direct_step: 3.0, snap_ratio: 0.1, comp2_pen: 2.5, comp_pen: 3.0, nn_pen: 1.0, n_full: 16, n_nn: 6, n_stem: 4, K: 5, snap_min: 30, beam_thr: -1.5, ctx_beta: 1.0, ctx_margin: 8.0, ctx_unk: 2.0, lm_mu: 0.3, lm_skel: 0.0, lm_margin: 4.0, lm_lam: 0.85, oov: 0.0, oov_conf: 0.0, conf_lp: -0.3, fmin: 0, gate_k: 0, gate_d: 1.0, gate_hm: 1.0, gen_max: 0, gen_pen: 0, ft_lam: 0.6, ft_unk: -1.5, ft_cmp: -1.5, ft_cmin: 500, ft_lex: 0.0, ft_off: 0.0, ft_gate: 0.0, ft_gap: 1.5 }, cfg.hybrid || {});
     if (this.P.alt_pen === undefined) this.P.alt_pen = 1.5;
     if (this.P.dfloor === undefined) this.P.dfloor = -4.0;
-    this.rr = null; this.cx = null; this.lm = null;
+    this.rr = null; this.cx = null; this.lm = null; this.ft = null;
     this.suf = Object.entries(cfg.suffixes || SUF_DEFAULT); this.JOIN = new Set(cfg.join || JOIN_DEFAULT);
     this.definitive = new Set(); this.cache = new Map(); this.fastCache = new Map(); this.sentenceCache = new Map(); this._cacheVersion = 0; this.stats = { beam: 0, words: 0 };
+  }
+  /** the frequency table named in config.hybrid.freq_tab, or null (older bundles, failed fetch): scoring then uses the lexicon */
+  static _loadFreqTab(L, cfgo) {
+    const n = cfgo.hybrid?.freq_tab; if (!n) return Promise.resolve(null);
+    return Promise.resolve().then(() => L(n)).then((u) => new FreqTab(u)).catch(() => null);
   }
   /** loader(name) -> Uint8Array | string ; defaults to fetch(base + '/' + name) */
   static async create({ ort, gguf = null, backend = 'auto', wasmOpts = undefined, base = './model', loader, sessionOptions = { executionProviders: ['wasm'], graphOptimizationLevel: 'all' }, quant = 'int8', useCtx = true, chatKeep = true }) {
@@ -364,7 +391,7 @@ export class Transliterator {
       throw new Error(`Transliterator: invalid backend "${backend}" (use 'auto' | 'gguf' | 'onnx')`);
     }
     const resolveLazy = async (m) => (typeof m === 'function' ? await m() : (m && typeof m.then === 'function' ? await m : m));
-    const L = loader || (async (n) => { const r = await fetch(`${base}/${n}`); if (!r.ok) throw new Error(n); return (n.endsWith('.onnx') || n.endsWith('.gguf')) ? new Uint8Array(await r.arrayBuffer()) : await r.text(); });
+    const L = loader || (async (n) => { const r = await fetch(`${base}/${n}`); if (!r.ok) throw new Error(n); return (n.endsWith('.onnx') || n.endsWith('.gguf') || n.endsWith('.bin')) ? new Uint8Array(await r.arrayBuffer()) : await r.text(); });
     const S = (x) => (typeof x === 'string' ? x : new TextDecoder().decode(x)), J = (x) => JSON.parse(S(x));
     const wantGguf = backend === 'gguf' || (backend === 'auto' && (Boolean(gguf) || !ort));
     const allowFallback = backend === 'auto' && Boolean(ort);
@@ -416,6 +443,7 @@ export class Transliterator {
       }
     }
     if (cfgo.lm_file) { try { T.lm = new CompactLM(S(await L(cfgo.lm_file))); } catch (e) { T.lm = null; } }
+    T.ft = await Transliterator._loadFreqTab(L, cfgo);
     return T;
   }
 
@@ -574,8 +602,17 @@ export class Transliterator {
     }
     return pr;
   }
+  /** v11: score from the frequency table, or null when it does not apply */
+  _ftScore(n, kind, f, lp, lang, mx) {
+    if (!this.ft || lang !== 'ne' || kind === 'direct') return null;
+    const lf = this.ft.logf(n), unseen = kind === 'comp' && f >= this.P.ft_cmin ? this.P.ft_cmp : this.P.ft_unk;
+    return lp + this.P.ft_off + (lf !== null ? this.P.ft_lam * lf : unseen) + (this.lex.ne.freq.has(n) ? this.P.ft_lex : 0) - (mx != null ? this.P.ft_gate * Math.max(0, mx - lp - this.P.ft_gap) : 0);
+  }
   _hand(n, kind, f, lp, lang, mx, bk, rkW = null, hasStrongLex = false, sent = false) {
+    const ft = this._ftScore(n, kind, f, lp, lang, mx); if (ft !== null) return ft;
     const P = this.P; let pr = this._prior(n, kind, f, lang, lp, rkW, hasStrongLex);
+    if (sent && kind === 'direct' && P.direct_sent != null) pr += P.direct_sent - P.direct;   // inside a sentence a curated entry leaves room for the context scorer
+    if (lang !== 'ne') return lp + pr;
     pr = this._shield(n, kind, f, pr, lp, mx, sent);
     return lp + pr - this._gate(n, kind, lp, mx, bk, rkW, hasStrongLex);
   }
@@ -685,7 +722,7 @@ export class Transliterator {
         for (const [n, [kind, f, lp]] of pool) {
           const m = lang === 'ne' ? this.canon(n, kind, w, lp) : n;
           const fEff = (lang === 'ne' && w === 'pani' && n === 'पानी' && kind === 'direct' && f === 0) ? 1 : f;
-          let sc = lp + (lang === 'ne' ? this._shield(n, kind, fEff, this._prior(n, kind, fEff, lang, lp, rkW, hasStrongLex), lp, gmx, sent) : this._prior(n, kind, fEff, lang, lp, rkW, hasStrongLex)) - (lang === 'ne' ? this._gate(n, kind, lp, gmx, gbk, rkW, hasStrongLex) : 0);
+          let sc = this._hand(n, kind, fEff, lp, lang, gmx, lang === 'ne' ? gbk : null, rkW, hasStrongLex, sent);
           if (lang === 'ne') {
             if (hasShortNasal && n.includes('ाँ')) sc -= 1.2;
             if (isChhu) { if (m.endsWith('छु')) sc += 3.0; else if (m.endsWith('ला')) sc -= 8.0; }
@@ -781,7 +818,7 @@ export class Transliterator {
     const toks = this._expandTokens(text.match(TOKEN_RE) || []);
     let count = 0;
     for (const t of toks) {
-      if (this.isWord(t) && ++count >= 2) return true;
+      if ((this.isWord(t) || (this.ft && /^[0-9A-Za-z]/.test(t))) && ++count >= 2) return true;
     }
     return false;
   }
@@ -883,7 +920,7 @@ export class Transliterator {
       } else segs.push({ src: t, out: t, word: false });
     }
     if (mode !== 'byakaran' || lang !== 'ne') return { res: segs, wordCount };
-    if (this.cx && ranked.size) { this._lmAdjust(segs, ranked); await this._ctx(segs, ranked); }
+    if (this.cx && ranked.size && (sent || !this.ft)) { this._lmAdjust(segs, ranked); await this._ctx(segs, ranked); }
     this._agree(segs);
     return { res: this._join(segs, false).res, wordCount };
   }
@@ -896,7 +933,7 @@ export class Transliterator {
     if (!scache) return (await this._analyzeUnit(text, { lang, mode, sent, devanagariDigits })).res;
     const units = this._splitSentences(text, { byakaran });
     const out = [];
-    const modelFlags = (this.cx ? 1 : 0) | (this.lm ? 2 : 0);
+    const modelFlags = (this.cx ? 1 : 0) | (this.lm ? 2 : 0) | (this.ft ? 4 : 0);
     const ver = this._cacheVersion;
     const keyPrefix = `${ver}:${modelFlags}\0${lang}\0${mode}\0${sent ? 1 : 0}\0${this._chatKeep ? 1 : 0}\0${devanagariDigits ? 1 : 0}\0`;
 
@@ -1132,7 +1169,7 @@ export class Transliterator {
       if (t === 'की' || t === 'कि') {
         const prev = this._prev(segs, i);
         let nx = ''; for (let j = i + 1; j < segs.length; j++) if (!/^\s+$/.test(segs[j].out)) { nx = segs[j].out; break; }
-        g.out = (KI_VERB.some((v) => prev.endsWith(v)) || (['', '।', '?', '!', ',', ';'].includes(prev) && KI_SUBJ.has(nx))) ? 'कि' : 'की';
+        g.out = (KI_VERB.some((v) => prev.endsWith(v)) || (['', '।', '?', '!', ',', ';'].includes(prev) && (!nx || KI_SUBJ.has(nx)))) ? 'कि' : 'की';
       }
       if (g.out !== t) g.alts = [g.out, ...g.alts.filter((a) => a !== g.out)];
     });
