@@ -465,14 +465,14 @@ test('popup shows amber Limited on Google Docs chip and reveals banner on Google
 test('popup handles restricted browser pages (chrome:// and missing tab.url) without throwing', async () => {
   const h1 = createPopupHarness({ tabUrl: 'chrome://extensions/' });
   await h1.flush();
-  assert.equal(h1.elements.get('dot').className, 'dot ok');
-  assert.equal(h1.elements.get('stat').textContent, 'Ready');
+  assert.equal(h1.elements.get('dot').className, 'dot warn');
+  assert.equal(h1.elements.get('stat').textContent, 'Unavailable on this page');
   assert.equal(h1.elements.get('canvasBanner').hidden, true);
 
   const h2 = createPopupHarness({ tabsResult: [{}] });
   await h2.flush();
-  assert.equal(h2.elements.get('dot').className, 'dot ok');
-  assert.equal(h2.elements.get('stat').textContent, 'Ready');
+  assert.equal(h2.elements.get('dot').className, 'dot warn');
+  assert.equal(h2.elements.get('stat').textContent, 'Unavailable on this page');
   assert.equal(h2.elements.get('canvasBanner').hidden, true);
   assert.equal(h2.elements.get('host').textContent, 'this site');
 });

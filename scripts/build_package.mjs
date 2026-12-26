@@ -18,11 +18,14 @@ let bytes = 0;
 for (const f of walk(mdir)) { const rel = path.relative(mdir, f); cp(f, path.join(pkg, 'model', rel)); bytes += fs.statSync(f).size; }
 console.log(`package: engine + model synced (${(bytes / 1e6).toFixed(1)} MB)`);
 
-// 2) chrome extension (engine + model; ORT is vendored by extension/build_vendor.mjs)
+// 2) chrome extension (engine + GGUF WASM runtime + model)
 const ext = path.join(root, 'extension');
 cp(path.join(root, 'docs/tlm.js'), path.join(ext, 'engine/tlm.js'));
 cp(path.join(pkg, 'src/index.js'), path.join(ext, 'engine/index.js'));
 cp(path.join(root, 'docs/texttools.js'), path.join(ext, 'engine/texttools.js'));
+cp(path.join(root, 'docs/js/gguf-session.js'), path.join(ext, 'engine/gguf-session.js'));
+cp(path.join(root, 'docs/wasm/tlm_wasm.js'), path.join(ext, 'wasm/tlm_wasm.js'));
+cp(path.join(root, 'docs/wasm/tlm_wasm.wasm'), path.join(ext, 'wasm/tlm_wasm.wasm'));
 const guardSrc = fs.readFileSync(path.join(root, 'docs/js/guard.js'), 'utf8').replace(/^export\s+/gm, '');
 const guardClassic = `// Generated from docs/js/guard.js by scripts/build_package.mjs — do not edit directly.\n(() => {\n${guardSrc.trimEnd()}\nglobalThis.__tlmGuard = { SCHEME_RE, spanBefore, isGuardedSpan, isSchemePrefix, isWwwPrefix };\n})();\n`;
 fs.mkdirSync(path.join(ext, 'engine'), { recursive: true });
@@ -33,11 +36,11 @@ fs.writeFileSync(path.join(ext, 'engine/keyboard-data.js'), kbdClassic);
 cp(path.join(root, 'docs/js/cheatsheet-data.js'), path.join(ext, 'engine/cheatsheet-data.js'));
 cp(path.join(root, 'docs/texttools.json'), path.join(ext, 'model/texttools.json'));
 const keepLite = process.argv.includes('--lite-ext');
-// the pro profile reads the v8 Compact seq2seq from v8_compact/, the lexicons and the sentence-context scorer from the model root
-const LITE = new Set(['lex_ne.tsv', 'lex_hi.tsv', 'direct_ne.tsv', 'ctx.int8.onnx', 'ctx_vocab.txt', ...['encoder.int8.onnx', 'decoder.int8.onnx', 'vocab.json', 'config.json'].map((n) => 'v8_compact/' + n)]);
+// the pro profile reads the v8 Compact GGUF seq2seq from v8_compact/, the lexicons and the GGUF sentence-context scorer from the model root
+const LITE = new Set(['lex_ne.tsv', 'lex_hi.tsv', 'direct_ne.tsv', 'ctx.q8_0.gguf', 'ctx_vocab.txt', ...['model.q8_0.gguf', 'vocab.json', 'config.json'].map((n) => 'v8_compact/' + n)]);
 for (const f of walk(mdir)) {
   const rel = path.relative(mdir, f);
   if (keepLite && !LITE.has(rel)) continue;
   cp(f, path.join(ext, 'model', rel));
 }
-console.log('extension: engine + model synced');
+console.log('extension: engine + GGUF runtime + model synced');

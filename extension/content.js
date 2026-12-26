@@ -20,7 +20,7 @@
     },
   };
 
-  const S = { enabled: true, lang: 'ne', danda: true, bar: true, vkb: false, off: [], pref: {}, en: {} };   // pref: on-device learned picks, en: words the user keeps in English
+  const S = { enabled: true, lang: 'ne', danda: true, bar: true, vkb: false, digits: true, autojoin: true, learn: true, ctx: true, off: [], pref: {}, en: {} };   // pref: on-device learned picks, en: words the user keeps in English
   const THEME_CSS = ':host{--p:#185bbb;--onp:#fff;--pc:#d8e2ff;--sc:#dbe2f9;--onsc:#141b2c;--s:#f5f3f7;--s2:#e9e7ec;--on:#1b1b1f;--onv:#44474f;--ol:#75777f;--olv:#c4c6d0;--inv:#303034;--oninv:#f2f0f4}@media (prefers-color-scheme:dark){:host{--p:#aec6ff;--onp:#002e6a;--pc:#004395;--sc:#3f4759;--onsc:#dbe2f9;--s:#1f1f23;--s2:#292a2d;--on:#e3e2e6;--onv:#c4c6d0;--ol:#8e9099;--olv:#44474f;--inv:#e3e2e6;--oninv:#303034}}';
   let toastHost = null, toastTimer = 0;
   function toast(msg, bad, ms) {
@@ -41,9 +41,12 @@
     ? (S.enabled ? 'हिन्दी ON' : 'Hinglish typing OFF')
     : (S.enabled ? 'नेपाली ON' : 'Nepali typing OFF');
   let first = true;
-  const load = () => chrome.storage.local.get(['enabled', 'lang', 'danda', 'bar', 'vkb', 'disabledHosts', 'pref', 'enWords']).then((v) => {
-    const was = S.enabled;
-    S.enabled = v.enabled !== false; S.lang = v.lang || 'ne'; S.danda = v.danda !== false; S.bar = v.bar !== false; S.vkb = !!v.vkb; S.off = v.disabledHosts || []; S.pref = v.pref || {}; S.en = v.enWords || {};
+  const load = () => chrome.storage.local.get(['enabled', 'lang', 'danda', 'bar', 'vkb', 'digits', 'autojoin', 'learn', 'ctx', 'disabledHosts', 'pref', 'enWords']).then((v) => {
+    const was = S.enabled, prevCtx = S.ctx, prevLang = S.lang;
+    S.enabled = v.enabled !== false; S.lang = v.lang || 'ne'; S.danda = v.danda !== false; S.bar = v.bar !== false; S.vkb = !!v.vkb;
+    S.digits = v.digits !== false; S.autojoin = v.autojoin !== false; S.learn = v.learn !== false; S.ctx = v.ctx !== false;
+    S.off = v.disabledHosts || []; S.pref = v.pref || {}; S.en = v.enWords || {};
+    if (prevCtx !== S.ctx || prevLang !== S.lang) cache.clear();
     if (!first && was !== S.enabled && document.hasFocus()) toast(toggleMsg());
     first = false; if (!active()) { st.last = null; clear(); }
     syncVkb();
@@ -72,6 +75,9 @@
   const SKIP_TYPES = new Set(['password', 'email', 'url', 'number', 'tel', 'date', 'time', 'color', 'range', 'file', 'checkbox', 'radio', 'hidden']);
   const CODE_ED = '.monaco-editor,.cm-editor,.CodeMirror,.ace_editor,.jp-CodeCell,[data-language]';
   const DELIMS = new Set([' ', 'Enter', ',', '.', '!', '?', ';', ':', ')', '(', '"', '-']);
+  const DEVA_RE = /[\u0900-\u097F]/;
+  const DEV_DIGITS = '०१२३४५६७८९';
+  const JOIN = new Set(['ले', 'लाई', 'मा', 'बाट', 'देखि', 'सम्म', 'सँग', 'सँगै', 'भन्दा', 'हरू', 'हरु', 'का', 'की', 'को', 'हरूलाई', 'हरूमा', 'हरूको', 'हरूले', 'हरूका', 'हरूबाट', 'हरूसँग', 'प्रति', 'तिर', 'मै']);
   const {
     spanBefore = () => '',
     isGuardedSpan = () => false,
@@ -200,10 +206,21 @@
     });
   }
   const ENGINE_ERR_MSG = 'Keyboard engine unavailable — open the extension popup and click Restart engine';
-  async function candidatesFor(word) {
-    const key = S.lang + '|' + word;
+  function extractPrevWords(before, word) {
+    if (!S.ctx || S.lang !== 'ne' || !before || !word) return [];
+    const beforeWord = before.slice(0, before.length - word.length);
+    if (!beforeWord || !/\s$/.test(beforeWord)) return [];
+    return beforeWord.split(/[।?!\n]/).pop().trim().split(/\s+/).filter((w) => DEVA_RE.test(w)).slice(-6);
+  }
+  function cacheKeyFor(word, prev) {
+    return S.lang + '|' + (S.ctx ? '1' : '0') + '|' + (S.ctx && prev.length ? prev.join(' ') : '') + '|' + word;
+  }
+  async function candidatesFor(word, prev = []) {
+    const key = cacheKeyFor(word, prev);
     if (cache.has(key)) return cache.get(key);
-    const r = await ask({ t: 'tlm:cands', word, lang: S.lang, n: 5 });
+    const msg = { t: 'tlm:cands', word, lang: S.lang, n: 5, ctx: S.ctx };
+    if (S.ctx && prev.length) msg.prev = prev;
+    const r = await ask(msg);
     if (r && r.error && !errShown && /engine|timeout|Extension context/i.test(r.error)) { errShown = true; toast(ENGINE_ERR_MSG, true); }
     if (r && r.cands && r.cands.length) { errShown = false; cache.set(key, r.cands); if (cache.size > 800) cache.delete(cache.keys().next().value); return r.cands; }
     return null;
@@ -215,17 +232,18 @@
   const persist = () => { clearTimeout(saveT); saveT = setTimeout(() => { try { chrome.storage.local.set({ pref: S.pref, enWords: S.en }); } catch { /* orphaned */ } }, 400); };
   const trim = (o, max) => { const k = Object.keys(o); for (let i = 0; i < k.length - max; i++) delete o[k[i]]; };
   function learnEn(w) {                      // the user keeps this word in English -> it stays English next time (Latin chip pre-selected)
-    if (!w || w.length < 2 || S.en[lw(w)]) return;
+    if (!S.learn || !w || w.length < 2 || S.en[lw(w)]) return;
     S.en[lw(w)] = 1; delete S.pref[S.lang + '|' + w]; trim(S.en, 3000); persist();
   }
   function learnPick(w, c, sel) {            // an explicit non-default choice is remembered and ranked first from now on
-    if (!w || !c) return; let ch = false;
+    if (!S.learn || !w || !c) return; let ch = false;
     if (S.en[lw(w)]) { delete S.en[lw(w)]; ch = true; }
     const k = S.lang + '|' + w;
     if (sel > 0 && S.pref[k] !== c) { delete S.pref[k]; S.pref[k] = c; trim(S.pref, 5000); ch = true; }
     if (ch) persist();
   }
   function rank(w, c) {
+    if (!S.learn) return c;
     const p = S.pref[S.lang + '|' + w]; if (!p) return c;
     const i = c.indexOf(p); if (i === 0) return c;
     const r = c.slice(); if (i > 0) r.splice(i, 1); else r.pop(); r.unshift(p); return r;
@@ -604,33 +622,42 @@
     if (st.skip && m[0].startsWith(st.skip)) return clear();      // Esc / English chip: this word stays Latin until a delimiter
     st.skip = ''; st.last = null;
     st.el = el; const word = m[0], seq = ++st.seq;
-    if (word !== st.word) { st.sel = S.en[lw(word)] ? 99 : 0; if (!cache.has(S.lang + '|' + word)) st.cands = []; }
+    const prev = extractPrevWords(before, word);
+    const cKey = cacheKeyFor(word, prev);
+    if (word !== st.word) { st.sel = (S.learn && S.en[lw(word)]) ? 99 : 0; if (!cache.has(cKey)) st.cands = []; }
     st.word = word; st.loading = true;
-    const hit = cache.get(S.lang + '|' + word); if (hit) { st.cands = rank(word, hit); st.loading = false; render(); }
+    const hit = cache.get(cKey); if (hit) { st.cands = rank(word, hit); st.loading = false; render(); }
     else if (S.bar) render();
-    const pend = candidatesFor(word); st.pending = pend;
+    const pend = candidatesFor(word, prev); st.pending = pend;
     const c = await pend;
     if (seq !== st.seq) return;                 // a newer keystroke superseded this request
     st.loading = false; if (c) { st.cands = rank(word, c); st.sel = Math.min(st.sel, c.length); } else { st.cands = []; }
     render();
   }
 
+  function shouldAutoJoin(before, w, c) {
+    if (!S.autojoin || S.lang !== 'ne' || !JOIN.has(c)) return false;
+    const pre = before.slice(0, before.length - w.length);
+    return pre.length >= 2 && /[\u0900-\u097F] $/.test(pre);
+  }
   function commitSync(el, delim = '', insertDelim = false) {      // inputs: replace the roman word before the browser inserts the delimiter
     const w = st.word, c = st.cands[st.sel];
     if (!w || !c) return false;
     const before = textBeforeCaret(el); if (!before || !before.endsWith(w)) return false;
-    learnPick(w, c, st.sel); replaceSync(el, w.length, insertDelim ? c + delim : c);
+    const joinPrev = shouldAutoJoin(before, w, c);
+    learnPick(w, c, st.sel); replaceSync(el, joinPrev ? w.length + 1 : w.length, insertDelim ? c + delim : c);
     st.converted = true; clear();
-    st.last = { el, text: c, delim, out: c + delim, word: w };
+    st.last = { el, text: c, delim, out: c + delim, word: joinPrev ? ' ' + w : w };
     return true;
   }
   async function commitAsync(el, tail = '') {   // `tail` (a delimiter) is inserted in the same edit so the caret can never jump in between
     const w = st.word, c = st.cands[st.sel];
     if (!w || !c) return false;
     const before = textBeforeCaret(el); if (!before || !before.endsWith(w)) return false;
-    learnPick(w, c, st.sel); clear(); await replaceAsync(el, w.length, c + tail, w);
+    const joinPrev = shouldAutoJoin(before, w, c);
+    learnPick(w, c, st.sel); clear(); await replaceAsync(el, joinPrev ? w.length + 1 : w.length, c + tail, w);
     st.converted = true;
-    st.last = { el, text: c, delim: tail, out: c + tail, word: w };
+    st.last = { el, text: c, delim: tail, out: c + tail, word: joinPrev ? ' ' + w : w };
     return true;
   }
   const matchOut = (el, before, out) => !!before && before.length >= out.length
@@ -718,6 +745,17 @@
         e.preventDefault(); e.stopImmediatePropagation();
         revert(el);
         return;
+      }
+      if (S.digits && S.lang === 'ne' && /^[0-9]$/.test(k)) {
+        const b = textBeforeCaret(el);
+        if (b !== null && !isGuardedSpan(spanBefore(b))) {
+          e.preventDefault(); e.stopImmediatePropagation();
+          st.last = null;
+          const d = DEV_DIGITS[+k];
+          if (isVal(el)) replaceSync(el, 0, d);
+          else replaceAsync(el, 0, d);
+          return;
+        }
       }
       if (k === '.' && S.danda && st.converted) {   // Nepali full stop after a converted word
         const b = textBeforeCaret(el); if (b && !isGuardedSpan(spanBefore(b)) && /[\u0900-\u097F]$/.test(b)) { e.preventDefault(); e.stopImmediatePropagation(); st.last = null; replaceAsync(el, 0, '।'); st.converted = false; }

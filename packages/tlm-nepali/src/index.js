@@ -28,7 +28,7 @@ const isNode = typeof process !== 'undefined' && !!process.versions?.node && typ
 
 const LITE_FILES = ['encoder.int8.onnx', 'decoder.int8.onnx', 'vocab.json', 'config.json', 'lex_ne.tsv', 'lex_hi.tsv', 'direct_ne.tsv'];
 
-const PRO_FILES = ['encoder.int8.onnx', 'decoder.int8.onnx', 'vocab.json', 'config.json'];
+const PRO_FILES = ['model.q8_0.gguf', 'encoder.int8.onnx', 'decoder.int8.onnx', 'vocab.json', 'config.json'];
 
 export const PROFILES = {
   pro: { useCtx: true, strip: false, sub: 'v8_compact' },
@@ -59,21 +59,22 @@ async function defaultOrt() {
 }
 
 async function defaultLoader(base) {
+  const isBin = (n) => n.endsWith('.onnx') || n.endsWith('.gguf');
   if (isNode) {
     const fs = await import('node:fs/promises');
     const path = await import('node:path');
     const { fileURLToPath } = await import('node:url');
     const dir = base.startsWith('file:') ? fileURLToPath(base) : base;
-    return async (n) => { const b = await fs.readFile(path.join(dir, n)); return n.endsWith('.onnx') ? new Uint8Array(b) : b.toString('utf8'); };
+    return async (n) => { const b = await fs.readFile(path.join(dir, n)); return isBin(n) ? new Uint8Array(b) : b.toString('utf8'); };
   }
   const root = base.endsWith('/') ? base : base + '/';
-  return async (n) => { const r = await fetch(root + n); if (!r.ok) throw new Error(`tlm-nepali: cannot load ${n} (${r.status})`); return n.endsWith('.onnx') ? new Uint8Array(await r.arrayBuffer()) : r.text(); };
+  return async (n) => { const r = await fetch(root + n); if (!r.ok) throw new Error(`tlm-nepali: cannot load ${n} (${r.status})`); return isBin(n) ? new Uint8Array(await r.arrayBuffer()) : r.text(); };
 }
 
-export async function createTransliterator({ profile = 'pro', ort, base, loader, sessionOptions, onProgress, chatKeep = true } = {}) {
+export async function createTransliterator({ profile = 'pro', ort, gguf = null, base, loader, sessionOptions, onProgress, chatKeep = true } = {}) {
   const P = PROFILES[profile];
   if (!P) throw new Error(`tlm-nepali: unknown profile "${profile}" (use ${Object.keys(PROFILES).join(' | ')})`);
-  ort = ort || (await defaultOrt());
+  if (!gguf) ort = ort || (await defaultOrt());
   base = base || new URL('../model/', import.meta.url).href;
   const rawBase = loader || (await defaultLoader(base));
   const raw = P.sub ? (n) => rawBase(PRO_FILES.includes(n) ? `${P.sub}/${n}` : n) : rawBase;
@@ -86,8 +87,8 @@ export async function createTransliterator({ profile = 'pro', ort, base, loader,
     }
     const r = await raw(n); if (onProgress) onProgress(++done, total, n); return r;
   };
-  const so = sessionOptions || { executionProviders: [isNode && ort.InferenceSession && !ort.env?.wasm?.wasmPaths ? 'cpu' : 'wasm'], graphOptimizationLevel: 'all' };
-  const t = await Transliterator.create({ ort, base, loader: L, sessionOptions: so, useCtx: P.useCtx, chatKeep });
+  const so = sessionOptions || (gguf ? undefined : { executionProviders: [isNode && ort.InferenceSession && !ort.env?.wasm?.wasmPaths ? 'cpu' : 'wasm'], graphOptimizationLevel: 'all' });
+  const t = await Transliterator.create({ ort, gguf, base, loader: L, sessionOptions: so, useCtx: P.useCtx, chatKeep });
   t.profile = profile;
   return t;
 }
