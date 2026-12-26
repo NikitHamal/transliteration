@@ -10,10 +10,11 @@ let tools = null;
 let toolsFor = null;
 let loadGen = 0;
 
-async function loadProfile(baseUrl, profile, gen) {
+async function loadProfile(baseUrl, profile, gen, chatKeep = true) {
   return loadModelProfile({
     profile,
     Transliterator,
+    chatKeep,
     isCanceled: () => gen !== loadGen,
     onProgress: (progress) => {
       if (gen === loadGen) {
@@ -90,7 +91,7 @@ const scheduler = createJobQueue({
       if (job.resetFallback) resetGgufUnavailable();
       const t0 = performance.now();
       const myGen = ++loadGen;
-      const T = await loadProfile(job.baseUrl, job.profile, myGen);
+      const T = await loadProfile(job.baseUrl, job.profile, myGen, job.chatKeep !== false);
       if (myGen !== loadGen || !T) {
         self.postMessage({ type: 'res', id: job.id, canceled: true });
         return;
@@ -100,6 +101,9 @@ const scheduler = createJobQueue({
       self.postMessage({ type: 'res', id: job.id, result: { loadMs: performance.now() - t0, profile: job.profile } });
     } else if (!engine) {
       self.postMessage({ type: 'res', id: job.id, error: 'Model not loaded' });
+    } else if (job.op === 'setChatKeep') {
+      engine.setChatKeep(Boolean(job.enabled));
+      self.postMessage({ type: 'res', id: job.id, result: engine.chatKeep });
     } else if (job.op === 'candidates') {
       const opts = job.opts || {};
       const res = (!opts.force && engine.isWord && !engine.isWord(job.word)) ? [] : await engine.candidates(job.word, opts);

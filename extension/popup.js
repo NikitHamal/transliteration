@@ -190,7 +190,7 @@ const LANG_COPY = {
 };
 (async () => {
   $('ver').textContent = 'v' + chrome.runtime.getManifest().version + ' · no network · no tracking';
-  const v = await chrome.storage.local.get(['enabled', 'lang', 'danda', 'bar', 'vkb', 'disabledHosts', 'pref', 'enWords', SCRATCHPAD_STORAGE_KEY]);
+  const v = await chrome.storage.local.get(['enabled', 'lang', 'danda', 'bar', 'vkb', 'chatKeep', 'disabledHosts', 'pref', 'enWords', SCRATCHPAD_STORAGE_KEY]);
   const paintLearned = (p, e) => { $('learned').textContent = Object.keys(p || {}).length + ' choices · ' + Object.keys(e || {}).length + ' English words'; };
   paintLearned(v.pref, v.enWords);
   let undoSnap = null;
@@ -232,6 +232,7 @@ const LANG_COPY = {
   let lang = v.lang || 'ne';
   $('enabled').checked = v.enabled !== false; $('danda').checked = v.danda !== false; $('bar').checked = v.bar !== false;
   if ($('vkb')) $('vkb').checked = !!v.vkb;
+  if ($('chatKeep')) $('chatKeep').checked = v.chatKeep !== false;
   if (pageStatus.restricted) {
     $('siteRow').hidden = true;
     $('siteStatusRow').hidden = false;
@@ -263,10 +264,26 @@ const LANG_COPY = {
   const save = async () => {
     if (host) { $('siteoff').checked ? off.add(host) : off.delete(host); }
     const vkbEl = $('vkb');
-    await chrome.storage.local.set({ enabled: $('enabled').checked, lang, danda: $('danda').checked, bar: $('bar').checked, ...(vkbEl ? { vkb: vkbEl.checked } : {}), disabledHosts: [...off] });
+    const chatKeepEl = $('chatKeep');
+    await chrome.storage.local.set({
+      enabled: $('enabled').checked,
+      lang,
+      danda: $('danda').checked,
+      bar: $('bar').checked,
+      ...(vkbEl ? { vkb: vkbEl.checked } : {}),
+      ...(chatKeepEl ? { chatKeep: chatKeepEl.checked } : {}),
+      disabledHosts: [...off],
+    });
     chrome.action.setBadgeText({ text: $('enabled').checked ? '' : 'off' });
   };
   for (const id of ['enabled', 'bar', 'vkb', 'danda', 'siteoff']) { const el = $(id); if (el) el.addEventListener('change', save); }
+  const chatKeepEl = $('chatKeep');
+  if (chatKeepEl) {
+    chatKeepEl.addEventListener('change', async () => {
+      await save();
+      await call({ t: 'tlm:setChatKeep', enabled: chatKeepEl.checked });
+    });
+  }
   document.querySelectorAll('#lang button').forEach((b) => b.addEventListener('click', () => { lang = b.dataset.v; paintLang(); save(); }));
   let copyTimer = 0;
   let draftTimer = 0;
