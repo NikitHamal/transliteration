@@ -26,6 +26,15 @@ use std::sync::Arc;
 
 const DEV_DIGITS: [char; 10] = ['०', '१', '२', '३', '४', '५', '६', '७', '८', '९'];
 
+/// Converts an ASCII digit (`'0'`..=`'9'`) to its Devanagari numeral (`'०'`..=`'९'`).
+pub const fn ascii_digit_to_devanagari(c: char) -> Option<char> {
+    if c.is_ascii_digit() {
+        Some(DEV_DIGITS[(c as u8 - b'0') as usize])
+    } else {
+        None
+    }
+}
+
 pub struct Engine {
     h: Hybrid,
     user: HashMap<String, String>,
@@ -185,6 +194,10 @@ impl Engine {
                         || cs[j] == '_'
                         || ((cs[j] == '\'' || cs[j] == '\u{2019}')
                             && cs.get(j + 1).is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_'))
+                        || (cs[j] == '-'
+                            && j > i
+                            && cs[j - 1] != '-'
+                            && cs.get(j + 1).is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_'))
                     {
                         j += 1;
                     } else {
@@ -215,10 +228,32 @@ impl Engine {
         raw_toks
     }
 
+    /// Expands any non-kept hyphenated Latin token back into `[part, "-", part, ...]`.
+    pub fn expand_tokens_with<F>(raw_toks: Vec<(String, bool)>, keeps_latin: F) -> Vec<(String, bool)>
+    where
+        F: Fn(&str) -> bool,
+    {
+        let mut out = Vec::with_capacity(raw_toks.len());
+        for (tok, is_alpha) in raw_toks {
+            if is_alpha && tok.contains('-') && !keeps_latin(&tok) {
+                for (pi, part) in tok.split('-').enumerate() {
+                    if pi > 0 {
+                        out.push(("-".to_string(), false));
+                    }
+                    let part_alpha = part.chars().any(|c| c.is_ascii_alphabetic());
+                    out.push((part.to_string(), part_alpha));
+                }
+            } else {
+                out.push((tok, is_alpha));
+            }
+        }
+        out
+    }
+
     /// Converts running text with Nepali grammar (Byakaran) agreement and Padayog/Padabiyog joining.
     /// Roman words are converted, digits become Devanagari digits, and a full stop after Devanagari becomes a danda.
     pub fn convert_text(&self, text: &str) -> String {
-        let raw_toks = Self::tokenize_text(text);
+        let raw_toks = Self::expand_tokens_with(Self::tokenize_text(text), |tok| self.h.keeps_latin(tok));
         let sentence = raw_toks.iter().filter(|(t, is_alpha)| *is_alpha && self.is_word(t)).count() >= 2;
         let mut segs: Vec<post::Seg> = Vec::with_capacity(raw_toks.len());
         for (idx, (tok, is_alpha)) in raw_toks.iter().enumerate() {
@@ -226,7 +261,7 @@ impl Engine {
                 let out = self.suggest_in(tok, 1, sentence).into_iter().next().unwrap_or_else(|| tok.clone());
                 segs.push(post::Seg { src: tok.clone(), out, word: true });
             } else if !*is_alpha && tok.chars().next().is_some_and(|c| c.is_ascii_digit()) {
-                let out: String = tok.chars().map(|c| if c.is_ascii_digit() { DEV_DIGITS[(c as u8 - b'0') as usize] } else { c }).collect();
+                let out: String = tok.chars().map(|c| ascii_digit_to_devanagari(c).unwrap_or(c)).collect();
                 segs.push(post::Seg { src: tok.clone(), out, word: false });
             } else if tok == "." {
                 let nxt_ws = raw_toks.get(idx + 1).is_none_or(|(n, _)| n.chars().all(|c| c.is_whitespace()));
@@ -239,6 +274,33 @@ impl Engine {
             }
         }
         post::postprocess(&mut segs, &self.h)
+    }
+}
+
+#[cfg(test)]
+mod digit_tests {
+    use super::*;
+
+    #[test]
+    fn ascii_digit_to_devanagari_maps_all_digits_and_rejects_non_digits() {
+        let expected = [
+            ('0', '०'),
+            ('1', '१'),
+            ('2', '२'),
+            ('3', '३'),
+            ('4', '४'),
+            ('5', '५'),
+            ('6', '६'),
+            ('7', '७'),
+            ('8', '८'),
+            ('9', '९'),
+        ];
+        for (ascii, dev) in expected {
+            assert_eq!(ascii_digit_to_devanagari(ascii), Some(dev));
+        }
+        for non_digit in ['a', 'Z', '!', '.', '/', ' ', '०', '९'] {
+            assert_eq!(ascii_digit_to_devanagari(non_digit), None);
+        }
     }
 }
 

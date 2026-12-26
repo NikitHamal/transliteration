@@ -576,66 +576,13 @@ mod linux_ui {
 mod windows_ui {
     use super::ShortcutEditorState;
     use crate::hotkeys::{HotkeyAction, HotkeyPreset};
-    use std::ffi::c_void;
+    use crate::platform_ffi::windows::{
+        wide, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, FillRect, GetDC, ReleaseDC,
+        SelectObject, SetBkMode, SetTextColor, DT_CENTER, DT_LEFT, DT_SINGLELINE, DT_VCENTER,
+        HWND, RECT, TRANSPARENT,
+    };
     use tao::platform::windows::WindowExtWindows;
     use tao::window::Window;
-
-    type HWND = *mut c_void;
-    type HDC = *mut c_void;
-    type HGDIOBJ = *mut c_void;
-    type HBRUSH = *mut c_void;
-    type HFONT = *mut c_void;
-
-    const TRANSPARENT: i32 = 1;
-    const DT_LEFT: u32 = 0x0000;
-    const DT_CENTER: u32 = 0x0001;
-    const DT_VCENTER: u32 = 0x0004;
-    const DT_SINGLELINE: u32 = 0x0020;
-
-    #[repr(C)]
-    struct RECT {
-        left: i32,
-        top: i32,
-        right: i32,
-        bottom: i32,
-    }
-
-    #[link(name = "user32")]
-    extern "system" {
-        fn GetDC(hwnd: HWND) -> HDC;
-        fn ReleaseDC(hwnd: HWND, hdc: HDC) -> i32;
-        fn FillRect(hdc: HDC, lprc: *const RECT, hbr: HBRUSH) -> i32;
-        fn DrawTextW(hdc: HDC, text: *const u16, count: i32, rect: *mut RECT, format: u32) -> i32;
-    }
-
-    #[link(name = "gdi32")]
-    extern "system" {
-        fn CreateSolidBrush(color: u32) -> HBRUSH;
-        fn CreateFontW(
-            height: i32,
-            width: i32,
-            esc: i32,
-            orient: i32,
-            weight: i32,
-            italic: u32,
-            underline: u32,
-            strike: u32,
-            charset: u32,
-            out_prec: u32,
-            clip_prec: u32,
-            quality: u32,
-            pitch: u32,
-            face: *const u16,
-        ) -> HFONT;
-        fn SelectObject(hdc: HDC, obj: HGDIOBJ) -> HGDIOBJ;
-        fn DeleteObject(obj: HGDIOBJ) -> i32;
-        fn SetBkMode(hdc: HDC, mode: i32) -> i32;
-        fn SetTextColor(hdc: HDC, color: u32) -> u32;
-    }
-
-    fn wide(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(std::iter::once(0)).collect()
-    }
 
     pub fn paint(window: &Window, state: &ShortcutEditorState) {
         let hwnd = window.hwnd() as HWND;
@@ -748,75 +695,12 @@ mod windows_ui {
 mod macos_ui {
     use super::ShortcutEditorState;
     use crate::hotkeys::{HotkeyAction, HotkeyPreset};
-    use std::ffi::{c_char, c_void, CString};
+    use crate::platform_ffi::macos::{
+        cls, msg_id, msg_id_rect, msg_void_bool, msg_void_id, ns_string, sel, Id, NSPoint, NSRect,
+        NSSize,
+    };
     use tao::platform::macos::WindowExtMacOS;
     use tao::window::Window;
-
-    type Id = *mut c_void;
-    type Sel = *const c_void;
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct NSPoint {
-        x: f64,
-        y: f64,
-    }
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct NSSize {
-        width: f64,
-        height: f64,
-    }
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct NSRect {
-        origin: NSPoint,
-        size: NSSize,
-    }
-
-    #[link(name = "objc")]
-    extern "C" {
-        fn objc_getClass(name: *const c_char) -> Id;
-        fn sel_registerName(name: *const c_char) -> Sel;
-        fn objc_msgSend();
-    }
-
-    unsafe fn sel(name: &str) -> Sel {
-        let c = CString::new(name).unwrap();
-        sel_registerName(c.as_ptr())
-    }
-
-    unsafe fn cls(name: &str) -> Id {
-        let c = CString::new(name).unwrap();
-        objc_getClass(c.as_ptr())
-    }
-
-    unsafe fn msg_id(obj: Id, s: Sel) -> Id {
-        let f: extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc_msgSend as *const ());
-        f(obj, s)
-    }
-
-    unsafe fn msg_void_bool(obj: Id, s: Sel, v: bool) {
-        let f: extern "C" fn(Id, Sel, i8) = std::mem::transmute(objc_msgSend as *const ());
-        f(obj, s, if v { 1 } else { 0 });
-    }
-
-    unsafe fn msg_void_id(obj: Id, s: Sel, v: Id) {
-        let f: extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc_msgSend as *const ());
-        f(obj, s, v);
-    }
-
-    unsafe fn msg_id_rect(obj: Id, s: Sel, r: NSRect) -> Id {
-        let f: extern "C" fn(Id, Sel, NSRect) -> Id = std::mem::transmute(objc_msgSend as *const ());
-        f(obj, s, r)
-    }
-
-    unsafe fn ns_string(s: &str) -> Id {
-        let c = CString::new(s).unwrap_or_else(|_| CString::new("").unwrap());
-        let f: extern "C" fn(Id, Sel, *const c_char) -> Id =
-            std::mem::transmute(objc_msgSend as *const ());
-        f(cls("NSString"), sel("stringWithUTF8String:"), c.as_ptr())
-    }
 
     pub fn configure(window: &Window) -> Id {
         let ns_win = window.ns_window() as Id;

@@ -11,7 +11,7 @@ fn main() {
         println!(
             "tlm-ibus {}\nNative Linux IBus engine for Romanized Nepali (Wayland & X11).\n\n  --ibus       run as an IBus component launched by ibus-daemon\n  --version    print version\n  --help       show this help\n\nConfig: {}",
             env!("CARGO_PKG_VERSION"),
-            config::config_path().display()
+            tlm_common::config::config_path().display()
         );
         return;
     }

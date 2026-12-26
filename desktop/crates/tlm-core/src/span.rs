@@ -66,6 +66,33 @@ pub fn is_guarded_span(span: &str) -> bool {
     false
 }
 
+fn is_digit_char(c: char) -> bool {
+    c.is_ascii_digit() || ('०'..='९').contains(&c)
+}
+
+/// Returns true for numeric slash spans such as Nepali dates (`2082/01/15`) as opposed to
+/// filesystem paths (`/2082/01`, `foo/01`, `./01`, `2082//01`).
+fn is_numeric_slash_span(s: &str) -> bool {
+    s.contains('/')
+        && !s.contains("//")
+        && s.chars().next().is_some_and(is_digit_char)
+        && s.chars().all(|c| is_digit_char(c) || c == '/')
+}
+
+/// Returns true if typing a digit after `span` must skip Devanagari numeral conversion
+/// and keep ASCII `0`-`9` (e.g. URLs, domains, emails, handles, hashtags, filesystem paths,
+/// or Latin alphanumeric identifiers like `v2` / `abc123`).
+pub fn should_skip_numeral_conversion(span: &str) -> bool {
+    let s = strip_leading_wrappers(span);
+    if s.is_empty() || is_numeric_slash_span(s) {
+        return false;
+    }
+    if is_guarded_span(span) {
+        return true;
+    }
+    s.chars().any(|c| c.is_ascii_alphabetic())
+}
+
 /// Returns true if pressing `delim` after `span` must skip transliteration and keep ASCII.
 pub fn should_skip_delimiter(span: &str, delim: char) -> bool {
     is_guarded_span(span)
@@ -106,6 +133,10 @@ impl SpanBuffer {
 
     pub fn should_skip_delimiter(&self, delim: char) -> bool {
         should_skip_delimiter(&self.text, delim)
+    }
+
+    pub fn should_skip_numeral_conversion(&self) -> bool {
+        should_skip_numeral_conversion(&self.text)
     }
 }
 
@@ -212,5 +243,86 @@ mod tests {
         assert!(span.should_skip_delimiter('.'));
         span.pop();
         assert!(!span.should_skip_delimiter('.'));
+    }
+
+    #[test]
+    fn numeral_conversion_guard_allows_standalone_numbers_and_nepali_dates() {
+        for allowed in [
+            "",
+            "(",
+            "\"(",
+            "2082",
+            "2082/",
+            "2082/0",
+            "2082/01/",
+            "2082/01/15",
+            "(2082/01/",
+            "100.",
+            "100.5",
+            "1,",
+            "1,000",
+            "+977-",
+            "9841-",
+        ] {
+            assert!(
+                !should_skip_numeral_conversion(allowed),
+                "expected numeral conversion to be allowed for span: {allowed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn numeral_conversion_guard_skips_urls_emails_paths_hashtags_and_alphanumeric_tokens() {
+        for skipped in [
+            "https://example.com:",
+            "https://example.com:808",
+            "http://localhost:",
+            "www.nepal.gov.np/",
+            "user",
+            "user202",
+            "user2026@example.com",
+            "name@example.",
+            "@",
+            "@user",
+            "#",
+            "#208",
+            "#nepal",
+            "/",
+            "/2082/",
+            "/usr/local/bin/",
+            "./2082",
+            "../2082",
+            "foo/",
+            "foo/2082",
+            "2082//",
+            "C:\\Users\\",
+            "v",
+            "v2",
+            "abc",
+            "abc1",
+            "abc12",
+            "item_",
+        ] {
+            assert!(
+                should_skip_numeral_conversion(skipped),
+                "expected numeral conversion to be skipped for span: {skipped:?}"
+            );
+        }
+
+        let mut span = SpanBuffer::default();
+        for c in "2082/01/".chars() {
+            span.push(c);
+        }
+        assert!(!span.should_skip_numeral_conversion());
+
+        span.clear();
+        for c in "abc".chars() {
+            span.push(c);
+        }
+        assert!(span.should_skip_numeral_conversion());
+        span.push('1');
+        assert!(span.should_skip_numeral_conversion());
+        span.push(' ');
+        assert!(!span.should_skip_numeral_conversion());
     }
 }

@@ -76,3 +76,32 @@ test('Transliterator honors chatKeep: false in constructor and loads cleanly wit
   assert.equal(noTiers.keepsLatin('bro'), false);
   assert.equal(noTiers.isWord('bro'), true);
 });
+
+test('Transliterator splits multi-digit and time/duration counters and preserves English alphanumeric tokens', async () => {
+  const cfg = { keep: FIXTURE.base_keep, keep_tiers: { chat: FIXTURE.chat_keep_words } };
+  const lex = { ne: new Lexicon('दिन\t10000\nबजे\t5000\n'), hi: new Lexicon('') };
+  const direct = new Map([['din', ['दिन']], ['baje', ['बजे']]]);
+  const T = new Transliterator(null, [], cfg, lex, direct);
+  T._encode = async (w) => ({ w });
+  T._disposeEnc = () => {};
+  T._score = async (_e, names) => names.map(() => -0.5);
+  T._beam = async () => [];
+
+  for (const [rom, dev, ascii] of [
+    ['10ta', '१०टा', '10टा'],
+    ['12jana', '१२जना', '12जना'],
+    ['20wata', '२०वटा', '20वटा'],
+    ['20wota', '२०वटा', '20वटा'],
+    ['2din', '२दिन', '2दिन'],
+    ['5baje', '५बजे', '5बजे'],
+  ]) {
+    assert.equal((await T.rankWord(rom, { devanagariDigits: true }))[0][0], dev, `dev rankWord(${rom})`);
+    assert.equal((await T.rankWord(rom, { devanagariDigits: false }))[0][0], ascii, `ascii rankWord(${rom})`);
+  }
+
+  for (const tok of ['6am', '6AM', '6pm', 'v6', 'ipv6', 'mp3', '4k', '50k', '15k', '12months']) {
+    assert.equal(T.isWord(tok), false, `expected isWord(${tok}) === false`);
+    assert.equal(await T.transliterate(tok), tok, `expected transliterate(${tok}) === ${tok}`);
+  }
+});
+

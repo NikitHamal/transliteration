@@ -5,11 +5,12 @@
 //! Preeti output conversion, panel property toggles, previous-word context scoring,
 //! per-context state isolation, and `learned.tsv` persistence.
 
-use crate::config::{self, Config, OutputFormat};
+use crate::config::{self, Config};
 use std::path::PathBuf;
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+use tlm_common::config::OutputFormat;
 use tlm_core::span::{is_guarded_span, SpanBuffer};
 use tlm_core::Engine;
 
@@ -27,9 +28,12 @@ pub const KEY_DOWN: u32 = 0xff54;
 pub const KEY_PAGE_UP: u32 = 0xff55;
 pub const KEY_PAGE_DOWN: u32 = 0xff56;
 pub const KEY_END: u32 = 0xff57;
+pub const KEY_KP_0: u32 = 0xffb0;
+pub const KEY_KP_9: u32 = 0xffb9;
 pub const KEY_DELETE: u32 = 0xffff;
 
 /// IBus modifier state masks.
+pub const MOD_SHIFT_MASK: u32 = 1 << 0;
 pub const MOD_CONTROL_MASK: u32 = 1 << 2;
 pub const MOD_MOD1_MASK: u32 = 1 << 3; // Alt
 pub const MOD_SUPER_MASK: u32 = 1 << 26;
@@ -38,6 +42,7 @@ pub const MOD_RELEASE_MASK: u32 = 1 << 30;
 /// IBus panel property keys and states.
 pub const PROP_PREETI: &str = "tlm.preeti";
 pub const PROP_DANDA: &str = "tlm.danda";
+pub const PROP_NEPALI_DIGITS: &str = "tlm.nepali_digits";
 pub const PROP_CHAT_KEEP: &str = "tlm.chat_keep";
 pub const PROP_STATE_UNCHECKED: u32 = 0;
 pub const PROP_STATE_CHECKED: u32 = 1;
@@ -92,6 +97,19 @@ fn is_modifier_keysym(keyval: u32) -> bool {
 fn is_ascii_printable(keyval: u32) -> Option<char> {
     if (0x0021..=0x007e).contains(&keyval) {
         char::from_u32(keyval)
+    } else {
+        None
+    }
+}
+
+fn unshifted_digit(keyval: u32, state: u32) -> Option<char> {
+    if (state & MOD_SHIFT_MASK) != 0 {
+        return None;
+    }
+    if (0x0030..=0x0039).contains(&keyval) {
+        char::from_u32(keyval)
+    } else if (KEY_KP_0..=KEY_KP_9).contains(&keyval) {
+        char::from_u32(b'0' as u32 + (keyval - KEY_KP_0))
     } else {
         None
     }
@@ -202,7 +220,7 @@ fn spawn_persistence_worker(
                     if let Some(ref hook) = write_hook {
                         hook();
                     }
-                    config::save_user_to(&path, &entries);
+                    tlm_common::config::save_user_to(&path, &entries);
                 }
                 if let Some((path, cfg)) = pending_config.take() {
                     #[cfg(test)]
@@ -313,7 +331,7 @@ impl Drop for SharedEngine {
 
         if !worker_ok {
             if user_dirty {
-                config::save_user_to(&learned_path, &user);
+                tlm_common::config::save_user_to(&learned_path, &user);
             }
             if config_dirty {
                 let _ = config::save_to(&config_path, &cfg);
@@ -329,7 +347,7 @@ impl SharedEngine {
         learned_path: PathBuf,
         cfg: Config,
     ) -> Self {
-        let user = config::load_user_from(&learned_path);
+        let user = tlm_common::config::load_user_from(&learned_path);
         let (tx, rx) = mpsc::channel();
         let handle = spawn_persistence_worker(
             rx,
@@ -379,7 +397,7 @@ impl SharedEngine {
         cfg: Config,
         write_hook: Option<TestWriteHook>,
     ) -> Self {
-        let user = config::load_user_from(&learned_path);
+        let user = tlm_common::config::load_user_from(&learned_path);
         let mut backend = backend;
         backend.set_chat_keep(cfg.chat_keep);
         for (r, w) in &user {
@@ -418,7 +436,7 @@ impl SharedEngine {
         learned_path: PathBuf,
         cfg: Config,
     ) -> Self {
-        let user = config::load_user_from(&learned_path);
+        let user = tlm_common::config::load_user_from(&learned_path);
         let (tx, rx) = mpsc::channel();
         let handle = spawn_persistence_worker(rx, None);
         let persist_tx = handle.as_ref().map(|_| tx);
@@ -587,9 +605,7 @@ impl SharedEngine {
     }
 
     fn record_pick_locked(inner: &mut SharedEngineInner, roman: &str, chosen: &str) {
-        let key = roman.to_ascii_lowercase();
-        inner.user.retain(|(r, _)| r.to_ascii_lowercase() != key);
-        inner.user.push((key.clone(), chosen.to_string()));
+        let key = tlm_common::config::record_learned_word(&mut inner.user, roman, chosen);
         if let Some(e) = inner.backend.as_mut() {
             e.learn(roman, chosen);
         } else if inner.loading {
@@ -658,6 +674,12 @@ impl SharedEngine {
                 tooltip: "Keep common English chat words like lol, ok, bro in English",
                 checked: cfg.chat_keep,
             },
+            PanelProperty {
+                key: PROP_NEPALI_DIGITS,
+                label: "Nepali Numerals (०-९)",
+                tooltip: "Type Devanagari numerals (०-९) instead of ASCII digits in Unicode mode",
+                checked: cfg.nepali_digits,
+            },
         ]
     }
 
@@ -685,6 +707,9 @@ impl SharedEngine {
                 if let Some(e) = inner.backend.as_mut() {
                     e.set_chat_keep(checked);
                 }
+            }
+            PROP_NEPALI_DIGITS => {
+                inner.config.nepali_digits = checked;
             }
             _ => return None,
         }
@@ -953,8 +978,21 @@ impl IbusEngineState {
             return (true, self.refresh_candidates());
         }
 
-        // When no preedit is active, track span, handle standalone danda, or pass through
+        // When no preedit is active, track span, handle standalone danda/numerals, or pass through
         if self.preedit.is_empty() {
+            if let Some(digit) = unshifted_digit(keyval, state) {
+                let cfg = self.shared.config();
+                let (nepali_digits, output_format) = (cfg.nepali_digits, cfg.output_format);
+                let skip = self.span.should_skip_numeral_conversion();
+                self.span.push(digit);
+                self.prev_word = None;
+                if nepali_digits && !output_format.is_preeti() && !skip {
+                    if let Some(dev) = tlm_core::ascii_digit_to_devanagari(digit) {
+                        return (true, vec![Action::CommitText(dev.to_string())]);
+                    }
+                }
+                return (false, Vec::new());
+            }
             if keyval == '.' as u32 {
                 let (danda, output_format) = self.shared.output_settings();
                 let skip = self.span.should_skip_delimiter('.');
@@ -1069,14 +1107,19 @@ impl IbusEngineState {
                 }
                 (true, Vec::new())
             }
-            // Number keys '1'..'5' pick that candidate and learn the choice
-            0x0031..=0x0035 => {
+            // Number keys '1'..'5' pick that candidate and learn the choice when a transliteration candidate exists
+            0x0031..=0x0035 if (state & MOD_SHIFT_MASK) == 0 => {
                 let idx = (keyval - 0x0031) as usize;
-                if idx < self.candidates.len() {
+                let has_translit_cand = self.candidates.len() > 1
+                    || self.candidates.first().is_some_and(|c| c != &self.preedit);
+                if has_translit_cand && idx < self.candidates.len() {
                     self.span.clear();
                     (true, self.commit_index(idx, None, true))
                 } else {
-                    (true, Vec::new())
+                    let ch = char::from_u32(keyval).unwrap();
+                    self.span.push(ch);
+                    let actions = self.commit_raw(None);
+                    (false, actions)
                 }
             }
             // Common punctuation commits the current candidate + punctuation (unless guarded)
@@ -1096,7 +1139,7 @@ impl IbusEngineState {
                 (true, Vec::new())
             }
             _ => {
-                if let Some(ch) = is_ascii_printable(keyval) {
+                if let Some(ch) = is_ascii_printable(keyval).or_else(|| unshifted_digit(keyval, state)) {
                     let mut next_span = self.span.as_str().to_string();
                     next_span.push(ch);
                     let guard_now = self.span.is_guarded() || is_guarded_span(&next_span);
@@ -1429,6 +1472,7 @@ mod tests {
     fn preeti_output_converts_committed_devanagari_and_leaves_raw_ascii_untouched() {
         let cfg = Config {
             danda: true,
+            nepali_digits: false,
             chat_keep: true,
             idle_secs: 30,
             output_format: OutputFormat::Preeti,
@@ -1457,11 +1501,13 @@ mod tests {
         let mut st = IbusEngineState::new(Arc::clone(&shared));
 
         let props = st.panel_properties();
-        assert_eq!(props.len(), 3);
+        assert_eq!(props.len(), 4);
         assert!(!props[0].checked); // Preeti off
         assert!(props[1].checked); // Danda on
         assert!(props[2].checked); // Chat keep on
         assert_eq!(props[2].key, PROP_CHAT_KEEP);
+        assert!(!props[3].checked); // Nepali Numerals off
+        assert_eq!(props[3].key, PROP_NEPALI_DIGITS);
 
         // With chat_keep enabled (default), chat slang stays Latin
         assert_eq!(type_str(&mut st, "lol "), "lol ");
@@ -1491,11 +1537,19 @@ mod tests {
         assert_eq!(type_str(&mut st, "lol "), "लोल ");
         st.activate_property(PROP_PREETI, PROP_STATE_CHECKED);
 
+        // Enable Nepali Numerals via PropertyActivate
+        let updated = st
+            .activate_property(PROP_NEPALI_DIGITS, PROP_STATE_CHECKED)
+            .expect("nepali_digits property should update");
+        assert!(updated.checked);
+        assert!(shared.config().nepali_digits);
+
         // Persisted to config file
         shared.flush_persistence();
         let reloaded = config::load_from(&cp);
         assert_eq!(reloaded.output_format, OutputFormat::Preeti);
         assert!(!reloaded.danda);
+        assert!(reloaded.nepali_digits);
         assert!(!reloaded.chat_keep);
 
         // Verify plain-language panel labels contain no internal names
@@ -1514,6 +1568,7 @@ mod tests {
     fn per_context_isolation_and_idle_reclamation() {
         let cfg = Config {
             danda: true,
+            nepali_digits: false,
             chat_keep: true,
             idle_secs: 0,
             output_format: OutputFormat::Unicode,
@@ -1617,6 +1672,65 @@ mod tests {
     }
 
     #[test]
+    fn nepali_digits_toggle_converts_unguarded_digits_and_respects_guards_preeti_and_candidates() {
+        let (shared, cp, lp) = mock_shared("digits", Config::default());
+        let mut st = IbusEngineState::new(Arc::clone(&shared));
+
+        // Disabled by default: digits pass through as ASCII
+        assert_eq!(type_str(&mut st, "0123456789 "), "0123456789 ");
+
+        // Enable via panel property
+        st.activate_property(PROP_NEPALI_DIGITS, PROP_STATE_CHECKED)
+            .expect("PROP_NEPALI_DIGITS should activate");
+
+        // Standalone digits, Nepali dates, decimals, and thousand separators convert without danda
+        assert_eq!(type_str(&mut st, "0123456789 "), "०१२३४५६७८९ ");
+        assert_eq!(type_str(&mut st, "2082/01/15 "), "२०८२/०१/१५ ");
+        assert_eq!(type_str(&mut st, "namaste 100.5 "), "नमस्ते १००.५ ");
+        assert_eq!(type_str(&mut st, "1,000 "), "१,००० ");
+
+        // Numpad digits (KP_0..KP_9) convert when unshifted, but stay unhandled when shifted
+        let (handled, actions) = st.process_key_event(KEY_KP_0 + 7, 0);
+        assert!(handled);
+        assert_eq!(actions, vec![Action::CommitText("७".to_string())]);
+        let (handled, actions) = st.process_key_event(KEY_KP_0 + 7, MOD_SHIFT_MASK);
+        assert!(!handled);
+        assert!(actions.is_empty());
+        st.process_key_event(KEY_SPACE, 0);
+
+        // Guarded spans and alphanumeric tokens keep ASCII digits
+        for guarded in [
+            "https://example.com:8080 ",
+            "user2026@example.com ",
+            "v2 ",
+            "v1 ",
+            "abc123 ",
+            "#2082 ",
+            "@user99 ",
+            "/2082/01/15 ",
+            "foo/123 ",
+        ] {
+            assert_eq!(type_str(&mut st, guarded), guarded, "guarded digits must stay ASCII: {guarded:?}");
+        }
+
+        // Candidate selection 1-5 still takes precedence over numeral conversion
+        for ch in "kam".chars() {
+            st.process_key_event(ch as u32, 0);
+        }
+        let (handled, actions) = st.process_key_event('2' as u32, 0);
+        assert!(handled);
+        assert!(actions.contains(&Action::CommitText("कम".to_string())));
+
+        // In Preeti mode, digits stay ASCII because Preeti font maps ASCII digits to ०-९
+        st.activate_property(PROP_PREETI, PROP_STATE_CHECKED)
+            .expect("PROP_PREETI should activate");
+        assert_eq!(type_str(&mut st, "2082 "), "2082 ");
+
+        let _ = std::fs::remove_file(&cp);
+        let _ = std::fs::remove_file(&lp);
+    }
+
+    #[test]
     fn record_pick_returns_without_blocking_on_disk_writes_and_coalesces_bursts() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1698,7 +1812,7 @@ mod tests {
             "rapid picks should coalesce on the worker, got {total_writes} writes"
         );
 
-        let persisted = config::load_user_from(&lp);
+        let persisted = tlm_common::config::load_user_from(&lp);
         assert!(persisted.iter().any(|(r, w)| r == "kam" && w == "कम्"));
         assert!(persisted.iter().any(|(r, _)| r == "word19"));
 
@@ -1741,6 +1855,7 @@ mod tests {
 
         let cfg = Config {
             danda: true,
+            nepali_digits: false,
             chat_keep: true,
             idle_secs: 0,
             output_format: OutputFormat::Unicode,
@@ -1779,7 +1894,7 @@ mod tests {
         // 1. panel_properties() must return immediately without waiting for load_dir
         let t_props = Instant::now();
         let props = shared.panel_properties();
-        assert_eq!(props.len(), 3);
+        assert_eq!(props.len(), 4);
         assert!(
             t_props.elapsed() < Duration::from_millis(50),
             "panel_properties must not block during model reload"
@@ -1922,7 +2037,7 @@ mod tests {
             shared.activate_property(PROP_PREETI, PROP_STATE_CHECKED);
         }
 
-        let persisted_user = config::load_user_from(&lp);
+        let persisted_user = tlm_common::config::load_user_from(&lp);
         assert!(persisted_user.iter().any(|(r, w)| r == "kam" && w == "कम्"));
         let persisted_cfg = config::load_from(&cp);
         assert_eq!(persisted_cfg.output_format, OutputFormat::Preeti);
@@ -1943,7 +2058,7 @@ mod tests {
         for i in 0..5_000 {
             large_entries.push((format!("word{i:04}"), format!("शब्द{i:04}")));
         }
-        config::save_user_to(&lp, &large_entries);
+        tlm_common::config::save_user_to(&lp, &large_entries);
 
         let shared = Arc::new(SharedEngine::with_backend(
             EngineBackend::Mock(MockEngine::new()),
@@ -2002,7 +2117,7 @@ mod tests {
         let props_start = Instant::now();
         let props = reload_shared.panel_properties();
         let props_elapsed = props_start.elapsed();
-        assert_eq!(props.len(), 3);
+        assert_eq!(props.len(), 4);
         assert!(
             props_elapsed < Duration::from_millis(25),
             "panel_properties during 150ms reload must not block on loader (took {props_elapsed:?})"
