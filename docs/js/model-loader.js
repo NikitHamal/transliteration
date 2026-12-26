@@ -229,6 +229,7 @@ export async function fetchModelAsset(name, {
 export async function loadModelProfile({
   profile,
   Transliterator,
+  chatKeep = true,
   isCanceled = () => false,
   onProgress,
   getOrtFn = getOrt,
@@ -434,7 +435,7 @@ export async function loadModelProfile({
 
   let T;
   try {
-    T = await Transliterator.create({ ort, gguf, base: './model', loader: memLoader, useCtx: true });
+    T = await Transliterator.create({ ort, gguf, base: './model', loader: memLoader, useCtx: true, chatKeep });
   } catch (e) {
     if (e && e.code) throw e;
     const raw = String((e && e.message) || e);
