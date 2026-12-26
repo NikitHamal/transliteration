@@ -6,25 +6,25 @@
 // Rules: texttools.json. Word frequencies: the transliteration lexicon (lex_ne.tsv), passed in as a Map.
 // Output matches the Android keyboard and desktop engines exactly (tests/texttools_vectors.json).
 
+import { hdkey } from './tlm.js';
+
 const TOKEN = /[ऀ-ॣॱ-ॿ‌‍]+|[0-9०-९]+|\s+|./gsu;
 const WORD = /^[ऀ-ॣॱ-ॿ]+$/u;
 const DEV_WORD = /[ऀ-ॣॱ-ॿ]+/gu;
 const SPACE = /^\s+$/u;
 const SPLIT = /(?<=[।?!॥])\s+|\n+/u;
-const NASAL = /[ङञणन]्/gu;
 const SENT_END = new Set(['।', '?', '!', '\n', '॥']);
 const FINAL_NEXT = new Set(['न', 'है', 'ल', 'त', ',']);
 const AFTER_PUNCT = new Set(['।', '?', '!', ',']);
 const SUBJ_EXCLUDE = ['को', 'का', 'की', 'लाई', 'सँग'];
 const PERFECT_AUX3 = new Set(['छ', 'छन्', 'थियो', 'थिए']);
 const PARTICIPLES = [['ेको', true], ['ेका', true], ['ेकी', true], ['एको', false], ['एका', false], ['एकी', false]];
-const HD = { 'ी': 'ि', 'ू': 'ु', 'ई': 'इ', 'ऊ': 'उ', 'ँ': 'ं', 'श': 'स', 'ष': 'स' };
 
+export { hdkey };
 export const norm = (s) => s.normalize('NFC').replaceAll('र्‍', 'र्');
 export const tokens = (s) => s.match(TOKEN) || [];
 export const isWord = (t) => t.length > 0 && WORD.test(t);
 const isSpace = (t) => t.length > 0 && SPACE.test(t);
-export const hdkey = (w) => { let o = ''; for (const ch of w.normalize('NFC')) o += HD[ch] || ch; return o.replace(NASAL, 'ं'); };
 export const fixkey = (w) => hdkey(w).replaceAll('ब', 'व');
 const cmpStr = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
 const roundHalfEven = (x) => { const r = Math.round(x); return Math.abs(x % 1) === 0.5 && r % 2 !== 0 ? r - 1 : r; };
