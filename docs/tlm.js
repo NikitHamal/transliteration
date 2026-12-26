@@ -30,6 +30,10 @@ const WHO_NEXT = new Set(['हो', 'हुन्', 'हुनुहुन्छ
 const PRONOUN = new Set(['तपाईं', 'तिमी', 'ऊ', 'यो', 'त्यो', 'उनी', 'को']);
 export const TOKEN_RE = /https?:\/\/\S+|www\.\S+|[\p{L}\p{N}_.+-]+@[\p{L}\p{N}_-]+\.[\p{L}\p{N}_.-]+|[#@][\p{L}\p{N}_]+|(?:[0-9]+(?=[A-Za-z])|[A-Za-z])[A-Za-z0-9_]*(?:(?:['\u2019]+|-)[A-Za-z0-9_]+)*|\d+(?:[.,]\d+)*|\s+|[\s\S]/gu;
 const HYPHEN_WORD_RE = /^(?:[0-9]+(?=[A-Za-z])|[A-Za-z])[A-Za-z0-9_]*(?:(?:['\u2019]+|-)[A-Za-z0-9_]+)*$/;
+const SENT_SPLIT_RE = /([Hh][Tt][Tt][Pp][Ss]?:\/\/\S+|[Ww][Ww][Ww]\.\S+|[\p{L}\p{M}\p{N}_.+-]+@[\p{L}\p{M}\p{N}_-]+\.[\p{L}\p{M}\p{N}_.-]+)|([।?!])|(\.)|([^\S\n]*\n\s*)/gu;
+const NL_LOOKAHEAD_PREV_RE = /^(?:ko+|co|ma|khana|pani|par+a+|ki+|kee)$/i;
+const NL_LOOKAHEAD_NEXT_RE = /^ma$/i;
+const SENTENCE_CACHE_MAX = 512;
 const EN_CONTRACTION_RE = /^(?:[a-z]+n't+|[a-z]+'(?:s+|m+|re+|ve+|ll+|d+)|y'a+ll+)$/;
 const DEVA = /[\u0900-\u097F]/;
 const DEVL = /[\u0900-\u0963\u0971-\u097F]/;
@@ -325,7 +329,7 @@ export class Transliterator {
     if (this.P.dfloor === undefined) this.P.dfloor = -4.0;
     this.rr = null; this.cx = null; this.lm = null;
     this.suf = Object.entries(cfg.suffixes || SUF_DEFAULT); this.JOIN = new Set(cfg.join || JOIN_DEFAULT);
-    this.definitive = new Set(); this.cache = new Map(); this.stats = { beam: 0, words: 0 };
+    this.definitive = new Set(); this.cache = new Map(); this.fastCache = new Map(); this.sentenceCache = new Map(); this._cacheVersion = 0; this.stats = { beam: 0, words: 0 };
   }
   /** loader(name) -> Uint8Array | string ; defaults to fetch(base + '/' + name) */
   static async create({ ort, gguf = null, base = './model', loader, sessionOptions = { executionProviders: ['wasm'], graphOptimizationLevel: 'all' }, quant = 'int8', useCtx = true, chatKeep = true }) {
@@ -629,6 +633,8 @@ export class Transliterator {
     if (next !== this._chatKeep) {
       this._chatKeep = next;
       this.keep = this._chatKeep && this.keepTiers.chat ? new Set([...this.baseKeep, ...this.keepTiers.chat]) : new Set(this.baseKeep);
+      this._cacheVersion++;
+      if (this.sentenceCache) this.sentenceCache.clear();
     }
     return this;
   }
@@ -665,17 +671,107 @@ export class Transliterator {
     return true;
   }
 
+  // Greedy decoding is independent of surrounding words. Cache empty beams as null
+  // so the fallback preserves the current input's original casing.
+  async _fastWord(token, lang, fallback = token) {
+    const word = token.toLowerCase(), key = lang + '|' + word;
+    let result = this.fastCache.get(key);
+    if (result === undefined) {
+      const es = await this._encode(word, lang);
+      let b;
+      try { b = await this._beam(es, 1); } finally { this._disposeEnc(es); }
+      result = this._pick(b);
+      this.fastCache.set(key, result);
+      if (this.fastCache.size > 4000) this.fastCache.delete(this.fastCache.keys().next().value);
+    }
+    return result ?? fallback;
+  }
+
   // ------------------------------------------------------------ layer 3: sentence
-  /** per-token analysis for UIs: [{src,out,word,alts,low}] (vibhakti already joined in byakaran mode) */
-  async analyze(text, { lang = 'ne', mode = 'byakaran' } = {}) {
+  _hasTwoWords(text) {
+    const toks = this._expandTokens(text.match(TOKEN_RE) || []);
+    let count = 0;
+    for (const t of toks) {
+      if (this.isWord(t) && ++count >= 2) return true;
+    }
+    return false;
+  }
+  _splitSentences(text, { byakaran }) {
+    if (!text) return [];
+    const wordChar = /[A-Za-z0-9_'\u2019]/;
+    const rawChunks = [];
+    let start = 0, m;
+    SENT_SPLIT_RE.lastIndex = 0;
+    while ((m = SENT_SPLIT_RE.exec(text)) !== null) {
+      if (m[1]) continue; // URL or email: keep intact
+      const end = m.index + m[0].length;
+      if (m[2]) {
+        // Guard '। .' where '.' sees '।' (which is in DEVA) and also converts to '।'
+        if (m[2] === '।') {
+          let p = end;
+          while (p < text.length && text[p] !== '\n' && /\s/.test(text[p])) p++;
+          if (p < text.length && text[p] === '.' && (p + 1 === text.length || /\s/.test(text[p + 1]))) continue;
+        }
+        rawChunks.push(text.slice(start, end));
+        start = end;
+      } else if (m[3]) {
+        // Sentence-ending '.' only when followed by whitespace or EOF and preceded by Devanagari or a transliterable word
+        if (end < text.length && !/\s/.test(text[end])) continue;
+        let p = m.index - 1;
+        while (p >= start && text[p] !== '\n' && /\s/.test(text[p])) p--;
+        if (p < start) continue;
+        let canSplit = false;
+        if (DEVA.test(text[p])) {
+          canSplit = true;
+        } else if (wordChar.test(text[p])) {
+          let wStart = p;
+          while (wStart > start && wordChar.test(text[wStart - 1])) wStart--;
+          if (wStart === 0 || (text[wStart - 1] !== '#' && text[wStart - 1] !== '@')) {
+            const w = text.slice(wStart, p + 1);
+            if (this.isWord(w)) canSplit = true;
+          }
+        }
+        if (canSplit) {
+          rawChunks.push(text.slice(start, end));
+          start = end;
+        }
+      } else if (m[4]) {
+        // Whitespace run containing '\n': keep entire \s+ token intact
+        if (byakaran) {
+          let p = m.index - 1;
+          while (p >= start && /\s/.test(text[p])) p--;
+          let block = false;
+          if (p >= start && wordChar.test(text[p])) {
+            let wStart = p;
+            while (wStart > start && wordChar.test(text[wStart - 1])) wStart--;
+            const prevW = text.slice(wStart, p + 1);
+            if (NL_LOOKAHEAD_PREV_RE.test(prevW)) block = true;
+          }
+          if (!block && end < text.length && wordChar.test(text[end])) {
+            let wEnd = end;
+            while (wEnd < text.length && wordChar.test(text[wEnd])) wEnd++;
+            const nextW = text.slice(end, wEnd);
+            if (NL_LOOKAHEAD_NEXT_RE.test(nextW)) block = true;
+          }
+          if (block) continue;
+        }
+        rawChunks.push(text.slice(start, end));
+        start = end;
+      }
+    }
+    if (start < text.length) rawChunks.push(text.slice(start));
+    return rawChunks;
+  }
+  async _analyzeUnit(text, { lang, mode, sent }) {
     const toks = this._expandTokens(text.match(TOKEN_RE) || []), segs = [], ranked = new Map();
-    const sent = toks.filter((t) => this.isWord(t)).length >= 2;
+    let wordCount = 0;
     for (let i = 0; i < toks.length; i++) {
       const t = toks[i];
       if (this.isWord(t)) {
         let alts, out;
-        if (mode === 'fast') { const es = await this._encode(t.toLowerCase(), lang); let b; try { b = await this._beam(es, 1); } finally { this._disposeEnc(es); } out = b.length ? b[0][0] : t; alts = [out]; }
+        if (mode === 'fast') { out = await this._fastWord(t, lang, t); alts = [out]; }
         else { const r = await this.rankWord(t, { lang, topn: 5, sent }); ranked.set(segs.length, r); out = this._pick(r) || t; alts = r.map((x) => x[0]); if (!alts.includes(out)) alts.unshift(out); alts = [out, ...alts.filter((a) => a !== out)]; }
+        wordCount++;
         this.stats.words++;
         segs.push({ src: t, out, word: true, alts, low: mode !== 'fast' && !this.lex[lang].freq.has(out) });
       } else if (/^\d+(?:[.,]\d+)*$/.test(t) && lang === 'ne') segs.push({ src: t, out: t.replace(/\d/g, (d) => DEV_DIGITS[+d]), word: false });
@@ -684,10 +780,61 @@ export class Transliterator {
         segs.push({ src: t, out: (nxt === '' || /^\s+$/.test(nxt)) && prev && DEVA.test(prev.slice(-1)) ? '।' : t, word: false });
       } else segs.push({ src: t, out: t, word: false });
     }
-    if (mode !== 'byakaran' || lang !== 'ne') return segs;
+    if (mode !== 'byakaran' || lang !== 'ne') return { res: segs, wordCount };
     if (this.cx && ranked.size) { this._lmAdjust(segs, ranked); await this._ctx(segs, ranked); }
     this._agree(segs);
-    return this._join(segs, false).res;
+    return { res: this._join(segs, false).res, wordCount };
+  }
+  /** per-token analysis for UIs: [{src,out,word,alts,low}] (vibhakti already joined in byakaran mode) */
+  async analyze(text, { lang = 'ne', mode = 'byakaran' } = {}) {
+    if (!text) return [];
+    const byakaran = mode === 'byakaran' && lang === 'ne';
+    const sent = mode !== 'fast' && this._hasTwoWords(text);
+    const scache = this.sentenceCache;
+    if (!scache) return (await this._analyzeUnit(text, { lang, mode, sent })).res;
+    const units = this._splitSentences(text, { byakaran });
+    const out = [];
+    const modelFlags = (this.cx ? 1 : 0) | (this.lm ? 2 : 0);
+    const ver = this._cacheVersion;
+    const keyPrefix = `${ver}:${modelFlags}\0${lang}\0${mode}\0${sent ? 1 : 0}\0${this._chatKeep ? 1 : 0}\0`;
+
+    for (let u = 0; u < units.length; u++) {
+      const unit = units[u];
+      const key = `${keyPrefix}${unit}`;
+      const hit = scache.get(key);
+      if (hit !== undefined) {
+        // Refresh LRU position
+        scache.delete(key);
+        scache.set(key, hit);
+        this.stats.words += hit.wordCount;
+        const segs = hit.segs;
+        for (let i = 0; i < segs.length; i++) {
+          const g = segs[i];
+          out.push(g.alts ? { ...g, alts: [...g.alts] } : { ...g });
+        }
+        continue;
+      }
+      const { res, wordCount } = await this._analyzeUnit(unit, { lang, mode, sent });
+      // Safety net: if a candidate '.' split did not convert to '।', merge with next unit and evaluate uncached.
+      if (byakaran && u + 1 < units.length && unit.endsWith('.') && res.length && res[res.length - 1].src === '.' && res[res.length - 1].out !== '।') {
+        const merged = unit + units[++u];
+        this.stats.words -= wordCount;
+        const mres = await this._analyzeUnit(merged, { lang, mode, sent });
+        for (let i = 0; i < mres.res.length; i++) out.push(mres.res[i]);
+        continue;
+      }
+      if (this._cacheVersion === ver) {
+        scache.set(key, { segs: res, wordCount });
+        if (scache.size > SENTENCE_CACHE_MAX) {
+          scache.delete(scache.keys().next().value);
+        }
+      }
+      for (let i = 0; i < res.length; i++) {
+        const g = res[i];
+        out.push(g.alts ? { ...g, alts: [...g.alts] } : { ...g });
+      }
+    }
+    return out;
   }
   /** Padayog / Padabiyog joining; track=true also returns where[i] (segment -> joined piece) and head[k] (first segment of piece k) */
   _join(segs, track) {
@@ -772,10 +919,25 @@ export class Transliterator {
     }
   }
   async _ctx(segs, ranked) {
+    // A changed prediction invalidates the joined context only in its sentence.
+    // Keep terminal punctuation for _agree's lookahead. Newlines alone don't
+    // stop all the lookahead rules, so they stay inside the same slice.
+    let start = 0, local = new Map();
+    for (let i = 0; i < segs.length; i++) {
+      if (ranked.has(i)) local.set(i - start, ranked.get(i));
+      const { word, out } = segs[i];
+      if (!word && (out === '।' || out === '?' || out === '!')) {
+        if (local.size) await this._ctxSentence(segs.slice(start, i + 1), local);
+        start = i + 1;
+        local = new Map();
+      }
+    }
+    if (local.size) await this._ctxSentence(segs.slice(start), local);
+  }
+  async _ctxSentence(segs, ranked) {
     const P = this.P, V = this.cx.vocab;
     let cached = null;
-    for (const i of [...ranked.keys()].sort((a, b) => a - b)) {
-      const cands = ranked.get(i);
+    for (const [i, cands] of ranked) {
       const tl = segs[i].src.toLowerCase();
       if (cands.length < 2 || ['ma', 'k', 'baba', 'paani', 'sir'].includes(tl)) continue;
       { const dl = this.direct.get(tl); if (dl && this.definitive.has(tl) && cands[0][0] === dl[0]) continue; }
