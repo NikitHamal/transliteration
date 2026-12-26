@@ -5,7 +5,7 @@ use crate::hotkeys::{
     HotkeyValidationError, Hotkeys,
 };
 use rdev::Key;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tao::dpi::LogicalSize;
 use tao::event_loop::EventLoopWindowTarget;
@@ -161,7 +161,17 @@ impl ShortcutEditorState {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn physical_to_logical(x: f64, y: f64, scale_factor: f64) -> (f64, f64) {
+    let sf = if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor.max(1.0)
+    } else {
+        1.0
+    };
+    (x / sf, y / sf)
+}
+
+#[cfg(any(target_os = "windows", test))]
 #[derive(Debug, Clone, Copy)]
 struct Rect {
     x: i32,
@@ -170,16 +180,16 @@ struct Rect {
     h: i32,
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(any(target_os = "windows", test))]
 impl Rect {
     fn contains(self, px: f64, py: f64) -> bool {
-        let x = px as i32;
-        let y = py as i32;
+        let x = px.round() as i32;
+        let y = py.round() as i32;
         x >= self.x && x <= self.x + self.w && y >= self.y && y <= self.y + self.h
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(any(target_os = "windows", test))]
 fn hit_test_command(px: f64, py: f64) -> Option<EditorCommand> {
     // Preset buttons row (y: 66..96)
     let preset_rects = [
@@ -215,15 +225,65 @@ fn hit_test_command(px: f64, py: f64) -> Option<EditorCommand> {
     None
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn command_to_tag(cmd: EditorCommand) -> isize {
+    match cmd {
+        EditorCommand::SelectPreset(preset) => HotkeyPreset::BUILTIN
+            .iter()
+            .position(|&p| p == preset)
+            .map(|i| i as isize)
+            .unwrap_or(-1),
+        EditorCommand::ResetDefaults => 100,
+        EditorCommand::StartRecord(action) => HotkeyAction::ALL
+            .iter()
+            .position(|&a| a == action)
+            .map(|i| 200 + i as isize)
+            .unwrap_or(-1),
+        EditorCommand::ClearAction(action) => HotkeyAction::ALL
+            .iter()
+            .position(|&a| a == action)
+            .map(|i| 300 + i as isize)
+            .unwrap_or(-1),
+        EditorCommand::Close => 400,
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn tag_to_command(tag: isize) -> Option<EditorCommand> {
+    if (0..HotkeyPreset::BUILTIN.len() as isize).contains(&tag) {
+        return Some(EditorCommand::SelectPreset(HotkeyPreset::BUILTIN[tag as usize]));
+    }
+    if tag == 100 {
+        return Some(EditorCommand::ResetDefaults);
+    }
+    if (200..200 + HotkeyAction::ALL.len() as isize).contains(&tag) {
+        return Some(EditorCommand::StartRecord(HotkeyAction::ALL[(tag - 200) as usize]));
+    }
+    if (300..300 + HotkeyAction::ALL.len() as isize).contains(&tag) {
+        return Some(EditorCommand::ClearAction(HotkeyAction::ALL[(tag - 300) as usize]));
+    }
+    if tag == 400 {
+        return Some(EditorCommand::Close);
+    }
+    None
+}
+
 pub struct ShortcutEditorWindow {
     window: Window,
     visible: bool,
+    recording_flag: Arc<AtomicBool>,
     #[cfg(target_os = "linux")]
     ui: linux_ui::EditorWidgets,
     #[cfg(target_os = "macos")]
-    text_field: *mut std::ffi::c_void,
-    #[cfg(not(target_os = "linux"))]
+    ui: macos_ui::MacEditorUi,
+    #[cfg(target_os = "windows")]
     cursor_pos: (f64, f64),
+}
+
+impl Drop for ShortcutEditorWindow {
+    fn drop(&mut self) {
+        self.recording_flag.store(false, Ordering::Release);
+    }
 }
 
 impl ShortcutEditorWindow {
@@ -244,27 +304,25 @@ impl ShortcutEditorWindow {
             .map_err(|e| format!("cannot create shortcut editor window: {e}"))?;
 
         #[cfg(target_os = "linux")]
-        let ui = linux_ui::build_widgets(&window, recording_flag, send_cmd);
+        let ui = linux_ui::build_widgets(&window, recording_flag.clone(), send_cmd);
 
         #[cfg(target_os = "macos")]
-        let text_field = {
-            let _ = (recording_flag, send_cmd);
-            macos_ui::configure(&window)
-        };
+        let ui = macos_ui::configure(&window, recording_flag.clone(), send_cmd);
 
         #[cfg(target_os = "windows")]
         {
-            let _ = (recording_flag, send_cmd);
+            let _ = send_cmd;
         }
 
         Ok(Self {
             window,
             visible: false,
+            recording_flag,
             #[cfg(target_os = "linux")]
             ui,
             #[cfg(target_os = "macos")]
-            text_field,
-            #[cfg(not(target_os = "linux"))]
+            ui,
+            #[cfg(target_os = "windows")]
             cursor_pos: (0.0, 0.0),
         })
     }
@@ -279,17 +337,28 @@ impl ShortcutEditorWindow {
 
     pub fn show(&mut self, state: &ShortcutEditorState) {
         self.visible = true;
-        self.refresh(state);
         #[cfg(target_os = "linux")]
-        linux_ui::show(&self.window);
-        #[cfg(not(target_os = "linux"))]
         {
+            self.refresh(state);
+            linux_ui::show(&self.window);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            self.refresh(state);
             self.window.set_visible(true);
             self.window.set_focus();
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let _ = state;
+            self.window.set_visible(true);
+            self.window.set_focus();
+            windows_ui::invalidate(&self.window);
         }
     }
 
     pub fn hide(&mut self) {
+        self.recording_flag.store(false, Ordering::Release);
         if !self.visible {
             return;
         }
@@ -305,31 +374,42 @@ impl ShortcutEditorWindow {
         linux_ui::update_widgets(&self.ui, state);
 
         #[cfg(target_os = "windows")]
-        windows_ui::paint(&self.window, state);
+        {
+            let _ = state;
+            windows_ui::invalidate(&self.window);
+        }
 
         #[cfg(target_os = "macos")]
-        macos_ui::update(&self.window, self.text_field, state);
+        macos_ui::update(&self.window, &self.ui, state);
     }
 
-    #[cfg_attr(target_os = "linux", allow(dead_code))]
+    pub fn on_redraw(&mut self, state: &ShortcutEditorState) {
+        #[cfg(target_os = "windows")]
+        windows_ui::paint(&self.window, state);
+
+        #[cfg(not(target_os = "windows"))]
+        self.refresh(state);
+    }
+
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub fn on_cursor_moved(&mut self, x: f64, y: f64) {
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "windows")]
         {
-            self.cursor_pos = (x, y);
+            self.cursor_pos = physical_to_logical(x, y, self.window.scale_factor());
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(not(target_os = "windows"))]
         {
             let _ = (x, y);
         }
     }
 
-    #[cfg_attr(target_os = "linux", allow(dead_code))]
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub fn on_mouse_click(&self) -> Option<EditorCommand> {
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "windows")]
         {
             hit_test_command(self.cursor_pos.0, self.cursor_pos.1)
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(not(target_os = "windows"))]
         {
             None
         }
@@ -590,9 +670,11 @@ mod windows_ui {
     const DT_LEFT: u32 = 0x0000;
     const DT_CENTER: u32 = 0x0001;
     const DT_VCENTER: u32 = 0x0004;
+    const DT_WORDBREAK: u32 = 0x0010;
     const DT_SINGLELINE: u32 = 0x0020;
 
     #[repr(C)]
+    #[derive(Default)]
     struct RECT {
         left: i32,
         top: i32,
@@ -600,10 +682,22 @@ mod windows_ui {
         bottom: i32,
     }
 
+    #[repr(C)]
+    struct PAINTSTRUCT {
+        hdc: HDC,
+        f_erase: i32,
+        rc_paint: RECT,
+        f_restore: i32,
+        f_inc_update: i32,
+        rgb_reserved: [u8; 32],
+    }
+
     #[link(name = "user32")]
     extern "system" {
-        fn GetDC(hwnd: HWND) -> HDC;
-        fn ReleaseDC(hwnd: HWND, hdc: HDC) -> i32;
+        fn BeginPaint(hwnd: HWND, lp_paint: *mut PAINTSTRUCT) -> HDC;
+        fn EndPaint(hwnd: HWND, lp_paint: *const PAINTSTRUCT) -> i32;
+        fn InvalidateRect(hwnd: HWND, lp_rect: *const RECT, b_erase: i32) -> i32;
+        fn GetClientRect(hwnd: HWND, lp_rect: *mut RECT) -> i32;
         fn FillRect(hdc: HDC, lprc: *const RECT, hbr: HBRUSH) -> i32;
         fn DrawTextW(hdc: HDC, text: *const u16, count: i32, rect: *mut RECT, format: u32) -> i32;
     }
@@ -637,16 +731,36 @@ mod windows_ui {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
+    pub fn invalidate(window: &Window) {
+        let hwnd = window.hwnd() as HWND;
+        // SAFETY: Valid HWND from tao Window; null rect invalidates entire client area.
+        unsafe {
+            InvalidateRect(hwnd, std::ptr::null(), 0);
+        }
+    }
+
     pub fn paint(window: &Window, state: &ShortcutEditorState) {
         let hwnd = window.hwnd() as HWND;
-        let w = 540;
-        let h = 456;
-        // SAFETY: Valid HWND and all GDI resources are released before returning.
+        let sf = window.scale_factor().max(1.0);
+        let px = |logical: i32| ((logical as f64) * sf).round() as i32;
+        let logical_w = 540;
+        let logical_h = 456;
+
+        // SAFETY: Valid HWND and all GDI resources are released before EndPaint.
         unsafe {
-            let hdc = GetDC(hwnd);
+            let mut ps: PAINTSTRUCT = std::mem::zeroed();
+            let hdc = BeginPaint(hwnd, &mut ps);
             if hdc.is_null() {
                 return;
             }
+
+            let mut client = RECT::default();
+            let (w, h) = if GetClientRect(hwnd, &mut client) != 0 && client.right > 0 && client.bottom > 0 {
+                (client.right, client.bottom)
+            } else {
+                (px(logical_w), px(logical_h))
+            };
+
             let bg = CreateSolidBrush(0x002A_170F);
             let btn_bg = CreateSolidBrush(0x003B_291E);
             let active_bg = CreateSolidBrush(0x00EB_6325);
@@ -657,20 +771,47 @@ mod windows_ui {
             FillRect(hdc, &full, bg);
 
             let face = wide("Segoe UI");
-            let font = CreateFontW(-15, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
+            let font = CreateFontW(
+                -px(15).max(12),
+                0,
+                0,
+                0,
+                400,
+                0,
+                0,
+                0,
+                1,
+                0,
+                0,
+                5,
+                0,
+                face.as_ptr(),
+            );
             let old_font = SelectObject(hdc, font);
             SetBkMode(hdc, TRANSPARENT);
 
             // Title & subtitle
             SetTextColor(hdc, 0x00FC_FAF8);
-            let mut title_r = RECT { left: 18, top: 12, right: w - 18, bottom: 36 };
+            let mut title_r = RECT { left: px(18), top: px(12), right: w - px(18), bottom: px(36) };
             let title_w = wide("Keyboard Shortcuts");
-            DrawTextW(hdc, title_w.as_ptr(), (title_w.len() - 1) as i32, &mut title_r, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            DrawTextW(
+                hdc,
+                title_w.as_ptr(),
+                (title_w.len() - 1) as i32,
+                &mut title_r,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+            );
 
             SetTextColor(hdc, 0x00B8_A394);
-            let mut sub_r = RECT { left: 18, top: 36, right: w - 18, bottom: 58 };
+            let mut sub_r = RECT { left: px(18), top: px(36), right: w - px(18), bottom: px(58) };
             let sub_w = wide("Pick a preset or click any shortcut to record a new chord.");
-            DrawTextW(hdc, sub_w.as_ptr(), (sub_w.len() - 1) as i32, &mut sub_r, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            DrawTextW(
+                hdc,
+                sub_w.as_ptr(),
+                (sub_w.len() - 1) as i32,
+                &mut sub_r,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+            );
 
             // Preset buttons
             let presets = [
@@ -680,36 +821,85 @@ mod windows_ui {
                 (442, 80, "Reset", false),
             ];
             for (x, bw, label, is_active) in presets {
-                let mut r = RECT { left: x, top: 66, right: x + bw, bottom: 96 };
+                let mut r = RECT {
+                    left: px(x),
+                    top: px(66),
+                    right: px(x + bw),
+                    bottom: px(96),
+                };
                 FillRect(hdc, &r, if is_active { active_bg } else { btn_bg });
                 SetTextColor(hdc, 0x00FF_FFFF);
                 let txt = wide(label);
-                DrawTextW(hdc, txt.as_ptr(), (txt.len() - 1) as i32, &mut r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                DrawTextW(
+                    hdc,
+                    txt.as_ptr(),
+                    (txt.len() - 1) as i32,
+                    &mut r,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                );
             }
 
             // Action rows
             for (i, action) in HotkeyAction::ALL.iter().copied().enumerate() {
                 let y = 112 + (i as i32) * 40;
                 SetTextColor(hdc, 0x00F0_E8E2);
-                let mut lbl_r = RECT { left: 18, top: y, right: 258, bottom: y + 30 };
+                let mut lbl_r = RECT {
+                    left: px(18),
+                    top: px(y),
+                    right: px(258),
+                    bottom: px(y + 30),
+                };
                 let lbl_w = wide(action.label());
-                DrawTextW(hdc, lbl_w.as_ptr(), (lbl_w.len() - 1) as i32, &mut lbl_r, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                DrawTextW(
+                    hdc,
+                    lbl_w.as_ptr(),
+                    (lbl_w.len() - 1) as i32,
+                    &mut lbl_r,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                );
 
-                let mut rec_r = RECT { left: 265, top: y, right: 440, bottom: y + 30 };
+                let mut rec_r = RECT {
+                    left: px(265),
+                    top: px(y),
+                    right: px(440),
+                    bottom: px(y + 30),
+                };
                 FillRect(hdc, &rec_r, if state.recording == Some(action) { rec_bg } else { btn_bg });
                 SetTextColor(hdc, 0x00FF_FFFF);
                 let rec_w = wide(&state.button_label(action));
-                DrawTextW(hdc, rec_w.as_ptr(), (rec_w.len() - 1) as i32, &mut rec_r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                DrawTextW(
+                    hdc,
+                    rec_w.as_ptr(),
+                    (rec_w.len() - 1) as i32,
+                    &mut rec_r,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                );
 
-                let mut clr_r = RECT { left: 448, top: y, right: 522, bottom: y + 30 };
+                let mut clr_r = RECT {
+                    left: px(448),
+                    top: px(y),
+                    right: px(522),
+                    bottom: px(y + 30),
+                };
                 FillRect(hdc, &clr_r, btn_bg);
                 SetTextColor(hdc, 0x00E1_D5CB);
                 let clr_w = wide("Clear");
-                DrawTextW(hdc, clr_w.as_ptr(), (clr_w.len() - 1) as i32, &mut clr_r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                DrawTextW(
+                    hdc,
+                    clr_w.as_ptr(),
+                    (clr_w.len() - 1) as i32,
+                    &mut clr_r,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                );
             }
 
-            // Feedback banner
-            let mut fb_r = RECT { left: 18, top: 360, right: w - 18, bottom: 396 };
+            // Feedback banner (word-wrapped so long conflict errors remain legible)
+            let mut fb_r = RECT {
+                left: px(18),
+                top: px(352),
+                right: w - px(18),
+                bottom: px(400),
+            };
             let fb_text = if let Some(err) = &state.error_message {
                 FillRect(hdc, &fb_r, err_bg);
                 SetTextColor(hdc, 0x00CA_CAFE);
@@ -721,16 +911,36 @@ mod windows_ui {
                 SetTextColor(hdc, 0x00B8_A394);
                 "Changes save immediately and update the tray menu."
             };
-            fb_r.left += 8;
+            fb_r.left += px(8);
+            fb_r.right -= px(8);
+            fb_r.top += px(4);
+            fb_r.bottom -= px(4);
             let fb_w = wide(fb_text);
-            DrawTextW(hdc, fb_w.as_ptr(), (fb_w.len() - 1) as i32, &mut fb_r, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            DrawTextW(
+                hdc,
+                fb_w.as_ptr(),
+                (fb_w.len() - 1) as i32,
+                &mut fb_r,
+                DT_LEFT | DT_WORDBREAK,
+            );
 
             // Close button
-            let mut close_r = RECT { left: 432, top: 408, right: 522, bottom: 440 };
+            let mut close_r = RECT {
+                left: px(432),
+                top: px(408),
+                right: px(522),
+                bottom: px(440),
+            };
             FillRect(hdc, &close_r, btn_bg);
             SetTextColor(hdc, 0x00FF_FFFF);
             let close_w = wide("Close");
-            DrawTextW(hdc, close_w.as_ptr(), (close_w.len() - 1) as i32, &mut close_r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            DrawTextW(
+                hdc,
+                close_w.as_ptr(),
+                (close_w.len() - 1) as i32,
+                &mut close_r,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
 
             SelectObject(hdc, old_font);
             DeleteObject(font);
@@ -739,21 +949,44 @@ mod windows_ui {
             DeleteObject(active_bg);
             DeleteObject(rec_bg);
             DeleteObject(err_bg);
-            ReleaseDC(hwnd, hdc);
+            EndPaint(hwnd, &ps);
         }
     }
 }
 
 #[cfg(target_os = "macos")]
 mod macos_ui {
-    use super::ShortcutEditorState;
+    use super::{command_to_tag, tag_to_command, EditorCommand, ShortcutEditorState};
     use crate::hotkeys::{HotkeyAction, HotkeyPreset};
+    use std::cell::RefCell;
     use std::ffi::{c_char, c_void, CString};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Once};
     use tao::platform::macos::WindowExtMacOS;
     use tao::window::Window;
 
     type Id = *mut c_void;
     type Sel = *const c_void;
+
+    struct MacEditorCallback {
+        recording_flag: Arc<AtomicBool>,
+        send_cmd: Box<dyn Fn(EditorCommand) + 'static>,
+    }
+
+    thread_local! {
+        static MAC_EDITOR_CALLBACK: RefCell<Option<MacEditorCallback>> = const { RefCell::new(None) };
+    }
+
+    static REGISTER_CLASSES: Once = Once::new();
+
+    pub struct MacEditorUi {
+        _target: Id,
+        preset_buttons: Vec<(HotkeyPreset, Id)>,
+        record_buttons: Vec<(HotkeyAction, Id)>,
+        clear_buttons: Vec<(HotkeyAction, Id)>,
+        feedback_container: Id,
+        feedback_label: Id,
+    }
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -777,6 +1010,9 @@ mod macos_ui {
     #[link(name = "objc")]
     extern "C" {
         fn objc_getClass(name: *const c_char) -> Id;
+        fn objc_allocateClassPair(superclass: Id, name: *const c_char, extra_bytes: usize) -> Id;
+        fn objc_registerClassPair(cls: Id);
+        fn class_addMethod(cls: Id, name: Sel, imp: *const c_void, types: *const c_char) -> i8;
         fn sel_registerName(name: *const c_char) -> Sel;
         fn objc_msgSend();
     }
@@ -796,14 +1032,60 @@ mod macos_ui {
         f(obj, s)
     }
 
+    unsafe fn msg_isize(obj: Id, s: Sel) -> isize {
+        let f: extern "C" fn(Id, Sel) -> isize = std::mem::transmute(objc_msgSend as *const ());
+        f(obj, s)
+    }
+
+    unsafe fn msg_bool_sel(obj: Id, s: Sel, arg: Sel) -> bool {
+        let f: extern "C" fn(Id, Sel, Sel) -> i8 = std::mem::transmute(objc_msgSend as *const ());
+        f(obj, s, arg) != 0
+    }
+
     unsafe fn msg_void_bool(obj: Id, s: Sel, v: bool) {
         let f: extern "C" fn(Id, Sel, i8) = std::mem::transmute(objc_msgSend as *const ());
         f(obj, s, if v { 1 } else { 0 });
     }
 
+    unsafe fn msg_void_isize(obj: Id, s: Sel, v: isize) {
+        let f: extern "C" fn(Id, Sel, isize) = std::mem::transmute(objc_msgSend as *const ());
+        f(obj, s, v);
+    }
+
+    unsafe fn msg_void_usize(obj: Id, s: Sel, v: usize) {
+        let f: extern "C" fn(Id, Sel, usize) = std::mem::transmute(objc_msgSend as *const ());
+        f(obj, s, v);
+    }
+
+    unsafe fn msg_void_f64(obj: Id, s: Sel, v: f64) {
+        let f: extern "C" fn(Id, Sel, f64) = std::mem::transmute(objc_msgSend as *const ());
+        f(obj, s, v);
+    }
+
     unsafe fn msg_void_id(obj: Id, s: Sel, v: Id) {
         let f: extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc_msgSend as *const ());
         f(obj, s, v);
+    }
+
+    unsafe fn msg_void_sel(obj: Id, s: Sel, v: Sel) {
+        let f: extern "C" fn(Id, Sel, Sel) = std::mem::transmute(objc_msgSend as *const ());
+        f(obj, s, v);
+    }
+
+    unsafe fn msg_id_f64(obj: Id, s: Sel, v: f64) -> Id {
+        let f: extern "C" fn(Id, Sel, f64) -> Id = std::mem::transmute(objc_msgSend as *const ());
+        f(obj, s, v)
+    }
+
+    unsafe fn msg_id_id(obj: Id, s: Sel, v: Id) -> Id {
+        let f: extern "C" fn(Id, Sel, Id) -> Id = std::mem::transmute(objc_msgSend as *const ());
+        f(obj, s, v)
+    }
+
+    unsafe fn msg_id_rgba(obj: Id, s: Sel, r: f64, g: f64, b: f64, a: f64) -> Id {
+        let f: extern "C" fn(Id, Sel, f64, f64, f64, f64) -> Id =
+            std::mem::transmute(objc_msgSend as *const ());
+        f(obj, s, r, g, b, a)
     }
 
     unsafe fn msg_id_rect(obj: Id, s: Sel, r: NSRect) -> Id {
@@ -818,48 +1100,395 @@ mod macos_ui {
         f(cls("NSString"), sel("stringWithUTF8String:"), c.as_ptr())
     }
 
-    pub fn configure(window: &Window) -> Id {
-        let ns_win = window.ns_window() as Id;
-        unsafe {
-            let content = msg_id(ns_win, sel("contentView"));
-            let frame = NSRect {
-                origin: NSPoint { x: 16.0, y: 12.0 },
-                size: NSSize { width: 508.0, height: 432.0 },
-            };
-            let tf = msg_id_rect(msg_id(cls("NSTextField"), sel("alloc")), sel("initWithFrame:"), frame);
-            msg_void_bool(tf, sel("setEditable:"), false);
-            msg_void_bool(tf, sel("setSelectable:"), false);
-            msg_void_bool(tf, sel("setBezeled:"), false);
-            msg_void_bool(tf, sel("setDrawsBackground:"), false);
-            msg_void_id(content, sel("addSubview:"), tf);
-            tf
+    unsafe fn ns_color(r: u8, g: u8, b: u8, a: f64) -> Id {
+        msg_id_rgba(
+            cls("NSColor"),
+            sel("colorWithSRGBRed:green:blue:alpha:"),
+            f64::from(r) / 255.0,
+            f64::from(g) / 255.0,
+            f64::from(b) / 255.0,
+            a,
+        )
+    }
+
+    unsafe fn cg_color(r: u8, g: u8, b: u8, a: f64) -> Id {
+        msg_id(ns_color(r, g, b, a), sel("CGColor"))
+    }
+
+    extern "C" fn view_is_flipped(_self: Id, _cmd: Sel) -> i8 {
+        1
+    }
+
+    extern "C" fn view_perform_key_equivalent(_self: Id, _cmd: Sel, _event: Id) -> i8 {
+        let recording = MAC_EDITOR_CALLBACK.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .is_some_and(|cb| cb.recording_flag.load(Ordering::Acquire))
+        });
+        if recording { 1 } else { 0 }
+    }
+
+    extern "C" fn target_on_button_clicked(_self: Id, _cmd: Sel, sender: Id) {
+        if sender.is_null() {
+            return;
+        }
+        let tag = unsafe { msg_isize(sender, sel("tag")) };
+        let Some(cmd) = tag_to_command(tag) else {
+            return;
+        };
+        MAC_EDITOR_CALLBACK.with(|slot| {
+            if let Some(cb) = slot.borrow().as_ref() {
+                match cmd {
+                    EditorCommand::StartRecord(_) => {
+                        cb.recording_flag.store(true, Ordering::Release);
+                    }
+                    EditorCommand::ClearAction(_)
+                    | EditorCommand::SelectPreset(_)
+                    | EditorCommand::ResetDefaults
+                    | EditorCommand::Close => {
+                        cb.recording_flag.store(false, Ordering::Release);
+                    }
+                }
+                (cb.send_cmd)(cmd);
+            }
+        });
+    }
+
+    unsafe fn register_objc_classes() {
+        REGISTER_CLASSES.call_once(|| {
+            let view_name = CString::new("TlmHotkeyEditorContentView").unwrap();
+            let view_cls = objc_allocateClassPair(cls("NSView"), view_name.as_ptr(), 0);
+            if !view_cls.is_null() {
+                let bool_sig = CString::new("c@:").unwrap();
+                let key_eq_sig = CString::new("c@:@").unwrap();
+                class_addMethod(
+                    view_cls,
+                    sel("isFlipped"),
+                    view_is_flipped as *const c_void,
+                    bool_sig.as_ptr(),
+                );
+                class_addMethod(
+                    view_cls,
+                    sel("performKeyEquivalent:"),
+                    view_perform_key_equivalent as *const c_void,
+                    key_eq_sig.as_ptr(),
+                );
+                objc_registerClassPair(view_cls);
+            }
+
+            let target_name = CString::new("TlmHotkeyEditorTarget").unwrap();
+            let target_cls = objc_allocateClassPair(cls("NSObject"), target_name.as_ptr(), 0);
+            if !target_cls.is_null() {
+                let action_sig = CString::new("v@:@").unwrap();
+                class_addMethod(
+                    target_cls,
+                    sel("onButtonClicked:"),
+                    target_on_button_clicked as *const c_void,
+                    action_sig.as_ptr(),
+                );
+                objc_registerClassPair(target_cls);
+            }
+        });
+    }
+
+    unsafe fn make_wrapping_label(frame: NSRect, text: &str, font: Id, color: Id) -> Id {
+        let tf = msg_id_rect(msg_id(cls("NSTextField"), sel("alloc")), sel("initWithFrame:"), frame);
+        msg_void_bool(tf, sel("setEditable:"), false);
+        msg_void_bool(tf, sel("setSelectable:"), false);
+        msg_void_bool(tf, sel("setBezeled:"), false);
+        msg_void_bool(tf, sel("setDrawsBackground:"), false);
+        msg_void_id(tf, sel("setFont:"), font);
+        msg_void_id(tf, sel("setTextColor:"), color);
+        // NSLineBreakByWordWrapping = 0
+        msg_void_usize(tf, sel("setLineBreakMode:"), 0);
+        msg_void_isize(tf, sel("setMaximumNumberOfLines:"), 0);
+        let cell = msg_id(tf, sel("cell"));
+        if !cell.is_null() {
+            msg_void_bool(cell, sel("setWraps:"), true);
+            msg_void_bool(cell, sel("setUsesSingleLineMode:"), false);
+        }
+        msg_void_id(tf, sel("setStringValue:"), ns_string(text));
+        tf
+    }
+
+    unsafe fn make_button(frame: NSRect, title: &str, cmd: EditorCommand, target: Id) -> Id {
+        let btn = msg_id_rect(msg_id(cls("NSButton"), sel("alloc")), sel("initWithFrame:"), frame);
+        // NSBezelStyleRounded = 1, NSButtonTypeMomentaryPushIn = 7
+        msg_void_usize(btn, sel("setBezelStyle:"), 1);
+        msg_void_usize(btn, sel("setButtonType:"), 7);
+        msg_void_id(btn, sel("setTitle:"), ns_string(title));
+        msg_void_isize(btn, sel("setTag:"), command_to_tag(cmd));
+        msg_void_id(btn, sel("setTarget:"), target);
+        msg_void_sel(btn, sel("setAction:"), sel("onButtonClicked:"));
+        btn
+    }
+
+    unsafe fn set_bezel_color(btn: Id, color: Id) {
+        let s = sel("setBezelColor:");
+        if msg_bool_sel(btn, sel("respondsToSelector:"), s) {
+            msg_void_id(btn, s, color);
         }
     }
 
-    pub fn update(_window: &Window, text_field: Id, state: &ShortcutEditorState) {
-        let mut lines = Vec::new();
-        lines.push("Keyboard Shortcuts".to_string());
-        lines.push(format!("Active Preset: {}", state.preset.display_name(true)));
-        lines.push(String::new());
-        for (i, action) in HotkeyAction::ALL.iter().copied().enumerate() {
-            lines.push(format!(
-                "{}. {:<30}  [ {} ]",
-                i + 1,
-                action.label(),
-                state.button_label(action)
-            ));
-        }
-        lines.push(String::new());
-        if let Some(err) = &state.error_message {
-            lines.push(format!("Error: {err}"));
-        } else if let Some(st) = &state.status_message {
-            lines.push(st.clone());
-        } else {
-            lines.push("Click a row to record a new chord (Esc to cancel, Backspace to clear).".to_string());
-        }
-        let body = lines.join("\n");
+    pub fn configure<F>(
+        window: &Window,
+        recording_flag: Arc<AtomicBool>,
+        send_cmd: F,
+    ) -> MacEditorUi
+    where
+        F: Fn(EditorCommand) + 'static,
+    {
+        MAC_EDITOR_CALLBACK.with(|slot| {
+            *slot.borrow_mut() = Some(MacEditorCallback {
+                recording_flag,
+                send_cmd: Box::new(send_cmd),
+            });
+        });
+
+        let ns_win = window.ns_window() as Id;
         unsafe {
-            msg_void_id(text_field, sel("setStringValue:"), ns_string(&body));
+            register_objc_classes();
+
+            let dark_name = ns_string("NSAppearanceNameDarkAqua");
+            let dark_appearance = msg_id_id(cls("NSAppearance"), sel("appearanceNamed:"), dark_name);
+            if !dark_appearance.is_null() {
+                msg_void_id(ns_win, sel("setAppearance:"), dark_appearance);
+            }
+
+            let content_frame = NSRect {
+                origin: NSPoint { x: 0.0, y: 0.0 },
+                size: NSSize { width: 540.0, height: 456.0 },
+            };
+            let content = msg_id_rect(
+                msg_id(cls("TlmHotkeyEditorContentView"), sel("alloc")),
+                sel("initWithFrame:"),
+                content_frame,
+            );
+            msg_void_id(ns_win, sel("setContentView:"), content);
+            msg_void_bool(content, sel("setWantsLayer:"), true);
+            let layer = msg_id(content, sel("layer"));
+            if !layer.is_null() {
+                msg_void_id(layer, sel("setBackgroundColor:"), cg_color(0x0f, 0x17, 0x2a, 1.0));
+            }
+
+            let target = msg_id(msg_id(cls("TlmHotkeyEditorTarget"), sel("alloc")), sel("init"));
+
+            let title_font = msg_id_f64(cls("NSFont"), sel("boldSystemFontOfSize:"), 16.0);
+            let sub_font = msg_id_f64(cls("NSFont"), sel("systemFontOfSize:"), 12.0);
+            let row_font = msg_id_f64(cls("NSFont"), sel("systemFontOfSize:"), 13.0);
+
+            let title = make_wrapping_label(
+                NSRect {
+                    origin: NSPoint { x: 18.0, y: 12.0 },
+                    size: NSSize { width: 504.0, height: 24.0 },
+                },
+                "Keyboard Shortcuts",
+                title_font,
+                ns_color(0xf8, 0xfa, 0xfc, 1.0),
+            );
+            msg_void_id(content, sel("addSubview:"), title);
+
+            let subtitle = make_wrapping_label(
+                NSRect {
+                    origin: NSPoint { x: 18.0, y: 36.0 },
+                    size: NSSize { width: 504.0, height: 24.0 },
+                },
+                "Choose a conflict-safe preset or click any shortcut to record a new chord.",
+                sub_font,
+                ns_color(0x94, 0xa3, 0xb8, 1.0),
+            );
+            msg_void_id(content, sel("addSubview:"), subtitle);
+
+            // Preset buttons row + Reset button
+            let preset_layout = [
+                (HotkeyPreset::CtrlAlt, 18.0, 155.0),
+                (HotkeyPreset::CtrlShift, 181.0, 165.0),
+                (HotkeyPreset::AltShift, 354.0, 80.0),
+            ];
+            let mut preset_buttons = Vec::with_capacity(preset_layout.len());
+            for (preset, x, w) in preset_layout {
+                let btn = make_button(
+                    NSRect {
+                        origin: NSPoint { x, y: 66.0 },
+                        size: NSSize { width: w, height: 30.0 },
+                    },
+                    preset.display_name(true),
+                    EditorCommand::SelectPreset(preset),
+                    target,
+                );
+                msg_void_id(content, sel("addSubview:"), btn);
+                preset_buttons.push((preset, btn));
+            }
+            let reset_btn = make_button(
+                NSRect {
+                    origin: NSPoint { x: 442.0, y: 66.0 },
+                    size: NSSize { width: 80.0, height: 30.0 },
+                },
+                "Reset",
+                EditorCommand::ResetDefaults,
+                target,
+            );
+            msg_void_id(content, sel("addSubview:"), reset_btn);
+
+            // Six action rows: wrapping label + Record button + Clear button
+            let mut record_buttons = Vec::with_capacity(HotkeyAction::ALL.len());
+            let mut clear_buttons = Vec::with_capacity(HotkeyAction::ALL.len());
+            let label_color = ns_color(0xe2, 0xe8, 0xf0, 1.0);
+            for (i, action) in HotkeyAction::ALL.iter().copied().enumerate() {
+                let y = 112.0 + (i as f64) * 40.0;
+                let lbl = make_wrapping_label(
+                    NSRect {
+                        origin: NSPoint { x: 18.0, y: y + 4.0 },
+                        size: NSSize { width: 240.0, height: 30.0 },
+                    },
+                    action.label(),
+                    row_font,
+                    label_color,
+                );
+                msg_void_id(content, sel("addSubview:"), lbl);
+
+                let rec_btn = make_button(
+                    NSRect {
+                        origin: NSPoint { x: 265.0, y },
+                        size: NSSize { width: 175.0, height: 30.0 },
+                    },
+                    "...",
+                    EditorCommand::StartRecord(action),
+                    target,
+                );
+                msg_void_id(content, sel("addSubview:"), rec_btn);
+                record_buttons.push((action, rec_btn));
+
+                let clr_btn = make_button(
+                    NSRect {
+                        origin: NSPoint { x: 448.0, y },
+                        size: NSSize { width: 74.0, height: 30.0 },
+                    },
+                    "Clear",
+                    EditorCommand::ClearAction(action),
+                    target,
+                );
+                msg_void_id(content, sel("addSubview:"), clr_btn);
+                clear_buttons.push((action, clr_btn));
+            }
+
+            // Wrapping feedback banner
+            let feedback_container = msg_id_rect(
+                msg_id(cls("NSView"), sel("alloc")),
+                sel("initWithFrame:"),
+                NSRect {
+                    origin: NSPoint { x: 18.0, y: 352.0 },
+                    size: NSSize { width: 504.0, height: 48.0 },
+                },
+            );
+            msg_void_bool(feedback_container, sel("setWantsLayer:"), true);
+            let fb_layer = msg_id(feedback_container, sel("layer"));
+            if !fb_layer.is_null() {
+                msg_void_f64(fb_layer, sel("setCornerRadius:"), 6.0);
+                msg_void_bool(fb_layer, sel("setMasksToBounds:"), true);
+            }
+            let feedback_label = make_wrapping_label(
+                NSRect {
+                    origin: NSPoint { x: 8.0, y: 4.0 },
+                    size: NSSize { width: 488.0, height: 40.0 },
+                },
+                "Changes save immediately and update the tray menu.",
+                sub_font,
+                ns_color(0x94, 0xa3, 0xb8, 1.0),
+            );
+            msg_void_id(feedback_container, sel("addSubview:"), feedback_label);
+            msg_void_id(content, sel("addSubview:"), feedback_container);
+
+            // Close button
+            let close_btn = make_button(
+                NSRect {
+                    origin: NSPoint { x: 432.0, y: 408.0 },
+                    size: NSSize { width: 90.0, height: 32.0 },
+                },
+                "Close",
+                EditorCommand::Close,
+                target,
+            );
+            msg_void_id(content, sel("addSubview:"), close_btn);
+
+            MacEditorUi {
+                _target: target,
+                preset_buttons,
+                record_buttons,
+                clear_buttons,
+                feedback_container,
+                feedback_label,
+            }
+        }
+    }
+
+    pub fn update(window: &Window, ui: &MacEditorUi, state: &ShortcutEditorState) {
+        let ns_win = window.ns_window() as Id;
+        unsafe {
+            if state.recording.is_some() {
+                // Clear first responder so Space/Return doesn't re-click a focused NSButton.
+                msg_void_id(ns_win, sel("makeFirstResponder:"), std::ptr::null_mut());
+            }
+
+            let active_color = ns_color(0x25, 0x63, 0xeb, 1.0);
+            let recording_color = ns_color(0xd9, 0x77, 0x06, 1.0);
+            let default_bezel: Id = std::ptr::null_mut();
+
+            for &(preset, btn) in &ui.preset_buttons {
+                let color = if state.preset == preset { active_color } else { default_bezel };
+                set_bezel_color(btn, color);
+            }
+
+            for &(action, btn) in &ui.record_buttons {
+                msg_void_id(btn, sel("setTitle:"), ns_string(&state.button_label(action)));
+                let color = if state.recording == Some(action) {
+                    recording_color
+                } else {
+                    default_bezel
+                };
+                set_bezel_color(btn, color);
+            }
+
+            for &(action, btn) in &ui.clear_buttons {
+                msg_void_bool(btn, sel("setEnabled:"), state.hotkeys.get(action).is_some());
+            }
+
+            let fb_layer = msg_id(ui.feedback_container, sel("layer"));
+            if let Some(err) = &state.error_message {
+                msg_void_id(ui.feedback_label, sel("setStringValue:"), ns_string(err));
+                msg_void_id(
+                    ui.feedback_label,
+                    sel("setTextColor:"),
+                    ns_color(0xfe, 0xca, 0xca, 1.0),
+                );
+                if !fb_layer.is_null() {
+                    msg_void_id(fb_layer, sel("setBackgroundColor:"), cg_color(0x45, 0x0a, 0x0a, 1.0));
+                }
+            } else if let Some(st) = &state.status_message {
+                msg_void_id(ui.feedback_label, sel("setStringValue:"), ns_string(st));
+                msg_void_id(
+                    ui.feedback_label,
+                    sel("setTextColor:"),
+                    ns_color(0xbf, 0xdb, 0xfe, 1.0),
+                );
+                if !fb_layer.is_null() {
+                    msg_void_id(fb_layer, sel("setBackgroundColor:"), cg_color(0x17, 0x25, 0x54, 1.0));
+                }
+            } else {
+                msg_void_id(
+                    ui.feedback_label,
+                    sel("setStringValue:"),
+                    ns_string("Changes save immediately and update the tray menu."),
+                );
+                msg_void_id(
+                    ui.feedback_label,
+                    sel("setTextColor:"),
+                    ns_color(0x94, 0xa3, 0xb8, 1.0),
+                );
+                if !fb_layer.is_null() {
+                    msg_void_id(fb_layer, sel("setBackgroundColor:"), cg_color(0, 0, 0, 0.0));
+                }
+            }
         }
     }
 }
@@ -954,5 +1583,86 @@ mod tests {
         st.reset_defaults();
         assert_eq!(st.preset, HotkeyPreset::platform_default());
         assert_eq!(st.hotkeys, Hotkeys::from_preset(HotkeyPreset::platform_default()));
+    }
+
+    #[test]
+    fn physical_to_logical_scales_hidpi_coordinates_for_hit_testing() {
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            // Preset buttons
+            let (lx, ly) = physical_to_logical(90.0 * scale, 80.0 * scale, scale);
+            assert_eq!(
+                hit_test_command(lx, ly),
+                Some(EditorCommand::SelectPreset(HotkeyPreset::CtrlAlt)),
+                "scale={scale}"
+            );
+            let (lx, ly) = physical_to_logical(260.0 * scale, 80.0 * scale, scale);
+            assert_eq!(
+                hit_test_command(lx, ly),
+                Some(EditorCommand::SelectPreset(HotkeyPreset::CtrlShift)),
+                "scale={scale}"
+            );
+            let (lx, ly) = physical_to_logical(390.0 * scale, 80.0 * scale, scale);
+            assert_eq!(
+                hit_test_command(lx, ly),
+                Some(EditorCommand::SelectPreset(HotkeyPreset::AltShift)),
+                "scale={scale}"
+            );
+            let (lx, ly) = physical_to_logical(480.0 * scale, 80.0 * scale, scale);
+            assert_eq!(
+                hit_test_command(lx, ly),
+                Some(EditorCommand::ResetDefaults),
+                "scale={scale}"
+            );
+
+            // All 6 action rows: Record and Clear buttons
+            for (i, action) in HotkeyAction::ALL.iter().copied().enumerate() {
+                let row_y = 127.0 + (i as f64) * 40.0;
+                let (rx, ry) = physical_to_logical(350.0 * scale, row_y * scale, scale);
+                assert_eq!(
+                    hit_test_command(rx, ry),
+                    Some(EditorCommand::StartRecord(action)),
+                    "record row {i} at scale={scale}"
+                );
+                let (cx, cy) = physical_to_logical(485.0 * scale, row_y * scale, scale);
+                assert_eq!(
+                    hit_test_command(cx, cy),
+                    Some(EditorCommand::ClearAction(action)),
+                    "clear row {i} at scale={scale}"
+                );
+            }
+
+            // Close button
+            let (lx, ly) = physical_to_logical(475.0 * scale, 424.0 * scale, scale);
+            assert_eq!(hit_test_command(lx, ly), Some(EditorCommand::Close), "scale={scale}");
+        }
+
+        // Guard against invalid/zero/sub-1.0 scale factors
+        assert_eq!(physical_to_logical(100.0, 200.0, 0.0), (100.0, 200.0));
+        assert_eq!(physical_to_logical(100.0, 200.0, -2.0), (100.0, 200.0));
+        assert_eq!(physical_to_logical(100.0, 200.0, f64::NAN), (100.0, 200.0));
+    }
+
+    #[test]
+    fn macos_button_tags_round_trip_every_editor_command() {
+        for preset in HotkeyPreset::BUILTIN {
+            let cmd = EditorCommand::SelectPreset(preset);
+            assert_eq!(tag_to_command(command_to_tag(cmd)), Some(cmd));
+        }
+        assert_eq!(
+            tag_to_command(command_to_tag(EditorCommand::ResetDefaults)),
+            Some(EditorCommand::ResetDefaults)
+        );
+        for action in HotkeyAction::ALL {
+            let rec = EditorCommand::StartRecord(action);
+            let clr = EditorCommand::ClearAction(action);
+            assert_eq!(tag_to_command(command_to_tag(rec)), Some(rec));
+            assert_eq!(tag_to_command(command_to_tag(clr)), Some(clr));
+        }
+        assert_eq!(
+            tag_to_command(command_to_tag(EditorCommand::Close)),
+            Some(EditorCommand::Close)
+        );
+        assert_eq!(tag_to_command(-1), None);
+        assert_eq!(tag_to_command(999), None);
     }
 }
