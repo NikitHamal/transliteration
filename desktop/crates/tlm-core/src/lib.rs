@@ -127,6 +127,10 @@ impl Engine {
         self.user.remove(&roman.to_ascii_lowercase());
     }
 
+    pub fn clear_learned(&mut self) {
+        self.user.clear();
+    }
+
     pub fn learned(&self) -> impl Iterator<Item = (&String, &String)> {
         self.user.iter()
     }
