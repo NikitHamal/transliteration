@@ -166,6 +166,40 @@ chrome.runtime.onMessage.addListener((m, sender, send) => {
     })();
     return true;
   }
+  if (m && m.t === 'bg:vkbFocus') {
+    const tabId = sender && sender.tab && sender.tab.id;
+    const frameId = sender && sender.frameId;
+    if (typeof tabId !== 'number' || typeof frameId !== 'number' || frameId <= 0) {
+      send({ ok: false });
+      return;
+    }
+    (async () => {
+      try {
+        await chrome.tabs.sendMessage(tabId, { t: 'content:vkbTargetFrame', frameId }, { frameId: 0 });
+        send({ ok: true });
+      } catch {
+        send({ ok: false });
+      }
+    })();
+    return true;
+  }
+  if (m && m.t === 'bg:vkbAction') {
+    const tabId = sender && sender.tab && sender.tab.id;
+    const frameId = m.frameId;
+    if (typeof tabId !== 'number' || typeof frameId !== 'number' || frameId <= 0 || typeof m.action !== 'string') {
+      send({ ok: false });
+      return;
+    }
+    (async () => {
+      try {
+        const r = await chrome.tabs.sendMessage(tabId, { t: 'content:vkbAction', action: m.action, text: m.text }, { frameId });
+        send(r && typeof r === 'object' ? r : { ok: false });
+      } catch {
+        send({ ok: false, stale: true });
+      }
+    })();
+    return true;
+  }
 });
 chrome.runtime.onMessage.addListener((m, sender, send) => {
   if (!m || typeof m.t !== 'string' || !m.t.startsWith('tlm:')) return;
