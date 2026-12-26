@@ -2,34 +2,8 @@
 
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OutputFormat {
-    Unicode,
-    Preeti,
-}
-
-impl OutputFormat {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Unicode => "unicode",
-            Self::Preeti => "preeti",
-        }
-    }
-
-    pub fn from_str(s: &str) -> Self {
-        if s.eq_ignore_ascii_case("preeti") {
-            Self::Preeti
-        } else {
-            Self::Unicode
-        }
-    }
-
-    pub fn is_preeti(self) -> bool {
-        matches!(self, Self::Preeti)
-    }
-}
+use std::path::Path;
+use tlm_common::config::OutputFormat;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
@@ -50,21 +24,8 @@ impl Default for Config {
     }
 }
 
-#[allow(dead_code)]
-pub fn config_dir() -> PathBuf {
-    tlm_common::config::config_dir()
-}
-
-pub fn config_path() -> PathBuf {
-    tlm_common::config::config_path()
-}
-
-pub fn learned_path() -> PathBuf {
-    tlm_common::config::learned_path()
-}
-
 pub fn load() -> Config {
-    load_from(&config_path())
+    load_from(&tlm_common::config::config_path())
 }
 
 pub fn load_from(p: &Path) -> Config {
@@ -141,14 +102,6 @@ pub fn save_to(p: &Path, cfg: &Config) -> io::Result<()> {
     let mut text = out_lines.join("\n");
     text.push('\n');
     fs::write(p, text)
-}
-
-pub fn load_user_from(p: &Path) -> Vec<(String, String)> {
-    tlm_common::config::load_user_from(p)
-}
-
-pub fn save_user_to(p: &Path, list: &[(String, String)]) {
-    tlm_common::config::save_user_to(p, list);
 }
 
 #[cfg(test)]
