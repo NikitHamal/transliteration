@@ -3,34 +3,8 @@ use crate::hotkeys::{
 };
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OutputFormat {
-    Unicode,
-    Preeti,
-}
-
-impl OutputFormat {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Unicode => "unicode",
-            Self::Preeti => "preeti",
-        }
-    }
-
-    pub fn from_str(s: &str) -> Self {
-        if s.eq_ignore_ascii_case("preeti") {
-            Self::Preeti
-        } else {
-            Self::Unicode
-        }
-    }
-
-    pub fn is_preeti(self) -> bool {
-        matches!(self, Self::Preeti)
-    }
-}
+use std::path::Path;
+use tlm_common::config::OutputFormat;
 
 /// Curated default blocklist of common terminals, IDEs/code editors, and password managers
 /// across macOS (bundle IDs), Windows (process names), and Linux X11 (`WM_CLASS`).
@@ -368,13 +342,9 @@ pub fn is_app_in_list(list: &[String], app_id: &str) -> bool {
     !norm.is_empty() && list.iter().any(|a| a.eq_ignore_ascii_case(norm))
 }
 
-pub fn path() -> PathBuf {
-    tlm_common::config::config_path()
-}
-
 /// Plain `key=value` lines. Missing file means defaults.
 pub fn load() -> Config {
-    load_from(&path())
+    load_from(&tlm_common::config::config_path())
 }
 
 pub fn load_from(p: &Path) -> Config {
@@ -454,7 +424,7 @@ pub fn load_from(p: &Path) -> Config {
 
 /// Persists settings back to `tlm/config` in plain `key=value` format.
 pub fn save(cfg: &Config) -> io::Result<()> {
-    save_to(&path(), cfg)
+    save_to(&tlm_common::config::config_path(), cfg)
 }
 
 pub fn save_to(p: &Path, cfg: &Config) -> io::Result<()> {
@@ -485,15 +455,6 @@ pub fn save_to(p: &Path, cfg: &Config) -> io::Result<()> {
         ));
     }
     fs::write(p, text)
-}
-
-/// Words the user picked by hand: `roman<TAB>devanagari` per line.
-pub fn load_user() -> Vec<(String, String)> {
-    tlm_common::config::load_user()
-}
-
-pub fn save_user(list: &[(String, String)]) {
-    tlm_common::config::save_user(list);
 }
 
 #[cfg(test)]

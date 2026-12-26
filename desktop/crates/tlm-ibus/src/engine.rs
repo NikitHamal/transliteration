@@ -5,10 +5,11 @@
 //! Preeti output conversion, panel property toggles, previous-word context scoring,
 //! per-context state isolation, and `learned.tsv` persistence.
 
-use crate::config::{self, Config, OutputFormat};
+use crate::config::{self, Config};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tlm_common::config::OutputFormat;
 use tlm_core::span::{is_guarded_span, SpanBuffer};
 use tlm_core::Engine;
 
@@ -148,7 +149,7 @@ impl SharedEngine {
         learned_path: PathBuf,
         cfg: Config,
     ) -> Self {
-        let user = config::load_user_from(&learned_path);
+        let user = tlm_common::config::load_user_from(&learned_path);
         Self {
             backend: None,
             data_dir,
@@ -169,7 +170,7 @@ impl SharedEngine {
         learned_path: PathBuf,
         cfg: Config,
     ) -> Self {
-        let user = config::load_user_from(&learned_path);
+        let user = tlm_common::config::load_user_from(&learned_path);
         let mut backend = backend;
         for (r, w) in &user {
             backend.learn(r, w);
@@ -235,13 +236,11 @@ impl SharedEngine {
     }
 
     fn record_pick(&mut self, roman: &str, chosen: &str) {
-        let key = roman.to_ascii_lowercase();
-        self.user.retain(|(r, _)| r.to_ascii_lowercase() != key);
-        self.user.push((key, chosen.to_string()));
+        tlm_common::config::record_learned_word(&mut self.user, roman, chosen);
         if let Some(e) = self.backend.as_mut() {
             e.learn(roman, chosen);
         }
-        config::save_user_to(&self.learned_path, &self.user);
+        tlm_common::config::save_user_to(&self.learned_path, &self.user);
     }
 
     pub fn panel_properties(&self) -> Vec<PanelProperty> {
