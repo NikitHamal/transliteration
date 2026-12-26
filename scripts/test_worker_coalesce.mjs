@@ -203,3 +203,31 @@ test('10-keystroke Nepali burst runs fewer analyze jobs and reduces commit wait 
     `expected lower commit wait (${after.commitWaitMs.toFixed(1)}ms < ${before.commitWaitMs.toFixed(1)}ms)`,
   );
 });
+
+test('chatKeep defaults to true in store.js and propagates across app.js, worker.js, and model-loader.js', async () => {
+  const [storeSrc, appSrc, workerSrc, loaderSrc] = await Promise.all([
+    readFile(new URL('../docs/js/store.js', import.meta.url), 'utf8'),
+    readFile(new URL('../docs/app.js', import.meta.url), 'utf8'),
+    readFile(new URL('../docs/js/worker.js', import.meta.url), 'utf8'),
+    readFile(new URL('../docs/js/model-loader.js', import.meta.url), 'utf8'),
+  ]);
+
+  // store.js defaults chatKeep: true
+  assert.match(storeSrc, /const defaults\s*=\s*\{[^}]*\bchatKeep:\s*true\b/);
+
+  // app.js exposes switchRow, passes chatKeep on init and loadModelProfile, proxies setChatKeep, and subscribes via onChange
+  assert.match(appSrc, /switchRow\(\s*['"]Keep English chat slang['"],\s*S\.chatKeep,\s*\(v\)\s*=>\s*set\(\{\s*chatKeep:\s*v\s*\}\)/);
+  assert.match(appSrc, /setChatKeep:\s*\(enabled\)\s*=>\s*callWorker\(\{\s*op:\s*'setChatKeep',\s*enabled:\s*Boolean\(enabled\)\s*\}\)/);
+  assert.match(appSrc, /const initMsg\s*=\s*\{\s*op:\s*'init'[^}]*\bchatKeep:\s*initChatKeep\b/);
+  assert.match(appSrc, /loadModelProfile\(\{[\s\S]*?\bchatKeep:\s*initChatKeep\b/);
+  assert.match(appSrc, /if\s*\('chatKeep' in p\)[\s\S]*?core\.T\?\.setChatKeep\?\.\(S\.chatKeep\)/);
+
+  // worker.js forwards chatKeep on init and handles setChatKeep op
+  assert.match(workerSrc, /loadProfile\(job\.baseUrl,\s*job\.profile,\s*myGen,\s*job\.chatKeep !== false\)/);
+  assert.match(workerSrc, /else if \(job\.op === 'setChatKeep'\)\s*\{\s*engine\.setChatKeep\(Boolean\(job\.enabled\)\);/);
+
+  // model-loader.js accepts chatKeep = true and passes it to Transliterator.create
+  assert.match(loaderSrc, /chatKeep = true,/);
+  assert.match(loaderSrc, /Transliterator\.create\(\{[^}]*\bchatKeep\b[^}]*\}\)/);
+});
+
