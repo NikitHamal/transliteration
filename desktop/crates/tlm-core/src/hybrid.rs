@@ -749,22 +749,29 @@ impl Hybrid {
         self.fill_scores(&mut pool, &e);
         let a = alt_roman(w);
         let alt = a != w;
-        let ea = if alt { Some(self.encode(&a)) } else { None };
-        if let Some(ea) = &ea {
+        if alt {
             for (n, kind, f) in self.lex_cands(&a) {
                 if !pool.has(&n) {
                     pool.push(n, kind, f, None);
                 }
             }
             self.fill_scores(&mut pool, &e);
+        }
+        let mut mx = pool.items.iter().map(|i| i.lp.unwrap_or(-1e9)).fold(-1e9, f64::max);
+        let ea = if alt && (pool.items.is_empty() || mx < -p.alt_pen) {
+            Some(self.encode(&a))
+        } else {
+            None
+        };
+        if let Some(ea) = &ea {
             let names: Vec<String> = pool.items.iter().map(|i| i.n.clone()).collect();
             for (s, it) in self.score(ea, &names).into_iter().zip(pool.items.iter_mut()) {
                 it.lp = Some(it.lp.unwrap_or(-1e9).max(s - p.alt_pen));
             }
+            mx = pool.items.iter().map(|i| i.lp.unwrap_or(-1e9)).fold(-1e9, f64::max);
         }
-        let mx = pool.items.iter().map(|i| i.lp.unwrap_or(-1e9)).fold(-1e9, f64::max);
         let thr = if sent { p.beam_thr.max(p.sh_beam) } else { p.beam_thr };
-        if pool.items.is_empty() || (!sent && pool.items.len() < 3) || mx < thr {
+        if pool.items.is_empty() || mx < thr {
             let c2: Vec<(String, f64)> = self.comp2_cands(w).into_iter().filter(|(n, _)| !pool.has(n)).collect();
             for (n, f) in c2 {
                 pool.push(n, Kind::Comp2, f, None);
@@ -774,7 +781,7 @@ impl Hybrid {
             for (n, lp) in self.beam(&e, p.k) {
                 if let Some(&i) = pool.idx.get(&n) {
                     let cur = pool.items[i].lp.unwrap_or(-1e9);
-                    pool.items[i].lp = Some(if alt { cur.max(lp) } else { lp });
+                    pool.items[i].lp = Some(if ea.is_some() { cur.max(lp) } else { lp });
                 } else if fsm_ok(&n) {
                     pool.push(n.clone(), Kind::Beam, 0.0, Some(lp));
                     add_w.push(n);

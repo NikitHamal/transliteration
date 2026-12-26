@@ -49,7 +49,7 @@ function makeEl(id = '', tag = 'div') {
 async function runPopupHarness({ tabUrl = 'https://example.com/page', allowFileAccess = false, storage = {} } = {}) {
   const ids = [
     'g-vowels', 'g-consonants', 'g-specials', 'ver', 'learned', 'forget', 'undo',
-    'enabled', 'danda', 'bar', 'siteRow', 'siteStatusRow', 'siteStatusTitle',
+    'enabled', 'danda', 'chatKeep', 'bar', 'siteRow', 'siteStatusRow', 'siteStatusTitle',
     'siteStatusDetail', 'host', 'siteoff', 'mark', 'title', 'tryLabel', 'dandaHint',
     'toggleKey', 'try', 'dot', 'stat', 'diag', 'why', 'retry',
   ];
@@ -65,6 +65,7 @@ async function runPopupHarness({ tabUrl = 'https://example.com/page', allowFileA
   const store = { ...storage };
   const setCalls = [];
   const badgeCalls = [];
+  const sentMessages = [];
 
   const document = {
     title: '',
@@ -81,7 +82,10 @@ async function runPopupHarness({ tabUrl = 'https://example.com/page', allowFileA
     runtime: {
       lastError: null,
       getManifest: () => ({ version: '1.0.0' }),
-      sendMessage: (msg, cb) => cb && cb(msg.t === 'tlm:ping' ? { ready: true } : { ok: true }),
+      sendMessage: (msg, cb) => {
+        sentMessages.push(structuredClone(msg));
+        if (cb) cb(msg.t === 'tlm:ping' ? { ready: true } : { ok: true });
+      },
     },
     storage: {
       local: {
@@ -139,6 +143,7 @@ async function runPopupHarness({ tabUrl = 'https://example.com/page', allowFileA
     store,
     setCalls,
     badgeCalls,
+    sentMessages,
   };
 }
 
@@ -278,4 +283,31 @@ test('popup.html copy, width constraint, and manifest permissions remain complia
 
   const manifest = JSON.parse(fs.readFileSync(path.join(ROOT, 'extension/manifest.json'), 'utf8'));
   assert.deepEqual(manifest.permissions, ['storage', 'offscreen', 'contextMenus', 'scripting']);
+  assert.match(popupHtml, /id="chatKeep"[^>]*role="switch"/);
+});
+
+test('popup chatKeep defaults to true, respects stored false, persists changes, and sends tlm:setChatKeep', async () => {
+  // Missing chatKeep in storage defaults to true
+  const h1 = await runPopupHarness({ storage: {} });
+  assert.equal(h1.elements.get('chatKeep').checked, true);
+
+  // Toggling off persists false and relays tlm:setChatKeep
+  h1.elements.get('chatKeep').checked = false;
+  await h1.elements.get('chatKeep').dispatch('change');
+  assert.equal(h1.store.chatKeep, false);
+  assert.deepEqual(
+    h1.sentMessages.filter((m) => m.t === 'tlm:setChatKeep'),
+    [{ t: 'tlm:setChatKeep', enabled: false }],
+  );
+
+  // Stored false initializes unchecked, and toggling back on sends enabled: true
+  const h2 = await runPopupHarness({ storage: { chatKeep: false } });
+  assert.equal(h2.elements.get('chatKeep').checked, false);
+  h2.elements.get('chatKeep').checked = true;
+  await h2.elements.get('chatKeep').dispatch('change');
+  assert.equal(h2.store.chatKeep, true);
+  assert.deepEqual(
+    h2.sentMessages.filter((m) => m.t === 'tlm:setChatKeep'),
+    [{ t: 'tlm:setChatKeep', enabled: true }],
+  );
 });
