@@ -37,6 +37,7 @@ pub const MOD_RELEASE_MASK: u32 = 1 << 30;
 /// IBus panel property keys and states.
 pub const PROP_PREETI: &str = "tlm.preeti";
 pub const PROP_DANDA: &str = "tlm.danda";
+pub const PROP_CHAT_KEEP: &str = "tlm.chat_keep";
 pub const PROP_STATE_UNCHECKED: u32 = 0;
 pub const PROP_STATE_CHECKED: u32 = 1;
 
@@ -125,6 +126,14 @@ impl EngineBackend {
             Self::Mock(m) => m.learn(roman, word),
         }
     }
+
+    fn set_chat_keep(&mut self, enabled: bool) {
+        match self {
+            Self::Real(e) => e.set_chat_keep(enabled),
+            #[cfg(test)]
+            Self::Mock(m) => m.set_chat_keep(enabled),
+        }
+    }
 }
 
 /// Shared engine resources (lazy-loaded model, learned words, settings, and idle timer)
@@ -171,6 +180,7 @@ impl SharedEngine {
     ) -> Self {
         let user = config::load_user_from(&learned_path);
         let mut backend = backend;
+        backend.set_chat_keep(cfg.chat_keep);
         for (r, w) in &user {
             backend.learn(r, w);
         }
@@ -214,6 +224,7 @@ impl SharedEngine {
             };
             match Engine::load_dir(dir) {
                 Ok(mut e) => {
+                    e.set_chat_keep(self.config.chat_keep);
                     for (r, w) in &self.user {
                         e.learn(r, w);
                     }
@@ -258,6 +269,12 @@ impl SharedEngine {
                 tooltip: "Convert period to Nepali danda after Devanagari words",
                 checked: self.config.danda,
             },
+            PanelProperty {
+                key: PROP_CHAT_KEEP,
+                label: "Keep English Chat Slang",
+                tooltip: "Keep common English chat words like lol, ok, bro in English",
+                checked: self.config.chat_keep,
+            },
         ]
     }
 
@@ -273,6 +290,12 @@ impl SharedEngine {
             }
             PROP_DANDA => {
                 self.config.danda = checked;
+            }
+            PROP_CHAT_KEEP => {
+                self.config.chat_keep = checked;
+                if let Some(e) = self.backend.as_mut() {
+                    e.set_chat_keep(checked);
+                }
             }
             _ => return None,
         }
@@ -749,6 +772,7 @@ mod tests {
     pub(super) struct MockEngine {
         dict: HashMap<String, Vec<String>>,
         learned: HashMap<String, String>,
+        chat_keep: bool,
     }
 
     impl MockEngine {
@@ -760,6 +784,7 @@ mod tests {
             dict.insert("ram".into(), vec!["राम".into(), "रम".into()]);
             dict.insert("rastriya".into(), vec!["राष्ट्रिय".into()]);
             dict.insert("trak".into(), vec!["ट्रक".into()]);
+            dict.insert("lol".into(), vec!["लोल".into()]);
             dict.insert("foo".into(), vec!["फु".into()]);
             dict.insert("bar".into(), vec!["बार".into()]);
             dict.insert("com".into(), vec!["कम".into()]);
@@ -774,11 +799,16 @@ mod tests {
             Self {
                 dict,
                 learned: HashMap::new(),
+                chat_keep: true,
             }
         }
 
         pub(super) fn is_word(&self, token: &str) -> bool {
-            self.dict.contains_key(&token.to_ascii_lowercase())
+            let key = token.to_ascii_lowercase();
+            if self.chat_keep && key == "lol" {
+                return false;
+            }
+            self.dict.contains_key(&key)
         }
 
         pub(super) fn suggest_with_context(
@@ -808,6 +838,10 @@ mod tests {
 
         pub(super) fn learn(&mut self, roman: &str, word: &str) {
             self.learned.insert(roman.to_ascii_lowercase(), word.to_string());
+        }
+
+        pub(super) fn set_chat_keep(&mut self, enabled: bool) {
+            self.chat_keep = enabled;
         }
     }
 
@@ -1010,6 +1044,7 @@ mod tests {
     fn preeti_output_converts_committed_devanagari_and_leaves_raw_ascii_untouched() {
         let cfg = Config {
             danda: true,
+            chat_keep: true,
             idle_secs: 30,
             output_format: OutputFormat::Preeti,
         };
@@ -1034,12 +1069,17 @@ mod tests {
     #[test]
     fn property_activate_updates_and_persists_settings() {
         let (shared, cp, lp) = mock_shared("props", Config::default());
-        let st = IbusEngineState::new(Arc::clone(&shared));
+        let mut st = IbusEngineState::new(Arc::clone(&shared));
 
         let props = st.panel_properties();
-        assert_eq!(props.len(), 2);
+        assert_eq!(props.len(), 3);
         assert!(!props[0].checked); // Preeti off
         assert!(props[1].checked); // Danda on
+        assert!(props[2].checked); // Chat keep on
+        assert_eq!(props[2].key, PROP_CHAT_KEEP);
+
+        // With chat_keep enabled (default), chat slang stays Latin
+        assert_eq!(type_str(&mut st, "lol "), "lol ");
 
         // Enable Preeti via PropertyActivate
         let updated = st
@@ -1055,10 +1095,22 @@ mod tests {
         assert!(!updated.checked);
         assert!(!shared.lock().unwrap().config().danda);
 
+        // Disable Chat Keep via PropertyActivate and verify live backend updates immediately
+        let updated = st
+            .activate_property(PROP_CHAT_KEEP, PROP_STATE_UNCHECKED)
+            .expect("chat_keep property should update");
+        assert!(!updated.checked);
+        assert!(!shared.lock().unwrap().config().chat_keep);
+        // Switch back to Unicode to check Devanagari conversion of "lol"
+        st.activate_property(PROP_PREETI, PROP_STATE_UNCHECKED);
+        assert_eq!(type_str(&mut st, "lol "), "लोल ");
+        st.activate_property(PROP_PREETI, PROP_STATE_CHECKED);
+
         // Persisted to config file
         let reloaded = config::load_from(&cp);
         assert_eq!(reloaded.output_format, OutputFormat::Preeti);
         assert!(!reloaded.danda);
+        assert!(!reloaded.chat_keep);
 
         // Verify plain-language panel labels contain no internal names
         for p in st.panel_properties() {
@@ -1076,6 +1128,7 @@ mod tests {
     fn per_context_isolation_and_idle_reclamation() {
         let cfg = Config {
             danda: true,
+            chat_keep: true,
             idle_secs: 0,
             output_format: OutputFormat::Unicode,
         };
