@@ -172,9 +172,10 @@ pub fn rkey(r: &str) -> String {
     finish(&s)
 }
 
-/// True when `t` uses Nepali chat numeric `6` for `chh` (matches `^[A-Za-z]*6[aeiouAEIOU][A-Za-z']*$` excluding `6am`).
+/// True when `t` uses Nepali chat numeric `6` for `chh`/`chha`
+/// (pre-vowel `6`, `6` before `n`, or trailing `6` after 2+ letters, excluding `6am` and `ipv6`).
 pub(crate) fn is_nepali_6(t: &str) -> bool {
-    if t.eq_ignore_ascii_case("6am") {
+    if t.eq_ignore_ascii_case("6am") || t.eq_ignore_ascii_case("ipv6") {
         return false;
     }
     let bytes = t.as_bytes();
@@ -185,24 +186,65 @@ pub(crate) fn is_nepali_6(t: &str) -> bool {
     if bytes.get(i) != Some(&b'6') {
         return false;
     }
+    if i + 1 == bytes.len() {
+        return i >= 2;
+    }
     i += 1;
-    if !bytes.get(i).is_some_and(|b| matches!(b.to_ascii_lowercase(), b'a' | b'e' | b'i' | b'o' | b'u')) {
+    if !bytes.get(i).is_some_and(|b| matches!(b.to_ascii_lowercase(), b'a' | b'e' | b'i' | b'o' | b'u' | b'n')) {
         return false;
     }
     i += 1;
-    bytes[i..].iter().all(|b| b.is_ascii_alphabetic() || *b == b'\'')
+    t[i..].chars().all(|c| c.is_ascii_alphabetic() || c == '\'' || c == '\u{2019}')
 }
 
-/// True when `t` is a Nepali digit-suffix token (`2tai`, `2ta`, `4jana`, etc.).
+fn is_nepali_counter_word_suf(suf_lower: &str) -> bool {
+    matches!(
+        suf_lower,
+        "tai" | "ta" | "ota" | "otai" | "wata" | "watai" | "wota" | "wotai" | "jana" | "janai"
+    )
+}
+
+/// True when `t` is a Nepali digit-suffix token (`2tai`, `2wota`, `10ta`, `2din`, `5baje`, etc.).
 pub(crate) fn is_nepali_num_suf(t: &str) -> bool {
     let bs = t.as_bytes();
     if bs.len() < 3 || !(b'1'..=b'9').contains(&bs[0]) {
         return false;
     }
-    matches!(
-        t[1..].to_ascii_lowercase().as_str(),
-        "tai" | "ta" | "ota" | "otai" | "jana" | "janai"
-    )
+    let dlen = if bs.get(1).is_some_and(|b| b.is_ascii_digit()) { 2 } else { 1 };
+    let suf = t[dlen..].to_ascii_lowercase();
+    is_nepali_counter_word_suf(&suf) || matches!(suf.as_str(), "din" | "baje")
+}
+
+/// Splits multi-digit counters (`10ta`, `12jana`, `20wata`) and time/duration counters (`2din`, `5baje`)
+/// into `(digits, lowercase_suffix)` before ranking.
+pub(crate) fn split_nepali_num_suf(t: &str) -> Option<(&str, String)> {
+    let bs = t.as_bytes();
+    if bs.len() < 3 || !(b'1'..=b'9').contains(&bs[0]) {
+        return None;
+    }
+    let dlen = if bs.get(1).is_some_and(|b| b.is_ascii_digit()) { 2 } else { 1 };
+    let suf = t[dlen..].to_ascii_lowercase();
+    if matches!(suf.as_str(), "din" | "baje") || (dlen == 2 && is_nepali_counter_word_suf(&suf)) {
+        Some((&t[..dlen], suf))
+    } else {
+        None
+    }
+}
+
+pub(crate) fn nepali_num_split_map(suf_lower: &str) -> Option<&'static str> {
+    match suf_lower {
+        "ta" => Some("टा"),
+        "tai" => Some("टै"),
+        "ota" => Some("ओटा"),
+        "otai" => Some("ओटै"),
+        "wata" | "wota" => Some("वटा"),
+        "watai" | "wotai" => Some("वटै"),
+        "jana" => Some("जना"),
+        "janai" => Some("जनै"),
+        "din" => Some("दिन"),
+        "baje" => Some("बजे"),
+        _ => None,
+    }
 }
 
 fn nepali_num_word(d: u8) -> &'static str {
@@ -289,18 +331,38 @@ pub fn norm_roman(w: &str) -> String {
     out
 }
 
-/// Chat-style rewrites (`6` to `chh`, `ye` to `ya`, `te` to `tya`, `v` to `bh`, `eo` to `yo`, `-ey` to `-e`, `-Cw` to `-Ca`, digit-suffix) so the model can score how people really text.
+/// Chat-style rewrites (`6` to `chh`/`chha`, `ye` to `ya`, `te` to `tya`, `v` to `bh`, `eo` to `yo`, `-ey` to `-e`, `-Cw` to `-Ca`, digit-suffix) so the model can score how people really text.
 pub fn alt_roman(w: &str) -> String {
-    if is_nepali_num_suf(w) {
-        return format!("{}{}", nepali_num_word(w.as_bytes()[0]), &w[1..]);
+    let bs = w.as_bytes();
+    if bs.len() >= 3 && (b'1'..=b'9').contains(&bs[0]) && !bs[1].is_ascii_digit() {
+        let suf = w[1..].to_ascii_lowercase();
+        if is_nepali_counter_word_suf(&suf) {
+            let norm_suf = match suf.as_str() {
+                "wota" => "wata",
+                "wotai" => "watai",
+                s => s,
+            };
+            return format!("{}{}", nepali_num_word(bs[0]), norm_suf);
+        }
     }
     let mut a = w.to_string();
-    if a.contains('6') && a.bytes().any(|b| b.is_ascii_lowercase()) {
+    if a.eq_ignore_ascii_case("6am") || a.eq_ignore_ascii_case("ipv6") {
+        return a;
+    }
+    if a.contains('6') && a.bytes().any(|b| b.is_ascii_alphabetic()) {
         let bytes = a.as_bytes();
-        let mut out = String::with_capacity(a.len() + 2);
+        let mut out = String::with_capacity(a.len() + 3);
         for (i, ch) in a.char_indices() {
-            if ch == '6' && bytes.get(i + 1).is_some_and(|b| matches!(b, b'a' | b'e' | b'i' | b'o' | b'u')) {
-                out.push_str("chh");
+            if ch == '6' {
+                if bytes.get(i + 1).is_some_and(|b| matches!(b, b'a' | b'e' | b'i' | b'o' | b'u')) {
+                    out.push_str("chh");
+                } else if bytes.get(i + 1).is_some_and(|b| matches!(b, b'n' | b'N')) {
+                    out.push_str("chha");
+                } else if i + 1 == bytes.len() && i >= 2 && bytes[..i].iter().all(|b| b.is_ascii_alphabetic()) {
+                    out.push_str("chha");
+                } else {
+                    out.push(ch);
+                }
             } else {
                 out.push(ch);
             }
@@ -451,6 +513,49 @@ mod tests {
         assert_eq!(rkey("shree"), dkey("श्री"));
         assert_eq!(alt_roman("yesto"), "yasto");
         assert_eq!(alt_roman("vayo"), "bhayo");
+    }
+
+    #[test]
+    fn digit_6_and_numeral_counter_filters() {
+        for tok in ["6a", "6u", "6aina", "hun6", "gar6", "par6", "lag6", "6n", "hun6n"] {
+            assert!(is_nepali_6(tok), "expected is_nepali_6({tok:?}) == true");
+        }
+        for tok in ["6am", "6AM", "6pm", "v6", "i6", "a6", "ipv6", "6", "60", "2026", "4k", "mp3"] {
+            assert!(!is_nepali_6(tok), "expected is_nepali_6({tok:?}) == false");
+        }
+
+        for tok in ["2tai", "2ta", "4jana", "2wata", "2wota", "2watai", "2wotai", "10ta", "12jana", "20wata", "20wota", "2din", "5baje"] {
+            assert!(is_nepali_num_suf(tok), "expected is_nepali_num_suf({tok:?}) == true");
+        }
+        for tok in ["0ta", "100ta", "6am", "6pm", "v6", "mp3", "4k", "2026", "50k", "15k", "12months"] {
+            assert!(!is_nepali_num_suf(tok), "expected is_nepali_num_suf({tok:?}) == false");
+        }
+
+        assert_eq!(alt_roman("hun6"), "hunchha");
+        assert_eq!(alt_roman("gar6"), "garchha");
+        assert_eq!(alt_roman("par6"), "parchha");
+        assert_eq!(alt_roman("lag6"), "lagchha");
+        assert_eq!(alt_roman("6n"), "chhan");
+        assert_eq!(alt_roman("hun6n"), "hunchhan");
+        assert_eq!(alt_roman("v6"), "v6");
+        assert_eq!(alt_roman("ipv6"), "ipv6");
+        assert_eq!(alt_roman("2wata"), "duiwata");
+        assert_eq!(alt_roman("2wota"), "duiwata");
+        assert_eq!(alt_roman("2wotai"), "duiwatai");
+        assert_eq!(alt_roman("10ta"), "10ta");
+        assert_eq!(alt_roman("2din"), "2din");
+        assert_eq!(alt_roman("5baje"), "5baje");
+
+        assert_eq!(split_nepali_num_suf("2wota"), None);
+        assert_eq!(split_nepali_num_suf("10ta"), Some(("10", "ta".to_string())));
+        assert_eq!(split_nepali_num_suf("12jana"), Some(("12", "jana".to_string())));
+        assert_eq!(split_nepali_num_suf("20wata"), Some(("20", "wata".to_string())));
+        assert_eq!(split_nepali_num_suf("2din"), Some(("2", "din".to_string())));
+        assert_eq!(split_nepali_num_suf("5baje"), Some(("5", "baje".to_string())));
+        assert_eq!(nepali_num_split_map("ta"), Some("टा"));
+        assert_eq!(nepali_num_split_map("wota"), Some("वटा"));
+        assert_eq!(nepali_num_split_map("din"), Some("दिन"));
+        assert_eq!(nepali_num_split_map("baje"), Some("बजे"));
     }
 
     #[test]
