@@ -437,16 +437,14 @@ mod linux_ui {
 #[cfg(target_os = "windows")]
 mod windows_ui {
     use super::{ClickCallback, PopupModel};
-    use std::ffi::c_void;
+    use crate::platform_ffi::windows::{
+        wide, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, FillRect, GetDC, ReleaseDC,
+        SelectObject, SetBkMode, SetTextColor, DT_LEFT, DT_SINGLELINE, DT_VCENTER, HBRUSH, HDC,
+        HWND, RECT, TRANSPARENT,
+    };
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use tao::platform::windows::WindowExtWindows;
     use tao::window::Window;
-
-    type HWND = *mut c_void;
-    type HDC = *mut c_void;
-    type HGDIOBJ = *mut c_void;
-    type HBRUSH = *mut c_void;
-    type HFONT = *mut c_void;
 
     const GWL_EXSTYLE: i32 = -20;
     const GWLP_WNDPROC: i32 = -4;
@@ -458,10 +456,6 @@ mod windows_ui {
     const SWP_NOACTIVATE: u32 = 0x0010;
     const SWP_SHOWWINDOW: u32 = 0x0040;
     const SW_HIDE: i32 = 0;
-    const TRANSPARENT: i32 = 1;
-    const DT_LEFT: u32 = 0x0000;
-    const DT_VCENTER: u32 = 0x0004;
-    const DT_SINGLELINE: u32 = 0x0020;
 
     const WM_MOUSEACTIVATE: u32 = 0x0021;
     const WM_LBUTTONDOWN: u32 = 0x0201;
@@ -473,14 +467,6 @@ mod windows_ui {
         candidate_count: AtomicUsize,
         scale_bits: AtomicU64,
         on_click: ClickCallback,
-    }
-
-    #[repr(C)]
-    struct RECT {
-        left: i32,
-        top: i32,
-        right: i32,
-        bottom: i32,
     }
 
     #[link(name = "user32")]
@@ -496,36 +482,7 @@ mod windows_ui {
         ) -> isize;
         fn SetWindowPos(hwnd: HWND, after: HWND, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
         fn ShowWindow(hwnd: HWND, cmd: i32) -> i32;
-        fn GetDC(hwnd: HWND) -> HDC;
-        fn ReleaseDC(hwnd: HWND, hdc: HDC) -> i32;
-        fn FillRect(hdc: HDC, lprc: *const RECT, hbr: HBRUSH) -> i32;
         fn FrameRect(hdc: HDC, lprc: *const RECT, hbr: HBRUSH) -> i32;
-        fn DrawTextW(hdc: HDC, text: *const u16, count: i32, rect: *mut RECT, format: u32) -> i32;
-    }
-
-    #[link(name = "gdi32")]
-    extern "system" {
-        fn CreateSolidBrush(color: u32) -> HBRUSH;
-        fn CreateFontW(
-            height: i32,
-            width: i32,
-            esc: i32,
-            orient: i32,
-            weight: i32,
-            italic: u32,
-            underline: u32,
-            strike: u32,
-            charset: u32,
-            out_prec: u32,
-            clip_prec: u32,
-            quality: u32,
-            pitch: u32,
-            face: *const u16,
-        ) -> HFONT;
-        fn SelectObject(hdc: HDC, obj: HGDIOBJ) -> HGDIOBJ;
-        fn DeleteObject(obj: HGDIOBJ) -> i32;
-        fn SetBkMode(hdc: HDC, mode: i32) -> i32;
-        fn SetTextColor(hdc: HDC, color: u32) -> u32;
     }
 
     unsafe extern "system" fn popup_wnd_proc(
@@ -559,10 +516,6 @@ mod windows_ui {
             }
             _ => CallWindowProcW(orig, hwnd, msg, wparam, lparam),
         }
-    }
-
-    fn wide(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
     pub fn configure_non_activating(window: &Window, on_click: ClickCallback) -> *mut WinPopupState {
@@ -705,13 +658,15 @@ mod windows_ui {
 #[cfg(target_os = "macos")]
 mod macos_ui {
     use super::{ClickCallback, PopupModel, HEADER_HEIGHT, MAX_CANDIDATES, ROW_HEIGHT};
+    use crate::platform_ffi::macos::{
+        cls, msg_convert_point, msg_id, msg_id_f64, msg_id_rect, msg_id_rgba, msg_point, msg_void,
+        msg_void_bool, msg_void_f64, msg_void_id, msg_void_isize, msg_void_rect, msg_void_usize,
+        ns_string, sel, Id, NSPoint, NSRect, NSSize, Sel,
+    };
     use std::ffi::{c_char, c_void, CString};
     use std::sync::{Mutex, Once};
     use tao::platform::macos::WindowExtMacOS;
     use tao::window::Window;
-
-    type Id = *mut c_void;
-    type Sel = *const c_void;
 
     struct MacClickState {
         candidate_count: usize,
@@ -726,117 +681,11 @@ mod macos_ui {
         rows: [(Id, Id); MAX_CANDIDATES],
     }
 
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct NSPoint {
-        x: f64,
-        y: f64,
-    }
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct NSSize {
-        width: f64,
-        height: f64,
-    }
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct NSRect {
-        origin: NSPoint,
-        size: NSSize,
-    }
-
     #[link(name = "objc")]
     extern "C" {
-        fn objc_getClass(name: *const c_char) -> Id;
         fn objc_allocateClassPair(superclass: Id, name: *const c_char, extra_bytes: usize) -> Id;
         fn objc_registerClassPair(cls: Id);
         fn class_addMethod(cls: Id, name: Sel, imp: *const c_void, types: *const c_char) -> i8;
-        fn sel_registerName(name: *const c_char) -> Sel;
-        fn objc_msgSend();
-    }
-
-    unsafe fn sel(name: &str) -> Sel {
-        let c = CString::new(name).unwrap();
-        sel_registerName(c.as_ptr())
-    }
-
-    unsafe fn cls(name: &str) -> Id {
-        let c = CString::new(name).unwrap();
-        objc_getClass(c.as_ptr())
-    }
-
-    unsafe fn msg_id(obj: Id, s: Sel) -> Id {
-        let f: extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc_msgSend as *const ());
-        f(obj, s)
-    }
-
-    unsafe fn msg_void(obj: Id, s: Sel) {
-        let f: extern "C" fn(Id, Sel) = std::mem::transmute(objc_msgSend as *const ());
-        f(obj, s);
-    }
-
-    unsafe fn msg_void_bool(obj: Id, s: Sel, v: bool) {
-        let f: extern "C" fn(Id, Sel, i8) = std::mem::transmute(objc_msgSend as *const ());
-        f(obj, s, if v { 1 } else { 0 });
-    }
-
-    unsafe fn msg_void_isize(obj: Id, s: Sel, v: isize) {
-        let f: extern "C" fn(Id, Sel, isize) = std::mem::transmute(objc_msgSend as *const ());
-        f(obj, s, v);
-    }
-
-    unsafe fn msg_void_usize(obj: Id, s: Sel, v: usize) {
-        let f: extern "C" fn(Id, Sel, usize) = std::mem::transmute(objc_msgSend as *const ());
-        f(obj, s, v);
-    }
-
-    unsafe fn msg_void_f64(obj: Id, s: Sel, v: f64) {
-        let f: extern "C" fn(Id, Sel, f64) = std::mem::transmute(objc_msgSend as *const ());
-        f(obj, s, v);
-    }
-
-    unsafe fn msg_void_id(obj: Id, s: Sel, v: Id) {
-        let f: extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc_msgSend as *const ());
-        f(obj, s, v);
-    }
-
-    unsafe fn msg_id_f64(obj: Id, s: Sel, v: f64) -> Id {
-        let f: extern "C" fn(Id, Sel, f64) -> Id = std::mem::transmute(objc_msgSend as *const ());
-        f(obj, s, v)
-    }
-
-    unsafe fn msg_id_rgba(obj: Id, s: Sel, r: f64, g: f64, b: f64, a: f64) -> Id {
-        let f: extern "C" fn(Id, Sel, f64, f64, f64, f64) -> Id =
-            std::mem::transmute(objc_msgSend as *const ());
-        f(obj, s, r, g, b, a)
-    }
-
-    unsafe fn msg_id_rect(obj: Id, s: Sel, r: NSRect) -> Id {
-        let f: extern "C" fn(Id, Sel, NSRect) -> Id = std::mem::transmute(objc_msgSend as *const ());
-        f(obj, s, r)
-    }
-
-    unsafe fn msg_void_rect(obj: Id, s: Sel, r: NSRect) {
-        let f: extern "C" fn(Id, Sel, NSRect) = std::mem::transmute(objc_msgSend as *const ());
-        f(obj, s, r);
-    }
-
-    unsafe fn msg_point(obj: Id, s: Sel) -> NSPoint {
-        let f: extern "C" fn(Id, Sel) -> NSPoint = std::mem::transmute(objc_msgSend as *const ());
-        f(obj, s)
-    }
-
-    unsafe fn msg_convert_point(obj: Id, s: Sel, pt: NSPoint, from_view: Id) -> NSPoint {
-        let f: extern "C" fn(Id, Sel, NSPoint, Id) -> NSPoint =
-            std::mem::transmute(objc_msgSend as *const ());
-        f(obj, s, pt, from_view)
-    }
-
-    unsafe fn ns_string(s: &str) -> Id {
-        let c = CString::new(s).unwrap_or_else(|_| CString::new("").unwrap());
-        let f: extern "C" fn(Id, Sel, *const c_char) -> Id =
-            std::mem::transmute(objc_msgSend as *const ());
-        f(cls("NSString"), sel("stringWithUTF8String:"), c.as_ptr())
     }
 
     unsafe fn ns_color(r: u8, g: u8, b: u8, a: f64) -> Id {

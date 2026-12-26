@@ -27,6 +27,7 @@ mod icons;
 mod key_hook;
 mod notify;
 mod os_context;
+mod platform_ffi;
 mod popup;
 mod span;
 
