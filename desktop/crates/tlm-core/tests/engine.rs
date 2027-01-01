@@ -256,3 +256,41 @@ fn layer3_ma_and_ki_disambiguation() {
     assert_eq!(e.convert_text("xas ki xainas"), "छस् कि छैनस्");
     assert_eq!(e.convert_text("xas ki didi"), "छस् कि दिदी");
 }
+
+#[test]
+fn auxu_and_au_verb_forms_no_duplicate_u() {
+    let e = Engine::bundled();
+    for (rom, want) in [
+        ("auxu", "आउँछु"),
+        ("aauxu", "आउँछु"),
+        ("auchhu", "आउँछु"),
+        ("aunchhu", "आउँछु"),
+        ("auxa", "आउँछ"),
+        ("auxan", "आउँछन्"),
+        ("auxau", "आउँछौ"),
+        ("auxin", "आउँछिन्"),
+        ("pauxu", "पाउँछु"),
+        ("khauxu", "खाउँछु"),
+        ("lauxu", "लाउँछु"),
+        ("gauxu", "गाउँछु"),
+        ("gauxau", "गाउँछौ"),
+        ("hauxu", "हाउँछु"),
+    ] {
+        let cands = e.suggest(rom, 5);
+        assert_eq!(
+            cands.first().map(String::as_str),
+            Some(want),
+            "{rom}: expected first choice {want}, got {cands:?}"
+        );
+        for c in &cands {
+            assert!(
+                !c.contains("उउ") && !c.contains("उऊ") && !c.contains("ऊउ") && !c.contains("ऊऊ"),
+                "{rom}: candidate {c} contains duplicate independent उ/ऊ"
+            );
+        }
+    }
+    assert_eq!(e.convert_text("ma bholi auxu"), "म भोलि आउँछु");
+    assert_eq!(e.convert_text("timi kahile auxau"), "तिमी कहिले आउँछौ");
+    assert_eq!(e.convert_text("timi geet gauxau"), "तिमी गीत गाउँछौ");
+}
+
