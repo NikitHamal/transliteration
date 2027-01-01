@@ -19,6 +19,8 @@ pub const MAX_CANDIDATES: usize = 5;
 pub const HEADER_HEIGHT: i32 = 28;
 pub const ROW_HEIGHT: i32 = 28;
 pub const BOTTOM_PADDING: i32 = 10;
+pub const MIN_POPUP_WIDTH: u32 = 280;
+pub const MAX_POPUP_WIDTH: u32 = 440;
 
 pub type SharedPopupBounds = Arc<Mutex<Option<PopupBounds>>>;
 pub type ClickCallback = Arc<dyn Fn(usize) + Send + Sync>;
@@ -85,24 +87,25 @@ impl PopupModel {
         Self { roman, candidates, selected: sel, preeti }
     }
 
-    /// Computes compact popup dimensions in logical pixels.
+    /// Computes compact popup dimensions in logical pixels, accounting for both the full header
+    /// text (roman input, optional Preeti badge, and shortcut hints) and candidate row widths.
     pub fn dimensions(&self) -> (u32, u32) {
-        let header_chars = self.roman.chars().count() + if self.preeti { 10 } else { 0 };
-        let max_chars = self
+        let header_chars = self.windows_header_text().chars().count();
+        let header_width = (header_chars as u32) * 8 + 32;
+        let max_cand_chars = self
             .candidates
             .iter()
             .map(|c| c.chars().count())
             .max()
-            .unwrap_or(4)
-            .max(header_chars);
-        let width = (max_chars as u32 * 14 + 104).clamp(200, 380);
+            .unwrap_or(4);
+        let cand_width = (max_cand_chars as u32) * 14 + 104;
+        let width = header_width.max(cand_width).clamp(MIN_POPUP_WIDTH, MAX_POPUP_WIDTH);
         let rows = self.candidates.len().max(1) as u32;
         let height = HEADER_HEIGHT as u32 + rows * ROW_HEIGHT as u32 + BOTTOM_PADDING as u32;
         (width, height)
     }
 
-    /// Header text for Windows GDI / macOS popup rendering (and cross-platform tests).
-    #[cfg_attr(not(any(target_os = "windows", target_os = "macos", test)), allow(dead_code))]
+    /// Header text for Windows GDI / macOS popup rendering and cross-platform width calculation.
     pub fn windows_header_text(&self) -> String {
         if self.preeti {
             format!("{}  [Preeti]  (1-5 / Enter / Space / Esc)", self.roman)
@@ -136,6 +139,50 @@ impl PopupModel {
     }
 }
 
+/// Reconciles requested logical popup geometry with the actual allocated GTK window geometry,
+/// re-clamping against `work_area` if the allocated size exceeds the requested size, and returns
+/// `(final_logical_pos, needs_reposition, physical_bounds)`.
+#[cfg(any(target_os = "linux", test))]
+#[allow(clippy::too_many_arguments)]
+fn reconcile_linux_bounds(
+    anchor: CaretAnchor,
+    work_area: WorkArea,
+    scale_factor: f64,
+    requested_pos: (i32, i32),
+    requested_size: (i32, i32),
+    actual_pos: Option<(i32, i32)>,
+    actual_size: Option<(i32, i32)>,
+    candidate_count: usize,
+) -> ((i32, i32), bool, PopupBounds) {
+    let actual_w = actual_size
+        .map(|(w, _)| w)
+        .filter(|&w| w > 1)
+        .unwrap_or(requested_size.0);
+    let actual_h = actual_size
+        .map(|(_, h)| h)
+        .filter(|&h| h > 1)
+        .unwrap_or(requested_size.1);
+
+    let base_pos = actual_pos.unwrap_or(requested_pos);
+    let (final_pos, needs_reposition) =
+        if actual_w > requested_size.0 || actual_h > requested_size.1 {
+            let clamped = clamp_to_work_area(anchor, actual_w, actual_h, work_area);
+            (clamped, clamped != base_pos)
+        } else {
+            (base_pos, false)
+        };
+
+    let sf = scale_factor.max(1.0);
+    let bounds = PopupBounds {
+        x: (final_pos.0 as f64 * sf).round() as i32,
+        y: (final_pos.1 as f64 * sf).round() as i32,
+        width: (actual_w as f64 * sf).round() as i32,
+        height: (actual_h as f64 * sf).round() as i32,
+        candidate_count,
+    };
+    (final_pos, needs_reposition, bounds)
+}
+
 pub struct CandidatePopup {
     #[cfg(not(target_os = "macos"))]
     window: Window,
@@ -163,7 +210,7 @@ impl CandidatePopup {
             .with_resizable(false)
             .with_focused(false)
             .with_visible(false)
-            .with_inner_size(LogicalSize::new(220.0, 170.0))
+            .with_inner_size(LogicalSize::new(MIN_POPUP_WIDTH as f64, 170.0))
             .build(target)
             .map_err(|e| format!("cannot create popup window: {e}"))?;
 
@@ -177,7 +224,7 @@ impl CandidatePopup {
         let ui = macos_ui::configure_non_activating(on_click)?;
 
         #[cfg(target_os = "linux")]
-        let ui = linux_ui::configure_non_activating(&window, on_click);
+        let ui = linux_ui::configure_non_activating(&window, bounds.clone(), on_click);
 
         Ok(Self {
             #[cfg(not(target_os = "macos"))]
@@ -251,19 +298,29 @@ impl CandidatePopup {
         {
             let (w, h) = model.dimensions();
             let (x, y) = clamp_to_work_area(anchor, w as i32, h as i32, metrics.work_area);
+            linux_ui::set_scale_factor(&self.ui, metrics.scale_factor);
             self.window.set_inner_size(LogicalSize::new(w as f64, h as f64));
             self.window.set_outer_position(LogicalPosition::new(x as f64, y as f64));
             linux_ui::show_and_update(&self.window, &self.ui, model);
             self.visible = true;
-            let sf = metrics.scale_factor.max(1.0);
+
+            let actual = linux_ui::actual_geometry(&self.window, w as i32, h as i32);
+            let ((final_x, final_y), needs_reposition, synced_bounds) = reconcile_linux_bounds(
+                anchor,
+                metrics.work_area,
+                metrics.scale_factor,
+                (x, y),
+                (w as i32, h as i32),
+                actual.pos,
+                actual.size,
+                model.candidates.len(),
+            );
+            if needs_reposition {
+                self.window
+                    .set_outer_position(LogicalPosition::new(final_x as f64, final_y as f64));
+            }
             if let Ok(mut b) = self.bounds.lock() {
-                *b = Some(PopupBounds {
-                    x: (x as f64 * sf).round() as i32,
-                    y: (y as f64 * sf).round() as i32,
-                    width: (w as f64 * sf).round() as i32,
-                    height: (h as f64 * sf).round() as i32,
-                    candidate_count: model.candidates.len(),
-                });
+                *b = Some(synced_bounds);
             }
         }
     }
@@ -287,14 +344,17 @@ impl CandidatePopup {
 
 #[cfg(target_os = "linux")]
 mod linux_ui {
-    use super::{ClickCallback, PopupModel, HEADER_HEIGHT, MAX_CANDIDATES, ROW_HEIGHT};
+    use super::{ClickCallback, PopupModel, SharedPopupBounds, HEADER_HEIGHT, MAX_CANDIDATES, ROW_HEIGHT};
     use gtk::prelude::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
     use tao::platform::unix::WindowExtUnix;
     use tao::window::Window;
 
     pub struct LinuxUi {
         header: gtk::Label,
         rows: Vec<(gtk::EventBox, gtk::Label)>,
+        scale_bits: Arc<AtomicU64>,
     }
 
     fn escape_pango(s: &str) -> String {
@@ -340,7 +400,11 @@ mod linux_ui {
         }
     }
 
-    pub fn configure_non_activating(window: &Window, on_click: ClickCallback) -> LinuxUi {
+    pub fn configure_non_activating(
+        window: &Window,
+        bounds: SharedPopupBounds,
+        on_click: ClickCallback,
+    ) -> LinuxUi {
         let gtk_win = window.gtk_window();
         gtk_win.set_accept_focus(false);
         gtk_win.set_focus_on_map(false);
@@ -349,6 +413,27 @@ mod linux_ui {
         gtk_win.set_decorated(false);
         gtk_win.set_keep_above(true);
         gtk_win.set_type_hint(gtk::gdk::WindowTypeHint::PopupMenu);
+
+        let scale_bits = Arc::new(AtomicU64::new(1.0f64.to_bits()));
+        let bounds_for_alloc = bounds;
+        let scale_for_alloc = scale_bits.clone();
+        gtk_win.connect_size_allocate(move |win, alloc| {
+            if alloc.width() <= 1 || alloc.height() <= 1 {
+                return;
+            }
+            let sf = f64::from_bits(scale_for_alloc.load(Ordering::SeqCst)).max(1.0);
+            if let Ok(mut guard) = bounds_for_alloc.lock() {
+                if let Some(ref mut b) = *guard {
+                    if win.is_mapped() {
+                        let (px, py) = win.position();
+                        b.x = (px as f64 * sf).round() as i32;
+                        b.y = (py as f64 * sf).round() as i32;
+                    }
+                    b.width = (alloc.width() as f64 * sf).round() as i32;
+                    b.height = (alloc.height() as f64 * sf).round() as i32;
+                }
+            }
+        });
 
         let css = gtk::CssProvider::new();
         let _ = css.load_from_data(
@@ -372,6 +457,7 @@ mod linux_ui {
         header.set_xalign(0.0);
         header.set_yalign(0.5);
         header.set_use_markup(true);
+        header.set_ellipsize(gtk::pango::EllipsizeMode::End);
         header.set_size_request(-1, HEADER_HEIGHT);
         header.style_context().add_class("tlm-header");
         container.pack_start(&header, false, false, 0);
@@ -387,6 +473,7 @@ mod linux_ui {
             label.set_xalign(0.0);
             label.set_yalign(0.5);
             label.set_use_markup(true);
+            label.set_ellipsize(gtk::pango::EllipsizeMode::End);
             label.set_size_request(-1, ROW_HEIGHT);
             label.style_context().add_class("tlm-row-label");
             event_box.add(&label);
@@ -410,7 +497,52 @@ mod linux_ui {
         }
         container.show();
 
-        LinuxUi { header, rows }
+        LinuxUi { header, rows, scale_bits }
+    }
+
+    pub fn set_scale_factor(ui: &LinuxUi, scale_factor: f64) {
+        ui.scale_bits.store(scale_factor.max(1.0).to_bits(), Ordering::SeqCst);
+    }
+
+    pub struct LinuxGeometry {
+        pub pos: Option<(i32, i32)>,
+        pub size: Option<(i32, i32)>,
+    }
+
+    /// Queries the actual GTK window position and allocated size after `show_and_update`.
+    pub fn actual_geometry(
+        window: &Window,
+        requested_w: i32,
+        requested_h: i32,
+    ) -> LinuxGeometry {
+        let gtk_win = window.gtk_window();
+        gtk_win.check_resize();
+        let (min_req, _) = gtk_win.preferred_size();
+        let alloc = gtk_win.allocation();
+        let (win_w, win_h) = gtk_win.size();
+
+        let actual_w = if alloc.width() > 1 {
+            alloc.width().max(min_req.width)
+        } else {
+            win_w.max(requested_w).max(min_req.width)
+        };
+        let actual_h = if alloc.height() > 1 {
+            alloc.height().max(min_req.height)
+        } else {
+            win_h.max(requested_h).max(min_req.height)
+        };
+
+        let pos = if gtk_win.is_mapped() {
+            Some(gtk_win.position())
+        } else {
+            None
+        };
+        let size = if actual_w > 1 && actual_h > 1 {
+            Some((actual_w, actual_h))
+        } else {
+            None
+        };
+        LinuxGeometry { pos, size }
     }
 
     pub fn show_and_update(window: &Window, ui: &LinuxUi, model: &PopupModel) {
@@ -444,8 +576,8 @@ mod windows_ui {
     use super::{ClickCallback, PopupModel};
     use crate::platform_ffi::windows::{
         wide, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, FillRect, SelectObject,
-        SetBkMode, SetTextColor, DT_LEFT, DT_SINGLELINE, DT_VCENTER, HBRUSH, HDC, HWND, RECT,
-        TRANSPARENT,
+        SetBkMode, SetTextColor, DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DT_VCENTER, HBRUSH, HDC,
+        HWND, RECT, TRANSPARENT,
     };
     use std::ffi::c_void;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -599,7 +731,7 @@ mod windows_ui {
             hdr.as_ptr(),
             (hdr.len() - 1) as i32,
             &mut hdr_rect,
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
 
         // Candidate rows
@@ -618,13 +750,14 @@ mod windows_ui {
                 SetTextColor(hdc, 0x00F0_E8E2); // #e2e8f0 (BGR)
             }
             row.left += pad_x;
+            row.right = (row.right - pad_x).max(row.left);
             let txt = wide(&format!("{}. {cand}", i + 1));
             DrawTextW(
                 hdc,
                 txt.as_ptr(),
                 (txt.len() - 1) as i32,
                 &mut row,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
             );
         }
 
@@ -1215,5 +1348,147 @@ mod tests {
         assert_eq!(bounds.row_at_screen_point(150.0, 315.0), None);
         // Outside bounds returns None
         assert_eq!(bounds.row_at_screen_point(50.0, 260.0), None);
+    }
+
+    #[test]
+    fn popup_dimensions_fit_header_hints_for_short_and_medium_words_and_clamp_long_inputs() {
+        let short_uni = PopupModel::new("ma".into(), vec!["म".into()], 0, false);
+        let (w_short_uni, h_short_uni) = short_uni.dimensions();
+        assert!(
+            w_short_uni >= MIN_POPUP_WIDTH,
+            "short Unicode word width {w_short_uni} should be at least {MIN_POPUP_WIDTH}"
+        );
+        assert!(
+            w_short_uni >= short_uni.windows_header_text().chars().count() as u32 * 8 + 20,
+            "short Unicode header should fit without clipping: w={w_short_uni}"
+        );
+        assert_eq!(h_short_uni, (HEADER_HEIGHT + ROW_HEIGHT + BOTTOM_PADDING) as u32);
+
+        let med_uni = PopupModel::new("nepal".into(), vec!["नेपाल".into()], 0, false);
+        let (w_med_uni, _) = med_uni.dimensions();
+        assert!(
+            w_med_uni > w_short_uni,
+            "medium word width ({w_med_uni}) should grow with header text vs short ({w_short_uni})"
+        );
+        assert!(
+            w_med_uni >= med_uni.windows_header_text().chars().count() as u32 * 8 + 20,
+            "medium Unicode header should fit without clipping: w={w_med_uni}"
+        );
+
+        let med_preeti = PopupModel::new("nepal".into(), vec!["नेपाल".into()], 0, true);
+        let (w_med_preeti, _) = med_preeti.dimensions();
+        assert!(
+            w_med_preeti > w_med_uni,
+            "Preeti badge should widen popup: preeti={w_med_preeti}, uni={w_med_uni}"
+        );
+        assert!(
+            w_med_preeti >= med_preeti.windows_header_text().chars().count() as u32 * 8 + 20,
+            "medium Preeti header should fit without clipping: w={w_med_preeti}"
+        );
+
+        let ten_preeti = PopupModel::new("kathmandu1".into(), vec!["काठमाडौँ".into()], 0, true);
+        let (w_ten_preeti, _) = ten_preeti.dimensions();
+        assert!(
+            w_ten_preeti <= MAX_POPUP_WIDTH,
+            "10-letter Preeti width ({w_ten_preeti}) should stay within MAX_POPUP_WIDTH ({MAX_POPUP_WIDTH})"
+        );
+        assert!(
+            w_ten_preeti >= ten_preeti.windows_header_text().chars().count() as u32 * 8 + 20,
+            "10-letter Preeti header should fit without clipping: w={w_ten_preeti}"
+        );
+
+        let very_long = PopupModel::new(
+            "superlongnepalitransliterationinputword".into(),
+            vec!["अत्यन्तैलामोनेपालीशब्दपरीक्षण".into()],
+            0,
+            true,
+        );
+        let (w_long, _) = very_long.dimensions();
+        assert_eq!(w_long, MAX_POPUP_WIDTH);
+    }
+
+    #[test]
+    fn reconcile_linux_bounds_syncs_allocated_geometry_and_reclamps_near_right_edge() {
+        let work_area = WorkArea { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let anchor = CaretAnchor { x: 1620, y: 300, line_height: 22 };
+        let req_size = (280, 122);
+        let req_pos = clamp_to_work_area(anchor, req_size.0, req_size.1, work_area);
+        // 1620 + 280 + 8 = 1908 <= 1920, so initial position is not clamped.
+        assert_eq!(req_pos, (1620, 300));
+
+        // Simulate GTK allocating a wider window (360px) than initially requested (280px).
+        let (final_pos, needs_reposition, bounds) = reconcile_linux_bounds(
+            anchor,
+            work_area,
+            1.0,
+            req_pos,
+            req_size,
+            Some(req_pos),
+            Some((360, 122)),
+            3,
+        );
+        // 1620 + 360 + 8 = 1988 > 1920 -> re-clamped to 1920 - 360 - 8 = 1552.
+        assert!(needs_reposition);
+        assert_eq!(final_pos, (1552, 300));
+        assert_eq!(bounds.x, 1552);
+        assert_eq!(bounds.y, 300);
+        assert_eq!(bounds.width, 360);
+        assert_eq!(bounds.height, 122);
+        // Right-side click inside the full allocated width passes contains() and hits row 1.
+        assert!(bounds.contains(1552.0 + 350.0, 300.0 + HEADER_HEIGHT as f64 + ROW_HEIGHT as f64 + 5.0));
+        assert_eq!(
+            bounds.row_at_screen_point(1552.0 + 350.0, 300.0 + HEADER_HEIGHT as f64 + ROW_HEIGHT as f64 + 5.0),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn reconcile_linux_bounds_handles_hidpi_scaling_and_unallocated_fallback() {
+        let work_area = WorkArea { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let anchor = CaretAnchor { x: 200, y: 250, line_height: 22 };
+        let req_pos = (200, 250);
+        let req_size = (304, 150);
+
+        // Unallocated (1x1) falls back to requested dimensions and scales by 2.0 for HiDPI.
+        let (final_pos, needs_reposition, bounds) = reconcile_linux_bounds(
+            anchor,
+            work_area,
+            2.0,
+            req_pos,
+            req_size,
+            None,
+            Some((1, 1)),
+            4,
+        );
+        assert!(!needs_reposition);
+        assert_eq!(final_pos, (200, 250));
+        assert_eq!(
+            bounds,
+            PopupBounds {
+                x: 400,
+                y: 500,
+                width: 608,
+                height: 300,
+                candidate_count: 4,
+            }
+        );
+
+        // Actual position from GTK is honored when size does not expand.
+        let (final_pos2, needs_reposition2, bounds2) = reconcile_linux_bounds(
+            anchor,
+            work_area,
+            1.5,
+            req_pos,
+            req_size,
+            Some((210, 260)),
+            Some((304, 150)),
+            4,
+        );
+        assert!(!needs_reposition2);
+        assert_eq!(final_pos2, (210, 260));
+        assert_eq!(bounds2.x, 315);
+        assert_eq!(bounds2.y, 390);
+        assert_eq!(bounds2.width, 456);
+        assert_eq!(bounds2.height, 225);
     }
 }

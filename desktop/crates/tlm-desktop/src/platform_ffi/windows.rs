@@ -13,6 +13,7 @@ pub(crate) const DT_LEFT: u32 = 0x0000;
 pub(crate) const DT_CENTER: u32 = 0x0001;
 pub(crate) const DT_VCENTER: u32 = 0x0004;
 pub(crate) const DT_SINGLELINE: u32 = 0x0020;
+pub(crate) const DT_END_ELLIPSIS: u32 = 0x0000_8000;
 
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
