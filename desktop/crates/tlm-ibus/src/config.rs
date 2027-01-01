@@ -41,7 +41,7 @@ pub fn load_from(p: &Path) -> Config {
                 }
                 "chat_keep" => c.chat_keep = tlm_common::config::parse_bool(val),
                 "idle_secs" => c.idle_secs = tlm_common::config::parse_idle_secs(val),
-                "output_format" => c.output_format = OutputFormat::from_str(val),
+                "output_format" => c.output_format = OutputFormat::parse(val),
                 _ => {}
             }
         }

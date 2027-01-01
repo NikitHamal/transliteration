@@ -33,7 +33,7 @@ impl FreqTab {
             return Err("damaged frequency table".into());
         }
         let body = &bytes[28..];
-        if body.len() % 2 != 0 {
+        if !body.len().is_multiple_of(2) {
             return Err("damaged frequency table".into());
         }
         let slot_count = body.len() / 2;
@@ -41,8 +41,8 @@ impl FreqTab {
             return Err("damaged frequency table".into());
         }
         let mut slots = Vec::with_capacity(slot_count);
-        for chunk in body.chunks_exact(2) {
-            slots.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+        for chunk in body.as_chunks::<2>().0 {
+            slots.push(u16::from_le_bytes(*chunk));
         }
         Ok(Self { seed, seg_len, segs, base, step, slots })
     }
