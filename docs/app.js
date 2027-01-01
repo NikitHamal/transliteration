@@ -7,7 +7,7 @@ import {
   validateMapping, validateEnWord, formatImportSummary, MAX_IMPORT_BYTES,
 } from './js/store.js';
 import { h, icon, select, seg, tabs, switchRow, openDialog, closeDialog, closeMenu, toast, download } from './js/ui.js';
-import { DEFAULT_ENGINE, QUALITY_PRESETS, getModel, resolveEngine, supportsContext, getEngineStatusTip, getEngineToastLabel } from './js/models.js';
+import { DEFAULT_ENGINE, QUALITY_PRESETS, BYAKARAN_MODEL, BYAKARAN_PRESETS, getModel, resolveEngine, resolveByakaranPreset, supportsContext, getEngineStatusTip, getEngineToastLabel } from './js/models.js';
 import { morphLoader } from './js/shapes.js';
 import { renderCheatsheet } from './js/cheatsheet.js';
 import * as write from './js/write.js';
@@ -23,6 +23,15 @@ const MAX_AUTO_RESTARTS = 1;
 let loader = null, worker = null, workerGen = 0, workerReady = false, rpcSeq = 0, loadSeq = 0;
 let autoRestartCount = 0, lastCrashAt = 0;
 const rpcPending = new Map();
+const byakaranProgressSubs = new Set();
+let byakaranState = { ready: false, loading: false, statusText: '', error: null };
+
+function emitByakaranProgress(progress) {
+  byakaranState.statusText = formatProgress(progress);
+  for (const fn of byakaranProgressSubs) {
+    try { fn(progress, byakaranState); } catch { /* ignore */ }
+  }
+}
 
 function classifyLoadError(e, engine = S.engine || DEFAULT_ENGINE) {
   const raw = String((e && e.message) || e || 'Unknown error');
@@ -151,6 +160,10 @@ function ensureWorker() {
       }
       return;
     }
+    if (m.type === 'byakaran-progress') {
+      emitByakaranProgress(m);
+      return;
+    }
     if (m.type === 'res') {
       const p = rpcPending.get(m.id);
       if (!p || p.gen !== gen) return;
@@ -192,7 +205,10 @@ function makeWorkerProxy(profile) {
     analyze: (text, opts = {}) => callWorker({ op: 'analyze', text, opts, channel: opts._ch }).then((r) => r || []),
     transliterate: (text, opts = {}) => callWorker({ op: 'transliterate', text, opts }).then((r) => r || ''),
     setChatKeep: (enabled) => callWorker({ op: 'setChatKeep', enabled: Boolean(enabled) }),
-    textTool: (tool, text) => callWorker({ op: 'texttool', tool, text }),
+    textTool: (tool, text, opts = {}) => callWorker({ op: 'texttool', tool, text, ...opts }),
+    byakaranStatus: () => callWorker({ op: 'byakaranStatus' }),
+    byakaranInit: (opts = {}) => callWorker({ op: 'byakaranInit', ...opts }),
+    byakaranCorrect: (text, opts = {}) => callWorker({ op: 'byakaranCorrect', text, ...opts }),
   };
 }
 
@@ -355,6 +371,56 @@ function openSettings() {
     subtitle: 'Keep words like lol, ok, bro in English',
   });
 
+  const byakaranSub = h('span', { class: 'set-disclosure-sub' }, byakaranState.ready
+    ? 'Byakaran v0.1 ready (cached locally)'
+    : byakaranState.loading
+      ? (byakaranState.statusText || 'Downloading Byakaran v0.1…')
+      : `Optional ${BYAKARAN_MODEL.size} download from Hugging Face; falls back to rules offline`);
+  const syncByakaranSub = () => {
+    if (byakaranState.ready) byakaranSub.textContent = 'Byakaran v0.1 ready (cached locally)';
+    else if (byakaranState.loading) byakaranSub.textContent = byakaranState.statusText || 'Downloading Byakaran v0.1…';
+    else if (byakaranState.error) byakaranSub.textContent = 'Using rule-based grammar fallback (download unavailable)';
+    else byakaranSub.textContent = `Optional ${BYAKARAN_MODEL.size} download from Hugging Face; falls back to rules offline`;
+  };
+  const onBykProg = () => syncByakaranSub();
+  byakaranProgressSubs.add(onBykProg);
+
+  const byakaranSw = switchRow('Byakaran v0.1 (Neural grammar)', Boolean(S.byakaranEnabled), async (v) => {
+    set({ byakaranEnabled: v });
+    if (v && core.T?.byakaranInit && !byakaranState.ready && !byakaranState.loading) {
+      byakaranState.loading = true;
+      byakaranState.error = null;
+      byakaranState.statusText = 'Downloading…';
+      syncByakaranSub();
+      try {
+        const res = await core.T.byakaranInit();
+        byakaranState.ready = Boolean(res?.ready);
+        byakaranState.error = null;
+        if (byakaranState.ready) toast('Byakaran v0.1 ready');
+      } catch (err) {
+        byakaranState.ready = false;
+        byakaranState.error = err;
+        toast('Using rule-based grammar fallback');
+      } finally {
+        byakaranState.loading = false;
+        syncByakaranSub();
+      }
+    }
+  }, {
+    subtitle: 'On-demand Nepali grammar & spelling model',
+  });
+
+  const byakaranPresetSel = h('select', {
+    class: 'field-input dict-select',
+    'aria-label': 'Byakaran v0.1 preset',
+    onchange: (e) => {
+      const next = resolveByakaranPreset(e.target.value);
+      set({ byakaranPreset: next });
+      toast(`Byakaran v0.1 preset: ${BYAKARAN_PRESETS.find((p) => p.id === next)?.label || next}`);
+    },
+  }, ...BYAKARAN_PRESETS.map((p) => h('option', { value: p.id, selected: resolveByakaranPreset(S.byakaranPreset) === p.id }, p.label)));
+  const byakaranPresetRow = h('div', { class: 'set-row' }, h('span', {}, 'Grammar preset'), byakaranPresetSel);
+
   const advSub = h('span', { class: 'set-disclosure-sub' }, 'Model diagnostics & benchmarks');
 
   let qualSeg = null;
@@ -421,12 +487,16 @@ function openSettings() {
     learnSw,
     chatKeepSw,
     h('div', { class: 'msep' }),
+    byakaranSw,
+    byakaranPresetRow,
+    byakaranSub,
+    h('div', { class: 'msep' }),
     actRow('book', 'Dictionary', openDict),
     actRow('keyboard', 'Shortcuts', openKeys),
     h('div', { class: 'msep' }),
     advBtn,
     advPanel);
-  openDialog({ title: 'Settings', body });
+  openDialog({ title: 'Settings', body, onClose: () => byakaranProgressSubs.delete(onBykProg) });
 }
 function openDict() {
   const st = {

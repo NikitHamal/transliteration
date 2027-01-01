@@ -1,0 +1,72 @@
+{
+  "schema_version": 1,
+  "name": "byakaran",
+  "version": "v0.1",
+  "format": "byakaran_q4_b128_v1",
+  "huggingface": {
+    "repo_id": "NikitHamal/transliteration-lm",
+    "base_url": "https://huggingface.co/NikitHamal/transliteration-lm/resolve/main/byakaran-v0.1/"
+  },
+  "default_target": "v0.1",
+  "targets": {
+    "v0.1": {
+      "description": "Byakaran v0.1 Nepali neural grammar and spelling correction model (Q4_B128 weights, Q8_0 embeddings)",
+      "remote_path": "byakaran_v0.1_q4_b128_embq8.byk4",
+      "local_filename": "byakaran_v0.1_q4_b128_embq8.byk4",
+      "size_bytes": 26812288,
+      "sha256": "1a1e99f51dd9dd9082eb9fe731a9ebdf2e1998e059a24885b192815cb502c39b",
+      "header": {
+        "format": "byakaran_q4_b128_v1",
+        "model_version": "v0.1",
+        "emb_quant": "q8_0",
+        "num_tensors": 129
+      }
+    }
+  },
+  "tokenizer": {
+    "name": "consica-v11-32k",
+    "type": "ByteLevel+Unigram",
+    "remote_path": "tokenizer.json",
+    "local_filename": "byakaran_v0.1_tokenizer.json",
+    "size_bytes": 2551655,
+    "sha256": "c07180056992c20d81be7fcc8485a347dced4497bd808d83211e1389a5f94703",
+    "special_tokens": {
+      "endoftext": 31744,
+      "pad": 31745,
+      "bos": 31746,
+      "eos": 31747
+    }
+  },
+  "manifest": {
+    "remote_path": "manifest.json",
+    "size_bytes": 1080,
+    "sha256": "03ef85648d3ba74bc288652b0be28e9ad4c476a1f36a74c420a16c991894e234"
+  },
+  "default_gate_policy": "balanced",
+  "gate_presets": {
+    "balanced": {
+      "mode": "sent_only",
+      "sent_threshold": 0.35
+    },
+    "high_prec_90": {
+      "mode": "sent_only",
+      "sent_threshold": 0.8
+    },
+    "strict_95": {
+      "mode": "weighted",
+      "sent_threshold": 0.96,
+      "max_tok_threshold": 0.96,
+      "weight": 0.5
+    },
+    "ultra_safe_97": {
+      "mode": "sent_only",
+      "sent_threshold": 0.98
+    },
+    "max_safe_98": {
+      "mode": "weighted",
+      "sent_threshold": 0.99,
+      "max_tok_threshold": 0.99,
+      "weight": 0.5
+    }
+  }
+}

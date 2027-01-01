@@ -39,6 +39,8 @@ jobs:
         if: matrix.target != 'x86_64-apple-darwin'
       - run: cargo test -p tlm-core --release
         if: matrix.target != 'x86_64-apple-darwin'
+      - run: cargo test -p tlm-byakaran --release
+        if: matrix.target != 'x86_64-apple-darwin'
       - run: cargo test -p tlm-desktop --release
         if: matrix.target != 'x86_64-apple-darwin'
       - run: cargo test -p tlm-ibus --release
