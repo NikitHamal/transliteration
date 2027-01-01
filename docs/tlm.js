@@ -16,9 +16,9 @@ const ALT_NUBHAKO_RE = /nubhak([oai])$/;
 const ALT_CONS_W_RE = /([bcdfghjklmnpqrstvxz])w$/;
 const NEPALI_6_RE = /^(?:[A-Za-z]*6[aeiouAEIOUnN][A-Za-z']*|[A-Za-z]{2,}6)$/;
 const NEPALI_6_EXCL = new Set(['6am', 'ipv6']);
-const NEPALI_NUM_SUF_RE = /^[1-9][0-9]?(?:tai|ta|ota|otai|wata|watai|wota|wotai|jana|janai|din|baje)$/i;
+const NEPALI_NUM_SUF_RE = /^([1-9][0-9]*)(tai|ta|ota|otai|wata|watai|wota|wotai|jana|janai|arba|arab|kharba|kharab|karod|crore|lakh|laakh|hajar|hajaar|khoka|rupiya|paisa|din|baje|ghanta|hapta|mahina|barsa|barsha|sal|saal|gate|gatey|ma|mai|ko|ka|ki|le|lai|bata|dekhi|samma|sanga|tira)$/i;
 const NEPALI_NUM_WORD_RE = /^([1-9])(tai|ta|ota|otai|wata|watai|wota|wotai|jana|janai)$/i;
-const NEPALI_NUM_SPLIT_RE = /^([1-9][0-9]?)(din|baje)$|^([1-9][0-9])(tai|ta|ota|otai|wata|watai|wota|wotai|jana|janai)$/i;
+const NEPALI_NUM_SPLIT_RE = /^([1-9][0-9]*)(arba|arab|kharba|kharab|karod|crore|lakh|laakh|hajar|hajaar|khoka|rupiya|paisa|din|baje|ghanta|hapta|mahina|barsa|barsha|sal|saal|gate|gatey|ma|mai|ko|ka|ki|le|lai|bata|dekhi|samma|sanga|tira)$|^([1-9][0-9]+)(tai|ta|ota|otai|wata|watai|wota|wotai|jana|janai)$/i;
 const NEPALI_NUM_WORDS = { 1: 'ek', 2: 'dui', 3: 'tin', 4: 'char', 5: 'panch', 6: 'chha', 7: 'sat', 8: 'aath', 9: 'nau' };
 const NEPALI_NUM_SPLIT_MAP = {
   ta: 'टा', tai: 'टै',
@@ -27,11 +27,23 @@ const NEPALI_NUM_SPLIT_MAP = {
   wota: 'वटा', wotai: 'वटै',
   jana: 'जना', janai: 'जनै',
   din: 'दिन', baje: 'बजे',
+  ma: 'मा', mai: 'मै',
+  ko: 'को', ka: 'का', ki: 'की',
+  le: 'ले', lai: 'लाई',
 };
+function isNepaliNumSuf(w) {
+  const m = NEPALI_NUM_SUF_RE.exec(w);
+  if (!m) return false;
+  const rawSuf = m[2];
+  if (rawSuf.toLowerCase() === 'ma' && rawSuf !== 'ma' && rawSuf !== 'MA') return false;
+  return true;
+}
 function splitNepaliNumSuf(w) {
   const m = NEPALI_NUM_SPLIT_RE.exec(w);
   if (!m) return null;
-  return m[1] ? [m[1], m[2].toLowerCase()] : [m[3], m[4].toLowerCase()];
+  const [digits, rawSuf] = m[1] ? [m[1], m[2]] : [m[3], m[4]];
+  if (rawSuf.toLowerCase() === 'ma' && rawSuf !== 'ma' && rawSuf !== 'MA') return null;
+  return [digits, rawSuf.toLowerCase()];
 }
 export function altRoman(w) {
   let a = w;
@@ -1399,7 +1411,7 @@ export class Transliterator {
     if (!/^(?:[0-9]+(?=[A-Za-z])|[A-Za-z])[A-Za-z0-9_'\u2019]*$/.test(t)) return false;
     const norm = t.replaceAll('\u2019', "'");
     if (this.keepsLatin(t)) return false;
-    if (/\d/.test(norm) && !((NEPALI_6_RE.test(norm) && !NEPALI_6_EXCL.has(norm.toLowerCase())) || NEPALI_NUM_SUF_RE.test(norm) || this.keepStemSplit(t) !== null)) return false;
+    if (/\d/.test(norm) && !((NEPALI_6_RE.test(norm) && !NEPALI_6_EXCL.has(norm.toLowerCase())) || isNepaliNumSuf(norm) || this.keepStemSplit(t) !== null)) return false;
     return true;
   }
 
