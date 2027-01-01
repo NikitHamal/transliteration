@@ -7,10 +7,14 @@
 
 use crate::config::{self, Config};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
-use tlm_common::config::OutputFormat;
+use tlm_common::config::{
+    apply_user_mutation, force_reload_user, load_user_normalized_from, merge_and_save_user_to,
+    reload_user_if_changed, FileStamp as CommonFileStamp, OutputFormat, UserDictMutation,
+};
 use tlm_core::span::{is_guarded_span, SpanBuffer};
 use tlm_core::Engine;
 
@@ -72,6 +76,7 @@ pub const PROP_NEPALI_DIGITS: &str = "tlm.nepali_digits";
 pub const PROP_CHAT_KEEP: &str = "tlm.chat_keep";
 pub const PROP_FORGET_LAST_LEARNED: &str = "tlm.forget_last_learned";
 pub const PROP_CLEAR_LEARNED: &str = "tlm.clear_learned";
+pub const PROP_RELOAD_LEARNED: &str = "tlm.reload_learned";
 pub const PROP_TYPE_NORMAL: u32 = 0;
 pub const PROP_TYPE_TOGGLE: u32 = 1;
 pub const PROP_STATE_UNCHECKED: u32 = 0;
@@ -236,6 +241,7 @@ enum PendingUserOp {
     Learn(String, String),
     Forget(String),
     Clear,
+    ReplaceAll(Vec<(String, String)>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -255,13 +261,13 @@ fn file_stamp(path: &Path) -> Option<FileStamp> {
 #[derive(Default)]
 struct WrittenStamps {
     config: Option<FileStamp>,
-    learned: Option<FileStamp>,
 }
 
 enum PersistMsg {
-    SaveUser {
+    SaveUserOp {
         path: PathBuf,
-        entries: Vec<(String, String)>,
+        op: UserDictMutation,
+        seq: u64,
     },
     SaveConfig {
         path: PathBuf,
@@ -283,12 +289,13 @@ type TestSuggestHook = Arc<dyn Fn(&str) + Send + Sync>;
 fn spawn_persistence_worker(
     rx: mpsc::Receiver<PersistMsg>,
     written_stamps: Arc<Mutex<WrittenStamps>>,
+    completed_persist_seq: Arc<AtomicU64>,
     #[cfg(test)] write_hook: Option<TestWriteHook>,
 ) -> Option<JoinHandle<()>> {
     std::thread::Builder::new()
         .name("tlm-ibus-persist".into())
         .spawn(move || {
-            let mut pending_user: Option<(PathBuf, Vec<(String, String)>)> = None;
+            let mut pending_user: Option<(PathBuf, Vec<UserDictMutation>, u64)> = None;
             let mut pending_config: Option<(PathBuf, Config)> = None;
             let mut flush_waiters: Vec<mpsc::Sender<()>> = Vec::new();
             let mut shutdown = false;
@@ -300,9 +307,15 @@ fn spawn_persistence_worker(
                 };
 
                 let mut absorb = |msg: PersistMsg| match msg {
-                    PersistMsg::SaveUser { path, entries } => {
-                        pending_user = Some((path, entries));
-                    }
+                    PersistMsg::SaveUserOp { path, op, seq } => match pending_user.as_mut() {
+                        Some((p, ops, max_seq)) if *p == path => {
+                            ops.push(op);
+                            *max_seq = (*max_seq).max(seq);
+                        }
+                        _ => {
+                            pending_user = Some((path, vec![op], seq));
+                        }
+                    },
                     PersistMsg::SaveConfig { path, config } => {
                         pending_config = Some((path, config));
                     }
@@ -319,17 +332,15 @@ fn spawn_persistence_worker(
                     absorb(msg);
                 }
 
-                if let Some((path, entries)) = pending_user.take() {
+                if let Some((path, ops, max_seq)) = pending_user.take() {
                     #[cfg(test)]
                     if let Some(ref hook) = write_hook {
                         hook();
                     }
-                    tlm_common::config::save_user_to(&path, &entries);
-                    let stamp = file_stamp(&path);
-                    written_stamps
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .learned = stamp;
+                    let mut stamp = None;
+                    let mut merged = Vec::new();
+                    let _ = merge_and_save_user_to(&path, &mut stamp, &mut merged, &ops);
+                    completed_persist_seq.store(max_seq, Ordering::Release);
                 }
                 if let Some((path, cfg)) = pending_config.take() {
                     #[cfg(test)]
@@ -363,11 +374,14 @@ struct SharedEngineInner {
     config_path: PathBuf,
     learned_path: PathBuf,
     config_stamp: Option<FileStamp>,
-    learned_stamp: Option<FileStamp>,
+    learned_stamp: Option<CommonFileStamp>,
     user: Vec<(String, String)>,
     user_version: u64,
     chat_keep_version: u64,
     pending_user_ops: Vec<PendingUserOp>,
+    persist_seq: u64,
+    in_flight_ops: Vec<(u64, UserDictMutation)>,
+    completed_persist_seq: Arc<AtomicU64>,
     config: Config,
     last_used: Instant,
     active_preedits: usize,
@@ -420,14 +434,21 @@ pub struct SharedEngine {
 
 impl Drop for SharedEngine {
     fn drop(&mut self) {
-        let (tx, user_dirty, config_dirty, learned_path, user, config_path, cfg) = {
+        let (tx, user_dirty, config_dirty, learned_path, user, in_flight_ops, config_path, cfg) = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let done = inner.completed_persist_seq.load(Ordering::Acquire);
+            inner.in_flight_ops.retain(|(seq, _)| *seq > done);
             (
                 inner.persist_tx.take(),
                 inner.user_dirty,
                 inner.config_dirty,
                 inner.learned_path.clone(),
                 inner.user.clone(),
+                inner
+                    .in_flight_ops
+                    .iter()
+                    .map(|(_, op)| op.clone())
+                    .collect::<Vec<_>>(),
                 inner.config_path.clone(),
                 inner.config.clone(),
             )
@@ -449,7 +470,18 @@ impl Drop for SharedEngine {
 
         if !worker_ok {
             if user_dirty {
-                tlm_common::config::save_user_to(&learned_path, &user);
+                if !in_flight_ops.is_empty() {
+                    let mut stamp = None;
+                    let mut merged = Vec::new();
+                    let _ = merge_and_save_user_to(
+                        &learned_path,
+                        &mut stamp,
+                        &mut merged,
+                        &in_flight_ops,
+                    );
+                } else {
+                    tlm_common::config::save_user_to(&learned_path, &user);
+                }
             }
             if config_dirty {
                 let _ = config::save_to(&config_path, &cfg);
@@ -466,13 +498,14 @@ impl SharedEngine {
         cfg: Config,
     ) -> Self {
         let config_stamp = file_stamp(&config_path);
-        let learned_stamp = file_stamp(&learned_path);
-        let user = tlm_common::config::load_user_from(&learned_path);
+        let (user, learned_stamp) = load_user_normalized_from(&learned_path);
         let written_stamps = Arc::new(Mutex::new(WrittenStamps::default()));
+        let completed_persist_seq = Arc::new(AtomicU64::new(0));
         let (tx, rx) = mpsc::channel();
         let handle = spawn_persistence_worker(
             rx,
             Arc::clone(&written_stamps),
+            Arc::clone(&completed_persist_seq),
             #[cfg(test)]
             None,
         );
@@ -490,6 +523,9 @@ impl SharedEngine {
                 user_version: 0,
                 chat_keep_version: 0,
                 pending_user_ops: Vec::new(),
+                persist_seq: 0,
+                in_flight_ops: Vec::new(),
+                completed_persist_seq,
                 config: cfg,
                 last_used: Instant::now(),
                 active_preedits: 0,
@@ -525,16 +561,21 @@ impl SharedEngine {
         write_hook: Option<TestWriteHook>,
     ) -> Self {
         let config_stamp = file_stamp(&config_path);
-        let learned_stamp = file_stamp(&learned_path);
-        let user = tlm_common::config::load_user_from(&learned_path);
+        let (user, learned_stamp) = load_user_normalized_from(&learned_path);
         let mut backend = backend;
         backend.set_chat_keep(cfg.chat_keep);
         for (r, w) in &user {
             backend.learn(r, w);
         }
         let written_stamps = Arc::new(Mutex::new(WrittenStamps::default()));
+        let completed_persist_seq = Arc::new(AtomicU64::new(0));
         let (tx, rx) = mpsc::channel();
-        let handle = spawn_persistence_worker(rx, Arc::clone(&written_stamps), write_hook);
+        let handle = spawn_persistence_worker(
+            rx,
+            Arc::clone(&written_stamps),
+            Arc::clone(&completed_persist_seq),
+            write_hook,
+        );
         let persist_tx = handle.as_ref().map(|_| tx);
         Self {
             inner: Mutex::new(SharedEngineInner {
@@ -549,6 +590,9 @@ impl SharedEngine {
                 user_version: 0,
                 chat_keep_version: 0,
                 pending_user_ops: Vec::new(),
+                persist_seq: 0,
+                in_flight_ops: Vec::new(),
+                completed_persist_seq,
                 config: cfg,
                 last_used: Instant::now(),
                 active_preedits: 0,
@@ -572,11 +616,16 @@ impl SharedEngine {
         cfg: Config,
     ) -> Self {
         let config_stamp = file_stamp(&config_path);
-        let learned_stamp = file_stamp(&learned_path);
-        let user = tlm_common::config::load_user_from(&learned_path);
+        let (user, learned_stamp) = load_user_normalized_from(&learned_path);
         let written_stamps = Arc::new(Mutex::new(WrittenStamps::default()));
+        let completed_persist_seq = Arc::new(AtomicU64::new(0));
         let (tx, rx) = mpsc::channel();
-        let handle = spawn_persistence_worker(rx, Arc::clone(&written_stamps), None);
+        let handle = spawn_persistence_worker(
+            rx,
+            Arc::clone(&written_stamps),
+            Arc::clone(&completed_persist_seq),
+            None,
+        );
         let persist_tx = handle.as_ref().map(|_| tx);
         Self {
             inner: Mutex::new(SharedEngineInner {
@@ -591,6 +640,9 @@ impl SharedEngine {
                 user_version: 0,
                 chat_keep_version: 0,
                 pending_user_ops: Vec::new(),
+                persist_seq: 0,
+                in_flight_ops: Vec::new(),
+                completed_persist_seq,
                 config: cfg,
                 last_used: Instant::now(),
                 active_preedits: 0,
@@ -651,24 +703,14 @@ impl SharedEngine {
         (true, chat_keep_update)
     }
 
-    fn reload_learned_if_changed_locked(
-        &self,
-        inner: &mut SharedEngineInner,
-    ) -> (bool, Option<BackendUserUpdate>) {
-        let current = file_stamp(&inner.learned_path);
-        let written = self
-            .written_stamps
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .learned;
-        if current == inner.learned_stamp || (written.is_some() && current == written) {
-            inner.learned_stamp = current;
-            return (false, None);
-        }
-        let new_user = tlm_common::config::load_user_from(&inner.learned_path);
-        inner.user = new_user;
+    fn prune_completed_ops(inner: &mut SharedEngineInner) {
+        let done = inner.completed_persist_seq.load(Ordering::Acquire);
+        inner.in_flight_ops.retain(|(seq, _)| *seq > done);
+    }
+
+    fn schedule_replace_all_locked(inner: &mut SharedEngineInner) -> Option<BackendUserUpdate> {
         inner.user_version += 1;
-        let user_update = if let Some(backend) = inner.backend.as_ref() {
+        if let Some(backend) = inner.backend.as_ref() {
             Some(BackendUserUpdate {
                 backend: Arc::clone(backend),
                 version: inner.user_version,
@@ -677,21 +719,64 @@ impl SharedEngine {
         } else {
             if inner.loading {
                 inner.pending_user_ops.clear();
-                inner.pending_user_ops.push(PendingUserOp::Clear);
-                for (r, w) in &inner.user {
-                    inner
-                        .pending_user_ops
-                        .push(PendingUserOp::Learn(r.clone(), w.clone()));
-                }
+                inner
+                    .pending_user_ops
+                    .push(PendingUserOp::ReplaceAll(inner.user.clone()));
             }
             None
-        };
-        inner.learned_stamp = current;
-        self.written_stamps
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .learned = None;
-        (true, user_update)
+        }
+    }
+
+    fn reload_learned_if_changed_locked(
+        &self,
+        inner: &mut SharedEngineInner,
+    ) -> (bool, Option<BackendUserUpdate>) {
+        Self::prune_completed_ops(inner);
+        if reload_user_if_changed(
+            &inner.learned_path,
+            &mut inner.learned_stamp,
+            &mut inner.user,
+        ) {
+            for (_, op) in inner.in_flight_ops.clone() {
+                apply_user_mutation(&mut inner.user, &op);
+            }
+            let update = Self::schedule_replace_all_locked(inner);
+            (true, update)
+        } else {
+            (false, None)
+        }
+    }
+
+    fn force_reload_learned_locked(
+        &self,
+        inner: &mut SharedEngineInner,
+    ) -> (usize, Option<BackendUserUpdate>) {
+        Self::prune_completed_ops(inner);
+        let _ = force_reload_user(
+            &inner.learned_path,
+            &mut inner.learned_stamp,
+            &mut inner.user,
+        );
+        for (_, op) in inner.in_flight_ops.clone() {
+            apply_user_mutation(&mut inner.user, &op);
+        }
+        let update = Self::schedule_replace_all_locked(inner);
+        (inner.user.len(), update)
+    }
+
+    fn enqueue_user_op(inner: &mut SharedEngineInner, op: UserDictMutation) {
+        Self::prune_completed_ops(inner);
+        inner.persist_seq = inner.persist_seq.wrapping_add(1);
+        let seq = inner.persist_seq;
+        inner.in_flight_ops.push((seq, op.clone()));
+        inner.user_dirty = true;
+        if let Some(tx) = inner.persist_tx.as_ref() {
+            let _ = tx.send(PersistMsg::SaveUserOp {
+                path: inner.learned_path.clone(),
+                op,
+                seq,
+            });
+        }
     }
 
     /// Reloads config and `learned.tsv` from disk if their modification stamps changed externally.
@@ -741,9 +826,10 @@ impl SharedEngine {
         pre: &str,
         prev: Option<&str>,
     ) -> Result<Vec<String>, ModelLoadError> {
-        let backend = {
+        let (backend, user_update) = {
             let mut inner = self.inner.lock().unwrap();
             inner.last_used = Instant::now();
+            let (_, user_update) = self.reload_learned_if_changed_locked(&mut inner);
 
             if inner.backend.is_none() {
                 if inner.loading {
@@ -829,6 +915,12 @@ impl SharedEngine {
                                     PendingUserOp::Learn(r, w) => backend.learn(&r, &w),
                                     PendingUserOp::Forget(r) => backend.forget(&r),
                                     PendingUserOp::Clear => backend.clear_learned(),
+                                    PendingUserOp::ReplaceAll(entries) => {
+                                        backend.clear_learned();
+                                        for (r, w) in entries {
+                                            backend.learn(&r, &w);
+                                        }
+                                    }
                                 }
                             }
                             inner.backend = Some(Arc::new(RwLock::new(VersionedBackend::new(
@@ -855,8 +947,12 @@ impl SharedEngine {
                 }
             }
 
-            Arc::clone(inner.backend.as_ref().unwrap())
+            (Arc::clone(inner.backend.as_ref().unwrap()), user_update)
         };
+
+        if let Some(update) = user_update {
+            self.apply_user_update(update);
+        }
 
         let guard = backend.read().unwrap();
         if guard.engine.is_word(pre) {
@@ -948,17 +1044,17 @@ impl SharedEngine {
             if inner.loading {
                 inner
                     .pending_user_ops
-                    .push(PendingUserOp::Learn(key, chosen.to_string()));
+                    .push(PendingUserOp::Learn(key.clone(), chosen.to_string()));
             }
             None
         };
-        inner.user_dirty = true;
-        if let Some(tx) = inner.persist_tx.as_ref() {
-            let _ = tx.send(PersistMsg::SaveUser {
-                path: inner.learned_path.clone(),
-                entries: inner.user.clone(),
-            });
-        }
+        Self::enqueue_user_op(
+            inner,
+            UserDictMutation::Upsert {
+                roman: key,
+                word: chosen.to_string(),
+            },
+        );
         update
     }
 
@@ -977,29 +1073,26 @@ impl SharedEngine {
         let removed = inner.user.len() != before;
         let update = if removed {
             inner.user_version += 1;
-            inner.user_dirty = true;
-            if let Some(tx) = inner.persist_tx.as_ref() {
-                let _ = tx.send(PersistMsg::SaveUser {
-                    path: inner.learned_path.clone(),
-                    entries: inner.user.clone(),
-                });
-            }
-            if let Some(backend) = inner.backend.as_ref() {
+            let update = if let Some(backend) = inner.backend.as_ref() {
                 Some(BackendUserUpdate {
                     backend: Arc::clone(backend),
                     version: inner.user_version,
                     op: if reloaded {
                         UserMutation::ReplaceAll
                     } else {
-                        UserMutation::Forget { key }
+                        UserMutation::Forget { key: key.clone() }
                     },
                 })
             } else {
                 if inner.loading {
-                    inner.pending_user_ops.push(PendingUserOp::Forget(key));
+                    inner
+                        .pending_user_ops
+                        .push(PendingUserOp::Forget(key.clone()));
                 }
                 None
-            }
+            };
+            Self::enqueue_user_op(inner, UserDictMutation::Delete(key));
+            update
         } else {
             reload_update
         };
@@ -1027,13 +1120,7 @@ impl SharedEngine {
             }
             None
         };
-        inner.user_dirty = true;
-        if let Some(tx) = inner.persist_tx.as_ref() {
-            let _ = tx.send(PersistMsg::SaveUser {
-                path: inner.learned_path.clone(),
-                entries: Vec::new(),
-            });
-        }
+        Self::enqueue_user_op(inner, UserDictMutation::Clear);
         (cleared, update)
     }
 
@@ -1140,6 +1227,13 @@ impl SharedEngine {
                 tooltip: "Forget all learned Nepali word choices",
                 checked: false,
             },
+            PanelProperty {
+                key: PROP_RELOAD_LEARNED,
+                prop_type: PROP_TYPE_NORMAL,
+                label: "Reload Learned Words",
+                tooltip: "Reload custom word mappings from disk",
+                checked: false,
+            },
         ]
     }
 
@@ -1197,6 +1291,23 @@ impl SharedEngine {
                     None,
                     vec![Action::Notify {
                         title: "Learned words cleared".to_string(),
+                        body,
+                    }],
+                );
+                (res, None, update)
+            } else if prop_name == PROP_RELOAD_LEARNED {
+                let (count, update) = self.force_reload_learned_locked(&mut inner);
+                let body = if count == 0 {
+                    "No custom words found.".to_string()
+                } else if count == 1 {
+                    "Reloaded 1 custom word.".to_string()
+                } else {
+                    format!("Reloaded {count} custom words.")
+                };
+                let res = (
+                    None,
+                    vec![Action::Notify {
+                        title: "Learned words reloaded".to_string(),
                         body,
                     }],
                 );
@@ -2238,7 +2349,7 @@ mod tests {
         let mut st = IbusEngineState::new(Arc::clone(&shared));
 
         let props = st.panel_properties();
-        assert_eq!(props.len(), 6);
+        assert_eq!(props.len(), 7);
         assert_eq!(props[0].prop_type, PROP_TYPE_TOGGLE);
         assert!(!props[0].checked); // Preeti off
         assert_eq!(props[1].prop_type, PROP_TYPE_TOGGLE);
@@ -2255,6 +2366,9 @@ mod tests {
         assert_eq!(props[5].key, PROP_CLEAR_LEARNED);
         assert_eq!(props[5].prop_type, PROP_TYPE_NORMAL);
         assert!(!props[5].checked);
+        assert_eq!(props[6].key, PROP_RELOAD_LEARNED);
+        assert_eq!(props[6].prop_type, PROP_TYPE_NORMAL);
+        assert!(!props[6].checked);
 
         // With chat_keep enabled (default), chat slang stays Latin
         assert_eq!(type_str(&mut st, "lol "), "lol ");
@@ -2401,6 +2515,79 @@ mod tests {
         assert!(!shared.is_loaded());
         shared.flush_persistence();
         assert!(tlm_common::config::load_user_from(&lp).is_empty());
+
+        let _ = std::fs::remove_file(&cp);
+        let _ = std::fs::remove_file(&lp);
+    }
+
+    #[test]
+    fn external_learned_tsv_edits_hot_reload_and_survive_candidate_picks() {
+        let (shared, cp, lp) = mock_shared("hot-reload", Config::default());
+        let mut st = IbusEngineState::new(Arc::clone(&shared));
+
+        // Initial default candidate for "kam" is "काम"
+        for ch in "kam".chars() {
+            st.process_key_event(ch as u32, 0);
+        }
+        assert_eq!(st.candidates()[0], "काम");
+        st.reset();
+
+        // External editor writes custom mappings directly to learned.tsv
+        std::fs::write(&lp, "KAM\tकम\npokhara\tपोखरा\n").unwrap();
+
+        // Next typed word picks up the external edit immediately without restarting
+        for ch in "kam".chars() {
+            st.process_key_event(ch as u32, 0);
+        }
+        assert_eq!(st.candidates()[0], "कम");
+        st.reset();
+
+        // External editor adds another word while engine is running, then user picks candidate #2 for "kam"
+        std::fs::write(&lp, "kam\tकम\npokhara\tपोखरा\nlalitpur\tललितपुर\n").unwrap();
+        for ch in "kam".chars() {
+            st.process_key_event(ch as u32, 0);
+        }
+        let second = st.candidates()[1].clone();
+        let (handled, _) = st.process_key_event('2' as u32, 0);
+        assert!(handled);
+        shared.flush_persistence();
+
+        // Disk file contains BOTH the external edits ("pokhara", "lalitpur") AND the new pick ("kam")
+        let on_disk = tlm_common::config::load_user_normalized_from(&lp).0;
+        assert!(on_disk.iter().any(|(r, w)| r == "pokhara" && w == "पोखरा"));
+        assert!(on_disk
+            .iter()
+            .any(|(r, w)| r == "lalitpur" && w == "ललितपुर"));
+        assert!(on_disk.iter().any(|(r, w)| r == "kam" && w == &second));
+
+        let _ = std::fs::remove_file(&cp);
+        let _ = std::fs::remove_file(&lp);
+    }
+
+    #[test]
+    fn reload_learned_property_reloads_from_disk_and_notifies() {
+        let (shared, cp, lp) = mock_shared("reload-prop", Config::default());
+        let mut st = IbusEngineState::new(Arc::clone(&shared));
+
+        std::fs::write(&lp, "kam\tकम्\nnepal\tनेपाल\n").unwrap();
+        let (updated, actions) = st.activate_property(PROP_RELOAD_LEARNED, PROP_STATE_UNCHECKED);
+        assert!(updated.is_none());
+        assert_eq!(actions.len(), 1);
+        match &actions[0] {
+            Action::Notify { title, body } => {
+                assert_eq!(title, "Learned words reloaded");
+                assert!(body.contains("2"));
+                for forbidden in ["tlm-ibus", "learned.tsv", "TransliterationLM"] {
+                    assert!(!title.contains(forbidden) && !body.contains(forbidden));
+                }
+            }
+            other => panic!("expected Notify action, got {other:?}"),
+        }
+
+        for ch in "kam".chars() {
+            st.process_key_event(ch as u32, 0);
+        }
+        assert_eq!(st.candidates()[0], "कम्");
 
         let _ = std::fs::remove_file(&cp);
         let _ = std::fs::remove_file(&lp);
@@ -2738,7 +2925,7 @@ mod tests {
         // 1. panel_properties() must return immediately without waiting for load_dir
         let t_props = Instant::now();
         let props = shared.panel_properties();
-        assert_eq!(props.len(), 6);
+        assert_eq!(props.len(), 7);
         assert!(
             t_props.elapsed() < Duration::from_millis(50),
             "panel_properties must not block during model reload"
@@ -2961,7 +3148,7 @@ mod tests {
         let props_start = Instant::now();
         let props = reload_shared.panel_properties();
         let props_elapsed = props_start.elapsed();
-        assert_eq!(props.len(), 6);
+        assert_eq!(props.len(), 7);
         assert!(
             props_elapsed < Duration::from_millis(25),
             "panel_properties during 150ms reload must not block on loader (took {props_elapsed:?})"
@@ -3041,7 +3228,7 @@ mod tests {
         // 2. panel_properties() returns immediately without blocking on inference
         let t_props = Instant::now();
         let props = shared.panel_properties();
-        assert_eq!(props.len(), 6);
+        assert_eq!(props.len(), 7);
         assert!(
             t_props.elapsed() < Duration::from_millis(50),
             "panel_properties must not block during inference"
@@ -3377,7 +3564,7 @@ mod tests {
         let props_start = Instant::now();
         let props = shared.panel_properties();
         let props_elapsed = props_start.elapsed();
-        assert_eq!(props.len(), 6);
+        assert_eq!(props.len(), 7);
 
         let suggest_start = Instant::now();
         let cands = shared.suggest_for_preedit("nepal", None).unwrap();

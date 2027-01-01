@@ -21,6 +21,7 @@
 mod autostart;
 mod caret;
 mod config;
+mod dict_editor;
 mod hotkey_editor;
 mod hotkeys;
 mod icons;
@@ -32,6 +33,9 @@ mod popup;
 mod span;
 mod welcome_dialog;
 
+use dict_editor::{
+    DictCommand, DictEditorState, DictEditorWindow, DictMutation, DictOutcome,
+};
 use enigo::{Direction, Enigo, Key as EKey, Keyboard, Settings};
 use hotkey_editor::{EditorCommand, EditorOutcome, ShortcutEditorState, ShortcutEditorWindow};
 use hotkeys::{
@@ -203,6 +207,7 @@ enum AppEvent {
     PopupClicked(usize),
     EditorCommand(EditorCommand),
     WelcomeCommand(WelcomeCommand),
+    DictCommand(DictCommand),
     RecorderKeyCaptured {
         mods: HotkeyModifiers,
         key: Key,
@@ -400,6 +405,7 @@ struct WorkerState {
     used: Instant,
     user: Vec<(String, String)>,
     learned_path: PathBuf,
+    learned_stamp: Option<tlm_common::config::FileStamp>,
     dir: Option<PathBuf>,
     errors: Arc<ErrorGate>,
     proxy: Option<EventLoopProxy<AppEvent>>,
@@ -414,13 +420,16 @@ impl WorkerState {
         proxy: Option<EventLoopProxy<AppEvent>>,
         chat_keep: Arc<AtomicBool>,
     ) -> Self {
+        let learned_path = tlm_common::config::learned_path();
+        let learned_stamp = tlm_common::config::file_stamp(&learned_path);
         Self {
             engine: None,
             lex: None,
             tools: None,
             used: Instant::now(),
             user,
-            learned_path: tlm_common::config::learned_path(),
+            learned_path,
+            learned_stamp,
             dir,
             errors,
             proxy,
@@ -430,8 +439,42 @@ impl WorkerState {
 
     #[cfg(test)]
     fn with_learned_path(mut self, path: PathBuf) -> Self {
+        self.learned_stamp = tlm_common::config::file_stamp(&path);
         self.learned_path = path;
         self
+    }
+
+    fn sync_engine_learned(&mut self) {
+        if let Some(ref mut e) = self.engine {
+            e.clear_learned();
+            for (r, w) in &self.user {
+                e.learn(r, w);
+            }
+        }
+    }
+
+    fn sync_learned_from_disk(&mut self) -> bool {
+        if tlm_common::config::reload_user_if_changed(
+            &self.learned_path,
+            &mut self.learned_stamp,
+            &mut self.user,
+        ) {
+            self.sync_engine_learned();
+            self.send_event(AppEvent::LearnedWordsChanged(self.user.clone()));
+            true
+        } else {
+            false
+        }
+    }
+
+    fn force_reload_learned(&mut self) {
+        let _ = tlm_common::config::force_reload_user(
+            &self.learned_path,
+            &mut self.learned_stamp,
+            &mut self.user,
+        );
+        self.sync_engine_learned();
+        self.send_event(AppEvent::LearnedWordsChanged(self.user.clone()));
     }
 
     fn send_event(&self, ev: AppEvent) {
@@ -465,6 +508,7 @@ impl WorkerState {
 
     fn engine(&mut self) -> Option<&Engine> {
         self.used = Instant::now();
+        self.sync_learned_from_disk();
         if self.engine.is_none() {
             let Some(dir) = self.dir.clone() else {
                 self.errors.notify_missing_model();
@@ -542,6 +586,10 @@ enum Job {
     Revert,
     ForgetLearned(String),
     ClearLearned,
+    UpsertLearned { roman: String, word: String },
+    EditLearned { old_roman: String, new_roman: String, word: String },
+    ImportLearned(Vec<(String, String)>),
+    ReloadLearned,
     Warm,
     Tool(&'static str),
     RetrySetup,
@@ -746,33 +794,55 @@ fn format_committed_word(word: &str, delimiter: Option<char>, danda: bool, preet
     }
 }
 
-fn record_learned(state: &mut WorkerState, roman: &str, word: &str) {
+fn apply_learned_mutation(
+    state: &mut WorkerState,
+    mutation: tlm_common::config::UserDictMutation,
+) {
     state.used = Instant::now();
-    let key = tlm_common::config::record_learned_word(&mut state.user, roman, word);
-    if let Some(e) = state.engine.as_mut() {
-        e.learn(&key, word);
+    if tlm_common::config::merge_and_save_user_to(
+        &state.learned_path,
+        &mut state.learned_stamp,
+        &mut state.user,
+        &[mutation.clone()],
+    )
+    .is_err()
+    {
+        tlm_common::config::apply_user_mutation(&mut state.user, &mutation);
     }
-    tlm_common::config::save_user_to(&state.learned_path, &state.user);
+    state.sync_engine_learned();
     state.send_event(AppEvent::LearnedWordsChanged(state.user.clone()));
+}
+
+fn record_learned(state: &mut WorkerState, roman: &str, word: &str) {
+    apply_learned_mutation(
+        state,
+        tlm_common::config::UserDictMutation::Upsert {
+            roman: roman.to_string(),
+            word: word.to_string(),
+        },
+    );
 }
 
 fn forget_learned(state: &mut WorkerState, roman: &str) -> bool {
-    let removed = tlm_common::config::forget_user_to(&state.learned_path, &mut state.user, roman);
-    if let Some(e) = state.engine.as_mut() {
-        e.forget(roman);
+    let key = roman.trim().to_ascii_lowercase();
+    if key.is_empty() {
+        return false;
     }
-    if removed {
-        state.send_event(AppEvent::LearnedWordsChanged(state.user.clone()));
+    state.sync_learned_from_disk();
+    let existed = state.user.iter().any(|(r, _)| r.to_ascii_lowercase() == key);
+    if !existed {
+        if let Some(e) = state.engine.as_mut() {
+            e.forget(&key);
+        }
+        return false;
     }
-    removed
+    apply_learned_mutation(state, tlm_common::config::UserDictMutation::Delete(key));
+    true
 }
 
 fn clear_learned(state: &mut WorkerState) -> usize {
-    let cleared = tlm_common::config::clear_user_to(&state.learned_path, &mut state.user);
-    if let Some(e) = state.engine.as_mut() {
-        e.clear_learned();
-    }
-    state.send_event(AppEvent::LearnedWordsChanged(state.user.clone()));
+    let cleared = state.user.len();
+    apply_learned_mutation(state, tlm_common::config::UserDictMutation::Clear);
     cleared
 }
 
@@ -1309,6 +1379,40 @@ fn worker_with_deps<I, FInit, FFind>(
                     l.learned = false;
                 }
             }
+            Job::UpsertLearned { roman, word } => {
+                apply_learned_mutation(
+                    &mut state,
+                    tlm_common::config::UserDictMutation::Upsert { roman, word },
+                );
+            }
+            Job::EditLearned {
+                old_roman,
+                new_roman,
+                word,
+            } => {
+                if let Some(ref mut l) = last {
+                    if l.roman.eq_ignore_ascii_case(&old_roman) {
+                        l.learned = false;
+                    }
+                }
+                apply_learned_mutation(
+                    &mut state,
+                    tlm_common::config::UserDictMutation::Rename {
+                        old_roman,
+                        new_roman,
+                        word,
+                    },
+                );
+            }
+            Job::ImportLearned(entries) => {
+                apply_learned_mutation(
+                    &mut state,
+                    tlm_common::config::UserDictMutation::Import(entries),
+                );
+            }
+            Job::ReloadLearned => {
+                state.force_reload_learned();
+            }
         }
     }
 }
@@ -1636,6 +1740,7 @@ struct TrayMenuHandles {
     learned_words_submenu: Submenu,
     learned_word_items: Vec<(String, MenuItem)>,
     learned_word_entries: Vec<LearnedWordEntry>,
+    manage_dictionary_id: MenuId,
     clear_learned_words_id: MenuId,
     open_learned_file_id: MenuId,
     preeti_item: CheckMenuItem,
@@ -1715,6 +1820,13 @@ impl TrayMenuHandles {
         }
         while self.learned_words_submenu.remove_at(0).is_some() {}
         self.learned_word_items.clear();
+
+        let manage_item = MenuItem::new("Manage User Dictionary...", true, None);
+        self.manage_dictionary_id = manage_item.id().clone();
+        let _ = self.learned_words_submenu.append_items(&[
+            &manage_item,
+            &PredefinedMenuItem::separator(),
+        ]);
 
         if entries.is_empty() {
             let empty = MenuItem::new("No learned words yet", false, None);
@@ -1886,6 +1998,7 @@ fn build_tray_menu(
         learned_words_submenu,
         learned_word_items: Vec::new(),
         learned_word_entries: Vec::new(),
+        manage_dictionary_id: MenuId::new("manage-user-dictionary"),
         clear_learned_words_id: MenuId::new("clear-learned-words"),
         open_learned_file_id: MenuId::new("open-learned-file"),
         preeti_item,
@@ -2951,7 +3064,8 @@ fn main() {
     let popup_bounds: SharedPopupBounds = Arc::new(Mutex::new(None));
     let grab_controller = GrabController::new();
 
-    let initial_user = tlm_common::config::load_user();
+    let (initial_user, _) =
+        tlm_common::config::load_user_normalized_from(&tlm_common::config::learned_path());
     let state = WorkerState::new(
         initial_user.clone(),
         dir,
@@ -3018,6 +3132,8 @@ fn main() {
         cfg!(target_os = "macos"),
         initial_errors.permission_summary_for(cfg!(target_os = "macos")),
     );
+    let mut dict_editor: Option<DictEditorWindow> = None;
+    let mut dict_state = DictEditorState::new(initial_user.clone());
     let mut active_errors = initial_errors;
     let mut current_app_id: Option<String> = None;
     let mut current_display_name: Option<String> = None;
@@ -3119,6 +3235,13 @@ fn main() {
                     }
                     Err(e) => eprintln!("tlm-desktop: cannot create welcome window: {e}"),
                 }
+                let dict_proxy = proxy.clone();
+                match DictEditorWindow::new(target, move |cmd| {
+                    let _ = dict_proxy.send_event(AppEvent::DictCommand(cmd));
+                }) {
+                    Ok(de) => dict_editor = Some(de),
+                    Err(e) => eprintln!("tlm-desktop: cannot create user dictionary window: {e}"),
+                }
                 handles = Some(built);
             }
             Event::WindowEvent { window_id, event: win_event, .. } => {
@@ -3202,6 +3325,26 @@ fn main() {
                         }
                         _ => {}
                     }
+                } else if dict_editor
+                    .as_ref()
+                    .is_some_and(|de| de.window_id() == window_id)
+                {
+                    match win_event {
+                        WindowEvent::CloseRequested => {
+                            dict_state.confirm_clear = false;
+                            if let Some(ref mut de) = dict_editor {
+                                de.hide();
+                            }
+                        }
+                        WindowEvent::ScaleFactorChanged { .. } => {
+                            if let Some(ref mut de) = dict_editor {
+                                if de.is_visible() {
+                                    de.refresh(&dict_state);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
                 }
             }
             Event::RedrawRequested(window_id) => {
@@ -3213,6 +3356,11 @@ fn main() {
                 if let Some(ref mut w) = welcome_window {
                     if w.window_id() == window_id && w.is_visible() {
                         w.on_redraw(&welcome_state);
+                    }
+                }
+                if let Some(ref mut de) = dict_editor {
+                    if de.window_id() == window_id && de.is_visible() {
+                        de.on_redraw(&dict_state);
                     }
                 }
             }
@@ -3337,6 +3485,43 @@ fn main() {
                         }
                     }
                 },
+                AppEvent::DictCommand(cmd) => {
+                    match dict_state.apply_command(cmd) {
+                        DictOutcome::None => {}
+                        DictOutcome::Close => {
+                            if let Some(ref mut de) = dict_editor {
+                                de.hide();
+                            }
+                        }
+                        DictOutcome::Mutate(mutation) => {
+                            if let Some(ref tx) = job_tx {
+                                let job = match mutation {
+                                    DictMutation::Upsert { roman, word } => {
+                                        Job::UpsertLearned { roman, word }
+                                    }
+                                    DictMutation::Edit {
+                                        old_roman,
+                                        new_roman,
+                                        word,
+                                    } => Job::EditLearned {
+                                        old_roman,
+                                        new_roman,
+                                        word,
+                                    },
+                                    DictMutation::Delete(roman) => Job::ForgetLearned(roman),
+                                    DictMutation::ClearAll => Job::ClearLearned,
+                                    DictMutation::Import(entries) => Job::ImportLearned(entries),
+                                };
+                                let _ = tx.send(job);
+                            }
+                        }
+                    }
+                    if let Some(ref mut de) = dict_editor {
+                        if de.is_visible() {
+                            de.refresh(&dict_state);
+                        }
+                    }
+                }
                 AppEvent::RecorderKeyCaptured { mods, key } => {
                     let mut hotkeys_updated = false;
                     match editor_state.handle_captured_key(mods, key) {
@@ -3596,6 +3781,12 @@ fn main() {
                             learned_submenu_entries(&learned_words, MAX_LEARNED_SUBMENU_WORDS);
                         h.rebuild_learned_words_submenu(entries);
                     }
+                    dict_state.sync_entries(learned_words.clone());
+                    if let Some(ref mut de) = dict_editor {
+                        if de.is_visible() {
+                            de.refresh(&dict_state);
+                        }
+                    }
                 }
                 AppEvent::Menu(ev) => {
                     let Some(ref mut h) = handles else { return };
@@ -3813,6 +4004,14 @@ fn main() {
                         );
                     } else if ev.id == h.open_config_id {
                         open_config_file(&cfg);
+                    } else if ev.id == h.manage_dictionary_id {
+                        dict_state.sync_entries(learned_words.clone());
+                        if let Some(ref tx) = job_tx {
+                            let _ = tx.send(Job::ReloadLearned);
+                        }
+                        if let Some(ref mut de) = dict_editor {
+                            de.show(&dict_state);
+                        }
                     } else if ev.id == h.clear_learned_words_id {
                         if let Some(ref tx) = job_tx {
                             let _ = tx.send(Job::ClearLearned);
@@ -6489,5 +6688,114 @@ mod tests {
             Some("com.apple.terminal"),
             "welcome dialog focus must not overwrite shared external focus snapshot"
         );
+    }
+
+    #[test]
+    fn worker_state_hot_reloads_external_edits_and_merges_on_save() {
+        std::env::set_var("TLM_NO_NOTIFY", "1");
+        let dir = std::env::temp_dir().join(format!("tlm-desktop-hot-reload-{}", std::process::id()));
+        let lp = dir.join("learned.tsv");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        tlm_common::config::save_user_to(&lp, &[("nepal".to_string(), "नेपाल".to_string())]);
+        let (initial, _) = tlm_common::config::load_user_normalized_from(&lp);
+        let mut state = WorkerState::new(
+            initial,
+            None,
+            Arc::new(ErrorGate::new()),
+            None,
+            Arc::new(AtomicBool::new(true)),
+        )
+        .with_learned_path(lp.clone());
+
+        assert!(!state.sync_learned_from_disk());
+
+        // External edit adds a new mapping
+        std::fs::write(&lp, "nepal\tनेपाल\nPOKHARA\tपोखरा\n").unwrap();
+        assert!(state.sync_learned_from_disk());
+        assert_eq!(
+            state.user,
+            vec![
+                ("nepal".to_string(), "नेपाल".to_string()),
+                ("pokhara".to_string(), "पोखरा".to_string()),
+            ]
+        );
+
+        // External edit adds another mapping right before a candidate pick
+        std::fs::write(&lp, "nepal\tनेपाल\npokhara\tपोखरा\nlalitpur\tललितपुर\n").unwrap();
+        record_learned(&mut state, "Kathmandu", "काठमाडौँ");
+
+        let on_disk = tlm_common::config::load_user_normalized_from(&lp).0;
+        assert!(on_disk.iter().any(|(r, w)| r == "pokhara" && w == "पोखरा"));
+        assert!(on_disk.iter().any(|(r, w)| r == "lalitpur" && w == "ललितपुर"));
+        assert!(on_disk.iter().any(|(r, w)| r == "kathmandu" && w == "काठमाडौँ"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn worker_handles_upsert_edit_import_and_reload_learned_jobs() {
+        std::env::set_var("TLM_NO_NOTIFY", "1");
+        QUITTING.store(false, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("tlm-desktop-dict-jobs-{}", std::process::id()));
+        let lp = dir.join("learned.tsv");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let replaced = Arc::new(Mutex::new(Vec::new()));
+        let replaced_w = replaced.clone();
+        let (tx, rx) = channel::<Job>();
+        let state = WorkerState::new(
+            Vec::new(),
+            None,
+            Arc::new(ErrorGate::new()),
+            None,
+            Arc::new(AtomicBool::new(true)),
+        )
+        .with_learned_path(lp.clone());
+
+        let handle = std::thread::spawn(move || {
+            worker_with_deps(
+                rx,
+                state,
+                Arc::new(Mutex::new(LiveState::default())),
+                Arc::new(AtomicBool::new(true)),
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicU64::new(30)),
+                move || Ok(MockInjector { replaced: replaced_w.clone() }),
+                || None,
+            );
+        });
+
+        tx.send(Job::UpsertLearned {
+            roman: "Kathmandu".into(),
+            word: "काठमाडौँ".into(),
+        })
+        .unwrap();
+        tx.send(Job::EditLearned {
+            old_roman: "kathmandu".into(),
+            new_roman: "ktm".into(),
+            word: "काठमाडौँ".into(),
+        })
+        .unwrap();
+        tx.send(Job::ImportLearned(vec![
+            ("pokhara".into(), "पोखरा".into()),
+            ("biratnagar".into(), "विराटनगर".into()),
+        ]))
+        .unwrap();
+        tx.send(Job::ReloadLearned).unwrap();
+        tx.send(Job::Quit).unwrap();
+        handle.join().unwrap();
+
+        let on_disk = tlm_common::config::load_user_normalized_from(&lp).0;
+        assert_eq!(
+            on_disk,
+            vec![
+                ("ktm".to_string(), "काठमाडौँ".to_string()),
+                ("pokhara".to_string(), "पोखरा".to_string()),
+                ("biratnagar".to_string(), "विराटनगर".to_string()),
+            ]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
