@@ -8,7 +8,9 @@
 //! Rules are embedded (`texttools.json`, shared with the web app, extension, npm package and Android keyboard);
 //! word frequencies come from the lexicon. Output is byte-identical to the other engines (tests/texttools.rs).
 
+use crate::freqtab::FreqTab;
 use crate::lex::Lex;
+use crate::lm::CompactLM;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
@@ -333,6 +335,306 @@ const SUBJ_EXCLUDE: [&str; 5] = ["को", "का", "की", "लाई", "स
 const PERFECT_AUX3: [&str; 4] = ["छ", "छन्", "थियो", "थिए"];
 const PARTICIPLES: [(&str, bool); 6] = [("ेको", true), ("ेका", true), ("ेकी", true), ("एको", false), ("एका", false), ("एकी", false)];
 
+// Contextual Byakaran agreement constants (1:1 mirror of docs/texttools.js)
+const LM_WEIGHT: f64 = 0.6;
+const LM_LAM: f64 = 0.85;
+const FIXKEY_TOP_K: usize = 5;
+
+const CLAUSE_BREAK_PUNCT: &[&str] = &[
+    "।" , "?", "!", "॥", ",", ";", ":", "(", ")", "[", "]", "—", "–", "-", "\"", "'", "“", "”", "‘", "’",
+];
+const SVA_RESET_PUNCT: &[&str] = &[
+    "।" , "?", "!", "॥", ",", ";", ":", "(", ")", "[", "]", "—", "–",
+];
+const SVA_CLAUSE_FINAL_NEXT: &[&str] = &[
+    "।" , "?", "!", "॥", ",", ";", ":", ")", "]", "\"", "'", "”", "’",
+    "न", "है", "ल", "त", "नि", "कि", "तर", "अनि", "किनभने", "किनकि", "त्यसैले", "भनेर", "भनी", "र",
+];
+const SVA_SUBORD: &[&str] = &[
+    "कि", "तर", "किनभने", "किनकि", "अनि", "त्यसैले", "भने", "जब", "जसले", "जुन",
+    "जसको", "जसमा", "जहाँ", "तैपनि", "तापनि", "अर्थात्", "वा", "अथवा", "नत्र",
+    "यद्यपि", "जबकि", "भन्ने", "भनेर", "भनी",
+];
+const KI_PARTICLES: &[&str] = &[
+    "र", "तर", "कि", "अनि", "भने", "जब", "अब", "त", "नि", "पनि", "के", "कसरी", "किन",
+    "भोलि", "आज", "हिजो", "अहिले", "फेरि", "चाहिँ", "बिना", "लागि", "त्यसैले", "किनभने",
+    "किनकि", "जसले", "तैपनि", "तापनि", "अर्थात्", "वा", "अथवा", "नत्र", "यद्यपि", "जबकि",
+    "पछि", "अगाडि", "अघि", "गर्दा", "हुँदा", "भनेर", "भनी", "भन्ने",
+];
+const KI_VERB_SUFFIXES: &[&str] = &[
+    "नुहुन्छ", "नुभयो", "नुहुन्थ्यो", "नुहुन्न", "नुभएन", "नुहोस्", "नुहोला", "नुहुनेछ",
+    "थियौं", "थियौँ", "थिएनन्", "थिएन", "थिएँ", "थियौ", "थिइन्", "थियो", "थिए",
+    "छैनौं", "छैनौँ", "छैनन्", "छैनौ", "छैनस्", "छैन", "छौं", "छौँ", "छिन्", "छन्", "छौ", "छस्", "छु", "छ",
+    "दैनौं", "दैनौँ", "दैनन्", "दैनौ", "दैनस्", "दैन", "होइन", "हुन्छ", "हुन्न", "हुन्", "हो", "भो",
+    "यौं", "यौँ", "यौ", "यो", "एँ", "ेँ", "ला", "नस्", "एस्", "इस्", "नुस्", "ओस्", "ोस्",
+    "इयो", "ियो", "िन्", "एनन्", "एन", "ेनन्", "ेन", "थ्यो", "थे", "थिन्",
+];
+const FEM_KINSHIP: &[&str] = &[
+    "आमा", "दिदी", "बहिनी", "छोरी", "श्रीमती", "पत्नी", "बुहारी", "भाउजू", "भाउजु", "काकी",
+    "माइजू", "माइजु", "फुपू", "फुपु", "सानीमा", "ठूलीआमा", "ठुलीआमा", "हजुरआमा", "नातिनी",
+    "भतिजी", "भान्जी", "साली", "सासू", "सासु", "नन्द", "आमाजू", "आमाजु", "प्रेमिका", "दुलही", "बेहुली",
+];
+const CASE_SUFFIXES: &[&str] = &["लाई", "सँग", "संग", "बाट", "ले", "को", "का", "की", "मा"];
+const INSTITUTIONAL_NOUNS: &[&str] = &[
+    "समूह", "समाज", "सङ्घ", "संघ", "संस्था", "समिति", "परिषद्", "परिषद", "केन्द्र", "क्लब",
+    "मञ्च", "मंच", "अभियान", "कार्यक्रम", "दिवस", "कोष", "आयोग", "मन्त्रालय", "विभाग",
+    "पार्टी", "दल", "महासङ्घ", "महासंघ", "प्रतिष्ठान", "निकाय", "संगठन", "सङ्गठन", "टोली",
+    "परियोजना", "योजना", "पुरस्कार", "छात्रवृत्ति", "भवन", "विद्यालय", "अस्पताल",
+];
+const POSS_FEM: &[(&str, &str)] = &[
+    ("मेरो", "मेरी"), ("तिम्रो", "तिम्री"), ("तेरो", "तेरी"), ("हाम्रो", "हाम्री"),
+    ("उसको", "उसकी"), ("उनको", "उनकी"), ("उहाँको", "उहाँकी"), ("तपाईंको", "तपाईंकी"), ("तपाईँको", "तपाईँकी"),
+];
+const POSS_PL: &[(&str, &str)] = &[
+    ("मेरो", "मेरा"), ("तिम्रो", "तिम्रा"), ("तेरो", "तेरा"), ("हाम्रो", "हाम्रा"),
+    ("उसको", "उसका"), ("उनको", "उनका"), ("उहाँको", "उहाँका"), ("तपाईंको", "तपाईंका"), ("तपाईँको", "तपाईँका"),
+];
+const PARTICIPLE_KO_GUARDS: &[&str] = &["नुभएको", "िएको", "ेको", "एको"];
+const ATTRIBUTIVE_PART_SUFFIXES: &[&str] = &["नुभएको", "नुभएका", "नुभएकी", "ेको", "ेका", "ेकी", "एको", "एका", "एकी"];
+const HON_PART_SUFFIXES: &[&str] = &["नुभएको", "नुभएका", "नुभएकी", "नुहुँदै", "नुहुने"];
+const AUX_AFTER_PART: &[&str] = &[
+    "छ", "छु", "छौ", "छौं", "छौँ", "छस्", "छन्", "छिन्",
+    "छैन", "छैनँ", "छैनौ", "छैनौं", "छैनौँ", "छैनस्", "छैनन्",
+    "थियो", "थिए", "थिएँ", "थियौ", "थियौं", "थियौँ", "थिइस्", "थिइन्", "थिएन", "थिएनँ", "थिएनौ", "थिएनौं", "थिएनौँ", "थिएनस्", "थिएनन्",
+    "हो", "हुँ", "हौ", "हौं", "हौँ", "हुन्", "होइन", "हुनुहुन्छ", "हुनुहुन्थ्यो", "हुनुहुन्न",
+    "रहेछ", "रहेछन्", "रहेछु", "रहेछौ", "रहेछौं", "होला", "होलान्", "पर्छ", "पर्दैन",
+];
+const OBLIQUE_NEXT_POST: &[&str] = &["लाई", "को", "का", "की", "सँग", "संग", "बाट", "देखि", "भन्दा", "सित", "प्रति", "मा"];
+const IMPERSONAL_VERBS: &[&str] = &["पर्छ", "पर्दैन", "पर्यो", "पर्‍यो", "लाग्छ", "लाग्यो", "चाहिन्छ", "चाहियो"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Person {
+    P1s,
+    P1p,
+    P2m,
+    P2l,
+    P2h,
+    P3s,
+    P3p,
+    P3h,
+}
+
+impl Person {
+    fn idx(self) -> usize {
+        match self {
+            Person::P1s => 0,
+            Person::P1p => 1,
+            Person::P2m => 2,
+            Person::P2l => 3,
+            Person::P2h => 4,
+            Person::P3s => 5,
+            Person::P3p => 6,
+            Person::P3h => 7,
+        }
+    }
+    fn is_hon(self) -> bool {
+        matches!(self, Person::P2h | Person::P3h)
+    }
+}
+
+fn subject_person(w: &str) -> Option<Person> {
+    match w {
+        "म" | "मैले" => Some(Person::P1s),
+        "हामी" | "हामीले" | "हामीहरू" | "हामीहरूले" => Some(Person::P1p),
+        "तिमी" | "तिमीले" | "तिमीहरू" | "तिमीहरूले" => Some(Person::P2m),
+        "तँ" | "तैँले" | "तैंले" | "तँले" => Some(Person::P2l),
+        "तपाईं" | "तपाईँ" | "तपाईंले" | "तपाईँले" | "तपाईंहरू" | "तपाईँहरू" | "तपाईंहरूले" | "तपाईँहरूले" => Some(Person::P2h),
+        "ऊ" | "उसले" => Some(Person::P3s),
+        "उनी" | "उनले" | "उनीहरू" | "उनीहरूले" | "तिनी" | "तिनले" | "तिनीहरू" | "तिनीहरूले" => Some(Person::P3p),
+        "उहाँ" | "उहाँले" | "उहाँहरू" | "उहाँहरूले" => Some(Person::P3h),
+        _ => None,
+    }
+}
+
+// Order: [1s, 1p, 2m, 2l, 2h, 3s, 3p, 3h]
+struct ClosedParadigm {
+    hon_aux_guard: bool,
+    forms: [&'static [&'static str]; 8],
+}
+
+const CLOSED_PARADIGMS: &[ClosedParadigm] = &[
+    ClosedParadigm {
+        hon_aux_guard: true,
+        forms: [&["छु"], &["छौं", "छौँ"], &["छौ"], &["छस्"], &["हुनुहुन्छ"], &["छ", "छिन्"], &["छन्", "छिन्"], &["हुनुहुन्छ"]],
+    },
+    ClosedParadigm {
+        hon_aux_guard: true,
+        forms: [&["छैनँ"], &["छैनौं", "छैनौँ"], &["छैनौ"], &["छैनस्"], &["हुनुहुन्न"], &["छैन"], &["छैनन्"], &["हुनुहुन्न"]],
+    },
+    ClosedParadigm {
+        hon_aux_guard: true,
+        forms: [&["थिएँ"], &["थियौं", "थियौँ"], &["थियौ"], &["थिइस्"], &["हुनुहुन्थ्यो"], &["थियो", "थिइन्", "थिई"], &["थिए", "थिइन्"], &["हुनुहुन्थ्यो"]],
+    },
+    ClosedParadigm {
+        hon_aux_guard: true,
+        forms: [&["थिएनँ"], &["थिएनौं", "थिएनौँ"], &["थिएनौ"], &["थिएनस्"], &["हुनुहुन्थेन"], &["थिएन"], &["थिएनन्"], &["हुनुहुन्थेन"]],
+    },
+    ClosedParadigm {
+        hon_aux_guard: false,
+        forms: [&["गएँ"], &["गयौं", "गयौँ"], &["गयौ"], &["गइस्"], &["जानुभयो"], &["गयो", "गइन्"], &["गए", "गइन्"], &["जानुभयो"]],
+    },
+    ClosedParadigm {
+        hon_aux_guard: false,
+        forms: [&["गइनँ"], &["गएनौं", "गएनौँ"], &["गएनौ"], &["गएनस्"], &["जानुभएन"], &["गएन"], &["गएनन्", "गइनन्"], &["जानुभएन"]],
+    },
+    ClosedParadigm {
+        hon_aux_guard: false,
+        forms: [&["आएँ"], &["आयौं", "आयौँ"], &["आयौ"], &["आइस्"], &["आउनुभयो"], &["आयो", "आइन्"], &["आए", "आइन्"], &["आउनुभयो"]],
+    },
+    ClosedParadigm {
+        hon_aux_guard: false,
+        forms: [&["आइनँ"], &["आएनौं", "आएनौँ"], &["आएनौ"], &["आएनस्"], &["आउनुभएन"], &["आएन"], &["आएनन्", "आइनन्"], &["आउनुभएन"]],
+    },
+];
+
+struct RegularParadigm {
+    is_cons: bool,
+    forms: [&'static [&'static str]; 8],
+}
+
+const REGULAR_PARADIGMS: &[RegularParadigm] = &[
+    // Present affirmative
+    RegularParadigm { is_cons: true,  forms: [&["्छु"], &["्छौं", "्छौँ"], &["्छौ"], &["्छस्"], &["्नुहुन्छ"], &["्छ", "्छिन्"], &["्छन्", "्छिन्"], &["्नुहुन्छ"]] },
+    RegularParadigm { is_cons: false, forms: [&["न्छु"], &["न्छौं", "न्छौँ"], &["न्छौ"], &["न्छस्"], &["नुहुन्छ"], &["न्छ", "न्छिन्"], &["न्छन्", "न्छिन्"], &["नुहुन्छ"]] },
+    RegularParadigm { is_cons: false, forms: [&["ँछु"], &["ँछौं", "ँछौँ"], &["ँछौ"], &["ँछस्"], &["नुहुन्छ"], &["ँछ", "ँछिन्"], &["ँछन्", "ँछिन्"], &["नुहुन्छ"]] },
+    // Present negative
+    RegularParadigm { is_cons: true,  forms: [&["्दिनँ"], &["्दैनौं", "्दैनौँ"], &["्दैनौ"], &["्दैनस्"], &["्नुहुन्न"], &["्दैन", "्दिनन्"], &["्दैनन्", "्दिनन्"], &["्नुहुन्न"]] },
+    RegularParadigm { is_cons: false, forms: [&["ँदिनँ"], &["ँदैनौं", "ँदैनौँ"], &["ँदैनौ"], &["ँदैनस्"], &["नुहुन्न"], &["ँदैन", "ँदिनन्"], &["ँदैनन्", "ँदिनन्"], &["नुहुन्न"]] },
+    RegularParadigm { is_cons: false, forms: [&["न्दिनँ"], &["न्दैनौं", "न्दैनौँ"], &["न्दैनौ"], &["न्दैनस्"], &["नुहुन्न"], &["न्दैन", "न्दिनन्"], &["न्दैनन्", "न्दिनन्"], &["नुहुन्न"]] },
+    // Past affirmative
+    RegularParadigm { is_cons: true,  forms: [&["ें", "ेँ"], &["्यौं", "्यौँ"], &["्यौ"], &["िस्"], &["्नुभयो"], &["्यो", "िन्"], &["े", "िन्"], &["्नुभयो"]] },
+    RegularParadigm { is_cons: false, forms: [&["एँ"], &["यौं", "यौँ"], &["यौ"], &["इस्"], &["नुभयो"], &["यो", "इन्"], &["ए", "इन्"], &["नुभयो"]] },
+    // Past negative
+    RegularParadigm { is_cons: true,  forms: [&["िनँ"], &["ेनौं", "ेनौँ"], &["ेनौ"], &["ेनस्"], &["्नुभएन"], &["ेन", "िनन्"], &["ेनन्", "िनन्"], &["्नुभएन"]] },
+    RegularParadigm { is_cons: false, forms: [&["इनँ"], &["एनौं", "एनौँ"], &["एनौ"], &["एनस्"], &["नुभएन"], &["एन", "इनन्"], &["एनन्", "इनन्"], &["नुभएन"]] },
+    // Past habitual
+    RegularParadigm { is_cons: true,  forms: [&["्थें", "्थेँ"], &["्थ्यौं", "्थ्यौँ"], &["्थ्यौ"], &["्थिस्"], &["्नुहुन्थ्यो"], &["्थ्यो", "्थिन्"], &["्थे", "्थिन्"], &["्नुहुन्थ्यो"]] },
+    RegularParadigm { is_cons: false, forms: [&["न्थें", "न्थेँ"], &["न्थ्यौं", "न्थ्यौँ"], &["न्थ्यौ"], &["न्थिस्"], &["नुहुन्थ्यो"], &["न्थ्यो", "न्थिन्"], &["न्थे", "न्थिन्"], &["नुहुन्थ्यो"]] },
+    // Future
+    RegularParadigm { is_cons: true,  forms: [&["्नेछु"], &["्नेछौं", "्नेछौँ"], &["्नेछौ"], &["्नेछस्"], &["्नुहुनेछ"], &["्नेछ", "्नेछिन्"], &["्नेछन्", "्नेछिन्"], &["्नुहुनेछ"]] },
+    RegularParadigm { is_cons: false, forms: [&["नेछु"], &["नेछौं", "नेछौँ"], &["नेछौ"], &["नेछस्"], &["नुहुनेछ"], &["नेछ", "नेछिन्"], &["नेछन्", "नेछिन्"], &["नुहुनेछ"]] },
+];
+
+struct RegularMatcher {
+    suf: &'static str,
+    suf_chars: usize,
+    is_cons: bool,
+    forms: [&'static [&'static str]; 8],
+}
+
+fn regular_matchers() -> &'static [RegularMatcher] {
+    static MATCHERS: OnceLock<Vec<RegularMatcher>> = OnceLock::new();
+    MATCHERS.get_or_init(|| {
+        let mut out = Vec::new();
+        for para in REGULAR_PARADIGMS {
+            let mut seen = HashSet::new();
+            for list in para.forms {
+                for &suf in list {
+                    if seen.insert(suf) {
+                        out.push(RegularMatcher {
+                            suf,
+                            suf_chars: clen(suf),
+                            is_cons: para.is_cons,
+                            forms: para.forms,
+                        });
+                    }
+                }
+            }
+        }
+        out.sort_by_key(|m| std::cmp::Reverse(m.suf_chars));
+        out
+    })
+}
+
+fn is_fem_kinship(w: &str) -> bool {
+    if FEM_KINSHIP.contains(&w) {
+        return true;
+    }
+    for &s in CASE_SUFFIXES {
+        if let Some(stem) = w.strip_suffix(s) {
+            if !stem.is_empty() && FEM_KINSHIP.contains(&stem) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_institutional_noun(w: &str) -> bool {
+    if INSTITUTIONAL_NOUNS.contains(&w) {
+        return true;
+    }
+    if let Some(stem) = w.strip_suffix("हरू") {
+        if INSTITUTIONAL_NOUNS.contains(&stem) {
+            return true;
+        }
+    }
+    for &s in CASE_SUFFIXES {
+        if let Some(stem) = w.strip_suffix(s) {
+            if INSTITUTIONAL_NOUNS.contains(&stem)
+                || stem.strip_suffix("हरू").is_some_and(|st| INSTITUTIONAL_NOUNS.contains(&st))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_explicit_plural_noun(w: &str) -> bool {
+    if clen(w) >= 5 && w.ends_with("हरू") {
+        return true;
+    }
+    for &s in CASE_SUFFIXES {
+        if let Some(rest) = w.strip_suffix(s) {
+            if clen(rest) >= 5 && rest.ends_with("हरू") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn prev_non_space_in_line<'a>(arr: &'a [String], i: usize) -> Option<&'a str> {
+    for k in (0..i).rev() {
+        let t = arr[k].as_str();
+        if t.is_empty() {
+            continue;
+        }
+        if t.contains('\n') {
+            return None;
+        }
+        if !is_space(t) {
+            return Some(t);
+        }
+    }
+    None
+}
+
+fn next_non_space_in_line<'a>(arr: &'a [String], i: usize) -> Option<&'a str> {
+    for k in (i + 1)..arr.len() {
+        let t = arr[k].as_str();
+        if t.is_empty() {
+            continue;
+        }
+        if t.contains('\n') {
+            return None;
+        }
+        if !is_space(t) {
+            return Some(t);
+        }
+    }
+    None
+}
+
+fn prev_word_adjacent<'a>(arr: &'a [String], i: usize) -> Option<&'a str> {
+    prev_non_space_in_line(arr, i).filter(|t| is_word(t))
+}
+
+fn next_word_adjacent<'a>(arr: &'a [String], i: usize) -> Option<&'a str> {
+    next_non_space_in_line(arr, i).filter(|t| is_word(t))
+}
+
 struct Ending {
     suffix: String,
     consonant: bool,
@@ -369,6 +671,9 @@ impl FreqSource {
 pub struct TextTools {
     freq: FreqSource,
     best: OnceLock<HashMap<String, String>>,
+    cands: OnceLock<HashMap<String, Vec<String>>>,
+    lm: Option<Arc<CompactLM>>,
+    freqtab: Option<Arc<FreqTab>>,
     pron2: Vec<(String, String)>,
     pron2_special: HashMap<String, String>,
     pron3: Vec<(String, String)>,
@@ -435,6 +740,39 @@ impl TextTools {
         TextTools::new(include_str!("../../../data/lex_ne.tsv")).expect("bundled rules are valid")
     }
 
+    /// Tools over the bundled lexicon plus bundled `CompactLM` and `FreqTab` (feature `bundled`).
+    #[cfg(feature = "bundled")]
+    pub fn bundled_with_context() -> TextTools {
+        let mut t = TextTools::bundled();
+        let lm_raw = include_str!("../../../data/subword_lm.tsv");
+        if !lm_raw.is_empty() {
+            t = t.with_lm(CompactLM::parse(lm_raw));
+        }
+        let ft_raw = include_bytes!("../../../data/freq_ne.bin");
+        if !ft_raw.is_empty() {
+            if let Ok(ft) = FreqTab::parse(ft_raw) {
+                t = t.with_freqtab(ft);
+            }
+        }
+        t
+    }
+
+    /// Attach a `CompactLM` for bidirectional contextual scoring over `fixkey` candidates in `fix()`.
+    pub fn with_lm(mut self, lm: CompactLM) -> Self {
+        self.lm = Some(Arc::new(lm));
+        self
+    }
+
+    /// Attach a `FreqTab` for spelling-frequency prior scoring over `fixkey` candidates in `fix()`.
+    pub fn with_freqtab(mut self, freqtab: FreqTab) -> Self {
+        self.freqtab = Some(Arc::new(freqtab));
+        self
+    }
+
+    fn has_context(&self) -> bool {
+        self.lm.is_some() || self.freqtab.is_some()
+    }
+
     pub fn with_rules(rules: &str, freq: HashMap<String, u32>) -> Result<TextTools, String> {
         TextTools::from_rules(rules, FreqSource::Map(freq))
     }
@@ -445,6 +783,9 @@ impl TextTools {
         let set = |j: &J| j.strs().into_iter().collect::<HashSet<String>>();
         Ok(TextTools {
             best: OnceLock::new(),
+            cands: OnceLock::new(),
+            lm: None,
+            freqtab: None,
             pron2: f.get("pron2").pairs(),
             pron2_special: f.get("pron2_special").map(),
             pron3: f.get("pron3").pairs(),
@@ -506,6 +847,39 @@ impl TextTools {
                         best.entry(fixkey(w)).or_insert_with(|| w.to_string());
                     }
                     best
+                }
+            }
+        })
+    }
+
+    fn cands_index(&self) -> &HashMap<String, Vec<String>> {
+        self.cands.get_or_init(|| {
+            let floor = self.snap_min_tgt.min(self.halanta_min);
+            match &self.freq {
+                FreqSource::Map(freq) => {
+                    let mut rows: Vec<(&String, u32)> = freq.iter().filter(|(_, &c)| c >= floor).map(|(w, &c)| (w, c)).collect();
+                    rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+                    let mut map: HashMap<String, Vec<String>> = HashMap::with_capacity(rows.len());
+                    for (w, _) in rows {
+                        let entry = map.entry(fixkey(w)).or_default();
+                        if entry.len() < FIXKEY_TOP_K {
+                            entry.push(w.clone());
+                        }
+                    }
+                    map
+                }
+                FreqSource::Lex(lex) => {
+                    let mut map: HashMap<String, Vec<String>> = HashMap::with_capacity(lex.len() / 5);
+                    for (w, c) in lex.iter() {
+                        if c < floor {
+                            break;
+                        }
+                        let entry = map.entry(fixkey(w)).or_default();
+                        if entry.len() < FIXKEY_TOP_K {
+                            entry.push(w.to_string());
+                        }
+                    }
+                    map
                 }
             }
         })
@@ -640,7 +1014,16 @@ impl TextTools {
 
     // ------------------------------------------------------------ Fix
 
-    fn fix_word(&self, w0: &str) -> String {
+    fn prior_score(&self, w: &str) -> f64 {
+        if let Some(ft) = &self.freqtab {
+            if let Some(lf) = ft.logf(w) {
+                return lf;
+            }
+        }
+        (self.f(w) as f64).max(0.5).ln()
+    }
+
+    fn fix_word(&self, w0: &str, prev: Option<&str>, next: Option<&str>) -> String {
         if let Some(v) = self.replace.get(w0) { return v.clone(); }
         let mut w = w0.to_string();
         for (a, b) in &self.suffix_replace {
@@ -658,33 +1041,372 @@ impl TextTools {
         }
         let fw = self.f(&w);
         if fw < self.snap_protect && clen(&w) >= 4 {
-            let t = self.best_index().get(&fixkey(&w));
             let h = format!("{w}्");   // a dropped halanta: पढ्छन -> पढ्छन्
             let fh = self.f(&h);
-            let ft = t.map_or(0, |t| self.f(t));
-            if matches!(w.chars().last(), Some('न' | 'त' | 'द' | 'म' | 'क')) && fh >= self.halanta_min && fh as f64 >= self.snap_ratio * fw as f64 && fh > ft {
-                return h;
-            }
-            // a rare spelling snaps to a far more common one with the same sounds; an anusvara/chandrabindu swap is a style choice
-            if let Some(t) = t {
-                if *t != w && ft >= self.snap_min_tgt && (fw <= self.snap_max_src || ft as f64 >= self.snap_ratio * fw as f64)
-                    && t.replace('ँ', "ं") != w.replace('ँ', "ं")
-                {
-                    return t.clone();
+            let halanta_ok = matches!(w.chars().last(), Some('न' | 'त' | 'द' | 'म' | 'क'))
+                && fh >= self.halanta_min
+                && fh as f64 >= self.snap_ratio * fw as f64;
+            if !self.has_context() {
+                let t = self.best_index().get(&fixkey(&w));
+                let ft = t.map_or(0, |t| self.f(t));
+                if halanta_ok && fh > ft {
+                    return h;
+                }
+                // a rare spelling snaps to a far more common one with the same sounds; an anusvara/chandrabindu swap is a style choice
+                if let Some(t) = t {
+                    if *t != w && ft >= self.snap_min_tgt && (fw <= self.snap_max_src || ft as f64 >= self.snap_ratio * fw as f64)
+                        && t.replace('ँ', "ं") != w.replace('ँ', "ं")
+                    {
+                        return t.clone();
+                    }
+                }
+            } else {
+                let mut eligible: Vec<String> = vec![w.clone()];
+                if halanta_ok {
+                    eligible.push(h);
+                }
+                let w_norm_nasal = w.replace('ँ', "ं");
+                if let Some(fk_cands) = self.cands_index().get(&fixkey(&w)) {
+                    for t in fk_cands {
+                        if *t == w || eligible.iter().any(|e| e == t) {
+                            continue;
+                        }
+                        let ft = self.f(t);
+                        if ft >= self.snap_min_tgt
+                            && (fw <= self.snap_max_src || ft as f64 >= self.snap_ratio * fw as f64)
+                            && t.replace('ँ', "ं") != w_norm_nasal
+                        {
+                            eligible.push(t.clone());
+                        }
+                    }
+                }
+                if eligible.len() > 1 {
+                    let mut best_c = &eligible[0];
+                    let mut best_score = f64::NEG_INFINITY;
+                    let mut best_freq = self.f(best_c);
+                    for c in &eligible {
+                        let mut sc = self.prior_score(c);
+                        if let Some(lm) = &self.lm {
+                            let lp_prev = lm.lp(prev, c, LM_LAM);
+                            let lp_next = next.map_or(0.0, |nx| lm.lp(Some(c), nx, LM_LAM));
+                            sc += LM_WEIGHT * (lp_prev + lp_next);
+                        }
+                        let fc = self.f(c);
+                        if sc > best_score
+                            || (sc == best_score && (fc > best_freq || (fc == best_freq && c.as_str() < best_c.as_str())))
+                        {
+                            best_c = c;
+                            best_score = sc;
+                            best_freq = fc;
+                        }
+                    }
+                    return best_c.clone();
                 }
             }
         }
         w
     }
 
+    fn disambiguate_ki_pre_join(&self, nw: &mut [String]) {
+        let n = nw.len();
+        for i in 0..n {
+            let w = nw[i].as_str();
+            if w != "कि" && w != "की" {
+                continue;
+            }
+            let prev = prev_non_space_in_line(nw, i).map(|s| s.to_string());
+            let nx = next_non_space_in_line(nw, i).map(|s| s.to_string());
+            let prev_is_verb = prev
+                .as_deref()
+                .is_some_and(|p| is_word(p) && KI_VERB_SUFFIXES.iter().any(|s| p.ends_with(s)));
+            let valid_genitive_prev = prev.as_deref().is_some_and(|p| {
+                is_word(p)
+                    && !CLAUSE_BREAK_PUNCT.contains(&p)
+                    && !KI_PARTICLES.contains(&p)
+                    && !self.postpositions.contains(p)
+                    && !prev_is_verb
+            });
+            if w == "की" {
+                if !valid_genitive_prev && !nx.as_deref().is_some_and(is_fem_kinship) {
+                    nw[i] = "कि".into();
+                }
+            } else if valid_genitive_prev && nx.as_deref().is_some_and(|x| is_word(x) && is_fem_kinship(x)) {
+                nw[i] = "की".into();
+            }
+        }
+    }
+
+    fn agree_genitive(&self, toks: &mut [String]) {
+        let n = toks.len();
+        for i in 0..n {
+            if !is_word(&toks[i]) {
+                continue;
+            }
+            let mut next_idx = None;
+            for (k, tok) in toks.iter().enumerate().skip(i + 1) {
+                if tok.contains('\n') {
+                    break;
+                }
+                if !is_space(tok) {
+                    next_idx = Some(k);
+                    break;
+                }
+            }
+            let Some(ni) = next_idx else { continue };
+            if !is_word(&toks[ni]) {
+                continue;
+            }
+            let w = toks[i].as_str();
+            let nx = toks[ni].as_str();
+            let nx2 = next_word_adjacent(toks, ni);
+            // 1) Feminine kinship agreement (closed-set possessives + noun+को)
+            if is_fem_kinship(nx) && !nx2.is_some_and(is_institutional_noun) {
+                if let Some(&(_, fem)) = POSS_FEM.iter().find(|&&(k, _)| k == w) {
+                    toks[i] = fem.into();
+                    continue;
+                }
+                if clen(w) > 2
+                    && w.ends_with("को")
+                    && !PARTICIPLE_KO_GUARDS.iter().any(|g| w.ends_with(g))
+                {
+                    let stem = &w[..w.len() - "को".len()];
+                    toks[i] = format!("{stem}की");
+                    continue;
+                }
+            }
+            // 2) Plural agreement for closed-set possessive pronouns before explicit ...हरू nouns
+            if is_explicit_plural_noun(nx) {
+                if let Some(&(_, pl)) = POSS_PL.iter().find(|&&(k, _)| k == w) {
+                    toks[i] = pl.into();
+                }
+            }
+        }
+    }
+
+    fn conjugate_for_subject(&self, w: &str, subj: Person, prev_word: Option<&str>) -> String {
+        if w == "भए" || IMPERSONAL_VERBS.contains(&w) {
+            return w.to_string();
+        }
+        let is_hon_subj = subj.is_hon();
+        let prev_is_hon_part = prev_word.is_some_and(|p| HON_PART_SUFFIXES.iter().any(|s| p.ends_with(s)));
+        let pidx = subj.idx();
+
+        // Closed verb paradigms (copulas & irregular pasts)
+        for para in CLOSED_PARADIGMS {
+            let matched = para.forms.iter().any(|list| list.contains(&w));
+            if !matched {
+                continue;
+            }
+            if para.hon_aux_guard && is_hon_subj && prev_is_hon_part {
+                return w.to_string();
+            }
+            let allowed = para.forms[pidx];
+            if allowed.contains(&w) {
+                return w.to_string();
+            }
+            return allowed[0].to_string();
+        }
+
+        // Regular verb paradigms (verified against infinitive lexicon frequency)
+        let w_chars = clen(w);
+        for m in regular_matchers() {
+            if w_chars <= m.suf_chars || !w.ends_with(m.suf) {
+                continue;
+            }
+            let pre = &w[..w.len() - m.suf.len()];
+            let stem = if m.is_cons { format!("{pre}्") } else { pre.to_string() };
+            if !self.inf_ok(&stem) {
+                continue;
+            }
+            let allowed = m.forms[pidx];
+            if allowed.contains(&m.suf) {
+                return w.to_string();
+            }
+            return format!("{pre}{}", allowed[0]);
+        }
+        w.to_string()
+    }
+
+    fn agree_subject_verb(&self, toks: &mut [String]) {
+        struct QuoteState {
+            close: &'static str,
+            subj: Option<Person>,
+            subj_word_idx: isize,
+            multi_subj: bool,
+            skip_coord_partner: bool,
+        }
+
+        let n = toks.len();
+        let mut quote_stack: Vec<QuoteState> = Vec::new();
+        let mut subj: Option<Person> = None;
+        let mut subj_word_idx: isize = -10;
+        let mut multi_subj = false;
+        let mut skip_coord_partner = false;
+        let mut word_idx: isize = 0;
+        let mut prev_word: Option<String> = None;
+        let mut prev_prev_word: Option<String> = None;
+
+        macro_rules! reset_clause {
+            () => {
+                subj = None;
+                subj_word_idx = -10;
+                multi_subj = false;
+                skip_coord_partner = false;
+            };
+        }
+
+        for i in 0..n {
+            let t = toks[i].clone();
+            if t.contains('\n') {
+                reset_clause!();
+                prev_word = None;
+                prev_prev_word = None;
+                continue;
+            }
+            if is_space(&t) {
+                continue;
+            }
+
+            // Quote stack isolation
+            if matches!(t.as_str(), "\"" | "'" | "“" | "”" | "‘" | "’") {
+                let expected_close = quote_stack.last().map(|q| q.close);
+                if expected_close == Some(t.as_str()) {
+                    let saved = quote_stack.pop().unwrap();
+                    subj = saved.subj;
+                    subj_word_idx = saved.subj_word_idx;
+                    multi_subj = saved.multi_subj;
+                    skip_coord_partner = saved.skip_coord_partner;
+                } else if matches!(t.as_str(), "\"" | "'" | "“" | "‘") {
+                    let close = match t.as_str() {
+                        "“" => "”",
+                        "‘" => "’",
+                        "\"" => "\"",
+                        _ => "'",
+                    };
+                    quote_stack.push(QuoteState {
+                        close,
+                        subj,
+                        subj_word_idx,
+                        multi_subj,
+                        skip_coord_partner,
+                    });
+                    reset_clause!();
+                }
+                prev_word = None;
+                prev_prev_word = None;
+                continue;
+            }
+
+            if !is_word(&t) {
+                if SVA_RESET_PUNCT.contains(&t.as_str()) {
+                    reset_clause!();
+                }
+                prev_word = None;
+                prev_prev_word = None;
+                continue;
+            }
+
+            let cur_word_idx = word_idx;
+            word_idx += 1;
+            let nx_tok = next_non_space_in_line(toks, i).map(|s| s.to_string());
+            let nx_word = nx_tok.as_deref().filter(|s| is_word(s));
+
+            // Subordinating conjunctions (and mid-clause conditional भए) reset clause subject
+            if SVA_SUBORD.contains(&t.as_str()) || (t == "भए" && nx_word.is_some()) {
+                reset_clause!();
+                prev_prev_word = prev_word;
+                prev_word = Some(t);
+                continue;
+            }
+
+            // Coordination with र
+            if t == "र" {
+                if matches!(nx_word, Some("म" | "मैले")) {
+                    // X र म -> resolved to 1p when म/मैले is processed next
+                } else if subj == Some(Person::P1s) && subj_word_idx == cur_word_idx - 1 {
+                    subj = Some(Person::P1p);
+                    skip_coord_partner = true;
+                } else if subj.is_some() && subj_word_idx == cur_word_idx - 1 {
+                    subj = None;
+                    multi_subj = true;
+                    skip_coord_partner = true;
+                } else if prev_word.as_deref().is_some_and(|p| KI_VERB_SUFFIXES.iter().any(|s| p.ends_with(s))) {
+                    reset_clause!();
+                }
+                prev_prev_word = prev_word;
+                prev_word = Some(t);
+                continue;
+            }
+
+            if skip_coord_partner {
+                skip_coord_partner = false;
+                prev_prev_word = prev_word;
+                prev_word = Some(t);
+                continue;
+            }
+
+            // Detect closed-set subject pronoun (skipping oblique forms)
+            if let Some(person) = subject_person(&t) {
+                if !nx_word.is_some_and(|x| OBLIQUE_NEXT_POST.contains(&x)) {
+                    if !multi_subj {
+                        if person == Person::P1s
+                            && prev_word.as_deref() == Some("र")
+                            && prev_prev_word.as_deref().is_some_and(|pp| {
+                                !SVA_SUBORD.contains(&pp) && !KI_VERB_SUFFIXES.iter().any(|s| pp.ends_with(s))
+                            })
+                        {
+                            subj = Some(Person::P1p);
+                        } else {
+                            subj = Some(person);
+                        }
+                        subj_word_idx = cur_word_idx;
+                    }
+                    prev_prev_word = prev_word;
+                    prev_word = Some(t);
+                    continue;
+                }
+            }
+
+            // Reset on relative/attributive participles modifying a following non-auxiliary noun
+            if clen(&t) >= 4
+                && ATTRIBUTIVE_PART_SUFFIXES.iter().any(|s| t.ends_with(s))
+                && nx_word.is_some_and(|x| !AUX_AFTER_PART.contains(&x) && !SVA_SUBORD.contains(&x))
+            {
+                reset_clause!();
+                prev_prev_word = prev_word;
+                prev_word = Some(t);
+                continue;
+            }
+
+            // Skip conditional verbs before भने
+            if let Some(p) = subj {
+                if !multi_subj && nx_word != Some("भने") {
+                    let is_final = nx_tok.as_deref().is_none_or(|x| SVA_CLAUSE_FINAL_NEXT.contains(&x));
+                    if is_final {
+                        let updated = self.conjugate_for_subject(&t, p, prev_word.as_deref());
+                        if updated != t {
+                            toks[i] = updated;
+                        }
+                    }
+                }
+            }
+
+            prev_prev_word = prev_word;
+            prev_word = Some(toks[i].clone());
+        }
+    }
+
     pub fn fix(&self, text: &str) -> String {
         let toks = tokens(&norm(text));
         let n = toks.len();
         let mut nw = toks.clone();
+        let has_ctx = self.has_context();
         for i in 0..n {
             let w = toks[i].as_str();
             if is_word(w) {
-                nw[i] = self.fix_word(w);
+                let prev = if has_ctx { prev_word_adjacent(&nw, i).map(|s| s.to_string()) } else { None };
+                let next = if has_ctx { next_word_adjacent(&toks, i) } else { None };
+                nw[i] = self.fix_word(w, prev.as_deref(), next);
             } else if (w == "|" || w == ".") && i > 0 && (i + 1 == n || is_space(&toks[i + 1])) {
                 // a pipe or full stop closing a Devanagari sentence is a danda
                 let j = if !is_space(&toks[i - 1]) || w == "." { i as isize - 1 } else { i as isize - 2 };
@@ -693,6 +1415,8 @@ impl TextTools {
                 }
             }
         }
+        // pre-join standalone कि / की disambiguation (must run before postposition joining)
+        self.disambiguate_ki_pre_join(&mut nw);
         // join postpositions and honorific auxiliaries written apart (नेपाल को -> नेपालको, गर्नु भयो -> गर्नुभयो)
         for i in 2..n {
             if !is_word(&nw[i]) || nw[i - 1] != " " { continue; }
@@ -723,7 +1447,11 @@ impl TextTools {
                 nw[i] = format!("{w} ");
             }
         }
-        nw.concat()
+        // contextual Byakaran agreement over cleanly joined tokens
+        let mut joined = tokens(&nw.concat());
+        self.agree_genitive(&mut joined);
+        self.agree_subject_verb(&mut joined);
+        joined.concat()
     }
 
     // ------------------------------------------------------------ Summary (extractive)
