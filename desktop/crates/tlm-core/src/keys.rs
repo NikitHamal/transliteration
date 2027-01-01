@@ -356,9 +356,9 @@ pub fn alt_roman(w: &str) -> String {
             if ch == '6' {
                 if bytes.get(i + 1).is_some_and(|b| matches!(b, b'a' | b'e' | b'i' | b'o' | b'u')) {
                     out.push_str("chh");
-                } else if bytes.get(i + 1).is_some_and(|b| matches!(b, b'n' | b'N')) {
-                    out.push_str("chha");
-                } else if i + 1 == bytes.len() && i >= 2 && bytes[..i].iter().all(|b| b.is_ascii_alphabetic()) {
+                } else if bytes.get(i + 1).is_some_and(|b| matches!(b, b'n' | b'N'))
+                    || (i + 1 == bytes.len() && i >= 2 && bytes[..i].iter().all(|b| b.is_ascii_alphabetic()))
+                {
                     out.push_str("chha");
                 } else {
                     out.push(ch);
