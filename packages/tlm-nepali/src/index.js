@@ -14,10 +14,47 @@
 // Writing tools for Devanagari text (no neural model needed, only the lexicon):
 //   const tools = await createTextTools();               // or createTextTools({ transliterator: t }) to share its lexicon
 //   tools.fix('नेपाल को राजधानी काठमाडौं हो |');      // -> "नेपालको राजधानी काठमाडौं हो।"
-import { Transliterator, UniTLM, rerankCandidates, serializeCtx1, Ctx1Table, NextWordPredictor, isValidNextWord } from './tlm.js';
+import {
+  Transliterator,
+  UniTLM,
+  rerankCandidates,
+  serializeCtx1,
+  Ctx1Table,
+  NextWordPredictor,
+  isValidNextWord,
+  DEFAULT_QWERTY_KEYS,
+  QwertyLayout,
+  DEFAULT_LAYOUT,
+  spatialKeyHypotheses,
+  devaToRoman,
+  resamplePolyline,
+  normalizeShape,
+  detectCorners,
+  elasticKeyAlign,
+  GlideIndex,
+} from './tlm.js';
 import { TextTools, createTextToolsFrom } from './texttools.js';
 
-export { Transliterator, UniTLM, TextTools, rerankCandidates, serializeCtx1, Ctx1Table, NextWordPredictor, isValidNextWord };
+export {
+  Transliterator,
+  UniTLM,
+  TextTools,
+  rerankCandidates,
+  serializeCtx1,
+  Ctx1Table,
+  NextWordPredictor,
+  isValidNextWord,
+  DEFAULT_QWERTY_KEYS,
+  QwertyLayout,
+  DEFAULT_LAYOUT,
+  spatialKeyHypotheses,
+  devaToRoman,
+  resamplePolyline,
+  normalizeShape,
+  detectCorners,
+  elasticKeyAlign,
+  GlideIndex,
+};
 
 /** Public Hugging Face asset descriptors for opt-in Byakaran v0.1 neural grammar correction (fetched on demand). */
 export const BYAKARAN_ASSETS = Object.freeze({

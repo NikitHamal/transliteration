@@ -13,6 +13,7 @@ mod net;
 mod post;
 pub mod preeti;
 pub mod span;
+pub mod spatial;
 mod texttools;
 
 pub use context_rerank::{
@@ -24,6 +25,11 @@ pub use keys::{alt_roman, dkey, norm_roman, norm_roman2, rkey};
 pub use lex::Lex;
 pub use lm::{lm_skel, CompactLM};
 pub use preeti::{preeti_to_unicode, unicode_to_preeti};
+pub use spatial::{
+    deva_to_roman, detect_corners, elastic_key_align, normalize_shape, resample_polyline,
+    spatial_key_hypotheses, GlideIndex, GlideTemplate, QwertyLayout, GLIDE_MAX_LEX_WORDS,
+    GLIDE_RESAMPLE_N,
+};
 pub use texttools::TextTools;
 
 use std::collections::HashMap;
@@ -79,6 +85,7 @@ pub struct Engine {
     h: Hybrid,
     ctx_table: Option<Ctx1Table>,
     nwp: OnceLock<NextWordPredictor>,
+    glide_index: OnceLock<GlideIndex>,
     user: HashMap<String, String>,
 }
 
@@ -111,6 +118,7 @@ impl Engine {
             h: Hybrid::new(lex, direct, meta, weights)?,
             ctx_table: None,
             nwp: OnceLock::new(),
+            glide_index: OnceLock::new(),
             user: HashMap::new(),
         })
     }
@@ -140,7 +148,13 @@ impl Engine {
         let h = Hybrid::with_lex(lex, &text("direct_ne.tsv")?, &text("model.meta")?, weights)?
             .with_lm(lm)
             .with_freq_tab(ft);
-        Ok(Engine { h, ctx_table, nwp: OnceLock::new(), user: HashMap::new() })
+        Ok(Engine {
+            h,
+            ctx_table,
+            nwp: OnceLock::new(),
+            glide_index: OnceLock::new(),
+            user: HashMap::new(),
+        })
     }
 
     pub fn model_name(&self) -> Option<&str> {
@@ -171,6 +185,327 @@ impl Engine {
     fn get_nwp(&self) -> &NextWordPredictor {
         self.nwp
             .get_or_init(|| NextWordPredictor::from_lex_iter(self.h.lex().iter_words()))
+    }
+
+    fn get_glide_index(&self) -> &GlideIndex {
+        self.glide_index.get_or_init(|| {
+            let lex = self.h.lex();
+            GlideIndex::build(
+                &lex,
+                self.h.direct_map(),
+                QwertyLayout::standard(),
+                GLIDE_MAX_LEX_WORDS,
+            )
+        })
+    }
+
+    fn lex_hit_prior(&self, roman: &str) -> (bool, f64) {
+        let rl = roman.to_ascii_lowercase();
+        if self.h.direct_map().contains_key(&rl) {
+            return (true, 2.5);
+        }
+        if self.h.keeps_latin(&rl) {
+            return (true, 1.5);
+        }
+        let rk = rkey(&rl);
+        if rk.is_empty() {
+            return (false, 0.0);
+        }
+        let lex = self.h.lex();
+        if let Some(w0) = lex.full(&rk).next() {
+            let f = lex.freq(w0).unwrap_or(1) as f64;
+            return (true, 0.20 * f.ln_1p());
+        }
+        let nk = keys::nokey(&rk);
+        if let Some(w0) = lex.nn(&nk).next() {
+            let f = lex.freq(w0).unwrap_or(1) as f64;
+            return (true, 0.15 * f.ln_1p());
+        }
+        let n = rl.len();
+        if n >= 4 {
+            let start = n.saturating_sub(12).max(2);
+            for k in start..(n - 1) {
+                let suf = &rl[k..];
+                if self.h.has_suffix_roman(suf) {
+                    let stem_rk = rkey(&rl[..k]);
+                    if !stem_rk.is_empty() {
+                        if let Some(w0) = lex.full(&stem_rk).next() {
+                            let f = lex.freq(w0).unwrap_or(1) as f64;
+                            return (true, 0.12 * f.ln_1p());
+                        }
+                    }
+                }
+            }
+        }
+        (false, 0.0)
+    }
+
+    /// Decode a 2D QWERTY tap sequence into ranked `(word, score)` Devanagari candidates.
+    ///
+    /// Strict zero-regression guardrail: when all taps lie within `1e-4` key units of their
+    /// key centers, delegates directly to `rank_with_context` / English pass-through.
+    pub fn spatial_decode<S: AsRef<str>>(
+        &self,
+        taps: &[(f64, f64)],
+        left_words: &[S],
+        right_context: Option<&str>,
+        limit: usize,
+        normalized: bool,
+    ) -> Vec<(String, f64)> {
+        self.spatial_decode_with_options(
+            taps,
+            left_words,
+            right_context,
+            limit,
+            normalized,
+            0.55,
+            0.65,
+            None,
+        )
+    }
+
+    /// Decode a 2D QWERTY tap sequence with configurable per-axis sigma and optional custom layout.
+    #[allow(clippy::too_many_arguments)]
+    pub fn spatial_decode_with_options<S: AsRef<str>>(
+        &self,
+        taps: &[(f64, f64)],
+        left_words: &[S],
+        right_context: Option<&str>,
+        limit: usize,
+        normalized: bool,
+        sigma_x: f64,
+        sigma_y: f64,
+        layout: Option<&QwertyLayout>,
+    ) -> Vec<(String, f64)> {
+        if taps.is_empty() {
+            return Vec::new();
+        }
+        let default_lay = QwertyLayout::standard();
+        let lay = layout.unwrap_or(&default_lay);
+        let k_lim = limit.max(1);
+        let (is_clean, s0) = lay.is_clean_tap_sequence(taps, normalized, 1e-4);
+        if s0.is_empty() {
+            return Vec::new();
+        }
+
+        let left_vec: Vec<String> = left_words
+            .iter()
+            .map(|s| s.as_ref().trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let right_clean = right_context.map(str::trim).filter(|s| !s.is_empty());
+        let has_ctx = !left_vec.is_empty() || right_clean.is_some();
+
+        if is_clean {
+            if !self.is_word(&s0) {
+                return vec![(s0, 0.0)];
+            }
+            return self
+                .rank_with_context(&s0, &left_vec, right_clean, k_lim)
+                .into_iter()
+                .map(|r| (r.word, r.score))
+                .collect();
+        }
+
+        let (_, max_d) = lay.nearest_string(taps, normalized, sigma_x, sigma_y);
+        if !self.is_word(&s0) && max_d <= 0.42 {
+            return vec![(s0, 0.0)];
+        }
+
+        let hyps = spatial_key_hypotheses(
+            taps, lay, normalized, sigma_x, sigma_y, 3, 1.65, 32, 28, -6.5,
+        );
+        if hyps.is_empty() {
+            return Vec::new();
+        }
+
+        let mut selected: Vec<(String, f64)> = Vec::with_capacity(7);
+        selected.push((s0.clone(), 0.0));
+        let mut lex_alts: Vec<(f64, String, f64)> = Vec::new();
+        for (h_str, h_lp) in hyps {
+            if h_str == s0 {
+                continue;
+            }
+            let (hit, prior) = self.lex_hit_prior(&h_str);
+            if hit {
+                lex_alts.push((h_lp + prior, h_str, h_lp));
+            }
+        }
+        lex_alts.sort_by(|a, b| {
+            b.0.partial_cmp(&a.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.1.cmp(&b.1))
+        });
+        for (_, h_str, h_lp) in lex_alts.into_iter().take(6) {
+            selected.push((h_str, h_lp));
+        }
+
+        let spatial_weight = 1.8f64;
+        let mut best_by_word: HashMap<String, (f64, String)> = HashMap::new();
+        for (h_str, h_lp) in selected {
+            if !self.is_word(&h_str) {
+                let sc = 6.0 + spatial_weight * h_lp;
+                best_by_word
+                    .entry(h_str.clone())
+                    .and_modify(|e| {
+                        if sc > e.0 {
+                            *e = (sc, h_str.clone());
+                        }
+                    })
+                    .or_insert((sc, h_str));
+                continue;
+            }
+            let mut ranked = self.h.rank(&h_str, has_ctx);
+            ranked.truncate(k_lim.max(6));
+            for r in ranked {
+                let sc = r.score + spatial_weight * h_lp;
+                best_by_word
+                    .entry(r.word)
+                    .and_modify(|e| {
+                        if sc > e.0 {
+                            *e = (sc, h_str.clone());
+                        }
+                    })
+                    .or_insert((sc, h_str.clone()));
+            }
+        }
+
+        let mut merged: Vec<(String, f64)> = best_by_word
+            .iter()
+            .map(|(w, (sc, _))| (w.clone(), *sc))
+            .collect();
+        merged.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        if merged.is_empty() {
+            return vec![(s0, 0.0)];
+        }
+
+        if has_ctx && merged.len() >= 2 {
+            let top_roman = best_by_word.get(&merged[0].0).map(|(_, r)| r.as_str());
+            merged.truncate(k_lim.max(8));
+            let mut reranked = rerank_candidates(
+                &merged,
+                &left_vec,
+                right_clean,
+                top_roman,
+                self.h.lm(),
+                self.ctx_table.as_ref(),
+            );
+            reranked.truncate(k_lim);
+            return reranked;
+        }
+
+        merged.truncate(k_lim);
+        merged
+    }
+
+    /// Return up to `limit` Devanagari candidates for a 2D QWERTY tap sequence.
+    pub fn spatial_suggest<S: AsRef<str>>(
+        &self,
+        taps: &[(f64, f64)],
+        left_words: &[S],
+        right_context: Option<&str>,
+        limit: usize,
+        normalized: bool,
+    ) -> Vec<String> {
+        self.spatial_decode(taps, left_words, right_context, limit, normalized)
+            .into_iter()
+            .map(|(w, _)| w)
+            .collect()
+    }
+
+    /// Decode a 2D QWERTY glide/swipe polyline into ranked `(word, score)` Devanagari candidates.
+    pub fn glide_decode<S: AsRef<str>>(
+        &self,
+        path: &[(f64, f64)],
+        left_words: &[S],
+        right_context: Option<&str>,
+        limit: usize,
+        normalized: bool,
+    ) -> Vec<(String, f64)> {
+        if path.is_empty() {
+            return Vec::new();
+        }
+        let k_lim = limit.max(1);
+        if path.len() == 1 {
+            return self.spatial_decode(path, left_words, right_context, k_lim, normalized);
+        }
+        let idx = self.get_glide_index();
+        let raw = idx.decode_path(path, normalized, k_lim.max(8));
+        if raw.is_empty() {
+            return Vec::new();
+        }
+
+        let left_vec: Vec<String> = left_words
+            .iter()
+            .map(|s| s.as_ref().trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let right_clean = right_context.map(str::trim).filter(|s| !s.is_empty());
+        let has_ctx = !left_vec.is_empty() || right_clean.is_some();
+
+        if !has_ctx {
+            return raw.into_iter().take(k_lim).map(|(w, sc, _)| (w, sc)).collect();
+        }
+
+        // Expand homographs sharing the top-2 winning Roman rkeys for contextual disambiguation.
+        let mut by_word: HashMap<String, f64> =
+            raw.iter().map(|(w, sc, _)| (w.clone(), *sc)).collect();
+        let top_roman = raw[0].2.clone();
+        let lex = self.h.lex();
+        for (w_top, sc_top, rom) in raw.iter().take(2) {
+            let rk = rkey(rom);
+            if rk.is_empty() {
+                continue;
+            }
+            let top_f = lex.freq(w_top).unwrap_or(1).max(1);
+            for sib in lex.full(&rk).take(4) {
+                if by_word.contains_key(sib) {
+                    continue;
+                }
+                let sf = lex.freq(sib).unwrap_or(0);
+                if sf >= (top_f / 40).max(20) {
+                    let sib_sc = *sc_top - 0.35 + 0.15 * ((sf as f64).ln_1p() - (top_f as f64).ln_1p());
+                    by_word.insert(sib.to_string(), sib_sc);
+                }
+            }
+        }
+
+        let mut cands: Vec<(String, f64)> = by_word.into_iter().collect();
+        cands.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        cands.truncate(k_lim.max(10));
+        let mut reranked = rerank_candidates(
+            &cands,
+            &left_vec,
+            right_clean,
+            Some(&top_roman),
+            self.h.lm(),
+            self.ctx_table.as_ref(),
+        );
+        reranked.truncate(k_lim);
+        reranked
+    }
+
+    /// Return up to `limit` Devanagari candidates for a 2D QWERTY glide/swipe polyline.
+    pub fn glide_suggest<S: AsRef<str>>(
+        &self,
+        path: &[(f64, f64)],
+        left_words: &[S],
+        right_context: Option<&str>,
+        limit: usize,
+        normalized: bool,
+    ) -> Vec<String> {
+        self.glide_decode(path, left_words, right_context, limit, normalized)
+            .into_iter()
+            .map(|(w, _)| w)
+            .collect()
     }
 
     /// Remember the word the user chose for this roman spelling.
