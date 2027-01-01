@@ -1,6 +1,8 @@
 import { Transliterator } from '../tlm.js';
 import { createTextToolsFrom } from '../texttools.js';
-import { fetchModelAsset, loadModelProfile, openCache, resetGgufUnavailable } from './model-loader.js';
+import { fetchModelAsset, loadModelProfile, openCache, resetGgufUnavailable, BYAKARAN_VERSION } from './model-loader.js';
+import { ByakaranSession, correctWithFallback } from './byakaran-session.js';
+import { BYAKARAN_PRESETS } from './models.js';
 
 export { openCache };
 
@@ -9,6 +11,9 @@ let baseUrlLoaded = null;
 let tools = null;
 let toolsFor = null;
 let loadGen = 0;
+let byakaranSession = null;
+let byakaranLoading = false;
+let byakaranGen = 0;
 
 async function loadProfile(baseUrl, profile, gen, chatKeep = true) {
   return loadModelProfile({
@@ -99,6 +104,75 @@ const scheduler = createJobQueue({
       engine = T;
       baseUrlLoaded = job.baseUrl;
       self.postMessage({ type: 'res', id: job.id, result: { loadMs: performance.now() - t0, profile: job.profile } });
+    } else if (job.op === 'byakaranStatus') {
+      self.postMessage({
+        type: 'res',
+        id: job.id,
+        result: {
+          ready: Boolean(byakaranSession),
+          loading: byakaranLoading,
+          version: BYAKARAN_VERSION,
+          presets: byakaranSession ? byakaranSession.presets() : BYAKARAN_PRESETS.map((p) => p.id),
+        },
+      });
+    } else if (job.op === 'byakaranInit') {
+      if (byakaranSession && !job.reload) {
+        self.postMessage({
+          type: 'res',
+          id: job.id,
+          result: {
+            ready: true,
+            version: byakaranSession.version,
+            presets: byakaranSession.presets(),
+          },
+        });
+        return;
+      }
+      const myGen = ++byakaranGen;
+      byakaranLoading = true;
+      try {
+        const session = await ByakaranSession.load({
+          isCanceled: () => myGen !== byakaranGen,
+          onProgress: (progress) => {
+            if (myGen === byakaranGen) {
+              self.postMessage({ type: 'byakaran-progress', ...progress });
+            }
+          },
+        });
+        if (myGen !== byakaranGen || !session) {
+          self.postMessage({ type: 'res', id: job.id, canceled: true });
+          return;
+        }
+        if (byakaranSession) byakaranSession.dispose();
+        byakaranSession = session;
+        self.postMessage({
+          type: 'res',
+          id: job.id,
+          result: {
+            ready: true,
+            version: byakaranSession.version,
+            presets: byakaranSession.presets(),
+          },
+        });
+      } finally {
+        if (myGen === byakaranGen) byakaranLoading = false;
+      }
+    } else if (job.op === 'byakaranCorrect') {
+      const fallbackFix = async (input) => {
+        if (!engine) return input;
+        const T = await getTools();
+        return T.run('fix', input);
+      };
+      const res = await correctWithFallback({
+        text: job.text,
+        session: byakaranSession,
+        fallbackFix,
+        preset: job.preset,
+        maxPasses: job.maxPasses,
+        applyGuard: job.applyGuard !== false,
+        verifyWordDiffs: job.verifyWordDiffs !== false,
+      });
+      self.postMessage({ type: 'res', id: job.id, result: res });
     } else if (!engine) {
       self.postMessage({ type: 'res', id: job.id, error: 'Model not loaded' });
     } else if (job.op === 'setChatKeep') {
@@ -113,7 +187,18 @@ const scheduler = createJobQueue({
       self.postMessage({ type: 'res', id: job.id, result: res });
     } else if (job.op === 'texttool') {
       const T = await getTools();
-      self.postMessage({ type: 'res', id: job.id, result: T.run(job.tool, job.text) });
+      if (job.tool === 'fix' && job.useByakaran && byakaranSession) {
+        const res = await correctWithFallback({
+          text: job.text,
+          session: byakaranSession,
+          fallbackFix: (input) => T.run('fix', input),
+          preset: job.preset,
+          maxPasses: job.maxPasses,
+        });
+        self.postMessage({ type: 'res', id: job.id, result: res.text });
+      } else {
+        self.postMessage({ type: 'res', id: job.id, result: T.run(job.tool, job.text) });
+      }
     } else if (job.op === 'transliterate') {
       const res = await engine.transliterate(job.text, job.opts || {});
       self.postMessage({ type: 'res', id: job.id, result: res });

@@ -5,7 +5,8 @@ Native Rust apps for Linux, macOS and Windows. Type Roman Nepali in any app and 
 | crate | what it is |
 |---|---|
 | `tlm-core` | the engine: lexicon, phonetic keys, int8 transformer, frequency table (`freq_ne.bin`), compact bigram LM, and spelling rules. No runtime dependencies. |
-| `tlm-cli` | `tlm convert`, `tlm suggest`, `tlm eval` for quick checks and benchmarks; `tlm fix` for the spelling & spacing tool |
+| `tlm-byakaran` | pure-Rust `.byk4` inference runtime for **Byakaran `v0.1`** Nepali neural grammar & spelling correction (native + optional WASM). |
+| `tlm-cli` | `tlm convert`, `tlm suggest`, `tlm eval` for quick checks and benchmarks; `tlm fix` for spelling & spacing; `tlm byakaran` for Byakaran `v0.1` neural grammar correction |
 | `tlm-desktop` | system-wide typing with a non-focus-stealing floating candidate popup (Windows, macOS, and X11 Linux) |
 | `tlm-ibus` | native Linux IBus engine for pure Wayland and X11 sessions |
 
@@ -83,3 +84,18 @@ Check a change against a word list:
 ```sh
 tlm eval words.tsv     # roman<TAB>expected
 ```
+
+## Byakaran `v0.1` (Neural Nepali Grammar & Spelling)
+
+Download the public Byakaran `v0.1` `.byk4` model and tokenizer from Hugging Face (with SHA256 verification) and run it from `tlm`:
+
+```sh
+./scripts/fetch-byakaran.sh --with-tokenizer
+tlm byakaran \
+  --model data/byakaran_v0.1_q4_b128_embq8.byk4 \
+  --tokenizer data/byakaran_v0.1_tokenizer.json \
+  --preset balanced \
+  "यो फुल धेरै राम्रो छ ।"
+```
+
+Available presets: `balanced` (default), `high_prec_90`, `strict_95`, `ultra_safe_97`, `max_safe_98`. Pass `--json` for structured output (including word-level diff verification) or `--bench` for latency statistics.

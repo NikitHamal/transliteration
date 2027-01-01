@@ -18,7 +18,12 @@ cp(path.join(root, 'docs/wasm/tlm_wasm.wasm'), path.join(pkg, 'wasm/tlm_wasm.was
 cp(path.join(root, 'docs/texttools.json'), path.join(pkg, 'model/texttools.json'));
 const mdir = path.join(root, 'docs/model');
 let bytes = 0;
-for (const f of walk(mdir)) { const rel = path.relative(mdir, f); cp(f, path.join(pkg, 'model', rel)); bytes += fs.statSync(f).size; }
+for (const f of walk(mdir)) {
+  if (f.endsWith('.byk4')) continue;
+  const rel = path.relative(mdir, f);
+  cp(f, path.join(pkg, 'model', rel));
+  bytes += fs.statSync(f).size;
+}
 console.log(`package: engine + model synced (${(bytes / 1e6).toFixed(1)} MB)`);
 
 // 2) chrome extension (engine + GGUF WASM + model)
@@ -57,6 +62,7 @@ const LITE = new Set([
   ...(hasGguf ? ['model.q8_0.gguf', 'vocab.json', 'config.json'] : ['encoder.int8.onnx', 'decoder.int8.onnx', 'vocab.json', 'config.json']).map((n) => 'standard/' + n),
 ]);
 for (const f of walk(mdir)) {
+  if (f.endsWith('.byk4')) continue;
   const rel = path.relative(mdir, f);
   const relPosix = rel.split(path.sep).join('/');
   if (keepLite && !LITE.has(relPosix)) continue;

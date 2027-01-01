@@ -19,6 +19,18 @@ import { TextTools, createTextToolsFrom } from './texttools.js';
 
 export { Transliterator, UniTLM, TextTools };
 
+/** Public Hugging Face asset descriptors for opt-in Byakaran v0.1 neural grammar correction (fetched on demand). */
+export const BYAKARAN_ASSETS = Object.freeze({
+  version: 'v0.1',
+  baseUrl: 'https://huggingface.co/NikitHamal/transliteration-lm/resolve/main/byakaran-v0.1/',
+  modelFile: 'byakaran_v0.1_q4_b128_embq8.byk4',
+  tokenizerFile: 'tokenizer.json',
+  manifestFile: 'manifest.json',
+  modelSha256: '1a1e99f51dd9dd9082eb9fe731a9ebdf2e1998e059a24885b192815cb502c39b',
+  tokenizerSha256: 'c07180056992c20d81be7fcc8485a347dced4497bd808d83211e1389a5f94703',
+  presets: Object.freeze(['balanced', 'high_prec_90', 'strict_95', 'ultra_safe_97', 'max_safe_98']),
+});
+
 const isNode = typeof process !== 'undefined' && !!process.versions?.node && typeof window === 'undefined' && typeof importScripts === 'undefined';
 
 const LITE_FILES = ['encoder.int8.onnx', 'decoder.int8.onnx', 'vocab.json', 'config.json', 'lex_ne.tsv', 'lex_hi.tsv', 'direct_ne.tsv'];

@@ -1,15 +1,21 @@
 export const ORT_URL = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/';
 export const MODEL_BASE_URL = 'https://huggingface.co/NikitHamal/transliteration-lm/resolve/main/';
+export const BYAKARAN_BASE_URL = 'https://huggingface.co/NikitHamal/transliteration-lm/resolve/main/byakaran-v0.1/';
+export const BYAKARAN_MODEL_FILE = 'byakaran_v0.1_q4_b128_embq8.byk4';
+export const BYAKARAN_TOKENIZER_FILE = 'tokenizer.json';
 // Model files are immutable per release. Bump MODEL_VERSION when they change.
 export const MODEL_VERSION = 'models-v2.0';
 export const MODEL_CACHE = `tlm-${MODEL_VERSION}`;
 export const LEX_INDEX_CACHE = `tlm-lex-index-${MODEL_VERSION}`;
+export const BYAKARAN_VERSION = 'v0.1';
+export const BYAKARAN_CACHE = `tlm-byakaran-${BYAKARAN_VERSION}`;
 
 const DEFAULT_THROTTLE_MS = 100;
 const DEFAULT_THROTTLE_BYTES = 64 * 1024;
 
 let ortPromise = null;
 let cachePromise = null;
+let byakaranCachePromise = null;
 
 export function taggedError(code, message, detail, meta) {
   const err = new Error(message);
@@ -147,7 +153,7 @@ export async function fetchModelAsset(name, {
   onChunk,
 } = {}) {
   const url = new URL(name, baseUrl).href;
-  const bin = name.endsWith('.onnx') || name.endsWith('.gguf') || name.endsWith('.bin') || name.endsWith('.clm1');
+  const bin = name.endsWith('.onnx') || name.endsWith('.gguf') || name.endsWith('.bin') || name.endsWith('.clm1') || name.endsWith('.byk4');
   const read = async (r) => (bin ? new Uint8Array(await r.arrayBuffer()) : await r.text());
 
   const cache = customCachePromise !== undefined
@@ -532,4 +538,120 @@ export async function loadModelProfile({
   }
   if (isCanceled()) return null;
   return T;
+}
+
+function pruneOldByakaranCaches(storage) {
+  return storage.keys()
+    .then((ks) => Promise.all(
+      ks
+        .filter((k) => k.startsWith('tlm-byakaran-') && k !== BYAKARAN_CACHE)
+        .map((k) => storage.delete(k)),
+    ))
+    .catch(() => {});
+}
+
+export function openByakaranCache(cacheStorage) {
+  if (cacheStorage !== undefined) {
+    if (!cacheStorage) return Promise.resolve(null);
+    const opened = cacheStorage.open(BYAKARAN_CACHE).catch(() => null);
+    pruneOldByakaranCaches(cacheStorage);
+    return opened;
+  }
+  if (!byakaranCachePromise) {
+    const storage = typeof caches !== 'undefined' ? caches : null;
+    if (!storage) {
+      byakaranCachePromise = Promise.resolve(null);
+    } else {
+      byakaranCachePromise = storage.open(BYAKARAN_CACHE).catch(() => null);
+      pruneOldByakaranCaches(storage);
+    }
+  }
+  return byakaranCachePromise;
+}
+
+export async function loadByakaranAssets({
+  baseUrl = BYAKARAN_BASE_URL,
+  modelFile = BYAKARAN_MODEL_FILE,
+  tokenizerFile = BYAKARAN_TOKENIZER_FILE,
+  fetchImpl = fetch,
+  cacheStorage,
+  isCanceled = () => false,
+  onProgress,
+  throttleMs = DEFAULT_THROTTLE_MS,
+  throttleBytes = DEFAULT_THROTTLE_BYTES,
+  nowFn = () => (typeof performance !== 'undefined' ? performance.now() : Date.now()),
+} = {}) {
+  const sharedCachePromise = openByakaranCache(cacheStorage);
+  const files = [modelFile, tokenizerFile];
+  const progress = {
+    fromNetwork: 0,
+    done: 0,
+    total: files.length,
+    bytesLoaded: 0,
+    knownBytesTotal: 0,
+    unknownBytesLoaded: 0,
+    lastEmitAt: -Infinity,
+    lastEmitBytes: 0,
+  };
+
+  const emitProgress = (stage, force = false) => {
+    if (!onProgress || isCanceled()) return;
+    const now = nowFn();
+    if (
+      !force
+      && (now - progress.lastEmitAt < throttleMs)
+      && (progress.bytesLoaded - progress.lastEmitBytes < throttleBytes)
+    ) {
+      return;
+    }
+    progress.lastEmitAt = now;
+    progress.lastEmitBytes = progress.bytesLoaded;
+    const bytesTotal = progress.knownBytesTotal > 0
+      ? progress.knownBytesTotal + progress.unknownBytesLoaded
+      : 0;
+    onProgress({
+      stage,
+      done: progress.done,
+      total: progress.total,
+      bytesLoaded: progress.bytesLoaded,
+      bytesTotal,
+    });
+  };
+
+  const fetchTracked = (name) => {
+    let hasKnownLength = false;
+    return fetchModelAsset(name, {
+      baseUrl,
+      cachePromise: sharedCachePromise,
+      fetchImpl,
+      onNetworkStart: (contentLength) => {
+        progress.fromNetwork++;
+        if (contentLength > 0) {
+          hasKnownLength = true;
+          progress.knownBytesTotal += contentLength;
+        }
+        emitProgress('Downloading', false);
+      },
+      onChunk: (byteLength) => {
+        progress.bytesLoaded += byteLength;
+        if (!hasKnownLength) {
+          progress.unknownBytesLoaded += byteLength;
+        }
+        emitProgress('Downloading', false);
+      },
+    });
+  };
+
+  emitProgress('Loading', true);
+
+  const [modelBytes, tokenizerJson] = await Promise.all(files.map(async (name) => {
+    const data = await fetchTracked(name);
+    progress.done++;
+    emitProgress(progress.fromNetwork ? 'Downloading' : 'Loading', true);
+    return data;
+  }));
+
+  if (isCanceled()) return null;
+  emitProgress('Starting', true);
+  return { modelBytes, tokenizerJson, version: BYAKARAN_VERSION };
 }

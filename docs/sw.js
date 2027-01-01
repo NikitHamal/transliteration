@@ -1,8 +1,8 @@
 // App shell cache. Models are cached separately by the worker.
-const SHELL = 'tlm-shell-1.7.1';
+const SHELL = 'tlm-shell-1.7.3';
 const ORT = 'tlm-ort-1.20.1';
 const FILES = ['./', 'index.html', 'style.css', 'app.js', 'tlm.js', 'texttools.js', 'texttools.json', 'manifest.webmanifest', 'favicon.svg', 'icon-192.png',
-  'js/core.js', 'js/ui.js', 'js/dictionary.js', 'js/store.js', 'js/models.js', 'js/guard.js', 'js/compose-context.js', 'js/write.js', 'js/voice.js', 'js/convert.js', 'js/check.js', 'js/tools.js', 'js/preeti.js', 'js/docx.js', 'js/shapes.js', 'js/cheatsheet-data.js', 'js/cheatsheet.js', 'js/keyboard-data.js', 'js/keyboard-controller.js', 'js/keyboard.js', 'js/model-loader.js', 'js/gguf-session.js', 'wasm/tlm_wasm.js', 'wasm/tlm_wasm.wasm', 'js/worker.js'];
+  'js/core.js', 'js/ui.js', 'js/dictionary.js', 'js/store.js', 'js/models.js', 'js/guard.js', 'js/compose-context.js', 'js/write.js', 'js/voice.js', 'js/convert.js', 'js/check.js', 'js/tools.js', 'js/preeti.js', 'js/docx.js', 'js/shapes.js', 'js/cheatsheet-data.js', 'js/cheatsheet.js', 'js/keyboard-data.js', 'js/keyboard-controller.js', 'js/keyboard.js', 'js/model-loader.js', 'js/byakaran-session.js', 'js/gguf-session.js', 'wasm/tlm_wasm.js', 'wasm/tlm_wasm.wasm', 'wasm/tlm_byakaran.js', 'wasm/tlm_byakaran_bg.wasm', 'js/worker.js'];
 
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(SHELL).then((c) => c.addAll(FILES)).then(() => self.skipWaiting()));

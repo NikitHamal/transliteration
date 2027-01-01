@@ -72,3 +72,34 @@ export function getEngineToastLabel(id) {
   if (!m) return 'Best accuracy';
   return m.presetLabel || m.label || m.shortLabel;
 }
+
+// Opt-in Byakaran v0.1 neural Nepali grammar & spelling correction (downloaded on demand from Hugging Face).
+export const BYAKARAN_MODEL = {
+  id: 'byakaran-v0.1',
+  name: 'Byakaran v0.1',
+  version: 'v0.1',
+  baseUrl: 'https://huggingface.co/NikitHamal/transliteration-lm/resolve/main/byakaran-v0.1/',
+  modelFile: 'byakaran_v0.1_q4_b128_embq8.byk4',
+  tokenizerFile: 'tokenizer.json',
+  manifestFile: 'manifest.json',
+  modelSha256: '1a1e99f51dd9dd9082eb9fe731a9ebdf2e1998e059a24885b192815cb502c39b',
+  tokenizerSha256: 'c07180056992c20d81be7fcc8485a347dced4497bd808d83211e1389a5f94703',
+  sizeBytes: 26812288,
+  tokenizerSizeBytes: 2551655,
+  size: '28.0 MB',
+  defaultPreset: 'balanced',
+};
+
+export const BYAKARAN_PRESETS = [
+  { id: 'balanced', label: 'Balanced', description: 'Best mix of recall and precision (default)' },
+  { id: 'high_prec_90', label: 'High precision', description: 'Fewer edits, ~90% precision target' },
+  { id: 'strict_95', label: 'Strict', description: 'Conservative edits, ~95% precision target' },
+  { id: 'ultra_safe_97', label: 'Ultra safe', description: 'Very conservative edits, ~97% precision target' },
+  { id: 'max_safe_98', label: 'Max safe', description: 'Strictest gate, ~98% precision target' },
+];
+
+const BYAKARAN_PRESET_IDS = new Set(BYAKARAN_PRESETS.map((p) => p.id));
+
+export function resolveByakaranPreset(id) {
+  return BYAKARAN_PRESET_IDS.has(id) ? id : BYAKARAN_MODEL.defaultPreset;
+}

@@ -4,9 +4,169 @@ use tlm_core::Engine;
 
 fn usage() {
     eprintln!(
-        "tlm {}\n\nusage:\n  tlm convert <text>            convert text\n  tlm suggest <word>            list candidates\n  tlm eval <file.tsv>           roman<TAB>expected, prints top-1 / top-5\n  tlm dump <file>               one roman word per line, prints the top 5 candidates (tab separated)\n  tlm fix|formal|summary        writing tools on Devanagari text from the arguments or stdin\n  tlm preeti-to-unicode [text]  convert Preeti text to Unicode (arguments or stdin)\n  tlm unicode-to-preeti [text]  convert Unicode text to Preeti (arguments or stdin)\n  echo text | tlm               convert stdin line by line",
+        "tlm {}\n\nusage:\n  tlm convert <text>            convert text\n  tlm suggest <word>            list candidates\n  tlm eval <file.tsv>           roman<TAB>expected, prints top-1 / top-5\n  tlm dump <file>               one roman word per line, prints the top 5 candidates (tab separated)\n  tlm fix|formal|summary        writing tools on Devanagari text from the arguments or stdin\n  tlm byakaran [opts]           Byakaran v0.1 Nepali grammar & spelling runtime (.byk4)\n  tlm preeti-to-unicode [text]  convert Preeti text to Unicode (arguments or stdin)\n  tlm unicode-to-preeti [text]  convert Unicode text to Preeti (arguments or stdin)\n  echo text | tlm               convert stdin line by line",
         env!("CARGO_PKG_VERSION")
     );
+}
+
+fn byakaran_usage() {
+    eprintln!(
+        "tlm byakaran (Byakaran {})\n\nusage:\n  tlm byakaran [OPTIONS] [TEXT...]\n\noptions:\n  --model <path>             Path to .byk4 model (or BYAKARAN_MODEL_PATH)\n  --tokenizer <path>         Path to Consica-v11 tokenizer.json (or BYAKARAN_TOKENIZER_PATH)\n  --preset <name>            Gate preset (balanced, high_prec_90, strict_95, ultra_safe_97, max_safe_98)\n  --max-passes <1|2>         Number of refinement passes (default: 1)\n  --no-guard                 Disable zero-FP byakaran_guard() post-processor\n  --no-diff-verify           Disable word-level diff verification & protected-span guard\n  --min-span-err-prob <f32>  Revert edited spans whose max source token error prob is below threshold\n  --min-edit-margin <f32>    Revert edited spans whose mean decoded top1-top2 margin is below threshold\n  --max-span-copy-prob <f32> Revert edited spans whose mean decoded copy-gate prob exceeds threshold\n  --json                     Emit JSON result per line (includes diff_report)\n  --bench                    Print timing and throughput benchmark summary to stderr\n  -h, --help                 Show this help message\n\nReads positional text arguments or stdin line by line.",
+        tlm_byakaran::BYAKARAN_VERSION
+    );
+}
+
+fn run_byakaran(args: &[String]) {
+    let mut model_path: Option<String> = std::env::var("BYAKARAN_MODEL_PATH").ok();
+    let mut tokenizer_path: Option<String> = std::env::var("BYAKARAN_TOKENIZER_PATH").ok();
+    let mut preset: Option<String> = None;
+    let mut max_passes: usize = 1;
+    let mut apply_guard = true;
+    let mut verify_word_diffs = true;
+    let mut min_span_err_prob: Option<f32> = None;
+    let mut min_edit_margin: Option<f32> = None;
+    let mut max_span_copy_prob: Option<f32> = None;
+    let mut json_out = false;
+    let mut bench = false;
+    let mut text_parts: Vec<String> = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                byakaran_usage();
+                return;
+            }
+            "--model" => {
+                i += 1;
+                model_path = args.get(i).cloned();
+            }
+            "--tokenizer" => {
+                i += 1;
+                tokenizer_path = args.get(i).cloned();
+            }
+            "--preset" => {
+                i += 1;
+                preset = args.get(i).cloned();
+            }
+            "--max-passes" => {
+                i += 1;
+                max_passes = args
+                    .get(i)
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(1)
+                    .clamp(1, 2);
+            }
+            "--no-guard" => apply_guard = false,
+            "--no-diff-verify" => verify_word_diffs = false,
+            "--min-span-err-prob" => {
+                i += 1;
+                min_span_err_prob = args.get(i).and_then(|s| s.parse::<f32>().ok());
+            }
+            "--min-edit-margin" => {
+                i += 1;
+                min_edit_margin = args.get(i).and_then(|s| s.parse::<f32>().ok());
+            }
+            "--max-span-copy-prob" => {
+                i += 1;
+                max_span_copy_prob = args.get(i).and_then(|s| s.parse::<f32>().ok());
+            }
+            "--json" => json_out = true,
+            "--bench" => bench = true,
+            other => text_parts.push(other.to_string()),
+        }
+        i += 1;
+    }
+
+    let Some(mpath) = model_path else {
+        eprintln!("error: --model <path> or BYAKARAN_MODEL_PATH is required");
+        byakaran_usage();
+        std::process::exit(1);
+    };
+    let Some(tpath) = tokenizer_path else {
+        eprintln!("error: --tokenizer <path> or BYAKARAN_TOKENIZER_PATH is required");
+        byakaran_usage();
+        std::process::exit(1);
+    };
+
+    let t_load = Instant::now();
+    let model_bytes = std::fs::read(&mpath).unwrap_or_else(|e| {
+        eprintln!("error reading model '{mpath}': {e}");
+        std::process::exit(1);
+    });
+    let model = tlm_byakaran::ByakaranModel::from_bytes(model_bytes).unwrap_or_else(|e| {
+        eprintln!("error parsing .byk4 model '{mpath}': {e}");
+        std::process::exit(1);
+    });
+    let tok_json = std::fs::read_to_string(&tpath).unwrap_or_else(|e| {
+        eprintln!("error reading tokenizer '{tpath}': {e}");
+        std::process::exit(1);
+    });
+    let tokenizer = tlm_byakaran::BpeTokenizer::from_json_str(&tok_json).unwrap_or_else(|e| {
+        eprintln!("error parsing tokenizer '{tpath}': {e}");
+        std::process::exit(1);
+    });
+    let load_elapsed = t_load.elapsed();
+
+    let opts = tlm_byakaran::CorrectionOptions {
+        preset,
+        max_passes,
+        apply_guard,
+        verify_word_diffs,
+        min_span_err_prob,
+        min_edit_margin,
+        max_span_copy_prob,
+        ..Default::default()
+    };
+
+    let lines: Vec<String> = if !text_parts.is_empty() {
+        vec![text_parts.join(" ")]
+    } else {
+        io::stdin()
+            .lock()
+            .lines()
+            .map_while(Result::ok)
+            .filter(|l| !l.trim().is_empty())
+            .collect()
+    };
+
+    let t_run = Instant::now();
+    let mut out = io::stdout().lock();
+    let mut total_out_tokens = 0usize;
+    let mut early_exits = 0usize;
+
+    for line in &lines {
+        let res = model.correct_text(&tokenizer, line, &opts).unwrap_or_else(|e| {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        });
+        total_out_tokens += res.out_ids.len();
+        if res.early_exit {
+            early_exits += 1;
+        }
+        if json_out {
+            let _ = writeln!(out, "{}", serde_json::to_string(&res).unwrap_or_default());
+        } else {
+            let _ = writeln!(out, "{}", res.text);
+        }
+    }
+
+    if bench {
+        let run_secs = t_run.elapsed().as_secs_f64();
+        let n = lines.len().max(1) as f64;
+        let ms_per_sent = (run_secs * 1000.0) / n;
+        let tok_per_sec = if run_secs > 0.0 { (total_out_tokens as f64) / run_secs } else { 0.0 };
+        eprintln!(
+            "byakaran {} bench: load={:.1}ms sentences={} early_exit={} total={:.1}ms avg={:.1}ms/sent out_tok/s={:.1}",
+            tlm_byakaran::BYAKARAN_VERSION,
+            load_elapsed.as_secs_f64() * 1000.0,
+            lines.len(),
+            early_exits,
+            run_secs * 1000.0,
+            ms_per_sent,
+            tok_per_sec
+        );
+    }
 }
 
 /// Runs `f` over `items` on every core and returns the results in order.
@@ -22,6 +182,10 @@ fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> 
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("byakaran") {
+        run_byakaran(&args[1..]);
+        return;
+    }
     if let Some(cmd @ ("preeti-to-unicode" | "unicode-to-preeti")) = args.first().map(String::as_str) {
         let text = if args.len() > 1 {
             args[1..].join(" ")

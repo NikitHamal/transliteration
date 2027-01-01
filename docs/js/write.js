@@ -519,7 +519,10 @@ const textTool = (tool) => async (s) => {
     err.userMessage = 'Writing tools are not available for this engine';
     throw err;
   }
-  return core.T.textTool(tool, s);
+  const opts = tool === 'fix'
+    ? { useByakaran: Boolean(S.byakaranEnabled), preset: S.byakaranPreset || 'balanced' }
+    : undefined;
+  return core.T.textTool(tool, s, opts);
 };
 const modelToolRun = (label, fn) => () => {
   if (!core.T) { toast(modelUnavailableMsg()); return; }

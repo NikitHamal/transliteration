@@ -12,3 +12,5 @@ path = "src/main.rs"
 
 [dependencies]
 tlm-core = { path = "../tlm-core" }
+tlm-byakaran = { path = "../tlm-byakaran" }
+serde_json = "1"

@@ -12,6 +12,7 @@ Live site: https://nikithamal.github.io/transliteration/
 - A personal dictionary, so the words you correct once stay corrected.
 - **Writing tools** for text that is already in Devanagari, on the selection or the whole document (Tools > Write):
   - Fix: spelling (हरु → हरू, राजनितिक → राजनीतिक), postpositions written apart (नेपाल को → नेपालको), `|` → `।` and spacing.
+  - **Byakaran `v0.1`** (opt-in neural Nepali grammar & spelling correction): fetched on demand from [Hugging Face (`byakaran-v0.1/`)](https://huggingface.co/NikitHamal/transliteration-lm/tree/main/byakaran-v0.1) and cached locally in the browser, with 5 calibrated presets (`balanced`, `high_prec_90`, `strict_95`, `ultra_safe_97`, `max_safe_98`) and automatic fallback to rule-based Fix when offline or unloaded.
 
   The same tools are in the desktop app, the extension (right-click menu) and the npm package, and give the same output everywhere.
 

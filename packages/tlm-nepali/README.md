@@ -34,4 +34,4 @@ Options: `{ profile, ort, base, loader, sessionOptions, onProgress }`. Bring you
 
 Build from the repo: `node scripts/build_package.mjs` copies `docs/tlm.js` and `docs/model` into this package.
 
-Rust projects can use the `tlm-core` crate from `desktop/`, which has no runtime dependencies.
+Rust projects can use the `tlm-core` and `tlm-byakaran` (`v0.1`) crates from `desktop/`, which have no C/C++ or ONNX Runtime dependencies. For on-demand browser/Node fetching of **Byakaran `v0.1`** neural grammar weights from Hugging Face, `tlm-nepali` also exports `BYAKARAN_ASSETS` (without bundling `.byk4` binaries into the npm tarball).
