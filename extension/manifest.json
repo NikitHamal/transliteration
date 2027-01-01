@@ -29,6 +29,7 @@
       "js": [
         "engine/guard.js",
         "engine/keyboard-data.js",
+        "engine/keyboard-controller.js",
         "engine/compose-context.js",
         "engine/tools.js",
         "content.js"
