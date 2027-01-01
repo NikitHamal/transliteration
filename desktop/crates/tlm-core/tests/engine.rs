@@ -237,3 +237,22 @@ fn curated_direct_floor_beats_freqtab_competitors() {
         );
     }
 }
+
+#[test]
+fn layer3_ma_and_ki_disambiguation() {
+    let e = Engine::bundled();
+    assert_eq!(e.convert_text("thau haru ma gaye"), "ठाउँहरूमा गए");
+    assert_eq!(e.convert_text("kura haru ma dhyan deu"), "कुराहरूमा ध्यान देऊ");
+    assert_eq!(e.convert_text("2100 samma ma PM huna saknu hunchha"), "२१०० सम्म मा PM हुन सक्नुहुन्छ");
+    assert_eq!(e.convert_text("QR ma ki Cash ma?"), "QR मा कि क्यासमा?");
+    assert_eq!(e.convert_text("chiya ki coffee?"), "चिया कि कफी?");
+    assert_eq!(e.convert_text("aaja ki bholi?"), "आज कि भोलि?");
+    assert_eq!(e.convert_text("ramro ki naramro?"), "राम्रो कि नराम्रो?");
+    assert_eq!(e.convert_text("ram ki aama"), "रामकी आमा");
+    assert_eq!(e.convert_text("16 barsa ki thiin"), "१६ वर्षकी थिइन्");
+    assert_eq!(e.convert_text("uslai ma bhanchhu"), "उसलाई म भन्छु");
+    assert_eq!(e.convert_text("xas ki"), "छस् कि");
+    assert_eq!(e.convert_text("xas ki chhainas"), "छस् कि छैनस्");
+    assert_eq!(e.convert_text("xas ki xainas"), "छस् कि छैनस्");
+    assert_eq!(e.convert_text("xas ki didi"), "छस् कि दिदी");
+}
