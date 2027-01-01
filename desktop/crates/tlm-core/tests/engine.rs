@@ -251,4 +251,8 @@ fn layer3_ma_and_ki_disambiguation() {
     assert_eq!(e.convert_text("ram ki aama"), "रामकी आमा");
     assert_eq!(e.convert_text("16 barsa ki thiin"), "१६ वर्षकी थिइन्");
     assert_eq!(e.convert_text("uslai ma bhanchhu"), "उसलाई म भन्छु");
+    assert_eq!(e.convert_text("xas ki"), "छस् कि");
+    assert_eq!(e.convert_text("xas ki chhainas"), "छस् कि छैनस्");
+    assert_eq!(e.convert_text("xas ki xainas"), "छस् कि छैनस्");
+    assert_eq!(e.convert_text("xas ki didi"), "छस् कि दिदी");
 }
