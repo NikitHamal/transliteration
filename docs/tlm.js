@@ -1000,7 +1000,7 @@ export class Transliterator {
     if (this.P.alt_pen === undefined) this.P.alt_pen = 1.5;
     if (this.P.dfloor === undefined) this.P.dfloor = -1.5;
     this.rr = null; this.cx = null; this.lm = null; this.ft = null;
-    this.ctxTable = null; this._nwp = null;
+    this.ctxTable = null; this._nwp = null; this._glideIndex = null;
     this.suf = Array.isArray(cfg.suffixes) ? cfg.suffixes : Object.entries(cfg.suffixes || SUF_DEFAULT); this.JOIN = new Set(cfg.join || JOIN_DEFAULT);
     this.definitive = new Set(); this.cache = new Map(); this.fastCache = new Map(); this.sentenceCache = new Map(); this._cacheVersion = 0; this.stats = { beam: 0, words: 0 };
     this._loadLexHi = null;
@@ -1627,6 +1627,214 @@ export class Transliterator {
   predictNext(leftContext = [], limitOrOpts = 3) {
     const limit = typeof limitOrOpts === 'number' ? limitOrOpts : (limitOrOpts?.limit ?? 3);
     return this._getNwp().predictNext(leftContext, limit);
+  }
+
+  _getGlideIndex(layout = null) {
+    const neLex = this.lex?.ne || this.lex || null;
+    if (layout) return new GlideIndex(neLex, this.direct, { layout });
+    if (!this._glideIndex) this._glideIndex = new GlideIndex(neLex, this.direct);
+    return this._glideIndex;
+  }
+
+  _lexHitPrior(roman) {
+    const rl = String(roman || '').toLowerCase();
+    if (!rl) return [false, 0];
+    if (this.direct && this.direct.has(rl)) return [true, 2.5];
+    if (this.keepsLatin(rl)) return [true, 1.5];
+    const rk = rkey(rl);
+    if (!rk) return [false, 0];
+    const lex = this.lex?.ne || this.lex;
+    if (!lex) return [false, 0];
+    const fullHits = lex.full.get(rk);
+    if (fullHits && fullHits.length) {
+      const f = lex.freq.get(fullHits[0]) || 1;
+      return [true, 0.20 * Math.log1p(f)];
+    }
+    const nnHits = typeof lex.nnGet === 'function'
+      ? lex.nnGet(rk, 1)
+      : (lex.nn && typeof lex.nn.get === 'function' ? lex.nn.get(nokey(rk)) : null);
+    if (nnHits && nnHits.length) {
+      const f = lex.freq.get(nnHits[0]) || 1;
+      return [true, 0.15 * Math.log1p(f)];
+    }
+    const n = rl.length;
+    if (n >= 4) {
+      const start = Math.max(2, n - 12);
+      for (let k = start; k < n - 1; k++) {
+        const suf = rl.slice(k);
+        if (Object.prototype.hasOwnProperty.call(SUF_DEFAULT, suf)) {
+          const stemRk = rkey(rl.slice(0, k));
+          if (stemRk) {
+            const sh = lex.full.get(stemRk);
+            if (sh && sh.length) {
+              const f = lex.freq.get(sh[0]) || 1;
+              return [true, 0.12 * Math.log1p(f)];
+            }
+          }
+        }
+      }
+    }
+    return [false, 0];
+  }
+
+  /** Decode a 2D QWERTY tap sequence into ranked `[word, score]` Devanagari candidates.
+   *  Strict zero-regression guardrail: exact key-center taps delegate directly to standard transliteration. */
+  async spatialDecode(
+    taps,
+    {
+      leftContext = [],
+      rightContext = null,
+      limit = 5,
+      normalized = false,
+      sigmaX = 0.55,
+      sigmaY = 0.65,
+      layout = null,
+      lang = 'ne',
+      spatialWeight = 1.8,
+      maxEval = 7,
+    } = {},
+  ) {
+    if (!taps || !taps.length) return [];
+    const lay = layout || DEFAULT_LAYOUT;
+    const kLim = Math.max(1, Math.trunc(limit));
+    const [isClean, s0] = lay.isCleanTapSequence(taps, { normalized });
+    if (!s0) return [];
+
+    const hasCtx = (Array.isArray(leftContext) ? leftContext.length > 0 : Boolean(leftContext && String(leftContext).trim()))
+      || Boolean(rightContext && String(rightContext).trim());
+
+    if (isClean) {
+      if (!this.isWord(s0)) return [[s0, 0.0]];
+      const base = await this.rankWordWithContext(s0, { leftContext, rightContext, lang, topn: kLim });
+      return base.map(([w, s]) => [w, s]);
+    }
+
+    const [, maxD] = lay.nearestString(taps, { normalized, sigmaX, sigmaY });
+    if (!this.isWord(s0) && maxD <= 0.42) return [[s0, 0.0]];
+
+    const hyps = spatialKeyHypotheses(taps, {
+      layout: lay,
+      normalized,
+      sigmaX,
+      sigmaY,
+      maxKeysPerTap: 3,
+      maxDist: 1.65,
+      beamWidth: 32,
+      maxHypotheses: 28,
+      minRelLp: -6.5,
+    });
+    if (!hyps.length) return [];
+
+    const selected = [[s0, 0.0]];
+    const lexAlts = [];
+    for (const [hStr, hLp] of hyps) {
+      if (hStr === s0) continue;
+      const [hit, prior] = this._lexHitPrior(hStr);
+      if (hit) lexAlts.push([hLp + prior, hStr, hLp]);
+    }
+    lexAlts.sort((a, b) => (b[0] - a[0]) || (a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0));
+    for (const [, hStr, hLp] of lexAlts.slice(0, Math.max(0, maxEval - 1))) {
+      selected.push([hStr, hLp]);
+    }
+
+    const bestByWord = new Map();
+    for (const [hStr, hLp] of selected) {
+      if (!this.isWord(hStr)) {
+        const sc = 6.0 + spatialWeight * hLp;
+        const prev = bestByWord.get(hStr);
+        if (!prev || sc > prev[0]) bestByWord.set(hStr, [sc, hStr]);
+        continue;
+      }
+      const cands = await this.rankWord(hStr, { lang, topn: Math.max(kLim, 6), sent: hasCtx });
+      for (const [candW, hSc] of cands) {
+        const sc = Number(hSc) + spatialWeight * hLp;
+        const prev = bestByWord.get(candW);
+        if (!prev || sc > prev[0]) bestByWord.set(candW, [sc, hStr]);
+      }
+    }
+
+    const merged = [...bestByWord.entries()]
+      .map(([w, [sc]]) => [w, sc])
+      .sort((a, b) => (b[1] - a[1]) || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+    if (!merged.length) return [[s0, 0.0]];
+
+    if (hasCtx && lang === 'ne' && merged.length >= 2) {
+      const topRoman = bestByWord.get(merged[0][0])[1];
+      const reranked = rerankCandidates(merged.slice(0, Math.max(kLim, 8)), leftContext, rightContext, {
+        roman: topRoman,
+        lm: this.lm,
+        ctxTable: this.ctxTable,
+      });
+      return reranked.slice(0, kLim);
+    }
+    return merged.slice(0, kLim);
+  }
+
+  /** Return up to `limit` Devanagari candidates for a 2D QWERTY tap sequence. */
+  async spatialSuggest(taps, opts = {}) {
+    return (await this.spatialDecode(taps, opts)).map(([w]) => w);
+  }
+
+  /** Decode a 2D QWERTY glide/swipe polyline into ranked `[word, score]` Devanagari candidates. */
+  async glideDecode(
+    path,
+    {
+      leftContext = [],
+      rightContext = null,
+      limit = 5,
+      normalized = false,
+      layout = null,
+      lang = 'ne',
+    } = {},
+  ) {
+    if (!path || !path.length) return [];
+    const kLim = Math.max(1, Math.trunc(limit));
+    if (path.length === 1) {
+      return this.spatialDecode(path, { leftContext, rightContext, limit: kLim, normalized, layout, lang });
+    }
+    const idx = this._getGlideIndex(layout);
+    const raw = idx.decodePath(path, { normalized, limit: Math.max(kLim, 8) });
+    if (!raw.length) return [];
+
+    const hasCtx = (Array.isArray(leftContext) ? leftContext.length > 0 : Boolean(leftContext && String(leftContext).trim()))
+      || Boolean(rightContext && String(rightContext).trim());
+    if (!hasCtx || lang !== 'ne') {
+      return raw.slice(0, kLim).map(([w, sc]) => [w, sc]);
+    }
+
+    const neLex = this.lex?.ne || this.lex;
+    const byWord = new Map(raw.map(([w, sc]) => [w, sc]));
+    const topRoman = raw[0][2];
+    if (neLex) {
+      for (const [wTop, scTop, rom] of raw.slice(0, 2)) {
+        const rk = rkey(rom);
+        if (!rk) continue;
+        const siblings = neLex.full.get(rk);
+        if (!siblings || !siblings.length) continue;
+        const topF = Math.max(1, neLex.freq.get(wTop) || 1);
+        for (const sib of siblings.slice(0, 4)) {
+          if (byWord.has(sib)) continue;
+          const sf = neLex.freq.get(sib) || 0;
+          if (sf >= Math.max(20, Math.floor(topF / 40))) {
+            byWord.set(sib, scTop - 0.35 + 0.15 * (Math.log1p(sf) - Math.log1p(topF)));
+          }
+        }
+      }
+    }
+    const cands = [...byWord.entries()]
+      .sort((a, b) => (b[1] - a[1]) || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
+      .slice(0, Math.max(kLim, 10));
+    const reranked = rerankCandidates(cands, leftContext, rightContext, {
+      roman: topRoman,
+      lm: this.lm,
+      ctxTable: this.ctxTable,
+    });
+    return reranked.slice(0, kLim);
+  }
+
+  /** Return up to `limit` Devanagari candidates for a 2D QWERTY glide/swipe polyline. */
+  async glideSuggest(path, opts = {}) {
+    return (await this.glideDecode(path, opts)).map(([w]) => w);
   }
 
   get chatKeep() { return this._chatKeep; }
@@ -2940,5 +3148,503 @@ export class NextWordPredictor {
       }
     }
     return out;
+  }
+}
+
+// ----------------------------------------------------------------------------- 2D QWERTY Spatial Touch & Glide Typing
+
+export const DEFAULT_QWERTY_KEYS = Object.freeze({
+  q: [0.5, 0.5], w: [1.5, 0.5], e: [2.5, 0.5], r: [3.5, 0.5], t: [4.5, 0.5],
+  y: [5.5, 0.5], u: [6.5, 0.5], i: [7.5, 0.5], o: [8.5, 0.5], p: [9.5, 0.5],
+  a: [0.75, 1.5], s: [1.75, 1.5], d: [2.75, 1.5], f: [3.75, 1.5], g: [4.75, 1.5],
+  h: [5.75, 1.5], j: [6.75, 1.5], k: [7.75, 1.5], l: [8.75, 1.5],
+  z: [1.25, 2.5], x: [2.25, 2.5], c: [3.25, 2.5], v: [4.25, 2.5], b: [5.25, 2.5],
+  n: [6.25, 2.5], m: [7.25, 2.5],
+});
+
+const _SPATIAL_GRID_W = 10.0;
+const _SPATIAL_GRID_H = 3.0;
+const _GLIDE_RESAMPLE_N = 24;
+const _GLIDE_MAX_LEX_WORDS = 12000;
+
+export class QwertyLayout {
+  constructor({ keys = null, width = _SPATIAL_GRID_W, height = _SPATIAL_GRID_H } = {}) {
+    this.width = width > 0 ? Number(width) : _SPATIAL_GRID_W;
+    this.height = height > 0 ? Number(height) : _SPATIAL_GRID_H;
+    const base = keys || DEFAULT_QWERTY_KEYS;
+    const sx = _SPATIAL_GRID_W / this.width;
+    const sy = _SPATIAL_GRID_H / this.height;
+    this.keys = new Map();
+    for (const [k, xy] of Object.entries(base)) {
+      const lc = k.toLowerCase();
+      if (lc.length === 1 && lc >= 'a' && lc <= 'z') {
+        this.keys.set(lc, [Number(xy[0]) * sx, Number(xy[1]) * sy]);
+      }
+    }
+    this._sortedKeys = [...this.keys.entries()]
+      .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
+      .map(([ch, [x, y]]) => [ch, x, y]);
+  }
+  toGrid(x, y, normalized = false) {
+    if (normalized) return [Number(x) * _SPATIAL_GRID_W, Number(y) * _SPATIAL_GRID_H];
+    return [Number(x) * (_SPATIAL_GRID_W / this.width), Number(y) * (_SPATIAL_GRID_H / this.height)];
+  }
+  keyCenter(ch, normalized = false) {
+    const pt = this.keys.get(String(ch || '').toLowerCase());
+    if (!pt) return null;
+    if (normalized) return [pt[0] / _SPATIAL_GRID_W, pt[1] / _SPATIAL_GRID_H];
+    return [pt[0] * (this.width / _SPATIAL_GRID_W), pt[1] * (this.height / _SPATIAL_GRID_H)];
+  }
+  nearestKeys(x, y, { normalized = false, sigmaX = 0.55, sigmaY = 0.65, maxKeys = 3, maxDist = 1.65 } = {}) {
+    const [gx, gy] = this.toGrid(x, y, normalized);
+    const sx = sigmaX > 1e-6 ? Number(sigmaX) : 0.55;
+    const sy = sigmaY > 1e-6 ? Number(sigmaY) : 0.65;
+    const invSx2 = 1.0 / (sx * sx);
+    const invSy2 = 1.0 / (sy * sy);
+    const scored = [];
+    for (let i = 0; i < this._sortedKeys.length; i++) {
+      const [ch, kx, ky] = this._sortedKeys[i];
+      const dx = gx - kx, dy = gy - ky;
+      const dist = Math.hypot(dx, dy);
+      const d2 = dx * dx * invSx2 + dy * dy * invSy2;
+      scored.push([d2, dist, ch]);
+    }
+    if (!scored.length) return [];
+    scored.sort((a, b) => (a[0] - b[0]) || (a[1] - b[1]) || (a[2] < b[2] ? -1 : a[2] > b[2] ? 1 : 0));
+    const bestD2 = scored[0][0];
+    const limit = Math.max(1, Math.trunc(maxKeys));
+    const out = [];
+    for (let idx = 0; idx < scored.length; idx++) {
+      const [d2, dist, ch] = scored[idx];
+      if (idx > 0 && dist > maxDist) continue;
+      out.push([ch, -0.5 * (d2 - bestD2), dist]);
+      if (out.length >= limit) break;
+    }
+    return out;
+  }
+  nearestString(taps, { normalized = false, sigmaX = 0.55, sigmaY = 0.65 } = {}) {
+    let s = '';
+    let maxD = 0.0;
+    for (const pt of taps) {
+      const nk = this.nearestKeys(pt[0], pt[1], { normalized, sigmaX, sigmaY, maxKeys: 1 });
+      if (nk.length) {
+        s += nk[0][0];
+        if (nk[0][2] > maxD) maxD = nk[0][2];
+      }
+    }
+    return [s, maxD];
+  }
+  isCleanTapSequence(taps, { normalized = false, eps = 1e-4 } = {}) {
+    const [s, maxD] = this.nearestString(taps, { normalized });
+    return [maxD <= eps, s];
+  }
+}
+
+export const DEFAULT_LAYOUT = new QwertyLayout();
+
+export function spatialKeyHypotheses(
+  taps,
+  {
+    layout = null,
+    normalized = false,
+    sigmaX = 0.55,
+    sigmaY = 0.65,
+    maxKeysPerTap = 3,
+    maxDist = 1.65,
+    beamWidth = 32,
+    maxHypotheses = 24,
+    minRelLp = -6.5,
+  } = {},
+) {
+  if (!taps || !taps.length) return [];
+  const lay = layout || DEFAULT_LAYOUT;
+  const perTap = [];
+  let s0 = '';
+  for (const pt of taps) {
+    const nk = lay.nearestKeys(pt[0], pt[1], { normalized, sigmaX, sigmaY, maxKeys: maxKeysPerTap, maxDist });
+    if (!nk.length) continue;
+    s0 += nk[0][0];
+    perTap.push(nk.filter(([, lp]) => lp >= minRelLp).map(([ch, lp]) => [ch, lp]));
+  }
+  if (!perTap.length) return [];
+
+  let beam = [[0.0, '']];
+  const bw = Math.max(1, Math.trunc(beamWidth));
+  for (const choices of perTap) {
+    const nxt = new Map();
+    for (const [prevLp, prevS] of beam) {
+      const nextLen = prevS.length + 1;
+      for (const [ch, relLp] of choices) {
+        const newLp = prevLp + relLp;
+        const cand = prevS + ch;
+        if (newLp < minRelLp && cand !== s0.slice(0, nextLen)) continue;
+        const old = nxt.get(cand);
+        if (old === undefined || newLp > old) nxt.set(cand, newLp);
+      }
+    }
+    beam = [...nxt.entries()]
+      .sort((a, b) => (b[1] - a[1]) || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
+      .slice(0, bw)
+      .map(([s, lp]) => [lp, s]);
+  }
+
+  const byStr = new Map(beam.map(([lp, s]) => [s, lp]));
+  byStr.set(s0, 0.0);
+  return [...byStr.entries()]
+    .sort((a, b) => (b[1] - a[1]) || ((a[0] === s0 ? 0 : 1) - (b[0] === s0 ? 0 : 1)) || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
+    .slice(0, Math.max(1, Math.trunc(maxHypotheses)));
+}
+
+const _DEVA_CONS_MAP = {
+  'क': 'k', 'ख': 'kh', 'ग': 'g', 'घ': 'gh', 'ङ': 'ng',
+  'च': 'ch', 'छ': 'chh', 'ज': 'j', 'झ': 'jh', 'ञ': 'n',
+  'ट': 't', 'ठ': 'th', 'ड': 'd', 'ढ': 'dh', 'ण': 'n',
+  'त': 't', 'थ': 'th', 'द': 'd', 'ध': 'dh', 'न': 'n',
+  'प': 'p', 'फ': 'ph', 'ब': 'b', 'भ': 'bh', 'म': 'm',
+  'य': 'y', 'र': 'r', 'ल': 'l', 'व': 'b',
+  'श': 'sh', 'ष': 'sh', 'स': 's', 'ह': 'h', 'ळ': 'l',
+};
+const _DEVA_INDEP_VOWEL_MAP = {
+  'अ': 'a', 'आ': 'a', 'इ': 'i', 'ई': 'i', 'उ': 'u', 'ऊ': 'u',
+  'ऋ': 'ri', 'ए': 'e', 'ऐ': 'ai', 'ओ': 'o', 'औ': 'au',
+};
+const _DEVA_MATRA_MAP = {
+  'ा': 'a', 'ि': 'i', 'ी': 'i', 'ु': 'u', 'ू': 'u', 'ृ': 'ri',
+  'े': 'e', 'ै': 'ai', 'ो': 'o', 'ौ': 'au', 'ॉ': 'o',
+};
+const _DEVA_LABIAL_SET = new Set(['प', 'फ', 'ब', 'भ', 'म']);
+const _DEVA_NUKTA_PRE = {
+  '\u0958': 'क', '\u0959': 'ख', '\u095a': 'ग', '\u095b': 'ज',
+  '\u095c': 'ड', '\u095d': 'ढ', '\u095e': 'फ',
+};
+
+export function devaToRoman(word) {
+  const norm = String(word || '').normalize('NFC');
+  const chars = [];
+  for (const c of norm) {
+    if (c === '\u093c') continue;
+    chars.push(_DEVA_NUKTA_PRE[c] || c);
+  }
+  const n = chars.length;
+  const out = [];
+  let i = 0;
+  while (i < n) {
+    const ch = chars[i];
+    if (i + 2 < n && ch === 'क' && chars[i + 1] === '्' && chars[i + 2] === 'ष') {
+      out.push('ksh');
+      i += 3;
+      if (i < n) {
+        if (_DEVA_MATRA_MAP[chars[i]]) { out.push(_DEVA_MATRA_MAP[chars[i]]); i++; }
+        else if (chars[i] === '्') { i++; }
+        else { out.push('a'); }
+      }
+      continue;
+    }
+    if (i + 2 < n && ch === 'ज' && chars[i + 1] === '्' && chars[i + 2] === 'ञ') {
+      out.push('gy');
+      i += 3;
+      if (i < n) {
+        if (_DEVA_MATRA_MAP[chars[i]]) { out.push(_DEVA_MATRA_MAP[chars[i]]); i++; }
+        else if (chars[i] === '्') { i++; }
+        else { out.push('a'); }
+      }
+      continue;
+    }
+    if (_DEVA_CONS_MAP[ch]) {
+      out.push(_DEVA_CONS_MAP[ch]);
+      const nxt = i + 1 < n ? chars[i + 1] : '';
+      if (nxt === '्') {
+        i += 2;
+      } else if (_DEVA_MATRA_MAP[nxt]) {
+        out.push(_DEVA_MATRA_MAP[nxt]);
+        i += 2;
+      } else {
+        const isLast = (i + 1 === n) || (i + 2 === n && (chars[i + 1] === 'ं' || chars[i + 1] === 'ँ' || chars[i + 1] === 'ः'));
+        const prevWasHalant = i >= 1 && chars[i - 1] === '्';
+        if (!isLast || prevWasHalant || ch === 'य') out.push('a');
+        i += 1;
+      }
+    } else if (_DEVA_INDEP_VOWEL_MAP[ch]) {
+      out.push(_DEVA_INDEP_VOWEL_MAP[ch]);
+      i += 1;
+    } else if (ch === 'ं' || ch === 'ँ') {
+      const nxt = i + 1 < n ? chars[i + 1] : '';
+      if (ch === 'ं') out.push(_DEVA_LABIAL_SET.has(nxt) ? 'm' : 'n');
+      else if (_DEVA_LABIAL_SET.has(nxt)) out.push('m');
+      else if (i + 1 < n) out.push('n');
+      i += 1;
+    } else if (ch === 'ः') {
+      out.push('h');
+      i += 1;
+    } else {
+      i += 1;
+    }
+  }
+  return out.join('').replace(/[^a-z]/g, '');
+}
+
+function _dedupConsecutive(s) {
+  if (!s) return '';
+  let out = s[0];
+  for (let i = 1; i < s.length; i++) {
+    if (s[i] !== out[out.length - 1]) out += s[i];
+  }
+  return out;
+}
+
+export function resamplePolyline(points, n = _GLIDE_RESAMPLE_N) {
+  if (!points || !points.length) return [[], 0.0];
+  const clean = [[Number(points[0][0]), Number(points[0][1])]];
+  for (let i = 1; i < points.length; i++) {
+    const fx = Number(points[i][0]), fy = Number(points[i][1]);
+    const prev = clean[clean.length - 1];
+    if (Math.hypot(fx - prev[0], fy - prev[1]) > 1e-6) clean.push([fx, fy]);
+  }
+  if (clean.length === 1 || n <= 1) {
+    return [Array.from({ length: Math.max(1, n) }, () => clean[0]), 0.0];
+  }
+  const cum = [0.0];
+  for (let i = 1; i < clean.length; i++) {
+    cum.push(cum[i - 1] + Math.hypot(clean[i][0] - clean[i - 1][0], clean[i][1] - clean[i - 1][1]));
+  }
+  const total = cum[cum.length - 1];
+  if (total <= 1e-6) return [Array.from({ length: n }, () => clean[0]), 0.0];
+  const out = new Array(n);
+  const step = total / (n - 1);
+  let segIdx = 0;
+  for (let k = 0; k < n; k++) {
+    const target = Math.min(total, k * step);
+    while (segIdx + 1 < cum.length - 1 && cum[segIdx + 1] < target) segIdx++;
+    const d0 = cum[segIdx], d1 = cum[segIdx + 1], denom = d1 - d0;
+    const t = denom > 1e-9 ? (target - d0) / denom : 0.0;
+    const [x0, y0] = clean[segIdx], [x1, y1] = clean[segIdx + 1];
+    out[k] = [x0 + t * (x1 - x0), y0 + t * (y1 - y0)];
+  }
+  return [out, total];
+}
+
+export function normalizeShape(points) {
+  if (!points || !points.length) return [];
+  const n = points.length;
+  let cx = 0, cy = 0, minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+  for (let i = 0; i < n; i++) {
+    const x = points[i][0], y = points[i][1];
+    cx += x; cy += y;
+    if (x < minX) minX = x;
+    if (x > maxX) maxX = x;
+    if (y < minY) minY = y;
+    if (y > maxY) maxY = y;
+  }
+  cx /= n; cy /= n;
+  const invS = 1.0 / Math.max(maxX - minX, maxY - minY, 1.0);
+  const out = new Array(n);
+  for (let i = 0; i < n; i++) out[i] = [(points[i][0] - cx) * invS, (points[i][1] - cy) * invS];
+  return out;
+}
+
+export function detectCorners(resampled, cosThresh = 0.72) {
+  const m = resampled.length;
+  if (m === 0) return [];
+  if (m <= 3) return [resampled[0], resampled[m - 1]];
+  const corners = [resampled[0]];
+  for (let i = 2; i < m - 2; i++) {
+    const vx1 = resampled[i][0] - resampled[i - 2][0];
+    const vy1 = resampled[i][1] - resampled[i - 2][1];
+    const vx2 = resampled[i + 2][0] - resampled[i][0];
+    const vy2 = resampled[i + 2][1] - resampled[i][1];
+    const l1 = Math.hypot(vx1, vy1), l2 = Math.hypot(vx2, vy2);
+    if (l1 > 1e-4 && l2 > 1e-4) {
+      const cosA = (vx1 * vx2 + vy1 * vy2) / (l1 * l2);
+      if (cosA < cosThresh) {
+        const last = corners[corners.length - 1];
+        if (Math.hypot(resampled[i][0] - last[0], resampled[i][1] - last[1]) >= 0.45) {
+          corners.push(resampled[i]);
+        }
+      }
+    }
+  }
+  const end = resampled[m - 1], last = corners[corners.length - 1];
+  if (Math.hypot(end[0] - last[0], end[1] - last[1]) > 1e-4) corners.push(end);
+  return corners;
+}
+
+export function elasticKeyAlign(keyPts, pathPts) {
+  const kLen = keyPts.length, mLen = pathPts.length;
+  if (kLen === 0 || mLen === 0) return 10.0;
+  if (kLen === 1) {
+    const [kx, ky] = keyPts[0];
+    let best = Infinity;
+    for (let j = 0; j < mLen; j++) {
+      const d = Math.hypot(kx - pathPts[j][0], ky - pathPts[j][1]);
+      if (d < best) best = d;
+    }
+    return best;
+  }
+  let prev = new Float64Array(mLen);
+  const [kx0, ky0] = keyPts[0];
+  for (let j = 0; j < mLen; j++) {
+    prev[j] = Math.hypot(kx0 - pathPts[j][0], ky0 - pathPts[j][1]) + 0.35 * j;
+  }
+  let cur = new Float64Array(mLen);
+  for (let i = 1; i < kLen; i++) {
+    const [kx, ky] = keyPts[i];
+    let runningMin = prev[0];
+    for (let j = 0; j < mLen; j++) {
+      if (prev[j] < runningMin) runningMin = prev[j];
+      cur[j] = runningMin + Math.hypot(kx - pathPts[j][0], ky - pathPts[j][1]);
+    }
+    const tmp = prev; prev = cur; cur = tmp;
+  }
+  let best = prev[mLen - 1];
+  if (mLen >= 2 && prev[mLen - 2] + 0.35 < best) best = prev[mLen - 2] + 0.35;
+  return best / kLen;
+}
+
+export class GlideIndex {
+  constructor(lex, direct = null, { layout = null, maxLexWords = _GLIDE_MAX_LEX_WORDS } = {}) {
+    this.layout = layout || DEFAULT_LAYOUT;
+    this.buckets = Array.from({ length: 26 * 26 }, () => []);
+    this.singleKey = [];
+    const seen = new Set();
+
+    const add = (roman, word, freq, isDirect) => {
+      const rl = String(roman || '').toLowerCase().replace(/[^a-z]/g, '');
+      if (!rl) return;
+      const geom = _dedupConsecutive(rl);
+      if (!geom) return;
+      const keyPts = [];
+      for (let i = 0; i < geom.length; i++) {
+        const pt = this.layout.keys.get(geom[i]);
+        if (!pt) return;
+        keyPts.push(pt);
+      }
+      const pairKey = `${geom}\t${word}`;
+      if (seen.has(pairKey)) return;
+      seen.add(pairKey);
+      const [pts, pathLen] = resamplePolyline(keyPts, _GLIDE_RESAMPLE_N);
+      const normPts = normalizeShape(pts);
+      const startKey = geom.charCodeAt(0) - 97;
+      const endKey = geom.charCodeAt(geom.length - 1) - 97;
+      const tpl = { roman: rl, geom, word, freq, isDirect, startKey, endKey, keyPts, pts, normPts, pathLen };
+      if (geom.length === 1) this.singleKey.push(tpl);
+      else this.buckets[startKey * 26 + endKey].push(tpl);
+    };
+
+    if (direct) {
+      const entries = direct instanceof Map ? [...direct.entries()] : Object.entries(direct);
+      entries.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+      for (const [rom, targets] of entries) {
+        if (!/^[A-Za-z]+$/.test(rom) || !targets || !targets.length) continue;
+        const w0 = targets[0];
+        if (w0.includes(' ')) continue;
+        const f0 = Math.max(500, lex && lex.freq ? (lex.freq.get(w0) || 500) : 500);
+        add(rom, w0, f0, true);
+      }
+    }
+
+    if (lex && lex.freq) {
+      let count = 0;
+      for (const [w, f] of lex.freq.entries()) {
+        if (count >= maxLexWords) break;
+        count++;
+        if (!w || w.length < 2) continue;
+        const rom = devaToRoman(w);
+        if (rom.length >= 2) {
+          add(rom, w, Number(f), false);
+          if (w.includes('व') && rom.includes('b')) add(rom.replaceAll('b', 'w'), w, Number(f), false);
+          if (w.includes('फ') && rom.includes('ph')) add(rom.replaceAll('ph', 'f'), w, Number(f), false);
+        }
+      }
+    }
+  }
+
+  decodePath(path, { normalized = false, limit = 5 } = {}) {
+    if (!path || !path.length) return [];
+    const lay = this.layout;
+    const gridPts = path.map((p) => lay.toGrid(p[0], p[1], normalized));
+    const [resampled, totalLen] = resamplePolyline(gridPts, _GLIDE_RESAMPLE_N);
+    if (!resampled.length) return [];
+
+    const startPt = resampled[0], endPt = resampled[_GLIDE_RESAMPLE_N - 1];
+    const startKeys = lay.nearestKeys(startPt[0], startPt[1], { maxKeys: 4, maxDist: 1.85 });
+    const endKeys = lay.nearestKeys(endPt[0], endPt[1], { maxKeys: 4, maxDist: 1.85 });
+    if (!startKeys.length || !endKeys.length) return [];
+
+    const cands = [];
+    if (totalLen < 0.75) {
+      const sSet = new Set(startKeys.slice(0, 2).map(([ch]) => ch.charCodeAt(0) - 97));
+      for (const tpl of this.singleKey) if (sSet.has(tpl.startKey)) cands.push(tpl);
+    }
+    for (const [skCh] of startKeys) {
+      const si = (skCh.charCodeAt(0) - 97) * 26;
+      for (const [ekCh] of endKeys) {
+        const b = this.buckets[si + (ekCh.charCodeAt(0) - 97)];
+        for (let i = 0; i < b.length; i++) cands.push(b[i]);
+      }
+    }
+    if (!cands.length) return [];
+
+    const invN = 1.0 / _GLIDE_RESAMPLE_N;
+    const [sx0, sy0] = startPt, [ex0, ey0] = endPt;
+    const stage1 = new Array(cands.length);
+    for (let c = 0; c < cands.length; c++) {
+      const tpl = cands[c];
+      const t0 = tpl.keyPts[0], t1 = tpl.keyPts[tpl.keyPts.length - 1];
+      const dAnchor2 = (sx0 - t0[0]) ** 2 + (sy0 - t0[1]) ** 2 + (ex0 - t1[0]) ** 2 + (ey0 - t1[1]) ** 2;
+      let locSum = 0.0;
+      const tpts = tpl.pts;
+      for (let i = 0; i < _GLIDE_RESAMPLE_N; i++) {
+        locSum += Math.hypot(resampled[i][0] - tpts[i][0], resampled[i][1] - tpts[i][1]);
+      }
+      const locDist = locSum * invN;
+      const lenRatio = Math.abs(totalLen - tpl.pathLen) / Math.max(totalLen, tpl.pathLen, 1.0);
+      const s1 = -1.6 * dAnchor2 - 2.2 * locDist - 3.5 * lenRatio + 0.22 * Math.log1p(tpl.freq) + (tpl.isDirect ? 0.6 : 0.0);
+      stage1[c] = [s1, tpl, dAnchor2, locDist, lenRatio];
+    }
+    stage1.sort((a, b) => (b[0] - a[0]) || (a[1].word < b[1].word ? -1 : a[1].word > b[1].word ? 1 : 0));
+    const topStage1 = stage1.slice(0, 36);
+
+    const qNorm = normalizeShape(resampled);
+    const corners = detectCorners(resampled, 0.72);
+    const bestByWord = new Map();
+    for (let idx = 0; idx < topStage1.length; idx++) {
+      const [, tpl, dAnchor2, locDist, lenRatio] = topStage1[idx];
+      const elDist = elasticKeyAlign(tpl.keyPts, resampled);
+      let cornerDist = 0.0;
+      if (corners.length) {
+        let cSum = 0.0;
+        for (let ci = 0; ci < corners.length; ci++) {
+          const [cx, cy] = corners[ci];
+          let minD = Infinity;
+          for (let ki = 0; ki < tpl.keyPts.length; ki++) {
+            const d = Math.hypot(cx - tpl.keyPts[ki][0], cy - tpl.keyPts[ki][1]);
+            if (d < minD) minD = d;
+          }
+          cSum += minD;
+        }
+        cornerDist = cSum / corners.length;
+      }
+      let shSum = 0.0;
+      const tn = tpl.normPts;
+      for (let i = 0; i < _GLIDE_RESAMPLE_N; i++) {
+        shSum += Math.hypot(qNorm[i][0] - tn[i][0], qNorm[i][1] - tn[i][1]);
+      }
+      const shapeDist = shSum * invN;
+      const score = -1.8 * dAnchor2
+        - 1.9 * locDist
+        - 2.8 * elDist
+        - 2.0 * cornerDist
+        - 1.5 * shapeDist
+        - 3.4 * lenRatio
+        + 0.22 * Math.log1p(tpl.freq)
+        + (tpl.isDirect ? 0.75 : 0.0);
+      const prev = bestByWord.get(tpl.word);
+      if (!prev || score > prev[0]) bestByWord.set(tpl.word, [score, tpl.roman]);
+    }
+
+    return [...bestByWord.entries()]
+      .map(([w, [sc, rom]]) => [w, sc, rom])
+      .sort((a, b) => (b[1] - a[1]) || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
+      .slice(0, Math.max(1, Math.trunc(limit)));
   }
 }

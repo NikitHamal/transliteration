@@ -202,6 +202,26 @@ const scheduler = createJobQueue({
         ? engine.predictNext(job.leftContext || [], limit)
         : [];
       self.postMessage({ type: 'res', id: job.id, result: res });
+    } else if (job.op === 'spatialDecode') {
+      const res = typeof engine.spatialDecode === 'function'
+        ? await engine.spatialDecode(job.taps || [], job.opts || {})
+        : [];
+      self.postMessage({ type: 'res', id: job.id, result: res });
+    } else if (job.op === 'spatialSuggest') {
+      const res = typeof engine.spatialSuggest === 'function'
+        ? await engine.spatialSuggest(job.taps || [], job.opts || {})
+        : [];
+      self.postMessage({ type: 'res', id: job.id, result: res });
+    } else if (job.op === 'glideDecode') {
+      const res = typeof engine.glideDecode === 'function'
+        ? await engine.glideDecode(job.path || [], job.opts || {})
+        : [];
+      self.postMessage({ type: 'res', id: job.id, result: res });
+    } else if (job.op === 'glideSuggest') {
+      const res = typeof engine.glideSuggest === 'function'
+        ? await engine.glideSuggest(job.path || [], job.opts || {})
+        : [];
+      self.postMessage({ type: 'res', id: job.id, result: res });
     } else if (job.op === 'analyze') {
       const res = await engine.analyze(job.text, job.opts || {});
       self.postMessage({ type: 'res', id: job.id, result: res });

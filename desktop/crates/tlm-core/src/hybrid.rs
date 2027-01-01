@@ -429,6 +429,14 @@ impl Hybrid {
         self.definitive.contains(roman)
     }
 
+    pub(crate) fn direct_map(&self) -> &HashMap<String, Vec<String>> {
+        &self.direct
+    }
+
+    pub(crate) fn has_suffix_roman(&self, suf: &str) -> bool {
+        self.suffixes.iter().any(|(r, _)| r == suf)
+    }
+
     // ------------------------------------------------------------ neural primitives
 
     fn encode(&self, word: &str) -> crate::net::Enc {
