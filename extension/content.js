@@ -1,6 +1,6 @@
 // Content script: Romanized -> Devanagari typing in any <input>, <textarea> or contenteditable, on every site.
 // Flow: type roman letters -> candidate bar under the caret (top choice pre-selected) ->
-//       Space / Enter / punctuation commits the selected candidate; 1-5 pick; Left/Right/Up/Down move; Backspace right after a commit reverts to Roman; Esc / 0 / the typed-word Esc chip keep the English word as typed (Esc is swallowed so apps like WhatsApp Web do not close the chat).
+//       Space / Enter / Tab / punctuation commits the selected candidate; 1-5 pick; Left/Right/Up/Down move; Backspace right after a commit reverts to Roman; Esc / 0 / the typed-word Esc chip keep the English word as typed (Esc is swallowed so apps like WhatsApp Web do not close the chat).
 (() => {
   // Re-injection (extension reloaded / installed while the tab was open): a live instance wins, an orphaned one is disposed.
   const aliveNow = () => { try { return !!chrome.runtime.id; } catch { return false; } };
@@ -126,7 +126,7 @@
   const WORD_RE = /[A-Za-z][A-Za-z0-9']*$/;
   const SKIP_TYPES = new Set(['password', 'email', 'url', 'number', 'tel', 'date', 'time', 'color', 'range', 'file', 'checkbox', 'radio', 'hidden']);
   const CODE_ED = '.monaco-editor,.cm-editor,.CodeMirror,.ace_editor,.jp-CodeCell,[data-language]';
-  const DELIMS = new Set([' ', 'Enter', ',', '.', '!', '?', ';', ':', ')', '(', '"', '-']);
+  const DELIMS = new Set([' ', 'Enter', 'Tab', ',', '.', '!', '?', ';', ':', ')', '(', '"', '-']);
   const DEV_DIGITS = '०१२३४५६७८९';
   const {
     spanBefore = () => '',
@@ -904,13 +904,21 @@
       if (isGuardedSpan(span) || (k === ':' && isSchemePrefix(span)) || (k === '.' && isWwwPrefix(span))) {
         st.converted = false; st.last = null; clear();
         if (k === 'Enter') { await pressEnter(el); return; }
+        if (k === 'Tab') return;
         await replaceAsync(el, 0, k); return;
       }
       if (st.word && !st.cands.length && st.pending) await race(st.pending, 3000);
       const had = !!(st.word && st.cands[st.sel]);
-      const delim = k === 'Enter' ? '' : (k === '.' && S.danda && (had || st.converted) ? '।' : k);
+      const delim = (k === 'Enter' || k === 'Tab') ? '' : (k === '.' && S.danda && (had || st.converted) ? '।' : k);
       const conv = await commitAsync(el, delim);
       if (k === 'Enter') { await pressEnter(el); st.converted = false; st.last = null; return; }
+      if (k === 'Tab') {
+        if (!conv || !had) {
+          if (st.word && st.cands.length && st.sel === st.cands.length) learnEn(st.word);
+          st.converted = false; st.last = null; clear();
+        }
+        return;
+      }
       if (!conv || !had) {
         st.last = null;
         const b = textBeforeCaret(el);
@@ -996,6 +1004,10 @@
     if (!ready && !st.loading) { st.converted = false; clear(); return; }
     if (ready && st.sel === st.cands.length) learnEn(st.word);     // chose the English chip, then Space: remember it
     if (ready && isVal(el)) {                     // fast synchronous path for plain inputs
+      if (k === 'Tab') {
+        if (st.sel === st.cands.length) { st.converted = false; st.last = null; clear(); return; }
+        commitSync(el, ''); return;
+      }
       if (k === '.' && S.danda) { if (commitSync(el, '।', true)) { e.preventDefault(); e.stopImmediatePropagation(); st.converted = false; } return; }
       commitSync(el, k === 'Enter' ? (el instanceof HTMLTextAreaElement ? '\n' : '') : k); return;   // the browser then inserts the delimiter / the app handles Enter itself
     }
@@ -1050,7 +1062,19 @@
     }
     if (st.last && ed !== st.last.el) st.last = null;
   }, true);
-  on('blur', () => { invalidateMirrorStyle(); mirrorEl = null; mirrorWidth = -1; lastInputEl = null; lastInputPrefix = null; if (!busy) { st.last = null; clear(); } }, true);
+  on('blur', () => {
+    invalidateMirrorStyle(); mirrorEl = null; mirrorWidth = -1; lastInputEl = null; lastInputPrefix = null;
+    if (!busy) {
+      if (active() && st.word && st.el && st.el.isConnected && isVal(st.el)) {
+        const before = textBeforeCaret(st.el);
+        if (!isGuardedSpan(spanBefore(before)) && st.cands.length > 0) {
+          if (st.sel < st.cands.length) commitSync(st.el, '');
+          else if (st.sel === st.cands.length) learnEn(st.word);
+        }
+      }
+      st.last = null; clear();
+    }
+  }, true);
   on('resize', () => { invalidateMirrorStyle(); if (st.word && barOpen()) schedulePosition(); if (vkbPos && vkbPanel && vkbPanel.classList.contains('show')) applyVkbPos(); }, true);
   on('scroll', () => { if (st.word && barOpen()) schedulePosition(); }, true);
 

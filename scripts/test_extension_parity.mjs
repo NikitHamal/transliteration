@@ -542,6 +542,211 @@ test('content.js enforces digits, autojoin, learn, and sends preceding sentence 
   sandbox.__tlmKeyboard?.dispose();
 });
 
+test('content.js commits active candidate on Tab without trailing space, auto-commits plain inputs on blur, and never inserts literal Tab in async feed', async () => {
+  const storageState = {
+    enabled: true, lang: 'ne', danda: true, bar: true, vkb: false,
+    digits: true, autojoin: true, learn: true, ctx: false,
+    disabledHosts: [], pref: {}, enWords: {},
+  };
+  let pendingResolver = null;
+  const winListeners = new Map();
+  const docRoot = new MockElement('html'); docRoot.isConnected = true;
+  const body = new MockElement('body'); docRoot.appendChild(body);
+  const input = new MockInput('input'); body.appendChild(input);
+
+  // Contenteditable element with a single text node and mock selection/range
+  const ce = new MockElement('div');
+  ce.isContentEditable = true;
+  const ceText = new MockText('');
+  ce.appendChild(ceText);
+  body.appendChild(ce);
+  const makeRange = (startOffset = 0, endOffset = startOffset) => ({
+    startContainer: ceText, startOffset, endContainer: ceText, endOffset,
+    setStart(n, o) { this.startContainer = n; this.startOffset = o; },
+    setEnd(n, o) { this.endContainer = n; this.endOffset = o; },
+    cloneRange() { return { ...this, collapse() {}, getClientRects: () => [], getBoundingClientRect: () => ({ left: 0, top: 0, bottom: 20, width: 0, height: 20 }) }; },
+  });
+  let selRange = makeRange(0, 0);
+  const mockSelection = {
+    rangeCount: 1,
+    get isCollapsed() { return selRange.startOffset === selRange.endOffset; },
+    get anchorNode() { return selRange.endContainer; },
+    get anchorOffset() { return selRange.endOffset; },
+    getRangeAt: () => selRange,
+    removeAllRanges() {},
+    addRange(r) { selRange = r; },
+  };
+  const setCeText = (str) => {
+    ceText.data = str;
+    selRange = makeRange(str.length, str.length);
+  };
+
+  const insertedCommands = [];
+  const chrome = {
+    runtime: {
+      id: 'ext-id',
+      lastError: null,
+      sendMessage: (msg, cb) => {
+        if (msg.t === 'tlm:cands') {
+          if (msg.word === 'namaste') cb({ word: 'namaste', cands: ['नमस्ते', 'नमसते'] });
+          else if (msg.word === 'nepal') cb({ word: 'nepal', cands: ['नेपाल', 'नेपल'] });
+          else if (msg.word === 'hello') cb({ word: 'hello', cands: ['हेलो', 'हेल्लो'] });
+          else if (msg.word === 'slow') { pendingResolver = cb; }
+          else if (msg.word === 'empty') { pendingResolver = cb; }
+          else cb({ word: msg.word, cands: ['नेपाल'] });
+        } else cb({ ok: true });
+      },
+      onMessage: { addListener: () => {} },
+    },
+    storage: {
+      local: {
+        get: async () => ({ ...storageState }),
+        set: async (patch) => Object.assign(storageState, patch),
+      },
+      onChanged: { addListener: () => {} },
+    },
+  };
+
+  const sandbox = {
+    console, setTimeout, clearTimeout, Promise, Set, Map, Array, Object, String, Number, Math, RegExp, parseFloat,
+    innerWidth: 1280, innerHeight: 800,
+    location: { hostname: 'example.com', pathname: '/', protocol: 'https:' },
+    Element: MockElement, HTMLInputElement: MockInput, HTMLTextAreaElement: MockTextArea,
+    InputEvent: class InputEvent { constructor(t) { this.type = t; } },
+    chrome,
+    __tlmGuard: guardMod,
+    __tlmComposeContext: composeContextMod,
+    requestAnimationFrame: (fn) => setTimeout(fn, 0),
+    cancelAnimationFrame: (id) => clearTimeout(id),
+    getComputedStyle: () => ({ lineHeight: '20px', borderLeftWidth: '0px', borderRightWidth: '0px' }),
+    getSelection: () => mockSelection,
+    addEventListener: (t, fn) => { if (!winListeners.has(t)) winListeners.set(t, []); winListeners.get(t).push(fn); },
+    removeEventListener: () => {},
+    document: {
+      documentElement: docRoot, body, activeElement: input, hasFocus: () => true,
+      addEventListener: () => {}, removeEventListener: () => {},
+      execCommand: (cmd, _ui, val) => {
+        if (cmd === 'insertText' && sandbox.document.activeElement === ce) {
+          insertedCommands.push(val);
+          const s = selRange.startOffset, e = selRange.endOffset;
+          ceText.data = ceText.data.slice(0, s) + val + ceText.data.slice(e);
+          const pos = s + val.length;
+          selRange = makeRange(pos, pos);
+          return true;
+        }
+        return false;
+      },
+      createRange: () => makeRange(0, 0),
+      createElement: (tag) => new MockElement(tag),
+      createTextNode: (t) => new MockText(t),
+    },
+  };
+  sandbox.window = sandbox; sandbox.top = sandbox; sandbox.globalThis = sandbox;
+  vm.runInNewContext(contentJs, sandbox, { filename: 'extension/content.js' });
+  const flush = async () => { for (let i = 0; i < 8; i++) await new Promise((r) => setImmediate(r)); };
+  await flush();
+
+  const fireOn = (target, type, extra = {}) => {
+    const ev = {
+      type, target, isComposing: false, ctrlKey: false, metaKey: false, altKey: false, shiftKey: false,
+      defaultPrevented: false, preventDefault() { this.defaultPrevented = true; }, stopImmediatePropagation() {},
+      composedPath: () => [target, body, docRoot], ...extra,
+    };
+    for (const fn of (winListeners.get(type) || []).slice()) fn(ev);
+    return ev;
+  };
+
+  // 1) Tab commits active candidate without trailing space in plain input and does not preventDefault
+  input.value = 'namaste'; input.setSelectionRange(7, 7);
+  fireOn(input, 'input');
+  await flush();
+  const tab1 = fireOn(input, 'keydown', { key: 'Tab' });
+  assert.equal(tab1.defaultPrevented, false, 'sync Tab must not preventDefault so focus advances');
+  assert.equal(input.value, 'नमस्ते', 'Tab must commit without trailing space');
+
+  // Shift+Tab during composition also commits without preventDefault
+  input.value = 'nepal'; input.setSelectionRange(5, 5);
+  fireOn(input, 'input');
+  await flush();
+  const stab = fireOn(input, 'keydown', { key: 'Tab', shiftKey: true });
+  assert.equal(stab.defaultPrevented, false, 'Shift+Tab must not preventDefault');
+  assert.equal(input.value, 'नेपाल');
+
+  // 2) Tab when not composing leaves text and focus navigation untouched
+  const tabIdle = fireOn(input, 'keydown', { key: 'Tab' });
+  assert.equal(tabIdle.defaultPrevented, false);
+  assert.equal(input.value, 'नेपाल');
+
+  // 3) Tab with English chip selected keeps Roman word, learns it, and does not preventDefault
+  input.value = 'hello'; input.setSelectionRange(5, 5);
+  fireOn(input, 'input');
+  await flush();
+  // 2 candidates ('हेलो', 'हेल्लो') -> ArrowDown twice selects index 2 (English chip)
+  fireOn(input, 'keydown', { key: 'ArrowDown' });
+  fireOn(input, 'keydown', { key: 'ArrowDown' });
+  const tabEn = fireOn(input, 'keydown', { key: 'Tab' });
+  assert.equal(tabEn.defaultPrevented, false);
+  assert.equal(input.value, 'hello', 'English chip selection must keep Roman text');
+  await new Promise((r) => setTimeout(r, 450)); // allow debounced persist()
+  assert.equal(storageState.enWords.hello, 1, 'Tab with English chip must call learnEn');
+
+  // 4) Blur auto-commits active candidate in plain input without trailing space
+  input.value = 'namaste'; input.setSelectionRange(7, 7);
+  fireOn(input, 'input');
+  await flush();
+  fireOn(input, 'blur');
+  assert.equal(input.value, 'नमस्ते', 'blur must commit pending plain-input candidate without trailing space');
+
+  // Blur with guarded span (URL) does not convert
+  input.value = 'https://nepal'; input.setSelectionRange(input.value.length, input.value.length);
+  fireOn(input, 'input');
+  await flush();
+  fireOn(input, 'blur');
+  assert.equal(input.value, 'https://nepal', 'blur must not convert guarded URL span');
+
+  // 5) Async feed path: contenteditable Tab prevents default, commits without trailing space, and never inserts 'Tab'
+  sandbox.document.activeElement = ce;
+  setCeText('namaste');
+  fireOn(ce, 'input');
+  await flush();
+  const ceTab = fireOn(ce, 'keydown', { key: 'Tab' });
+  assert.equal(ceTab.defaultPrevented, true, 'contenteditable Tab must preventDefault before async commit');
+  await new Promise((r) => setTimeout(r, 80));
+  await flush();
+  assert.equal(ceText.data, 'नमस्ते', 'contenteditable Tab must commit without trailing space');
+  assert.ok(!insertedCommands.includes('Tab'), 'feed must never insert literal "Tab"');
+
+  // Async feed path when model is still loading and resolves with no candidates: never inserts literal 'Tab'
+  sandbox.document.activeElement = input;
+  input.value = 'empty'; input.setSelectionRange(5, 5);
+  fireOn(input, 'input');
+  await flush();
+  const loadTab = fireOn(input, 'keydown', { key: 'Tab' });
+  assert.equal(loadTab.defaultPrevented, true, 'loading Tab must queue via async feed');
+  pendingResolver({ word: 'empty', cands: [] });
+  pendingResolver = null;
+  await new Promise((r) => setTimeout(r, 30));
+  await flush();
+  assert.equal(input.value, 'empty', 'feed must not insert literal "Tab" when no candidates resolve');
+
+  // Async feed path when model is still loading and resolves with candidates: commits without trailing space
+  input.value = 'slow'; input.setSelectionRange(4, 4);
+  fireOn(input, 'input');
+  await flush();
+  const slowTab = fireOn(input, 'keydown', { key: 'Tab' });
+  assert.equal(slowTab.defaultPrevented, true);
+  pendingResolver({ word: 'slow', cands: ['स्लो'] });
+  pendingResolver = null;
+  await new Promise((r) => setTimeout(r, 30));
+  await flush();
+  assert.equal(input.value, 'स्लो', 'loading Tab must commit resolved candidate without trailing space');
+
+  // 6) popup.html shortcut legend documents Tab
+  assert.match(popupHtml, /<kbd>Tab<\/kbd>.*without a trailing space/i, 'popup.html shortcut legend must document Tab');
+
+  sandbox.__tlmKeyboard?.dispose();
+});
+
 /* ---------- Requirement 8: GGUF offscreen runtime and build script migration ---------- */
 test('offscreen.js and build_extension.mjs use GGUF runtime without ONNX Runtime Web or stale v6 Pro comment', () => {
   assert.doesNotMatch(offscreenJs, /onnxruntime|ort\.wasm|vendor\//i);
