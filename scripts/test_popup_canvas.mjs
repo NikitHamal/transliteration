@@ -179,7 +179,8 @@ function createPopupHarness({ tabUrl, tabsResult, pingResponse = { ready: true }
     return el;
   };
   for (const id of [
-    'mark', 'title', 'enabled', 'statusChip', 'dot', 'stat', 'canvasBanner', 'canvasBannerTitle', 'openWebWriter',
+    'mark', 'title', 'enabled', 'statusChip', 'dot', 'stat', 'canvasBanner', 'canvasBannerTitle', 'canvasBannerBody', 'openWebWriter',
+    'openShortcuts', 'scratchpadPaused', 'resumeTyping',
     'diag', 'why', 'retry', 'tryLabel', 'draftStatus', 'clearTry', 'copyTry', 'learned', 'forget', 'undo',
     'siteRow', 'siteStatusRow', 'siteStatusTitle', 'siteStatusDetail',
     'host', 'siteoff', 'danda', 'bar', 'vkb', 'dandaHint', 'toggleKey', 'ver',
@@ -188,6 +189,8 @@ function createPopupHarness({ tabUrl, tabsResult, pingResponse = { ready: true }
   make('try', 'textarea');
   elements.get('canvasBanner').hidden = true;
   elements.get('canvasBannerTitle').textContent = 'Google Docs uses a canvas editor';
+  elements.get('canvasBannerBody').textContent = 'Direct typing in the document body isn’t supported. Type in the scratchpad below and copy, or open Web Writer.';
+  elements.get('scratchpadPaused').hidden = true;
   elements.get('siteStatusRow').hidden = true;
   elements.get('host').textContent = 'this site';
   elements.get('copyTry').textContent = 'Copy';
@@ -795,12 +798,40 @@ test('content.js respects disabledHosts for docs.google.com inside about:blank i
   hOtherIframe.dispose();
 });
 
+test('popup on Google Workspace while paused prompts to resume typing and Resume button restores active state', async () => {
+  const h = createPopupHarness({
+    tabUrl: 'https://docs.google.com/document/d/12345/edit',
+    storage: { enabled: false },
+  });
+  await h.flush();
+
+  assert.equal(h.elements.get('canvasBanner').hidden, false);
+  assert.match(h.elements.get('canvasBannerBody').textContent, /Resume typing/i);
+  assert.equal(h.elements.get('scratchpadPaused').hidden, false);
+  assert.equal(h.elements.get('stat').textContent, 'Paused · Keyboard off');
+
+  await h.elements.get('resumeTyping').click();
+  await h.flush();
+
+  assert.equal(h.elements.get('enabled').checked, true);
+  assert.equal(h.store.enabled, true);
+  assert.equal(h.elements.get('scratchpadPaused').hidden, true);
+  assert.match(h.elements.get('canvasBannerBody').textContent, /Type in the scratchpad below/i);
+  assert.equal(h.elements.get('stat').textContent, 'Limited on Google Docs');
+  assert.equal(h.elements.get('try').focused, true);
+});
+
 test('popup.html and extension/README.md have accurate copy and fallback controls', () => {
   assert.doesNotMatch(popupHtml, /Works on every website\./);
+  assert.doesNotMatch(popupHtml, /GGUF/i);
   assert.match(popupHtml, /Works in standard web text fields\./);
   assert.match(popupHtml, /<textarea[^>]*id="try"/);
   assert.match(popupHtml, /id="canvasBanner"/);
   assert.match(popupHtml, /id="canvasBannerTitle"/);
+  assert.match(popupHtml, /id="canvasBannerBody"/);
+  assert.match(popupHtml, /id="scratchpadPaused"/);
+  assert.match(popupHtml, /id="resumeTyping"/);
+  assert.match(popupHtml, /id="openShortcuts"/);
   assert.match(popupHtml, /id="copyTry"/);
   assert.match(popupHtml, /id="clearTry"/);
   assert.match(popupHtml, /id="openWebWriter"/);
