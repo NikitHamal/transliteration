@@ -47,6 +47,9 @@ fn key_grab_bit(key: Key) -> u32 {
         Key::Kp3 => 1 << 12,
         Key::Kp4 => 1 << 13,
         Key::Kp5 => 1 << 14,
+        Key::Tab => 1 << 15,
+        Key::PageUp => 1 << 16,
+        Key::PageDown => 1 << 17,
         _ => 0,
     }
 }
@@ -178,11 +181,14 @@ mod linux_grab {
     use x11rb::rust_connection::RustConnection;
 
     // X11 keysyms for popup navigation & selection keys.
+    const XK_TAB: u32 = 0xff09;
     const XK_ESCAPE: u32 = 0xff1b;
     const XK_RETURN: u32 = 0xff0d;
     const XK_KP_RETURN: u32 = 0xff8d;
     const XK_UP: u32 = 0xff52;
     const XK_DOWN: u32 = 0xff54;
+    const XK_PAGE_UP: u32 = 0xff55;
+    const XK_PAGE_DOWN: u32 = 0xff56;
     const XK_1: u32 = 0x0031;
     const XK_2: u32 = 0x0032;
     const XK_3: u32 = 0x0033;
@@ -203,6 +209,21 @@ mod linux_grab {
             ModMask::LOCK,
             ModMask::M2,
             ModMask::LOCK | ModMask::M2,
+        ]
+    }
+
+    /// Modifier combinations for Tab: bare and Shift (with lock masks), while still
+    /// excluding Ctrl, Alt, and Super so `Ctrl+Tab` and `Alt+Tab` are never intercepted.
+    fn tab_lock_masks() -> [ModMask; 8] {
+        [
+            ModMask::from(0u16),
+            ModMask::LOCK,
+            ModMask::M2,
+            ModMask::LOCK | ModMask::M2,
+            ModMask::SHIFT,
+            ModMask::SHIFT | ModMask::LOCK,
+            ModMask::SHIFT | ModMask::M2,
+            ModMask::SHIFT | ModMask::LOCK | ModMask::M2,
         ]
     }
 
@@ -285,13 +306,16 @@ mod linux_grab {
                 None
             };
 
-            let mut nav_keycodes = Vec::with_capacity(5);
+            let mut nav_keycodes = Vec::with_capacity(8);
             for (key, sym) in [
                 (Key::Escape, XK_ESCAPE),
                 (Key::Return, XK_RETURN),
                 (Key::KpReturn, XK_KP_RETURN),
                 (Key::UpArrow, XK_UP),
                 (Key::DownArrow, XK_DOWN),
+                (Key::Tab, XK_TAB),
+                (Key::PageUp, XK_PAGE_UP),
+                (Key::PageDown, XK_PAGE_DOWN),
             ] {
                 if let Some(kc) = find_keycode(sym) {
                     nav_keycodes.push((key, kc));
@@ -346,6 +370,7 @@ mod linux_grab {
             let mut verified_mask = 0u32;
             if count > 0 {
                 let base_masks = base_lock_masks();
+                let tab_masks = tab_lock_masks();
                 let num_masks = numlock_masks();
                 let mut pending = Vec::new();
 
@@ -369,7 +394,11 @@ mod linux_grab {
                 };
 
                 for &(key, kc) in &c.nav_keycodes {
-                    queue_grab(key, kc, &base_masks);
+                    if key == Key::Tab {
+                        queue_grab(key, kc, &tab_masks);
+                    } else {
+                        queue_grab(key, kc, &base_masks);
+                    }
                 }
                 for (i, &opt_kc) in c.digit_keycodes[..count].iter().enumerate() {
                     if let Some(kc) = opt_kc {
@@ -788,6 +817,8 @@ mod macos_grab {
             82 => Key::Kp0, 83 => Key::Kp1, 84 => Key::Kp2, 85 => Key::Kp3,
             86 => Key::Kp4, 87 => Key::Kp5, 88 => Key::Kp6, 89 => Key::Kp7,
             91 => Key::Kp8, 92 => Key::Kp9,
+            115 => Key::Home, 116 => Key::PageUp, 117 => Key::Delete,
+            119 => Key::End, 121 => Key::PageDown,
             123 => Key::LeftArrow, 124 => Key::RightArrow,
             125 => Key::DownArrow, 126 => Key::UpArrow,
             other => Key::Unknown(other as u32),
@@ -994,6 +1025,9 @@ mod linux_tests {
         assert!(grab.is_key_suppressed(Key::Escape));
         assert!(grab.is_key_suppressed(Key::UpArrow));
         assert!(grab.is_key_suppressed(Key::DownArrow));
+        assert!(grab.is_key_suppressed(Key::Tab));
+        assert!(grab.is_key_suppressed(Key::PageUp));
+        assert!(grab.is_key_suppressed(Key::PageDown));
         assert!(grab.is_key_suppressed(Key::Num1));
         assert!(grab.is_key_suppressed(Key::Num2));
         assert!(grab.is_key_suppressed(Key::Num3));
@@ -1008,6 +1042,9 @@ mod linux_tests {
             assert_eq!(st.verified_mask, 0);
         }
         assert!(!grab.is_key_suppressed(Key::Return));
+        assert!(!grab.is_key_suppressed(Key::Tab));
+        assert!(!grab.is_key_suppressed(Key::PageUp));
+        assert!(!grab.is_key_suppressed(Key::PageDown));
         assert!(!grab.is_key_suppressed(Key::Num1));
 
         // Verify caret::caret_anchor() resolves the active X11 window bounds rather than (0, 0) pointer.

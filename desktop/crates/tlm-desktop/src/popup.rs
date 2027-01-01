@@ -15,7 +15,8 @@ use tao::event_loop::EventLoopWindowTarget;
 use tao::window::{Window, WindowBuilder};
 
 pub const POPUP_WINDOW_TITLE: &str = "Nepali Candidates";
-pub const MAX_CANDIDATES: usize = 5;
+pub const PAGE_SIZE: usize = 5;
+pub const MAX_CANDIDATES: usize = 15;
 pub const HEADER_HEIGHT: i32 = 28;
 pub const ROW_HEIGHT: i32 = 28;
 pub const BOTTOM_PADDING: i32 = 10;
@@ -87,30 +88,76 @@ impl PopupModel {
         Self { roman, candidates, selected: sel, preeti }
     }
 
+    /// 0-based active page index derived from `selected`.
+    pub fn page(&self) -> usize {
+        self.selected / PAGE_SIZE
+    }
+
+    /// Total number of pages (0 when there are no candidates).
+    pub fn page_count(&self) -> usize {
+        if self.candidates.is_empty() {
+            0
+        } else {
+            self.candidates.len().div_ceil(PAGE_SIZE)
+        }
+    }
+
+    /// 0-based global index of the first candidate on the active page.
+    pub fn page_start(&self) -> usize {
+        self.page() * PAGE_SIZE
+    }
+
+    /// Visible candidate slice (at most `PAGE_SIZE = 5` items) for the active page.
+    pub fn visible_candidates(&self) -> &[String] {
+        let start = self.page_start().min(self.candidates.len());
+        let end = (start + PAGE_SIZE).min(self.candidates.len());
+        &self.candidates[start..end]
+    }
+
+    /// 0-based selected row index within the active page (`0..PAGE_SIZE`).
+    pub fn selected_in_page(&self) -> usize {
+        self.selected.saturating_sub(self.page_start())
+    }
+
+    /// Page indicator badge (e.g., `"1/3"`) when more than one page is available.
+    pub fn page_badge(&self) -> Option<String> {
+        let total = self.page_count();
+        if total > 1 {
+            Some(format!("{}/{}", self.page() + 1, total))
+        } else {
+            None
+        }
+    }
+
     /// Computes compact popup dimensions in logical pixels, accounting for both the full header
-    /// text (roman input, optional Preeti badge, and shortcut hints) and candidate row widths.
+    /// text (roman input, optional Preeti/page badges, and shortcut hints) and visible candidate
+    /// row widths.
     pub fn dimensions(&self) -> (u32, u32) {
+        let visible = self.visible_candidates();
         let header_chars = self.windows_header_text().chars().count();
         let header_width = (header_chars as u32) * 8 + 32;
-        let max_cand_chars = self
-            .candidates
+        let max_cand_chars = visible
             .iter()
             .map(|c| c.chars().count())
             .max()
             .unwrap_or(4);
         let cand_width = (max_cand_chars as u32) * 14 + 104;
         let width = header_width.max(cand_width).clamp(MIN_POPUP_WIDTH, MAX_POPUP_WIDTH);
-        let rows = self.candidates.len().max(1) as u32;
+        let rows = visible.len().max(1) as u32;
         let height = HEADER_HEIGHT as u32 + rows * ROW_HEIGHT as u32 + BOTTOM_PADDING as u32;
         (width, height)
     }
 
     /// Header text for Windows GDI / macOS popup rendering and cross-platform width calculation.
     pub fn windows_header_text(&self) -> String {
+        let page_part = self
+            .page_badge()
+            .map(|b| format!("  [{b}]"))
+            .unwrap_or_default();
         if self.preeti {
-            format!("{}  [Preeti]  (1-5 / Enter / Space / Esc)", self.roman)
+            format!("{}  [Preeti]{page_part}  (1-5 / Enter / Space / Esc)", self.roman)
         } else {
-            format!("{}  (1-5 / Enter / Space / Esc)", self.roman)
+            format!("{}{page_part}  (1-5 / Enter / Space / Esc)", self.roman)
         }
     }
 
@@ -125,14 +172,20 @@ impl PopupModel {
     /// Plain-text representation for debugging and tests.
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn format_lines(&self) -> Vec<String> {
-        let mut lines = Vec::with_capacity(self.candidates.len() + 1);
+        let visible = self.visible_candidates();
+        let sel_in_page = self.selected_in_page();
+        let page_part = self
+            .page_badge()
+            .map(|b| format!("  [{b}]"))
+            .unwrap_or_default();
+        let mut lines = Vec::with_capacity(visible.len() + 1);
         if self.preeti {
-            lines.push(format!("  {}  [Preeti]   (1-5 / Enter / Space / Esc)", self.roman));
+            lines.push(format!("  {}  [Preeti]{page_part}   (1-5 / Enter / Space / Esc)", self.roman));
         } else {
-            lines.push(format!("  {}   (1-5 / Enter / Space / Esc)", self.roman));
+            lines.push(format!("  {}{page_part}   (1-5 / Enter / Space / Esc)", self.roman));
         }
-        for (i, c) in self.candidates.iter().enumerate() {
-            let marker = if i == self.selected { "▸" } else { " " };
+        for (i, c) in visible.iter().enumerate() {
+            let marker = if i == sel_in_page { "▸" } else { " " };
             lines.push(format!("{marker} {}. {c}", i + 1));
         }
         lines
@@ -272,7 +325,7 @@ impl CandidatePopup {
                     y,
                     width: phys_w,
                     height: phys_h,
-                    candidate_count: model.candidates.len(),
+                    candidate_count: model.visible_candidates().len(),
                 });
             }
         }
@@ -289,7 +342,7 @@ impl CandidatePopup {
                     y,
                     width: w as i32,
                     height: h as i32,
-                    candidate_count: model.candidates.len(),
+                    candidate_count: model.visible_candidates().len(),
                 });
             }
         }
@@ -313,7 +366,7 @@ impl CandidatePopup {
                 (w as i32, h as i32),
                 actual.pos,
                 actual.size,
-                model.candidates.len(),
+                model.visible_candidates().len(),
             );
             if needs_reposition {
                 self.window
@@ -344,7 +397,7 @@ impl CandidatePopup {
 
 #[cfg(target_os = "linux")]
 mod linux_ui {
-    use super::{ClickCallback, PopupModel, SharedPopupBounds, HEADER_HEIGHT, MAX_CANDIDATES, ROW_HEIGHT};
+    use super::{ClickCallback, PopupModel, SharedPopupBounds, HEADER_HEIGHT, PAGE_SIZE, ROW_HEIGHT};
     use gtk::prelude::*;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Arc;
@@ -376,10 +429,15 @@ mod linux_ui {
         } else {
             ""
         };
+        let page_badge = model
+            .page_badge()
+            .map(|b| format!(" <span background='#334155' foreground='#cbd5e1' size='small'><b> {b} </b></span>"))
+            .unwrap_or_default();
         format!(
-            "<span foreground='#94a3b8' size='small'><b>{}</b>{}  (1-5 / Enter / Space / Esc)</span>",
+            "<span foreground='#94a3b8' size='small'><b>{}</b>{}{}  (1-5 / Enter / Space / Esc)</span>",
             escape_pango(&model.roman),
-            badge
+            badge,
+            page_badge
         )
     }
 
@@ -462,8 +520,8 @@ mod linux_ui {
         header.style_context().add_class("tlm-header");
         container.pack_start(&header, false, false, 0);
 
-        let mut rows = Vec::with_capacity(MAX_CANDIDATES);
-        for i in 0..MAX_CANDIDATES {
+        let mut rows = Vec::with_capacity(PAGE_SIZE);
+        for i in 0..PAGE_SIZE {
             let event_box = gtk::EventBox::new();
             event_box.set_above_child(true);
             event_box.add_events(gtk::gdk::EventMask::BUTTON_PRESS_MASK);
@@ -548,9 +606,11 @@ mod linux_ui {
     pub fn show_and_update(window: &Window, ui: &LinuxUi, model: &PopupModel) {
         ui.header.set_markup(&build_markup(model));
         ui.header.show();
+        let visible = model.visible_candidates();
+        let sel_in_page = model.selected_in_page();
         for (i, (event_box, label)) in ui.rows.iter().enumerate() {
-            if let Some(cand) = model.candidates.get(i) {
-                let is_sel = i == model.selected;
+            if let Some(cand) = visible.get(i) {
+                let is_sel = i == sel_in_page;
                 label.set_markup(&row_markup(i, cand, is_sel));
                 let ctx = event_box.style_context();
                 if is_sel {
@@ -727,10 +787,12 @@ mod windows_ui {
         let row_step = px(28);
         let row_h = px(26);
         let pad_x = px(6);
-        for (i, cand) in model.candidates.iter().enumerate() {
+        let visible = model.visible_candidates();
+        let sel_in_page = model.selected_in_page();
+        for (i, cand) in visible.iter().enumerate() {
             let top = row_start + (i as i32) * row_step;
             let mut row = RECT { left: pad_x, top, right: w - pad_x, bottom: top + row_h };
-            if i == model.selected {
+            if i == sel_in_page {
                 FillRect(hdc, &row, sel_brush);
                 SetTextColor(hdc, 0x00FF_FFFF);
             } else {
@@ -866,7 +928,7 @@ mod windows_ui {
         // SAFETY: Valid HWND; cached model is painted via WM_PAINT with double-buffered GDI.
         unsafe {
             if !state.is_null() {
-                (*state).candidate_count.store(model.candidates.len(), Ordering::SeqCst);
+                (*state).candidate_count.store(model.visible_candidates().len(), Ordering::SeqCst);
                 (*state).scale_bits.store(sf.to_bits(), Ordering::SeqCst);
                 if let Ok(mut cached) = (*state).cached.lock() {
                     cached.model = Some(model.clone());
@@ -891,7 +953,7 @@ mod windows_ui {
 
 #[cfg(target_os = "macos")]
 mod macos_ui {
-    use super::{ClickCallback, PopupModel, HEADER_HEIGHT, MAX_CANDIDATES, ROW_HEIGHT};
+    use super::{ClickCallback, PopupModel, HEADER_HEIGHT, PAGE_SIZE, ROW_HEIGHT};
     use crate::platform_ffi::macos::{
         cg_color, class_addMethod, cls, msg_convert_point, msg_id, msg_id_f64, msg_id_rect,
         msg_point, msg_void, msg_void_bool, msg_void_f64, msg_void_id, msg_void_isize,
@@ -919,7 +981,7 @@ mod macos_ui {
     pub struct MacPopupUi {
         panel: Id,
         header: Id,
-        rows: [(Id, Id); MAX_CANDIDATES],
+        rows: [(Id, Id); PAGE_SIZE],
     }
 
     impl Drop for MacPopupUi {
@@ -1100,7 +1162,7 @@ mod macos_ui {
             let header = make_label(zero, hdr_font, hdr_color);
             msg_void_id(content, sel("addSubview:"), header);
 
-            let mut rows = [(std::ptr::null_mut(), std::ptr::null_mut()); MAX_CANDIDATES];
+            let mut rows = [(std::ptr::null_mut(), std::ptr::null_mut()); PAGE_SIZE];
             for slot in &mut rows {
                 let row_view = msg_id_rect(
                     msg_id(cls("NSView"), sel("alloc")),
@@ -1133,7 +1195,7 @@ mod macos_ui {
     ) {
         if let Ok(mut guard) = MAC_CLICK_STATE.lock() {
             if let Some(ref mut st) = *guard {
-                st.candidate_count = model.candidates.len();
+                st.candidate_count = model.visible_candidates().len();
             }
         }
         unsafe {
@@ -1163,8 +1225,10 @@ mod macos_ui {
             let sel_fg = ns_color(0xff, 0xff, 0xff, 1.0);
             let normal_fg = ns_color(0xe2, 0xe8, 0xf0, 1.0);
 
+            let visible = model.visible_candidates();
+            let sel_in_page = model.selected_in_page();
             for (i, &(row_view, label)) in ui.rows.iter().enumerate() {
-                if let Some(cand) = model.candidates.get(i) {
+                if let Some(cand) = visible.get(i) {
                     msg_void_bool(row_view, sel("setHidden:"), false);
                     let row_y = HEADER_HEIGHT as f64 + (i as f64) * (ROW_HEIGHT as f64);
                     let row_frame = NSRect {
@@ -1184,7 +1248,7 @@ mod macos_ui {
                     );
 
                     let row_layer = msg_id(row_view, sel("layer"));
-                    if i == model.selected {
+                    if i == sel_in_page {
                         if !row_layer.is_null() {
                             msg_void_id(row_layer, sel("setBackgroundColor:"), sel_bg);
                         }
@@ -1224,24 +1288,44 @@ mod tests {
 
     #[test]
     fn popup_model_bounds_candidates_and_selection() {
-        let m = PopupModel::new(
-            "namaste".into(),
-            vec!["नमस्ते".into(), "नमश्ते".into(), "नमास्ते".into(), "नमस्त".into(), "नम्स्ते".into(), "extra".into()],
-            99,
-            false,
-        );
-        assert_eq!(m.candidates.len(), 5);
-        assert_eq!(m.selected, 4);
+        let mut many: Vec<String> = (1..=18).map(|i| format!("शब्द{i}")).collect();
+        many[0] = "नमस्ते".into();
+        let m = PopupModel::new("namaste".into(), many, 99, false);
+        assert_eq!(m.candidates.len(), MAX_CANDIDATES);
+        assert_eq!(m.selected, 14);
+        assert_eq!(m.page(), 2);
+        assert_eq!(m.page_count(), 3);
+        assert_eq!(m.page_start(), 10);
+        assert_eq!(m.selected_in_page(), 4);
+        assert_eq!(m.visible_candidates().len(), PAGE_SIZE);
+        assert_eq!(m.page_badge().as_deref(), Some("3/3"));
         assert!(!m.preeti);
         let (w, h) = m.dimensions();
         assert!(w >= 180 && h >= 150);
         let lines = m.format_lines();
         assert_eq!(lines.len(), 6);
         assert!(!lines[0].contains("Preeti"));
+        assert!(lines[0].contains("3/3"));
         assert!(lines[0].contains("Enter"));
         assert!(lines[5].starts_with("▸ 5."));
         assert!(!m.windows_header_text().contains("Preeti"));
+        assert!(m.windows_header_text().contains("3/3"));
         assert!(m.windows_header_text().contains("Enter"));
+        #[cfg(target_os = "linux")]
+        {
+            let markup = linux_ui::build_markup(&m);
+            assert!(markup.contains("3/3"), "Linux Pango header should show page badge: {markup}");
+        }
+
+        // Partial last page (12 items -> 3 pages, page 3 has 2 visible items)
+        let partial: Vec<String> = (1..=12).map(|i| format!("शब्द{i}")).collect();
+        let p = PopupModel::new("kam".into(), partial, 11, false);
+        assert_eq!(p.page(), 2);
+        assert_eq!(p.page_count(), 3);
+        assert_eq!(p.visible_candidates().len(), 2);
+        assert_eq!(p.selected_in_page(), 1);
+        assert_eq!(p.format_lines().len(), 3);
+        assert!(p.format_lines()[2].starts_with("▸ 2. शब्द12"));
     }
 
     #[test]

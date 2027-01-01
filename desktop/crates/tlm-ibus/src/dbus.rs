@@ -5,7 +5,7 @@
 
 use crate::config;
 use crate::engine::{
-    Action, IbusEngineState, PanelProperty, SharedEngine, MAX_CANDIDATES, PROP_STATE_CHECKED,
+    Action, IbusEngineState, PanelProperty, SharedEngine, PAGE_SIZE, PROP_STATE_CHECKED,
     PROP_STATE_UNCHECKED,
 };
 use std::collections::HashMap;
@@ -117,7 +117,7 @@ fn make_ibus_lookup_table(candidates: &[String], cursor: u32) -> OwnedVariant {
         .iter()
         .map(|c| Variant::from(make_ibus_text(c, false)))
         .collect();
-    let label_vals: Vec<Variant<'static>> = (1..=candidates.len())
+    let label_vals: Vec<Variant<'static>> = (1..=PAGE_SIZE)
         .map(|i| Variant::from(make_ibus_text(&i.to_string(), false)))
         .collect();
 
@@ -127,7 +127,7 @@ fn make_ibus_lookup_table(candidates: &[String], cursor: u32) -> OwnedVariant {
         Structure::builder()
             .add_field("IBusLookupTable")
             .add_field(empty_attachments())
-            .add_field(MAX_CANDIDATES as u32)
+            .add_field(PAGE_SIZE as u32)
             .add_field(cursor)
             .add_field(true)
             .add_field(true)
@@ -309,6 +309,12 @@ enum ContextRequest {
     CursorDown {
         reply: OneshotSender<Vec<Action>>,
     },
+    PageUp {
+        reply: OneshotSender<Vec<Action>>,
+    },
+    PageDown {
+        reply: OneshotSender<Vec<Action>>,
+    },
     Reset {
         reply: OneshotSender<Vec<Action>>,
     },
@@ -365,6 +371,12 @@ impl IbusEngineObject {
                         }
                         ContextRequest::CursorDown { reply } => {
                             reply.send(state.cursor_down());
+                        }
+                        ContextRequest::PageUp { reply } => {
+                            reply.send(state.page_up());
+                        }
+                        ContextRequest::PageDown { reply } => {
+                            reply.send(state.page_down());
                         }
                         ContextRequest::Reset { reply } => {
                             reply.send(state.reset());
@@ -525,11 +537,19 @@ impl IbusEngineObject {
     }
 
     async fn page_up(&self, #[zbus(signal_emitter)] emitter: SignalEmitter<'_>) {
-        self.cursor_up(emitter).await;
+        let actions = self
+            .call(|reply| ContextRequest::PageUp { reply })
+            .await
+            .unwrap_or_default();
+        self.emit_actions(&emitter, actions).await;
     }
 
     async fn page_down(&self, #[zbus(signal_emitter)] emitter: SignalEmitter<'_>) {
-        self.cursor_down(emitter).await;
+        let actions = self
+            .call(|reply| ContextRequest::PageDown { reply })
+            .await
+            .unwrap_or_default();
+        self.emit_actions(&emitter, actions).await;
     }
 
     async fn focus_in(&self, #[zbus(signal_emitter)] emitter: SignalEmitter<'_>) {
@@ -1189,5 +1209,11 @@ mod tests {
 
         let _ = std::fs::remove_file(&cp);
         let _ = std::fs::remove_file(&lp);
+    }
+
+    #[test]
+    fn lookup_table_serializes_15_candidates_with_page_size_five() {
+        let cands: Vec<String> = (1..=15).map(|i| format!("शब्द{i}")).collect();
+        let _tbl = make_ibus_lookup_table(&cands, 7);
     }
 }
