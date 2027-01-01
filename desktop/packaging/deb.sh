@@ -10,7 +10,11 @@ install -m755 "$ROOT/target/release/tlm-desktop" "$ROOT/target/release/tlm" "$P/
 if [ -f "$ROOT/target/release/tlm-ibus" ]; then
   install -m755 "$ROOT/target/release/tlm-ibus" "$P/usr/bin/"
 fi
-install -m644 "$ROOT"/data/{lex_ne.tsv,direct_ne.tsv,model.meta,s2s.tlmw} "$P/usr/share/tlm/"
+if [ ! -f "$ROOT/data/freq_ne.bin" ] || [ ! -s "$ROOT/data/freq_ne.bin" ]; then
+  echo "error: required model file missing or empty: $ROOT/data/freq_ne.bin" >&2
+  exit 1
+fi
+install -m644 "$ROOT"/data/{lex_ne.tsv,direct_ne.tsv,model.meta,s2s.tlmw,freq_ne.bin} "$P/usr/share/tlm/"
 if [ -f "$ROOT/data/subword_lm.tsv" ]; then
   install -m644 "$ROOT/data/subword_lm.tsv" "$P/usr/share/tlm/"
 fi
@@ -41,7 +45,7 @@ Depends: libc6, libx11-6, libxtst6, libxi6, libxdo3, libgtk-3-0, libayatana-appi
 Recommends: ibus
 Maintainer: Nikit Hamal <iamnikithamal@gmail.com>
 Description: Type Nepali in Roman letters, anywhere
- Offline Roman to Devanagari typing with the v8 model.
+ Offline Roman to Devanagari typing with the v11 model and frequency table (freq_ne.bin).
  Includes the native IBus engine (tlm-ibus) for pure Wayland and X11 sessions
  as well as the tlm-desktop tray app and tlm CLI.
 C
