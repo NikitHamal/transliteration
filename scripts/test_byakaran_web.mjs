@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { access, readFile } from 'node:fs/promises';
+import { constants as fsConstants } from 'node:fs';
 import {
   BYAKARAN_BASE_URL,
   BYAKARAN_CACHE,
@@ -227,6 +228,7 @@ test('ByakaranSession.load wires WasmByakaran and correctWithFallback falls back
 test('Public hygiene: Byakaran v0.1 manifests, scripts, and web files contain zero private/internal references', async () => {
   const files = [
     'scripts/byakaran-v0.1-manifest.json',
+    'scripts/build_byakaran_wasm.sh',
     'desktop/scripts/fetch-byakaran.sh',
     'docs/js/models.js',
     'docs/js/model-loader.js',
@@ -239,5 +241,66 @@ test('Public hygiene: Byakaran v0.1 manifests, scripts, and web files contain ze
     const content = await readFile(new URL(`../${rel}`, import.meta.url), 'utf8');
     const match = content.match(forbidden);
     assert.equal(match, null, `${rel} must not contain private/internal reference: ${match?.[0]}`);
+  }
+});
+
+test('Compiled docs/wasm/tlm_byakaran bundle initializes cleanly and is precached in docs/sw.js', async () => {
+  const swSrc = await readFile(new URL('../docs/sw.js', import.meta.url), 'utf8');
+  assert.ok(swSrc.includes("'wasm/tlm_byakaran.js'"), 'docs/sw.js must precache wasm/tlm_byakaran.js');
+  assert.ok(swSrc.includes("'wasm/tlm_byakaran_bg.wasm'"), 'docs/sw.js must precache wasm/tlm_byakaran_bg.wasm');
+
+  const wasmUrl = new URL('../docs/wasm/tlm_byakaran_bg.wasm', import.meta.url);
+  const wasmBytes = await readFile(wasmUrl);
+  assert.ok(wasmBytes.byteLength > 10_000, 'tlm_byakaran_bg.wasm must be a non-trivial compiled WASM binary');
+
+  const mod = await import('../docs/wasm/tlm_byakaran.js');
+  await mod.default({ module_or_path: wasmBytes });
+  assert.equal(typeof mod.WasmByakaran, 'function');
+  assert.equal(typeof mod.wasm_byakaran_guard, 'function');
+  assert.equal(typeof mod.wasm_verify_word_diffs, 'function');
+
+  // Verify pure-WASM helpers without model weights
+  assert.equal(mod.wasm_byakaran_guard('यो फूल राम्रो छ ।'), 'यो फूल राम्रो छ ।');
+  const diffReport = JSON.parse(mod.wasm_verify_word_diffs('यो फुल धेरै राम्रो छ ।', 'यो फूल धेरै राम्रो छ ।', null));
+  assert.equal(diffReport.verified_text, 'यो फूल धेरै राम्रो छ ।');
+
+  // End-to-end neural check when local model + tokenizer files are available
+  const modelPath = process.env.BYAKARAN_MODEL_PATH || '/tmp/byakaran-e2e/byakaran_v0.1_q4_b128_embq8.byk4';
+  const tokPath = process.env.BYAKARAN_TOKENIZER_PATH || '/tmp/byakaran-e2e/byakaran_v0.1_tokenizer.json';
+  const hasModel = await access(modelPath, fsConstants.R_OK).then(() => true).catch(() => false);
+  const hasTok = await access(tokPath, fsConstants.R_OK).then(() => true).catch(() => false);
+  if (hasModel && hasTok) {
+    const modelBytes = new Uint8Array(await readFile(modelPath));
+    const tokJson = await readFile(tokPath, 'utf8');
+    const storage = createMockCacheStorage([]);
+    const session = await ByakaranSession.load({
+      cacheStorage: storage,
+      wasmModule: mod,
+      fetchImpl: async (url) => {
+        if (url.endsWith('.byk4')) return new Response(modelBytes, { status: 200 });
+        return new Response(tokJson, { status: 200 });
+      },
+    });
+    try {
+      const fixed = await correctWithFallback({
+        text: 'यो फुल धेरै राम्रो छ ।',
+        session,
+        preset: 'balanced',
+      });
+      assert.equal(fixed.engine, 'byakaran-v0.1');
+      assert.equal(fixed.text, 'यो फूल धेरै राम्रो छ ।');
+      assert.equal(fixed.changed, true);
+
+      const clean = await correctWithFallback({
+        text: 'यो फूल धेरै राम्रो छ ।',
+        session,
+        preset: 'balanced',
+      });
+      assert.equal(clean.engine, 'byakaran-v0.1');
+      assert.equal(clean.text, 'यो फूल धेरै राम्रो छ ।');
+      assert.equal(clean.changed, false);
+    } finally {
+      session.dispose();
+    }
   }
 });
