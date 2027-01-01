@@ -16,7 +16,7 @@ mod texttools;
 
 pub use freqtab::FreqTab;
 pub use hybrid::{Hybrid, Kind, Ranked};
-pub use keys::{alt_roman, dkey, norm_roman, rkey};
+pub use keys::{alt_roman, dkey, norm_roman, norm_roman2, rkey};
 pub use lex::Lex;
 pub use lm::CompactLM;
 pub use preeti::{preeti_to_unicode, unicode_to_preeti};

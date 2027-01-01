@@ -412,6 +412,43 @@ fn is_english_v_word(w: &str) -> bool {
         || EN_V_CLUSTERS.iter().any(|cl| al.contains(cl))
 }
 
+/// Caps 3+ repeated ASCII letter runs to two characters to preserve Nepali digraphs/geminates (`aaako` -> `aako`, `pakkka` -> `pakka`).
+pub fn norm_roman2(w: &str) -> String {
+    let cs: Vec<char> = w.chars().collect();
+    let mut out = String::with_capacity(w.len());
+    let mut i = 0;
+    while i < cs.len() {
+        let mut j = i;
+        while j < cs.len() && cs[j] == cs[i] {
+            j += 1;
+        }
+        let run = j - i;
+        let keep = if run >= 3 && cs[i].is_ascii_alphabetic() { 2 } else { run };
+        for _ in 0..keep {
+            out.push(cs[i]);
+        }
+        i = j;
+    }
+    out
+}
+
+/// True when `w` contains a 3+ repeated ASCII letter run followed by at least one ASCII letter.
+pub(crate) fn has_non_trailing_run3(w: &str) -> bool {
+    let bs = w.as_bytes();
+    let mut i = 0;
+    while i < bs.len() {
+        let mut j = i;
+        while j < bs.len() && bs[j] == bs[i] {
+            j += 1;
+        }
+        if j - i >= 3 && bs[i].is_ascii_alphabetic() && j < bs.len() && bs[j].is_ascii_alphabetic() {
+            return true;
+        }
+        i = j;
+    }
+    false
+}
+
 /// Chat-style rewrites (`6` to `chh`/`chha`, `ye` to `ya`, `te` to `tya`, `v` to `bh`, `eo` to `yo`, `-ey` to `-e`, `-Cw` to `-Ca`, digit-suffix) so the model can score how people really text.
 pub fn alt_roman(w: &str) -> String {
     let bs = w.as_bytes();
@@ -449,6 +486,13 @@ pub fn alt_roman(w: &str) -> String {
             }
         }
         a = out;
+    }
+    let ab = a.as_bytes();
+    if ab.len() >= 3
+        && ab[ab.len() - 1] == ab[ab.len() - 2]
+        && matches!(ab[ab.len() - 1], b'a' | b'e' | b'i' | b'o' | b'u')
+    {
+        a.pop();
     }
     if a.chars().count() >= 4 {
         let b = a.as_bytes();
@@ -644,6 +688,34 @@ mod tests {
         assert_eq!(rkey("gyan"), dkey("ज्ञान"));
         assert_eq!(rkey("bigyan"), dkey("विज्ञान"));
         assert_eq!(rkey("haroo"), dkey("हरू"));
+
+        // 2-char capped collapse for 3+ runs & non-trailing detection
+        assert_eq!(norm_roman2("aaako"), "aako");
+        assert_eq!(norm_roman2("pakkka"), "pakka");
+        assert_eq!(norm_roman2("paaako"), "paako");
+        assert_eq!(norm_roman2("chhhha"), "chha");
+        assert_eq!(norm_roman2("merooo"), "meroo");
+        assert_eq!(norm_roman2("paraaaa"), "paraa");
+        assert_eq!(norm_roman2("phool"), "phool");
+        assert!(has_non_trailing_run3("aaako"));
+        assert!(has_non_trailing_run3("pakkka"));
+        assert!(has_non_trailing_run3("paaako"));
+        assert!(!has_non_trailing_run3("merooo"));
+        assert!(!has_non_trailing_run3("paraaaa"));
+
+        // 2x trailing-vowel expansion in alt_roman
+        assert_eq!(alt_roman("hoo"), "ho");
+        assert_eq!(alt_roman("yoo"), "yo");
+        assert_eq!(alt_roman("kastoo"), "kasto");
+        assert_eq!(alt_roman("estoo"), "esto");
+        assert_eq!(alt_roman("chaiyoo"), "chaiyo");
+        assert_eq!(alt_roman("haii"), "hai");
+        assert_eq!(alt_roman("yeii"), "yei");
+        assert_eq!(alt_roman("vayenaa"), "bhayena");
+        assert_eq!(alt_roman("laagxaa"), "laagxa");
+        assert_eq!(alt_roman("hunnaa"), "hunna");
+        assert_eq!(alt_roman("thyoo"), "thyo");
+        assert_eq!(alt_roman("aa"), "aa");
     }
 
     #[test]
