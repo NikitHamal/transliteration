@@ -805,7 +805,7 @@ function escapeHtml(text) {
 }
 
 export function buildHtmlDocument(text, { dir = 'fwd', preserveHtml = false } = {}) {
-  const isPreeti = dir === 'uni2preeti';
+  const isPreeti = dir === 'uni2preeti' || dir === 'rom2preeti';
   const fontFamily = isPreeti
     ? "'Preeti', monospace"
     : "'Noto Sans Devanagari', system-ui, -apple-system, sans-serif";
