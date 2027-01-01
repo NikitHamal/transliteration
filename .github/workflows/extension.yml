@@ -3,7 +3,7 @@ name: Extension and package
 on:
   push:
     branches: [main]
-    paths: ['extension/**', 'packages/**', 'docs/tlm.js', 'docs/js/guard.js', 'docs/js/compose-context.js', 'docs/js/tools.js', 'docs/js/cheatsheet-data.js', 'docs/js/keyboard-data.js', 'docs/js/gguf-session.js', 'docs/wasm/**', 'scripts/build_*.mjs', '.github/workflows/extension.yml']
+    paths: ['extension/**', 'packages/**', 'docs/tlm.js', 'docs/js/guard.js', 'docs/js/compose-context.js', 'docs/js/tools.js', 'docs/js/cheatsheet-data.js', 'docs/js/keyboard-data.js', 'docs/js/keyboard-controller.js', 'docs/js/gguf-session.js', 'docs/wasm/**', 'scripts/build_*.mjs', '.github/workflows/extension.yml']
     tags: ['v*']
   workflow_dispatch:
 

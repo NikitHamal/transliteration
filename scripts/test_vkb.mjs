@@ -16,6 +16,8 @@ import {
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const contentJs = fs.readFileSync(path.join(ROOT, 'extension/content.js'), 'utf8');
 const bgJs = fs.readFileSync(path.join(ROOT, 'extension/background.js'), 'utf8');
+const kbdCtrlSrc = fs.readFileSync(path.join(ROOT, 'docs/js/keyboard-controller.js'), 'utf8').replace(/^export\s+/gm, '');
+const kbdCtrlClassic = `(() => {\n${kbdCtrlSrc.trimEnd()}\nglobalThis.__tlmKeyboardController = { createKeyboardController, keyAriaLabel, keyTitle };\n})();\n`;
 
 const VKB_DATA = { VKB_TABS, MATRA_STRIP, TRADITIONAL_LAYOUT, PHONETIC_LAYOUT, SYMBOLS_LAYOUT };
 
@@ -448,7 +450,8 @@ function createTabEnv({
     sandbox.top = frameId === 0 ? sandbox : {};
     sandbox.globalThis = sandbox;
 
-    vm.runInNewContext(contentJs, sandbox, { filename: `extension/content.js#frame-${frameId}` });
+    vm.runInNewContext(kbdCtrlClassic, sandbox, { filename: `extension/engine/keyboard-controller.js#frame-${frameId}` });
+    vm.runInContext(contentJs, vm.createContext(sandbox), { filename: `extension/content.js#frame-${frameId}` });
 
     const frameHandle = {
       frameId,
@@ -740,6 +743,13 @@ test('shadow DOM ARIA attributes and Hinglish/Nepali header labels match web app
   }
 
   assert.equal(rowsEl.getAttribute('role'), 'tabpanel');
+  assert.ok(rowsEl.id, 'tabpanel must have an id');
+  assert.equal(rowsEl.getAttribute('aria-labelledby'), tabBtns[0].id);
+  for (const b of tabBtns) {
+    assert.ok(b.id, 'tab button must have an id');
+    assert.equal(b.getAttribute('aria-controls'), rowsEl.id);
+    assert.equal(b.getAttribute('tabindex'), '-1');
+  }
   assert.equal(grip.textContent, '⋮⋮ नेपाली');
   assert.equal(pill.textContent, '⌨ नेपाली');
 
@@ -747,6 +757,75 @@ test('shadow DOM ARIA attributes and Hinglish/Nepali header labels match web app
   await env.setStorage({ lang: 'hi' });
   assert.equal(grip.textContent, '⋮⋮ हिन्दी');
   assert.equal(pill.textContent, '⌨ हिन्दी');
+
+  top.dispose();
+});
+
+test('extension Shadow DOM exposes all ariaLabel entries, aria-hidden spans, and identical tab/shift transitions', async () => {
+  const env = createTabEnv({ initialStorage: { vkb: true, lang: 'ne' } });
+  const top = env.mountFrame(0);
+  await env.flush();
+
+  const sr = top.getVkbShadow();
+  const tabBtns = sr.querySelectorAll('.tab');
+  const matrasEl = sr.querySelector('.matras');
+  const rowsEl = sr.querySelector('.rows');
+  const shiftBtn = sr.querySelector('.sh');
+
+  // Traditional (base): matras visible, shift visible & unpressed
+  assert.equal(matrasEl.hidden, false);
+  assert.equal(shiftBtn.hidden, false);
+  assert.equal(shiftBtn.getAttribute('aria-pressed'), 'false');
+  assert.equal(rowsEl.getAttribute('aria-labelledby'), tabBtns[0].id);
+
+  // Toggle Shift on Traditional -> verifies all 6 ariaLabel entries in TRADITIONAL_LAYOUT.shift
+  clickButton(shiftBtn);
+  await env.flush();
+  assert.equal(shiftBtn.getAttribute('aria-pressed'), 'true');
+  assert.equal(shiftBtn.classList.contains('on'), true);
+
+  const expectedTradShiftAria = TRADITIONAL_LAYOUT.shift.flat().filter((k) => k.ariaLabel);
+  const tradShiftKeys = sr.querySelectorAll('.k');
+  for (const k of expectedTradShiftAria) {
+    const btn = tradShiftKeys.find((b) => b.dataset.dev === k.dev);
+    assert.ok(btn, `expected shift key ${k.dev} in Shadow DOM`);
+    assert.equal(btn.getAttribute('aria-label'), k.ariaLabel);
+    assert.equal(btn.getAttribute('title'), `${k.dev} — ${k.ariaLabel}`);
+    assert.equal(btn.getAttribute('tabindex'), '-1');
+    const devSpan = btn.querySelector('.d');
+    const hintSpan = btn.querySelector('.h');
+    assert.equal(devSpan.getAttribute('aria-hidden'), 'true');
+    if (k.hint) assert.equal(hintSpan.getAttribute('aria-hidden'), 'true');
+  }
+
+  // Switch to Phonetic: matras visible, shift hidden, aria-labelledby updates
+  clickButton(tabBtns[1]);
+  await env.flush();
+  assert.equal(tabBtns[1].getAttribute('aria-selected'), 'true');
+  assert.equal(rowsEl.getAttribute('aria-labelledby'), tabBtns[1].id);
+  assert.equal(matrasEl.hidden, false);
+  assert.equal(shiftBtn.hidden, true);
+
+  // Switch to Matras & Symbols: matras hidden, shift hidden, all 30 SYMBOLS_LAYOUT ariaLabel entries present
+  clickButton(tabBtns[2]);
+  await env.flush();
+  assert.equal(tabBtns[2].getAttribute('aria-selected'), 'true');
+  assert.equal(rowsEl.getAttribute('aria-labelledby'), tabBtns[2].id);
+  assert.equal(matrasEl.hidden, true);
+  assert.equal(shiftBtn.hidden, true);
+
+  const expectedSymbolsAria = SYMBOLS_LAYOUT.flat().filter((k) => k.ariaLabel);
+  assert.equal(expectedTradShiftAria.length + expectedSymbolsAria.length, 37, 'expected all 37 ariaLabel entries in keyboard-data.js');
+  const symKeys = sr.querySelectorAll('.k');
+  for (const k of expectedSymbolsAria) {
+    const btn = symKeys.find((b) => b.dataset.dev === k.dev);
+    assert.ok(btn, `expected symbol key ${k.dev} in Shadow DOM`);
+    assert.equal(btn.getAttribute('aria-label'), k.ariaLabel);
+    assert.equal(btn.getAttribute('title'), `${k.dev} — ${k.ariaLabel}`);
+    assert.equal(btn.getAttribute('tabindex'), '-1');
+    assert.equal(btn.querySelector('.d').getAttribute('aria-hidden'), 'true');
+    if (k.hint) assert.equal(btn.querySelector('.h').getAttribute('aria-hidden'), 'true');
+  }
 
   top.dispose();
 });

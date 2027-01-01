@@ -16,7 +16,7 @@
       if (scrollRaf) { cancelAnimationFrame(scrollRaf); scrollRaf = 0; }
       endVkbDrag();
       try { host && host.remove(); toastHost && toastHost.remove(); vkbHost && vkbHost.remove(); mirrorDiv && mirrorDiv.remove(); } catch { /* gone */ }
-      vkbHost = vkbRoot = vkbPanel = vkbPill = lastEditable = null;
+      vkbHost = vkbRoot = vkbPanel = vkbPill = vkbCtrl = lastEditable = null;
       vkbMinimized = false;
       vkbTargetFrameId = null;
       mirrorDiv = mirrorSpan = mirrorText = mirrorEl = null;
@@ -58,7 +58,10 @@
     if (!vkbDragOff && isValidVkbPos(v.vkbPos)) vkbPos = { x: v.vkbPos.x, y: v.vkbPos.y };
     if (!first && was !== S.enabled && document.hasFocus()) toast(toggleMsg());
     first = false; if (!active()) { st.last = null; clear(); }
-    if (vkbRoot && (prevLang !== S.lang || prevTab !== vkbTab)) renderVkb();
+    if (vkbRoot && (prevLang !== S.lang || prevTab !== vkbTab)) {
+      if (vkbCtrl && prevTab !== vkbTab) vkbCtrl.setTab(vkbTab, { silent: true });
+      renderVkb();
+    }
     syncVkb();
   }).catch(() => {});
   load(); chrome.storage.onChanged.addListener(load);
@@ -140,6 +143,7 @@
     shouldSkipNumeralConversion = () => false,
   } = globalThis.__tlmGuard || {};
   const VKB_DATA = globalThis.__tlmKeyboardData || null;
+  const VKB_CTRL = globalThis.__tlmKeyboardController || null;
   const {
     DEVA_RE = /[\u0900-\u097F]/,
     contextWordsBefore = () => [],
@@ -584,8 +588,8 @@
   const barOpen = () => !!((barEl && barEl.style.display === 'flex') || (renderRaf && (S.bar || (st.reconv && st.reconv.mode === 'open')) && st.el && (st.word || st.reconv)));
 
   // ---------------------------------------------------------------- floating virtual keyboard (closed shadow root)
-  let vkbHost = null, vkbRoot = null, vkbPanel = null, vkbPill = null, lastEditable = null;
-  let vkbTab = 'traditional', vkbShift = false, vkbPos = null, vkbDragOff = null, vkbMinimized = false;
+  let vkbHost = null, vkbRoot = null, vkbPanel = null, vkbPill = null, vkbCtrl = null, lastEditable = null;
+  let vkbTab = 'traditional', vkbPos = null, vkbDragOff = null, vkbMinimized = false;
   let vkbTargetFrameId = null;
   const VKB_NO_TARGET_MSG = 'Click a text field first to type with the virtual keyboard';
   const VKB_TAB_IDS = new Set(['traditional', 'phonetic', 'symbols']);
@@ -593,7 +597,7 @@
   const isValidVkbPos = (pos) => !!(pos && typeof pos === 'object' && typeof pos.x === 'number' && typeof pos.y === 'number' && Number.isFinite(pos.x) && Number.isFinite(pos.y));
   const vkbGripText = () => (S.lang === 'hi' ? '⋮⋮ हिन्दी' : '⋮⋮ नेपाली');
   const vkbPillText = () => (S.lang === 'hi' ? '⌨ हिन्दी' : '⌨ नेपाली');
-  const vkbSupported = () => window === window.top && location.protocol !== 'chrome-extension:' && !!VKB_DATA;
+  const vkbSupported = () => window === window.top && location.protocol !== 'chrome-extension:' && !!VKB_DATA && !!VKB_CTRL;
   function endVkbDrag() {
     if (vkbDragOff) { vkbDragOff(); vkbDragOff = null; }
   }
@@ -775,24 +779,35 @@
     const hdr = vkbRoot.querySelector('.hdr');
     const tabsEl = vkbRoot.querySelector('.tabs');
     const matrasEl = vkbRoot.querySelector('.matras');
+    const rowsEl = vkbRoot.querySelector('.rows');
+    const shiftBtn = vkbRoot.querySelector('.sh');
     const minBtn = vkbRoot.querySelector('.min');
     const closeBtn = vkbRoot.querySelector('.x');
 
-    for (const t of VKB_DATA.VKB_TABS) {
-      const b = document.createElement('button');
-      b.type = 'button'; b.className = 'tab'; b.dataset.tab = t.id; b.textContent = t.label;
-      b.setAttribute('role', 'tab');
-      b.tabIndex = -1;
-      b.setAttribute('aria-selected', String(t.id === vkbTab));
-      tabsEl.appendChild(b);
-    }
-    for (const m of VKB_DATA.MATRA_STRIP) {
-      const b = document.createElement('button');
-      b.type = 'button'; b.className = 'm'; b.dataset.dev = m.dev; b.title = m.label; b.textContent = m.dev;
-      b.tabIndex = -1;
-      b.setAttribute('aria-label', m.label);
-      matrasEl.appendChild(b);
-    }
+    vkbCtrl = VKB_CTRL.createKeyboardController({
+      data: VKB_DATA,
+      elements: { tabsEl, matrasEl, matraWrapEl: matrasEl, rowsEl, shiftBtn },
+      classes: {
+        tab: 'tab',
+        active: 'on',
+        matra: 'm',
+        row: 'row',
+        narrow: 'narrow',
+        key: 'k',
+        dev: 'd',
+        hint: 'h',
+      },
+      initialTab: vkbTab,
+      rovingTabindex: false,
+      onChar: (dev) => vkbInsertText(dev),
+      onTabChange: (nextTab) => {
+        vkbTab = nextTab;
+        try { chrome.storage.local.set({ vkbTab }); } catch { /* orphaned */ }
+      },
+      onRender: () => {
+        if (vkbPos && vkbPanel && vkbPanel.classList.contains('show')) applyVkbPos();
+      },
+    });
 
     vkbPanel.addEventListener('mousedown', (e) => { e.preventDefault(); });
     vkbPill.addEventListener('mousedown', (e) => { e.preventDefault(); });
@@ -858,61 +873,20 @@
         try { chrome.storage.local.set({ vkb: false }); } catch { /* orphaned */ }
         return;
       }
-      if (btn.dataset.tab) {
-        vkbTab = btn.dataset.tab;
-        renderVkb();
-        try { chrome.storage.local.set({ vkbTab }); } catch { /* orphaned */ }
-        return;
-      }
-      if (btn.dataset.dev) { vkbInsertText(btn.dataset.dev); return; }
       const act = btn.dataset.act;
-      if (act === 'shift') { vkbShift = !vkbShift; renderVkb(); }
-      else if (act === 'space') vkbSpace();
+      if (act === 'space') vkbSpace();
       else if (act === 'bksp') vkbBackspace();
       else if (act === 'enter') vkbEnter();
     });
 
     (document.documentElement || document).appendChild(vkbHost);
-    renderVkb();
   }
   function renderVkb() {
-    if (!vkbRoot || !VKB_DATA) return;
+    if (!vkbRoot || !vkbCtrl) return;
     const grip = vkbRoot.querySelector('.grip');
     if (grip) grip.textContent = vkbGripText();
     if (vkbPill) vkbPill.textContent = vkbPillText();
-    const isTrad = vkbTab === 'traditional';
-    vkbRoot.querySelectorAll('.tab').forEach((b) => {
-      const on = b.dataset.tab === vkbTab;
-      b.classList.toggle('on', on);
-      b.setAttribute('aria-selected', String(on));
-    });
-    vkbRoot.querySelector('.matras').hidden = vkbTab === 'symbols';
-    const sh = vkbRoot.querySelector('.sh');
-    sh.hidden = !isTrad;
-    sh.classList.toggle('on', isTrad && vkbShift);
-    sh.setAttribute('aria-pressed', String(isTrad && vkbShift));
-
-    const rows = isTrad
-      ? (vkbShift ? VKB_DATA.TRADITIONAL_LAYOUT.shift : VKB_DATA.TRADITIONAL_LAYOUT.base)
-      : (vkbTab === 'phonetic' ? VKB_DATA.PHONETIC_LAYOUT : VKB_DATA.SYMBOLS_LAYOUT);
-    const rowsEl = vkbRoot.querySelector('.rows');
-    rowsEl.textContent = '';
-    for (const row of rows) {
-      const rEl = document.createElement('div');
-      rEl.className = 'row' + (isTrad && row.length === 7 ? ' narrow' : '');
-      rEl.style.setProperty('--cols', String(row.length));
-      for (const k of row) {
-        const b = document.createElement('button');
-        b.type = 'button'; b.className = 'k'; b.dataset.dev = k.dev; b.tabIndex = -1;
-        if (k.hint) b.title = `${k.dev} (${k.hint})`;
-        const d = document.createElement('span'); d.className = 'd'; d.textContent = k.dev;
-        b.appendChild(d);
-        if (k.hint) { const h = document.createElement('span'); h.className = 'h'; h.textContent = k.hint; b.appendChild(h); }
-        rEl.appendChild(b);
-      }
-      rowsEl.appendChild(rEl);
-    }
-    if (vkbPos && vkbPanel && vkbPanel.classList.contains('show')) applyVkbPos();
+    vkbCtrl.render();
   }
   function syncVkb() {
     if (!vkbSupported()) return;

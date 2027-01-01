@@ -68,28 +68,55 @@ test('classic IIFE wrapper mirrors docs/js/keyboard-data.js and supports idempot
   assert.deepEqual(JSON.parse(JSON.stringify(d.SYMBOLS_LAYOUT)), SYMBOLS_LAYOUT);
 });
 
-test('web and extension entry points wire keyboard-data.js, keyboard.js, and popup controls', () => {
+test('classic IIFE wrapper mirrors docs/js/keyboard-controller.js and supports idempotent re-injection', () => {
+  const src = fs.readFileSync(path.join(ROOT, 'docs/js/keyboard-controller.js'), 'utf8').replace(/^export\s+/gm, '');
+  assert.doesNotMatch(src, /^\s*import\s+/m, 'keyboard-controller.js must remain zero-dependency with no import statements');
+  const classic = `(() => {\n${src.trimEnd()}\nglobalThis.__tlmKeyboardController = { createKeyboardController, keyAriaLabel, keyTitle };\n})();\n`;
+
+  const sandbox = {};
+  const ctx = vm.createContext(sandbox);
+  vm.runInContext(classic, ctx, { filename: 'extension/engine/keyboard-controller.js' });
+  // Second injection (extension reload) must not throw
+  vm.runInContext(classic, ctx, { filename: 'extension/engine/keyboard-controller.js' });
+
+  const c = sandbox.__tlmKeyboardController;
+  assert.ok(c, 'globalThis.__tlmKeyboardController should be defined');
+  assert.equal(typeof c.createKeyboardController, 'function');
+  assert.equal(typeof c.keyAriaLabel, 'function');
+  assert.equal(typeof c.keyTitle, 'function');
+  assert.equal(c.keyAriaLabel({ dev: 'क्ष', hint: 'ksh', ariaLabel: 'ksha' }), 'ksha');
+  assert.equal(c.keyTitle({ dev: 'क्ष', hint: 'ksh', ariaLabel: 'ksha' }), 'क्ष — ksha');
+});
+
+test('web and extension entry points wire keyboard-data.js, keyboard-controller.js, keyboard.js, and popup controls', () => {
   const sw = fs.readFileSync(path.join(ROOT, 'docs/sw.js'), 'utf8');
   assert.match(sw, /'js\/keyboard-data\.js'/);
+  assert.match(sw, /'js\/keyboard-controller\.js'/);
   assert.match(sw, /'js\/keyboard\.js'/);
 
   const yml = fs.readFileSync(path.join(ROOT, '.github/workflows/extension.yml'), 'utf8');
   assert.match(yml, /'docs\/js\/keyboard-data\.js'/);
+  assert.match(yml, /'docs\/js\/keyboard-controller\.js'/);
 
   const buildPkg = fs.readFileSync(path.join(ROOT, 'scripts/build_package.mjs'), 'utf8');
   assert.match(buildPkg, /engine\/keyboard-data\.js/);
+  assert.match(buildPkg, /engine\/keyboard-controller\.js/);
 
   const manifest = JSON.parse(fs.readFileSync(path.join(ROOT, 'extension/manifest.json'), 'utf8'));
   const jsList = manifest.content_scripts[0].js;
   assert.ok(jsList.includes('engine/keyboard-data.js'));
-  assert.ok(jsList.indexOf('engine/keyboard-data.js') < jsList.indexOf('content.js'));
+  assert.ok(jsList.includes('engine/keyboard-controller.js'));
+  assert.ok(jsList.indexOf('engine/keyboard-data.js') < jsList.indexOf('engine/keyboard-controller.js'));
+  assert.ok(jsList.indexOf('engine/keyboard-controller.js') < jsList.indexOf('content.js'));
 
   const bg = fs.readFileSync(path.join(ROOT, 'extension/background.js'), 'utf8');
   assert.match(bg, /'engine\/keyboard-data\.js'/);
+  assert.match(bg, /'engine\/keyboard-controller\.js'/);
 
   const popupHtml = fs.readFileSync(path.join(ROOT, 'extension/popup.html'), 'utf8');
   assert.match(popupHtml, /id="vkb"/);
-  assert.ok(popupHtml.indexOf('<script src="engine/keyboard-data.js"></script>') < popupHtml.indexOf('<script src="content.js"></script>'));
+  assert.ok(popupHtml.indexOf('<script src="engine/keyboard-data.js"></script>') < popupHtml.indexOf('<script src="engine/keyboard-controller.js"></script>'));
+  assert.ok(popupHtml.indexOf('<script src="engine/keyboard-controller.js"></script>') < popupHtml.indexOf('<script src="content.js"></script>'));
 
   const popupJs = fs.readFileSync(path.join(ROOT, 'extension/popup.js'), 'utf8');
   assert.match(popupJs, /'vkb'/);
