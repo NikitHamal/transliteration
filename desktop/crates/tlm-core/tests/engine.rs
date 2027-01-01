@@ -183,3 +183,31 @@ fn load_dir_without_freq_tab_succeeds_with_fallback() {
     assert!(!e.has_freq_tab(), "engine without freq_ne.bin should report has_freq_tab() == false");
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn danda_devl_and_nepali_abbreviation_guards() {
+    let e = Engine::bundled();
+    // Devanagari numbered lists
+    assert_eq!(
+        e.convert_text("१. पहिलो बुँदा २. दोस्रो बुँदा"),
+        "१. पहिलो बुँदा २. दोस्रो बुँदा"
+    );
+    // ASCII numbered lists with Devanagari digits
+    assert_eq!(
+        e.convert_text("1. pahilo kura 2. dosro kura"),
+        "१. पहिलो कुरा २. दोस्रो कुरा"
+    );
+    // Single-token Nepali abbreviations
+    for abbrev in ["डा.", "प्रा.", "ई.", "रू.", "रु.", "सं.", "पं.", "नं.", "पृ.", "स्व."] {
+        assert_eq!(e.convert_text(abbrev), abbrev, "{abbrev}");
+    }
+    assert_eq!(e.convert_text("डा. शर्मा"), "डा. शर्मा");
+    // Dotted Devanagari initialisms
+    assert_eq!(e.convert_text("वि.सं."), "वि.सं.");
+    assert_eq!(e.convert_text("वि.सं. २०८०"), "वि.सं. २०८०");
+    assert_eq!(e.convert_text("ने.क.पा."), "ने.क.पा.");
+    // Standard sentence-final periods (including spaced period)
+    assert_eq!(e.convert_text("म घर जान्छु."), "म घर जान्छु।");
+    assert_eq!(e.convert_text("ghar ."), "घर ।");
+    assert_eq!(e.convert_text("ghar\n."), "घर\n.");
+}

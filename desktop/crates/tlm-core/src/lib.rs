@@ -27,6 +27,40 @@ use std::path::Path;
 use std::sync::Arc;
 
 const DEV_DIGITS: [char; 10] = ['०', '१', '२', '३', '४', '५', '६', '७', '८', '९'];
+const NE_ABBREV: &[&str] = &["डा", "प्रा", "ई", "रू", "रु", "सं", "पं", "नं", "पृ", "स्व"];
+
+fn is_devl(c: char) -> bool {
+    matches!(c, '\u{0900}'..='\u{0963}' | '\u{0971}'..='\u{097F}')
+}
+
+fn prev_nonws_run(segs: &[post::Seg]) -> String {
+    let mut start = segs.len();
+    while start > 0 && !segs[start - 1].out.is_empty() && !segs[start - 1].out.chars().all(|c| c.is_whitespace()) {
+        start -= 1;
+    }
+    let mut run = String::new();
+    for g in &segs[start..] {
+        run.push_str(&g.out);
+    }
+    run
+}
+
+fn is_nepali_abbrev(run: &str) -> bool {
+    if run.is_empty() {
+        return false;
+    }
+    if NE_ABBREV.contains(&run) {
+        return true;
+    }
+    let mut parts = 0usize;
+    for part in run.split('.') {
+        if part.is_empty() || !part.chars().all(is_devl) {
+            return false;
+        }
+        parts += 1;
+    }
+    parts >= 2
+}
 
 /// Converts an ASCII digit (`'0'`..=`'9'`) to its Devanagari numeral (`'०'`..=`'९'`).
 pub const fn ascii_digit_to_devanagari(c: char) -> Option<char> {
@@ -292,9 +326,17 @@ impl Engine {
                 segs.push(post::Seg { src: tok.clone(), out, word: false });
             } else if tok == "." {
                 let nxt_ws = raw_toks.get(idx + 1).is_none_or(|(n, _)| n.chars().all(|c| c.is_whitespace()));
-                let prev_deva = segs.iter().rev().find(|g| !g.out.chars().all(|c| c.is_whitespace()))
-                    .is_some_and(|g| g.out.chars().last().is_some_and(|p| ('\u{0900}'..='\u{097F}').contains(&p)));
-                let out = if nxt_ws && prev_deva { "।".to_string() } else { ".".to_string() };
+                let prev_devl = segs
+                    .iter()
+                    .rev()
+                    .take_while(|g| !g.out.contains('\n'))
+                    .find(|g| !g.out.chars().all(|c| c.is_whitespace()))
+                    .is_some_and(|g| g.out.chars().last().is_some_and(is_devl));
+                let out = if nxt_ws && prev_devl && !is_nepali_abbrev(&prev_nonws_run(&segs)) {
+                    "।".to_string()
+                } else {
+                    ".".to_string()
+                };
                 segs.push(post::Seg { src: tok.clone(), out, word: false });
             } else {
                 segs.push(post::Seg { src: tok.clone(), out: tok.clone(), word: false });

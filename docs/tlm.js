@@ -64,6 +64,18 @@ const SENTENCE_CACHE_MAX = 512;
 const EN_CONTRACTION_RE = /^(?:[a-z]+n't+|[a-z]+'(?:s+|m+|re+|ve+|ll+|d+)|y'a+ll+)$/;
 const DEVA = /[\u0900-\u097F]/;
 const DEVL = /[\u0900-\u0963\u0971-\u097F]/;
+const NE_ABBREV = new Set(['डा', 'प्रा', 'ई', 'रू', 'रु', 'सं', 'पं', 'नं', 'पृ', 'स्व']);
+const DOTTED_DEVL_RE = /^[\u0900-\u0963\u0971-\u097F]+(?:\.[\u0900-\u0963\u0971-\u097F]+)+$/;
+function prevNonWsRun(segs) {
+  let start = segs.length;
+  while (start > 0 && segs[start - 1].out && !/^\s+$/.test(segs[start - 1].out)) start--;
+  let run = '';
+  for (let j = start; j < segs.length; j++) run += segs[j].out;
+  return run;
+}
+function isNepaliAbbrev(run) {
+  return !!run && (NE_ABBREV.has(run) || DOTTED_DEVL_RE.test(run));
+}
 const SUBJ1P = new Set(['हामी', 'हामीले']), SUBJ1S = new Set(['म', 'मैले']), SUBJ2 = new Set(['तिमी', 'तिमीले']);
 const RESET = new Set(['ऊ', 'उनी', 'उसले', 'उनले', 'यसले', 'त्यसले', 'तिनीहरू', 'उनीहरू', 'यो', 'त्यो', 'तपाईं', 'तपाईंले']);
 const FSM_CONS = new Set([...'कखगघङचछजझञटठडढणतथदधनपफबभमयरलवशषसहळ']), FSM_IV = new Set([...'अआइईउऊऋएऐओऔ']), FSM_M = new Set([...'ािीुूृेैोौॉ']);
@@ -1412,7 +1424,7 @@ export class Transliterator {
         while (p >= start && text[p] !== '\n' && /\s/.test(text[p])) p--;
         if (p < start) continue;
         let canSplit = false;
-        if (DEVA.test(text[p])) {
+        if (DEVL.test(text[p])) {
           canSplit = true;
         } else if (wordChar.test(text[p])) {
           let wStart = p;
@@ -1482,7 +1494,7 @@ export class Transliterator {
       } else if (/^\d+(?:[.,]\d+)*$/.test(t) && lang === 'ne') segs.push({ src: t, out: t.replace(/\d/g, (d) => DEV_DIGITS[+d]), word: false });
       else if (t === '.') {
         const nxt = i + 1 < toks.length ? toks[i + 1] : ''; let prev = ''; for (let j = segs.length - 1; j >= 0; j--) { if (segs[j].out.includes('\n')) break; if (!/^\s+$/.test(segs[j].out)) { prev = segs[j].out; break; } }
-        segs.push({ src: t, out: (nxt === '' || /^\s+$/.test(nxt)) && prev && DEVA.test(prev.slice(-1)) ? '।' : t, word: false });
+        segs.push({ src: t, out: (nxt === '' || /^\s+$/.test(nxt)) && prev && DEVL.test(prev.slice(-1)) && !isNepaliAbbrev(prevNonWsRun(segs)) ? '।' : t, word: false });
       } else segs.push({ src: t, out: t, word: false });
     }
     if (mode !== 'byakaran' || lang !== 'ne') return { res: segs, wordCount };
