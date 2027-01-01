@@ -127,6 +127,8 @@
 
   const WORD_RE = /[A-Za-z][A-Za-z0-9']*$/;
   const SKIP_TYPES = new Set(['password', 'email', 'url', 'number', 'tel', 'date', 'time', 'color', 'range', 'file', 'checkbox', 'radio', 'hidden']);
+  const SKIP_INPUT_MODES = new Set(['numeric', 'decimal', 'tel', 'email', 'url']);
+  const SKIP_AUTOCOMPLETE = new Set(['one-time-code', 'cc-number', 'cc-exp', 'cc-exp-month', 'cc-exp-year', 'cc-csc', 'tel', 'tel-national', 'tel-country-code', 'postal-code', 'email', 'username', 'current-password', 'new-password']);
   const CODE_ED = '.monaco-editor,.cm-editor,.CodeMirror,.ace_editor,.jp-CodeCell,[data-language]';
   const DELIMS = new Set([' ', 'Enter', 'Tab', ',', '.', '!', '?', ';', ':', ')', '(', '"', '-']);
   const DEV_DIGITS = '०१२३४५६७८९';
@@ -135,6 +137,7 @@
     isGuardedSpan = () => false,
     isSchemePrefix = () => false,
     isWwwPrefix = () => false,
+    shouldSkipNumeralConversion = () => false,
   } = globalThis.__tlmGuard || {};
   const VKB_DATA = globalThis.__tlmKeyboardData || null;
   const {
@@ -181,13 +184,29 @@
     }
     return cur || null;
   }
+  function inputModeOf(el) {
+    const raw = (el && (el.inputMode || (typeof el.getAttribute === 'function' && el.getAttribute('inputmode')))) || '';
+    return String(raw).trim().toLowerCase();
+  }
+  function hasSkippedAutocomplete(el) {
+    const raw = (el && (el.autocomplete || (typeof el.getAttribute === 'function' && el.getAttribute('autocomplete')))) || '';
+    const s = String(raw).trim().toLowerCase();
+    if (!s) return false;
+    for (const tok of s.split(/\s+/)) {
+      if (SKIP_AUTOCOMPLETE.has(tok)) return true;
+    }
+    return false;
+  }
   function editableOf(t) {
     if (isWorkspaceIframe()) return null;
     if (!(t instanceof Element)) return null;
-    if (t instanceof HTMLTextAreaElement) return t.readOnly || t.disabled ? null : t;
-    if (t instanceof HTMLInputElement) return !SKIP_TYPES.has((t.type || 'text').toLowerCase()) && !t.readOnly && !t.disabled ? t : null;
+    if (t instanceof HTMLTextAreaElement) return t.readOnly || t.disabled || SKIP_INPUT_MODES.has(inputModeOf(t)) ? null : t;
+    if (t instanceof HTMLInputElement) {
+      if (t.readOnly || t.disabled || SKIP_TYPES.has((t.type || 'text').toLowerCase()) || SKIP_INPUT_MODES.has(inputModeOf(t)) || hasSkippedAutocomplete(t)) return null;
+      return t;
+    }
     const ce = t.isContentEditable ? (t.closest('[contenteditable]:not([contenteditable="false"])') || t) : null;
-    if (ce && ce.closest(CODE_ED)) return null;
+    if (ce && (ce.closest(CODE_ED) || SKIP_INPUT_MODES.has(inputModeOf(ce)) || (t !== ce && SKIP_INPUT_MODES.has(inputModeOf(t))))) return null;
     return ce;
   }
   // Caret position as (text node, offset). Rich editors often park the caret on an element boundary, so resolve it to text.
@@ -206,6 +225,21 @@
   function textBeforeCaret(el) {
     if ('value' in el) { const a = el.selectionStart, b = el.selectionEnd; return a === b && a !== null ? el.value.slice(0, a) : null; }
     const p = caretPos(el); return p ? p.node.data.slice(0, p.offset) : null;
+  }
+  function textBeforeSelectionStart(el) {
+    if ('value' in el) { const a = el.selectionStart; return typeof a === 'number' ? el.value.slice(0, a) : null; }
+    const sel = selectionFor(el); if (!sel || !sel.rangeCount) return null;
+    const range = typeof sel.getRangeAt === 'function' ? sel.getRangeAt(0) : null;
+    let n = range ? range.startContainer : sel.anchorNode;
+    let o = range ? range.startOffset : sel.anchorOffset;
+    if (!n || !el.contains(n)) return null;
+    if (n.nodeType !== 3) {
+      let c = o > 0 ? n.childNodes[o - 1] : null;
+      while (c && c.nodeType !== 3) c = c.lastChild;
+      if (!c) return '';
+      n = c; o = c.data.length;
+    }
+    return n.data.slice(0, o);
   }
   // ---- text insertion. Rich editors (WhatsApp Web = Lexical, ProseMirror, Slate, Draft) read their own model on a
   // *selectionchange* event, so after we move the DOM selection we must let that event land before inserting;
@@ -955,7 +989,16 @@
         await replaceAsync(el, 0, danda ? '।' : k);
       }
       st.converted = k === '.' ? false : conv;
-    } else { st.last = null; await replaceAsync(el, 0, k); await refresh(el); }
+    } else {
+      st.last = null;
+      let out = k;
+      if (S.digits && S.lang === 'ne' && (!st.word || st.el !== el) && /^[0-9]$/.test(k)) {
+        const before = textBeforeSelectionStart(el);
+        if (before !== null && !shouldSkipNumeralConversion(spanBefore(before))) out = DEV_DIGITS[+k];
+      }
+      await replaceAsync(el, 0, out);
+      await refresh(el);
+    }
   }
   async function drain(el) {
     busy = true;
@@ -992,13 +1035,12 @@
         return;
       }
       if (S.digits && S.lang === 'ne' && /^[0-9]$/.test(k)) {
-        const b = textBeforeCaret(el);
-        if (b !== null && !isGuardedSpan(spanBefore(b))) {
+        const before = textBeforeSelectionStart(el);
+        if (before !== null && !shouldSkipNumeralConversion(spanBefore(before))) {
           e.preventDefault(); e.stopImmediatePropagation();
           st.last = null;
-          const d = DEV_DIGITS[+k];
-          if (isVal(el)) replaceSync(el, 0, d);
-          else replaceAsync(el, 0, d);
+          if (isVal(el)) replaceSync(el, 0, DEV_DIGITS[+k]);
+          else { kq.push(k); drain(el); }
           return;
         }
       }
@@ -1160,7 +1202,7 @@
     const text = selectedTextIn(el);
     if (!text.trim()) { toast('Select text to convert to Devanagari'); return; }
     st.last = null;
-    ask({ t: 'tlm:convert', text, lang: S.lang }).then((r) => {
+    ask({ t: 'tlm:convert', text, lang: S.lang, devanagariDigits: S.digits }).then((r) => {
       if (!r || r.error || typeof r.out !== 'string') { toast(ENGINE_ERR_MSG, true); return; }
       if (r.out === text) { toast('No changes were needed'); return; }
       if (el.isConnected) replaceAsync(el, 0, r.out);

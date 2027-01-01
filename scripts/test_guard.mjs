@@ -10,6 +10,8 @@ import {
   isGuardedSpan,
   isSchemePrefix,
   isWwwPrefix,
+  isNumericSlashSpan,
+  shouldSkipNumeralConversion,
 } from '../docs/js/guard.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -127,9 +129,77 @@ test('isWwwPrefix matches www case-insensitively with optional leading punctuati
   }
 });
 
+test('isNumericSlashSpan matches Nepali slash dates and rejects paths or double slashes', () => {
+  for (const span of ['2082/', '2082/0', '2082/01/', '2082/01/15', '२०८२/', '२०८२/०१/', '२०८२/०१/१५', '२०८२/01']) {
+    assert.equal(isNumericSlashSpan(span), true, `expected numeric slash span: ${JSON.stringify(span)}`);
+  }
+  for (const span of ['', null, undefined, '2082', '/', '/2082/', './2082', '../2082', 'foo/', 'foo/2082', '2082//', '2082//01', '(2082/01/']) {
+    assert.equal(isNumericSlashSpan(span), false, `expected non-numeric slash span: ${JSON.stringify(span)}`);
+  }
+});
+
+test('shouldSkipNumeralConversion matches desktop span.rs cases for dates, numbers, URLs, paths, and identifiers', () => {
+  const allowed = [
+    '',
+    '(',
+    '"(',
+    '2082',
+    '2082/',
+    '2082/0',
+    '2082/01/',
+    '2082/01/15',
+    '(2082/01/',
+    '२०८२/०१/',
+    '100.',
+    '100.5',
+    '1,',
+    '1,000',
+    '+977-',
+    '9841-',
+  ];
+  for (const span of allowed) {
+    assert.equal(shouldSkipNumeralConversion(span), false, `expected numeral conversion allowed for: ${JSON.stringify(span)}`);
+  }
+
+  const skipped = [
+    'https://example.com:',
+    'https://example.com:808',
+    'http://localhost:',
+    'www.nepal.gov.np/',
+    'user',
+    'user202',
+    'user2026@example.com',
+    'name@example.',
+    '@',
+    '@user',
+    '#',
+    '#208',
+    '#nepal',
+    '/',
+    '/2082/',
+    '/usr/local/bin/',
+    './2082',
+    '../2082',
+    'foo/',
+    'foo/2082',
+    '2082//',
+    'C:\\Users\\',
+    'v',
+    'v2',
+    'v2.',
+    'abc',
+    'abc1',
+    'abc12',
+    'item_',
+  ];
+  for (const span of skipped) {
+    assert.equal(shouldSkipNumeralConversion(span), true, `expected numeral conversion skipped for: ${JSON.stringify(span)}`);
+  }
+});
+
 test('classic IIFE wrapper mirrors docs/js/guard.js and supports idempotent re-injection', () => {
   const src = fs.readFileSync(path.join(ROOT, 'docs/js/guard.js'), 'utf8').replace(/^export\s+/gm, '');
-  const classic = `(() => {\n${src.trimEnd()}\nglobalThis.__tlmGuard = { SCHEME_RE, spanBefore, isGuardedSpan, isSchemePrefix, isWwwPrefix };\n})();\n`;
+  const classic = `(() => {\n${src.trimEnd()}\nglobalThis.__tlmGuard = { SCHEME_RE, spanBefore, isGuardedSpan, isSchemePrefix, isWwwPrefix, isNumericSlashSpan, shouldSkipNumeralConversion };\n})();\n`;
 
   const sandbox = { RegExp };
   const ctx = vm.createContext(sandbox);
@@ -148,6 +218,11 @@ test('classic IIFE wrapper mirrors docs/js/guard.js and supports idempotent re-i
   assert.equal(g.isGuardedSpan('namaste'), false);
   assert.equal(g.isSchemePrefix('(https'), true);
   assert.equal(g.isWwwPrefix('(www'), true);
+  assert.equal(g.isNumericSlashSpan('2082/01/15'), true);
+  assert.equal(g.isNumericSlashSpan('/2082/'), false);
+  assert.equal(g.shouldSkipNumeralConversion('2082/01/'), false);
+  assert.equal(g.shouldSkipNumeralConversion('item_'), true);
+  assert.equal(g.shouldSkipNumeralConversion('v2'), true);
 });
 
 test('extension entry points load engine/guard.js before content.js', () => {

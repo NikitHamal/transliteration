@@ -39,7 +39,7 @@ chrome.runtime.onMessage.addListener((m, _s, send) => {
         tools ||= await createTextTools({ base: chrome.runtime.getURL('model/'), transliterator: T });
         return send({ out: tools.run(m.tool, m.text) });
       }
-      if (m.t === 'off:convert') return send({ out: await T.transliterate(m.text, { lang: m.lang || 'ne', mode: 'byakaran' }) });
+      if (m.t === 'off:convert') return send({ out: await T.transliterate(m.text, { lang: m.lang || 'ne', mode: 'byakaran', devanagariDigits: m.devanagariDigits !== false }) });
       send({ error: 'unknown ' + m.t });
     } catch (e) { send({ error: String(e && e.message || e) }); }
   })();

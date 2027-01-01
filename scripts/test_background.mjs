@@ -671,3 +671,17 @@ test('ensureEngine syncs stored chatKeep to offscreen on cold start and after re
   assert.equal(defaultSync.length, 1);
   assert.deepEqual(defaultSync[0].msg, { t: 'off:setChatKeep', enabled: true });
 });
+
+test('tlm:convert preserves devanagariDigits boolean when forwarding to off:convert', async () => {
+  const h = createHarness({ initialOffscreenOpen: true });
+  await h.dispatch({ t: 'tlm:ping' });
+  h.resetCalls();
+
+  await h.dispatch({ t: 'tlm:convert', text: 'namaste 2082', lang: 'ne', devanagariDigits: false });
+  await h.dispatch({ t: 'tlm:convert', text: 'namaste 2082', lang: 'ne', devanagariDigits: true });
+
+  const convertCalls = h.calls.filter((c) => c.api === 'runtime.sendMessage' && c.msg.t === 'off:convert');
+  assert.equal(convertCalls.length, 2);
+  assert.deepEqual(convertCalls[0].msg, { t: 'off:convert', text: 'namaste 2082', lang: 'ne', devanagariDigits: false });
+  assert.deepEqual(convertCalls[1].msg, { t: 'off:convert', text: 'namaste 2082', lang: 'ne', devanagariDigits: true });
+});
