@@ -147,22 +147,22 @@ export class GgufSeq2Seq {
   async score(e, cands) {
     const pre = `${e.lang}\u0001${e.word}\u0001`;
     const miss = [];
-    const seen = new Set();
+    const scores = new Map();
     for (const c of cands) {
-      if (!this._sc.has(pre + c) && !seen.has(c)) {
-        seen.add(c);
-        miss.push(c);
-      }
+      if (scores.has(c)) continue;
+      const value = this._sc.get(pre + c);
+      scores.set(c, value);
+      if (value === undefined) miss.push(c);
     }
     if (miss.length) {
       const r = await this._scoreRaw(e, miss);
-      miss.forEach((c, j) => this._sc.set(pre + c, r[j]));
-      if (this._sc.size > 800000) this._sc.clear();
+      if (this._sc.size + miss.length > 800000) this._sc.clear();
+      miss.forEach((c, j) => {
+        scores.set(c, r[j]);
+        if (this._sc.size < 800000) this._sc.set(pre + c, r[j]);
+      });
     }
-    return cands.map((c) => {
-      const v = this._sc.get(pre + c);
-      return v === undefined ? -1e9 : v;
-    });
+    return cands.map((c) => scores.get(c) ?? -1e9);
   }
 
   async _scoreRaw(e, cands) {

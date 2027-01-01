@@ -1,7 +1,7 @@
 export const ORT_URL = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/';
-export const MODEL_BASE_URL = 'https://huggingface.co/NikitHamal/transliteration-lm/resolve/main/';
+export const MODEL_BASE_URL = new URL('../model/', import.meta.url).href;
 // Model files are immutable per release. Bump MODEL_VERSION when they change.
-export const MODEL_VERSION = 'models-v1.2';
+export const MODEL_VERSION = 'models-v1.3';
 export const MODEL_CACHE = `tlm-${MODEL_VERSION}`;
 
 const DEFAULT_THROTTLE_MS = 100;
@@ -386,6 +386,7 @@ export async function loadModelProfile({
       files.add('ctx_vocab.txt');
     }
     if (baseCfg.lm_file) files.add(baseCfg.lm_file);
+    if (baseCfg.hybrid && baseCfg.hybrid.freq_tab) files.add(baseCfg.hybrid.freq_tab);
     return [...files];
   };
 

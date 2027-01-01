@@ -6,7 +6,8 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 OUT="$ROOT/data"
 mkdir -p "$OUT"
 
-if [ -n "${DATA_TAG:-}" ]; then
+DATA_TAG="${DATA_TAG:-desktop-data-v11}"
+if [ "$DATA_TAG" != "pack" ] && [ -n "$DATA_TAG" ]; then
   REPO="${GITHUB_REPOSITORY:-NikitHamal/transliteration}"
   for f in lex_ne.tsv direct_ne.tsv model.meta s2s.tlmw; do
     curl -fsSL -o "$OUT/$f" "https://github.com/$REPO/releases/download/$DATA_TAG/$f"

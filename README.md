@@ -17,9 +17,9 @@ Live site: https://nikithamal.github.io/transliteration/
 
 ## How it works
 
-Each word goes through a small pipeline: a lexicon lookup, phonetic skeletons for unseen words, and a tiny int8 seq2seq model that re-scores the candidates. The default model is v6 Pro (6 MB). It runs in a Web Worker through ONNX Runtime Web, so typing never blocks the page.
+Each word goes through a small pipeline: a lexicon lookup, phonetic skeletons for unseen words, a spelling frequency table (`freq_ne.bin`), and a tiny int8 seq2seq model that re-scores the candidates. The default model is **v11** (6.5 MB, with a faster **v11 Tiny** 3.2 MB preset). It runs in a Web Worker through a zero-dependency GGUF WASM SIMD128 runtime (falling back to ONNX Runtime Web if needed), so typing never blocks the page.
 
-Models are not stored in git. They live in the [models release](https://github.com/NikitHamal/transliteration/releases/tag/models-v1), and the deploy workflow pulls them in when the site is built. The browser downloads each file once and keeps it in Cache Storage.
+Models are not stored in git. They live in the [models release](https://github.com/NikitHamal/transliteration/releases/tag/models-v11), and the deploy workflow pulls them in when the site is built. The browser downloads each file once and keeps it in Cache Storage.
 
 ## Desktop
 
@@ -35,7 +35,7 @@ Models are not stored in git. They live in the [models release](https://github.c
 
 ## Downloads
 
-Desktop archives, the extension zip and the npm tarball are attached to each [release](https://github.com/NikitHamal/transliteration/releases). Model files live in the `models-v1` release.
+Desktop archives, the extension zip and the npm tarball are attached to each [release](https://github.com/NikitHamal/transliteration/releases). Model files live in the `models-v11` release (and packed desktop data in `desktop-data-v11`).
 
 ## Run it locally
 

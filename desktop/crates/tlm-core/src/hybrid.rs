@@ -949,7 +949,7 @@ impl Hybrid {
             let lp = it.lp.unwrap_or(-1e9);
             let m = self.canon(&it.n, it.kind, w, lp);
             let f_eff = if w == "pani" && it.n == "पानी" && it.kind == Kind::Direct && it.f == 0.0 { 1.0 } else { it.f };
-            let mut sc = if let (Some(ft), true) = (self.freq_tab.as_ref(), it.kind != Kind::Direct) {
+            let mut sc = if let (Some(ft), true) = (self.freq_tab.as_ref(), it.kind != Kind::Direct && it.kind != Kind::KeepComp) {
                 let unseen = if it.kind == Kind::Comp && f_eff >= self.p.ft_cmin { self.p.ft_cmp } else { self.p.ft_unk };
                 let ft_val = ft.logf(&it.n).map_or(unseen, |lf| self.p.ft_lam * lf);
                 let lex_bonus = if self.lex.freq(&it.n).is_some() { self.p.ft_lex } else { 0.0 };
@@ -969,7 +969,7 @@ impl Hybrid {
                     sc -= 8.0;
                 }
             }
-            if it.kind != Kind::Direct {
+            if it.kind != Kind::Direct && it.kind != Kind::KeepComp {
                 if let Some(g) = gbn {
                     let tail = |s: &str| s.chars().skip(1).collect::<String>();
                     if it.n != g && w.contains('b') && !w.contains('v') && !w.contains('w') {
