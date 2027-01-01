@@ -152,8 +152,9 @@ const SUBJ1P = new Set(['हामी', 'हामीले']), SUBJ1S = new Set
 const RESET = new Set(['ऊ', 'उनी', 'उसले', 'उनले', 'यसले', 'त्यसले', 'तिनीहरू', 'उनीहरू', 'यो', 'त्यो', 'तपाईं', 'तपाईंले']);
 const FSM_CONS = new Set([...'कखगघङचछजझञटठडढणतथदधनपफबभमयरलवशषसहळ']), FSM_IV = new Set([...'अआइईउऊऋएऐओऔ']), FSM_M = new Set([...'ािीुूृेैोौॉ']);
 const FSM_OK = { '^': 'CV', C: 'CMHNXZV', V: 'CNXV', M: 'CNXV', H: 'CJ', J: 'C', N: 'CV', X: 'CV', Z: 'CMHN', O: 'CVO' };
+const FSM_VFAM = new Map([['अ', 1], ['इ', 2], ['ई', 2], ['उ', 3], ['ऊ', 3], ['ऋ', 4], ['ए', 5], ['ऐ', 5], ['ओ', 6], ['औ', 6], ['ऑ', 6]]);
 /** Devanagari orthotactic FSM - beam candidates must be well-formed (mirrors model/hybrid.py fsm_ok) */
-export function fsmOk(w) { let p = '^', prevU = false; for (const c of w) { const k = FSM_CONS.has(c) ? 'C' : FSM_IV.has(c) ? 'V' : FSM_M.has(c) ? 'M' : c === '्' ? 'H' : c === '‍' ? 'J' : (c === 'ं' || c === 'ँ') ? 'N' : c === 'ः' ? 'X' : c === '़' ? 'Z' : 'O'; if (!FSM_OK[p].includes(k)) return false; if (c === 'उ' || c === 'ऊ') { if (prevU) return false; prevU = true; } else if (k !== 'N') { prevU = false; } p = k; } return p !== '^'; }
+export function fsmOk(w) { let p = '^', prevVf = 0; for (const c of w) { const k = FSM_CONS.has(c) ? 'C' : FSM_IV.has(c) ? 'V' : FSM_M.has(c) ? 'M' : c === '्' ? 'H' : c === '‍' ? 'J' : (c === 'ं' || c === 'ँ') ? 'N' : c === 'ः' ? 'X' : c === '़' ? 'Z' : 'O'; if (!FSM_OK[p].includes(k)) return false; const vf = FSM_VFAM.get(c) || 0; if (vf) { if (vf === prevVf) return false; prevVf = vf; } else if (c === 'आ') { if (prevVf === 7) return false; prevVf = prevVf === 8 ? 7 : 8; } else if (k === 'N') { if (prevVf === 8) prevVf = 7; } else { prevVf = 0; } p = k; } return p !== '^'; }
 const VERBISH = ['छु', 'छ', 'छौं', 'छौँ', 'छौ', 'छन्', 'यो', 'एँ', 'ए', 'ये', 'यौ', 'यौं', 'यौँ', 'एको', 'थियो', 'हुन्छ', 'ेर', 'दै', 'ने', 'ला', 'ली', 'इन्', 'इयो', 'ेँ', 'होस्', 'नुस्', 'नुभयो', 'नुहुन्छ', 'काले', 'एपछि', 'सकेपछि'];
 const PARTICLES = new Set(['र', 'तर', 'कि', 'अनि', 'भने', 'जब', 'अब', 'त', 'नि', 'पनि', 'के', 'कसरी', 'किन', 'भोलि', 'आज', 'हिजो', 'अहिले', 'फेरि', 'चाहिँ', 'बिना', 'लागि', 'त्यसैले', 'किनभने', 'किनकि', 'जसले', 'तैपनि', 'अर्थात्', 'पछि', 'अगाडि', 'अघि', 'गर्दा', 'हुँदा', 'भनेर']);
 const KHAN_NEXT = new Set(['man', 'jana', 'jane', 'gaye', 'gayo', 'gayau', 'gaya', 'janxu', 'jaanxu', 'janchu', 'janchhu', 'jaanchhu', 'jaanchu', 'janxa', 'janchha', 'jaanchha', 'gayeko']);
@@ -1211,8 +1212,10 @@ export class Transliterator {
         for (const w of (L.full.get(sk) || []).slice(0, P.n_stem)) if (!stems.includes(w)) stems.push(w);
         for (const w of (L.nn.get(nokey(sk)) || []).slice(0, 2)) if (!stems.includes(w)) stems.push(w);
         const promoteDirect = dirStems.length > 0 && stemR.length >= 3 && !this.direct.has(rl) && topLexFreq < 100;
+        const srk = rkey(sr);
         for (const st of stems) {
           if (this.JOIN.has(st)) continue;
+          if ((sd.startsWith('हरू') && (st.endsWith('हरू') || st.endsWith('हरु'))) || (st.endsWith(sd) && (!srk || !sk.endsWith(srk)))) continue;
           const w = st + sd;
           const dirIdx = promoteDirect ? dirStems.indexOf(st) : -1;
           if (dirIdx >= 0) {
@@ -1233,7 +1236,7 @@ export class Transliterator {
     if (rl.length < 9 || isEnglishComp2(rl)) return out;
     for (let i = 3; i < rl.length - 2; i++) {
       for (const x of (L.full.get(rkey(rl.slice(0, i))) || []).slice(0, 2)) for (const y of (L.full.get(rkey(rl.slice(i))) || []).slice(0, 2)) {
-        if ([...x].length >= 2 && [...y].length >= 2 && !out.has(x + y)) {
+        if ([...x].length >= 2 && [...y].length >= 2 && !out.has(x + y) && fsmOk(x + y)) {
           const mf = Math.min(L.freq.get(x), L.freq.get(y));
           if (mf >= COMP2_MIN_FREQ) out.set(x + y, ['comp2', mf]);
         }
@@ -1248,7 +1251,7 @@ export class Transliterator {
     { const mr = /^(.*िरहे)(छ|छु|छौ|छौं|छौँ)$/u.exec(n); if (mr && /irahe(chh|x)/.test(w)) return mr[1] + 'को ' + mr[2]; }   // s14: lagirahechha -> लागिरहेको छ
     const wl = w.toLowerCase();
     if (wl === 'sorry' && n === 'सोरी') return 'सरी';
-    if (n.endsWith('उन्छु')) n = n.slice(0, -5) + 'उँछु';
+    if (n.includes('उन्छ')) n = n.replace(/उन्छ(ु|ौ|न्|िन्|स्|ौं|ौँ)?$/u, 'उँछ$1');
     if (n.startsWith('तपाईँ')) return 'तपाईं' + n.slice(5);
     if (n.startsWith('तपाई') && !n.startsWith('तपाईं') && !n.startsWith('तपाईँ')) return 'तपाईं' + n.slice(4);
     const mye = /^(.*(?:[ािीुू]|[गभआ]))ये(र|को|का|की|कै|न|पछि|मा|छ|थियो|)$/u.exec(n);   // s12: खायेर -> खाएर (ties go to the standard form)
