@@ -129,6 +129,26 @@ fn confidence_gated_beam_and_alt_roman_parity() {
     let c = e.suggest("samvidhan", 5);
     assert!(!c.is_empty() && c.len() <= 5, "samvidhan: {c:?}");
     assert_eq!(c[0], "संविधान", "samvidhan");
+
+    // Tail fallback words preserve top-1 and bounded unique top-5 candidates under beam pruning
+    for (roman, want_top1, must_contain_in_top5) in [
+        ("kathmanduma", "काठमाडौँमा", &["काठमाडौँमा"][..]),
+        ("shikshyaharu", "शिक्षाहरू", &["शिक्षाहरू", "शिक्ष्यहरू"][..]),
+        ("biswavidyalayaharu", "विश्वविद्यालयहरू", &["विश्वविद्यालयहरू"][..]),
+        ("samvidhan", "संविधान", &["संविधान"][..]),
+    ] {
+        let c = e.suggest(roman, 5);
+        assert!(c.len() >= 2 && c.len() <= 5, "{roman}: expected 2..=5 candidates, got {c:?}");
+        let unique: std::collections::HashSet<&String> = c.iter().collect();
+        assert_eq!(unique.len(), c.len(), "{roman}: duplicate candidates in {c:?}");
+        assert_eq!(c[0], want_top1, "{roman}: {c:?}");
+        for want in must_contain_in_top5 {
+            assert!(
+                c.iter().any(|cand| cand == want),
+                "{roman}: expected {want} in top-5 {c:?}"
+            );
+        }
+    }
 }
 
 #[test]
