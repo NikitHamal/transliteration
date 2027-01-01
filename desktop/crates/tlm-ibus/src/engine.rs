@@ -7,7 +7,7 @@
 
 use crate::config::{self, Config};
 use std::path::PathBuf;
-use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use tlm_common::config::OutputFormat;
@@ -166,13 +166,41 @@ impl EngineBackend {
         }
     }
 
-    fn set_chat_keep(&mut self, enabled: bool) {
+    fn set_chat_keep(&self, enabled: bool) {
         match self {
             Self::Real(e) => e.set_chat_keep(enabled),
             #[cfg(test)]
             Self::Mock(m) => m.set_chat_keep(enabled),
         }
     }
+}
+
+struct VersionedBackend {
+    engine: EngineBackend,
+    user_version: u64,
+    chat_keep_version: Mutex<u64>,
+}
+
+impl VersionedBackend {
+    fn new(engine: EngineBackend, user_version: u64, chat_keep_version: u64) -> Self {
+        Self {
+            engine,
+            user_version,
+            chat_keep_version: Mutex::new(chat_keep_version),
+        }
+    }
+}
+
+enum UserMutation {
+    Learn { roman: String, chosen: String },
+    Forget { key: String },
+    Clear,
+}
+
+struct BackendUserUpdate {
+    backend: Arc<RwLock<VersionedBackend>>,
+    version: u64,
+    op: UserMutation,
 }
 
 enum PendingUserOp {
@@ -200,6 +228,9 @@ type TestLoader = Arc<dyn Fn() -> Result<EngineBackend, String> + Send + Sync>;
 
 #[cfg(test)]
 type TestWriteHook = Arc<dyn Fn() + Send + Sync>;
+
+#[cfg(test)]
+type TestSuggestHook = Arc<dyn Fn(&str) + Send + Sync>;
 
 fn spawn_persistence_worker(
     rx: mpsc::Receiver<PersistMsg>,
@@ -270,12 +301,14 @@ fn spawn_persistence_worker(
 }
 
 struct SharedEngineInner {
-    backend: Option<EngineBackend>,
+    backend: Option<Arc<RwLock<VersionedBackend>>>,
     loading: bool,
     data_dir: Option<PathBuf>,
     config_path: PathBuf,
     learned_path: PathBuf,
     user: Vec<(String, String)>,
+    user_version: u64,
+    chat_keep_version: u64,
     pending_user_ops: Vec<PendingUserOp>,
     config: Config,
     last_used: Instant,
@@ -389,6 +422,8 @@ impl SharedEngine {
                 config_path,
                 learned_path,
                 user,
+                user_version: 0,
+                chat_keep_version: 0,
                 pending_user_ops: Vec::new(),
                 config: cfg,
                 last_used: Instant::now(),
@@ -434,12 +469,14 @@ impl SharedEngine {
         let persist_tx = handle.as_ref().map(|_| tx);
         Self {
             inner: Mutex::new(SharedEngineInner {
-                backend: Some(backend),
+                backend: Some(Arc::new(RwLock::new(VersionedBackend::new(backend, 0, 0)))),
                 loading: false,
                 data_dir: None,
                 config_path,
                 learned_path,
                 user,
+                user_version: 0,
+                chat_keep_version: 0,
                 pending_user_ops: Vec::new(),
                 config: cfg,
                 last_used: Instant::now(),
@@ -474,6 +511,8 @@ impl SharedEngine {
                 config_path,
                 learned_path,
                 user,
+                user_version: 0,
+                chat_keep_version: 0,
                 pending_user_ops: Vec::new(),
                 config: cfg,
                 last_used: Instant::now(),
@@ -490,12 +529,16 @@ impl SharedEngine {
     }
 
     /// Release model memory if idle for longer than `idle_secs`, no model load is in progress,
-    /// and no context has an active preedit. Drops the backend and releases memory outside the lock.
+    /// no inference reader holds the backend, and no context has an active preedit.
+    /// Drops the backend and releases memory outside the lock.
     pub fn reclaim_if_idle(&self) -> bool {
         let old_backend = {
             let mut inner = self.inner.lock().unwrap();
             if !inner.loading
-                && inner.backend.is_some()
+                && inner
+                    .backend
+                    .as_ref()
+                    .is_some_and(|b| Arc::strong_count(b) == 1)
                 && inner.active_preedits == 0
                 && inner.last_used.elapsed() >= Duration::from_secs(inner.config.idle_secs)
             {
@@ -517,132 +560,199 @@ impl SharedEngine {
         pre: &str,
         prev: Option<&str>,
     ) -> Result<Vec<String>, ModelLoadError> {
-        let mut inner = self.inner.lock().unwrap();
-        inner.last_used = Instant::now();
+        let backend = {
+            let mut inner = self.inner.lock().unwrap();
+            inner.last_used = Instant::now();
 
-        if inner.backend.is_none() {
-            if inner.loading {
-                while inner.loading {
-                    inner = self.load_cv.wait(inner).unwrap();
-                }
-                inner.last_used = Instant::now();
-                if inner.backend.is_none() {
-                    return if !inner.model_error_notified {
-                        inner.model_error_notified = true;
-                        Err(ModelLoadError::LoadFailed)
-                    } else {
-                        Err(ModelLoadError::AlreadyNotified)
-                    };
-                }
-            } else {
-                #[cfg(test)]
-                let test_loader = inner.loader.clone();
-                let dir = inner.data_dir.clone();
-
-                #[cfg(test)]
-                let has_source = test_loader.is_some() || dir.is_some();
-                #[cfg(not(test))]
-                let has_source = dir.is_some();
-
-                if !has_source {
-                    eprintln!("tlm-ibus: language data directory not found");
-                    return if !inner.model_error_notified {
-                        inner.model_error_notified = true;
-                        Err(ModelLoadError::Missing)
-                    } else {
-                        Err(ModelLoadError::AlreadyNotified)
-                    };
-                }
-
-                inner.loading = true;
-                inner.pending_user_ops.clear();
-                let user_snapshot = inner.user.clone();
-                drop(inner);
-
-                let mut guard = LoadGuard::new(self);
-                let load_result: Result<EngineBackend, String> = {
-                    #[cfg(test)]
-                    {
-                        if let Some(loader) = test_loader {
-                            loader()
+            if inner.backend.is_none() {
+                if inner.loading {
+                    while inner.loading {
+                        inner = self.load_cv.wait(inner).unwrap();
+                    }
+                    inner.last_used = Instant::now();
+                    if inner.backend.is_none() {
+                        return if !inner.model_error_notified {
+                            inner.model_error_notified = true;
+                            Err(ModelLoadError::LoadFailed)
                         } else {
+                            Err(ModelLoadError::AlreadyNotified)
+                        };
+                    }
+                } else {
+                    #[cfg(test)]
+                    let test_loader = inner.loader.clone();
+                    let dir = inner.data_dir.clone();
+
+                    #[cfg(test)]
+                    let has_source = test_loader.is_some() || dir.is_some();
+                    #[cfg(not(test))]
+                    let has_source = dir.is_some();
+
+                    if !has_source {
+                        eprintln!("tlm-ibus: language data directory not found");
+                        return if !inner.model_error_notified {
+                            inner.model_error_notified = true;
+                            Err(ModelLoadError::Missing)
+                        } else {
+                            Err(ModelLoadError::AlreadyNotified)
+                        };
+                    }
+
+                    inner.loading = true;
+                    inner.pending_user_ops.clear();
+                    let user_snapshot = inner.user.clone();
+                    drop(inner);
+
+                    let mut guard = LoadGuard::new(self);
+                    let load_result: Result<EngineBackend, String> = {
+                        #[cfg(test)]
+                        {
+                            if let Some(loader) = test_loader {
+                                loader()
+                            } else {
+                                let d = dir.as_ref().unwrap();
+                                Engine::load_dir(d)
+                                    .map(EngineBackend::Real)
+                                    .map_err(|e| format!("{}: {e}", d.display()))
+                            }
+                        }
+                        #[cfg(not(test))]
+                        {
                             let d = dir.as_ref().unwrap();
                             Engine::load_dir(d)
                                 .map(EngineBackend::Real)
                                 .map_err(|e| format!("{}: {e}", d.display()))
                         }
-                    }
-                    #[cfg(not(test))]
-                    {
-                        let d = dir.as_ref().unwrap();
-                        Engine::load_dir(d)
-                            .map(EngineBackend::Real)
-                            .map_err(|e| format!("{}: {e}", d.display()))
-                    }
-                };
+                    };
 
-                let loaded_backend = match load_result {
-                    Ok(mut backend) => {
-                        for (r, w) in &user_snapshot {
-                            backend.learn(r, w);
-                        }
-                        Ok(backend)
-                    }
-                    Err(err) => Err(err),
-                };
-
-                inner = self.inner.lock().unwrap();
-                inner.loading = false;
-                guard.disarm();
-                inner.last_used = Instant::now();
-
-                match loaded_backend {
-                    Ok(mut backend) => {
-                        backend.set_chat_keep(inner.config.chat_keep);
-                        for op in inner.pending_user_ops.drain(..) {
-                            match op {
-                                PendingUserOp::Learn(r, w) => backend.learn(&r, &w),
-                                PendingUserOp::Forget(r) => backend.forget(&r),
-                                PendingUserOp::Clear => backend.clear_learned(),
+                    let loaded_backend = match load_result {
+                        Ok(mut backend) => {
+                            for (r, w) in &user_snapshot {
+                                backend.learn(r, w);
                             }
+                            Ok(backend)
                         }
-                        inner.backend = Some(backend);
-                        inner.model_error_notified = false;
-                        self.load_cv.notify_all();
-                    }
-                    Err(err) => {
-                        inner.pending_user_ops.clear();
-                        eprintln!("tlm-ibus: failed to load model from {err}");
-                        let load_err = if !inner.model_error_notified {
-                            inner.model_error_notified = true;
-                            ModelLoadError::LoadFailed
-                        } else {
-                            ModelLoadError::AlreadyNotified
-                        };
-                        self.load_cv.notify_all();
-                        return Err(load_err);
+                        Err(err) => Err(err),
+                    };
+
+                    inner = self.inner.lock().unwrap();
+                    inner.loading = false;
+                    guard.disarm();
+                    inner.last_used = Instant::now();
+
+                    match loaded_backend {
+                        Ok(mut backend) => {
+                            backend.set_chat_keep(inner.config.chat_keep);
+                            for op in inner.pending_user_ops.drain(..) {
+                                match op {
+                                    PendingUserOp::Learn(r, w) => backend.learn(&r, &w),
+                                    PendingUserOp::Forget(r) => backend.forget(&r),
+                                    PendingUserOp::Clear => backend.clear_learned(),
+                                }
+                            }
+                            inner.backend = Some(Arc::new(RwLock::new(VersionedBackend::new(
+                                backend,
+                                inner.user_version,
+                                inner.chat_keep_version,
+                            ))));
+                            inner.model_error_notified = false;
+                            self.load_cv.notify_all();
+                        }
+                        Err(err) => {
+                            inner.pending_user_ops.clear();
+                            eprintln!("tlm-ibus: failed to load model from {err}");
+                            let load_err = if !inner.model_error_notified {
+                                inner.model_error_notified = true;
+                                ModelLoadError::LoadFailed
+                            } else {
+                                ModelLoadError::AlreadyNotified
+                            };
+                            self.load_cv.notify_all();
+                            return Err(load_err);
+                        }
                     }
                 }
             }
-        }
 
-        let engine = inner.backend.as_ref().unwrap();
-        if engine.is_word(pre) {
-            Ok(engine.suggest_with_context(pre, prev, MAX_CANDIDATES))
+            Arc::clone(inner.backend.as_ref().unwrap())
+        };
+
+        let guard = backend.read().unwrap();
+        if guard.engine.is_word(pre) {
+            Ok(guard.engine.suggest_with_context(pre, prev, MAX_CANDIDATES))
         } else {
             Ok(vec![pre.to_string()])
         }
     }
 
-    fn record_pick_locked(inner: &mut SharedEngineInner, roman: &str, chosen: &str) {
-        let key = tlm_common::config::record_learned_word(&mut inner.user, roman, chosen);
-        if let Some(e) = inner.backend.as_mut() {
-            e.learn(roman, chosen);
-        } else if inner.loading {
-            inner
-                .pending_user_ops
-                .push(PendingUserOp::Learn(key, chosen.to_string()));
+    fn apply_user_update(&self, update: BackendUserUpdate) {
+        {
+            let mut vb = update.backend.write().unwrap();
+            if update.version <= vb.user_version {
+                return;
+            }
+            if update.version == vb.user_version + 1 {
+                match &update.op {
+                    UserMutation::Learn { roman, chosen } => vb.engine.learn(roman, chosen),
+                    UserMutation::Forget { key } => vb.engine.forget(key),
+                    UserMutation::Clear => vb.engine.clear_learned(),
+                }
+                vb.user_version = update.version;
+                return;
+            }
+            if matches!(update.op, UserMutation::Clear) {
+                vb.engine.clear_learned();
+                vb.user_version = update.version;
+                return;
+            }
         }
+
+        // Out-of-order concurrent update detected: release backend.write() before locking
+        // self.inner, snapshot the latest learned words, and resync the backend outside self.inner.
+        let (latest_version, snapshot, cur_backend) = {
+            let inner = self.inner.lock().unwrap();
+            (
+                inner.user_version,
+                inner.user.clone(),
+                inner.backend.clone(),
+            )
+        };
+        if let Some(backend) = cur_backend {
+            let mut vb = backend.write().unwrap();
+            if latest_version > vb.user_version {
+                vb.engine.clear_learned();
+                for (r, w) in &snapshot {
+                    vb.engine.learn(r, w);
+                }
+                vb.user_version = latest_version;
+            }
+        }
+    }
+
+    fn record_pick_locked(
+        inner: &mut SharedEngineInner,
+        roman: &str,
+        chosen: &str,
+    ) -> Option<BackendUserUpdate> {
+        let key = tlm_common::config::record_learned_word(&mut inner.user, roman, chosen);
+        inner.user_version += 1;
+        let update = if let Some(backend) = inner.backend.as_ref() {
+            Some(BackendUserUpdate {
+                backend: Arc::clone(backend),
+                version: inner.user_version,
+                op: UserMutation::Learn {
+                    roman: roman.to_string(),
+                    chosen: chosen.to_string(),
+                },
+            })
+        } else {
+            if inner.loading {
+                inner
+                    .pending_user_ops
+                    .push(PendingUserOp::Learn(key, chosen.to_string()));
+            }
+            None
+        };
         inner.user_dirty = true;
         if let Some(tx) = inner.persist_tx.as_ref() {
             let _ = tx.send(PersistMsg::SaveUser {
@@ -650,22 +760,22 @@ impl SharedEngine {
                 entries: inner.user.clone(),
             });
         }
+        update
     }
 
-    fn forget_locked(inner: &mut SharedEngineInner, roman: &str) -> bool {
+    fn forget_locked(
+        inner: &mut SharedEngineInner,
+        roman: &str,
+    ) -> (bool, Option<BackendUserUpdate>) {
         let key = roman.trim().to_ascii_lowercase();
         if key.is_empty() {
-            return false;
+            return (false, None);
         }
         let before = inner.user.len();
         inner.user.retain(|(r, _)| r.to_ascii_lowercase() != key);
         let removed = inner.user.len() != before;
-        if let Some(e) = inner.backend.as_mut() {
-            e.forget(&key);
-        } else if inner.loading {
-            inner.pending_user_ops.push(PendingUserOp::Forget(key));
-        }
-        if removed {
+        let update = if removed {
+            inner.user_version += 1;
             inner.user_dirty = true;
             if let Some(tx) = inner.persist_tx.as_ref() {
                 let _ = tx.send(PersistMsg::SaveUser {
@@ -673,19 +783,43 @@ impl SharedEngine {
                     entries: inner.user.clone(),
                 });
             }
-        }
-        removed
+            if let Some(backend) = inner.backend.as_ref() {
+                Some(BackendUserUpdate {
+                    backend: Arc::clone(backend),
+                    version: inner.user_version,
+                    op: UserMutation::Forget { key },
+                })
+            } else {
+                if inner.loading {
+                    inner.pending_user_ops.push(PendingUserOp::Forget(key));
+                }
+                None
+            }
+        } else {
+            None
+        };
+        (removed, update)
     }
 
-    fn clear_learned_locked(inner: &mut SharedEngineInner) -> usize {
+    fn clear_learned_locked(
+        inner: &mut SharedEngineInner,
+    ) -> (usize, Option<BackendUserUpdate>) {
         let cleared = inner.user.len();
         inner.user.clear();
-        if let Some(e) = inner.backend.as_mut() {
-            e.clear_learned();
-        } else if inner.loading {
-            inner.pending_user_ops.clear();
-            inner.pending_user_ops.push(PendingUserOp::Clear);
-        }
+        inner.user_version += 1;
+        let update = if let Some(backend) = inner.backend.as_ref() {
+            Some(BackendUserUpdate {
+                backend: Arc::clone(backend),
+                version: inner.user_version,
+                op: UserMutation::Clear,
+            })
+        } else {
+            if inner.loading {
+                inner.pending_user_ops.clear();
+                inner.pending_user_ops.push(PendingUserOp::Clear);
+            }
+            None
+        };
         inner.user_dirty = true;
         if let Some(tx) = inner.persist_tx.as_ref() {
             let _ = tx.send(PersistMsg::SaveUser {
@@ -693,25 +827,42 @@ impl SharedEngine {
                 entries: Vec::new(),
             });
         }
-        cleared
+        (cleared, update)
     }
 
     #[allow(dead_code)]
     pub fn forget(&self, roman: &str) -> bool {
-        let mut inner = self.inner.lock().unwrap();
-        Self::forget_locked(&mut inner, roman)
+        let (removed, update) = {
+            let mut inner = self.inner.lock().unwrap();
+            Self::forget_locked(&mut inner, roman)
+        };
+        if let Some(update) = update {
+            self.apply_user_update(update);
+        }
+        removed
     }
 
     #[allow(dead_code)]
     pub fn clear_learned(&self) -> usize {
-        let mut inner = self.inner.lock().unwrap();
-        Self::clear_learned_locked(&mut inner)
+        let (cleared, update) = {
+            let mut inner = self.inner.lock().unwrap();
+            Self::clear_learned_locked(&mut inner)
+        };
+        if let Some(update) = update {
+            self.apply_user_update(update);
+        }
+        cleared
     }
 
     #[cfg(test)]
     fn record_pick(&self, roman: &str, chosen: &str) {
-        let mut inner = self.inner.lock().unwrap();
-        Self::record_pick_locked(&mut inner, roman, chosen);
+        let update = {
+            let mut inner = self.inner.lock().unwrap();
+            Self::record_pick_locked(&mut inner, roman, chosen)
+        };
+        if let Some(update) = update {
+            self.apply_user_update(update);
+        }
     }
 
     fn record_pick_and_get_output_settings(
@@ -720,11 +871,19 @@ impl SharedEngine {
         chosen: &str,
         learn: bool,
     ) -> (bool, OutputFormat) {
-        let mut inner = self.inner.lock().unwrap();
-        if learn && !roman.is_empty() && chosen != roman {
-            Self::record_pick_locked(&mut inner, roman, chosen);
+        let (settings, update) = {
+            let mut inner = self.inner.lock().unwrap();
+            let update = if learn && !roman.is_empty() && chosen != roman {
+                Self::record_pick_locked(&mut inner, roman, chosen)
+            } else {
+                None
+            };
+            ((inner.config.danda, inner.config.output_format), update)
+        };
+        if let Some(update) = update {
+            self.apply_user_update(update);
         }
-        (inner.config.danda, inner.config.output_format)
+        settings
     }
 
     fn output_settings(&self) -> (bool, OutputFormat) {
@@ -793,29 +952,10 @@ impl SharedEngine {
         prop_state: u32,
     ) -> (Option<PanelProperty>, Vec<Action>) {
         let checked = prop_state == PROP_STATE_CHECKED;
-        let mut inner = self.inner.lock().unwrap();
-        match prop_name {
-            PROP_PREETI => {
-                inner.config.output_format = if checked {
-                    OutputFormat::Preeti
-                } else {
-                    OutputFormat::Unicode
-                };
-            }
-            PROP_DANDA => {
-                inner.config.danda = checked;
-            }
-            PROP_CHAT_KEEP => {
-                inner.config.chat_keep = checked;
-                if let Some(e) = inner.backend.as_mut() {
-                    e.set_chat_keep(checked);
-                }
-            }
-            PROP_NEPALI_DIGITS => {
-                inner.config.nepali_digits = checked;
-            }
-            PROP_CLEAR_LEARNED => {
-                let cleared = Self::clear_learned_locked(&mut inner);
+        let (result, chat_keep_update, user_update) = {
+            let mut inner = self.inner.lock().unwrap();
+            if prop_name == PROP_CLEAR_LEARNED {
+                let (cleared, update) = Self::clear_learned_locked(&mut inner);
                 let body = if cleared == 0 {
                     "No learned words were saved.".to_string()
                 } else if cleared == 1 {
@@ -823,27 +963,66 @@ impl SharedEngine {
                 } else {
                     format!("Removed {cleared} learned words.")
                 };
-                return (
+                let res = (
                     None,
                     vec![Action::Notify {
                         title: "Learned words cleared".to_string(),
                         body,
                     }],
                 );
+                (res, None, update)
+            } else {
+                let mut chat_keep_update = None;
+                match prop_name {
+                    PROP_PREETI => {
+                        inner.config.output_format = if checked {
+                            OutputFormat::Preeti
+                        } else {
+                            OutputFormat::Unicode
+                        };
+                    }
+                    PROP_DANDA => {
+                        inner.config.danda = checked;
+                    }
+                    PROP_CHAT_KEEP => {
+                        inner.config.chat_keep = checked;
+                        inner.chat_keep_version += 1;
+                        if let Some(backend) = inner.backend.as_ref() {
+                            chat_keep_update =
+                                Some((Arc::clone(backend), inner.chat_keep_version, checked));
+                        }
+                    }
+                    PROP_NEPALI_DIGITS => {
+                        inner.config.nepali_digits = checked;
+                    }
+                    _ => return (None, Vec::new()),
+                }
+                inner.config_dirty = true;
+                if let Some(tx) = inner.persist_tx.as_ref() {
+                    let _ = tx.send(PersistMsg::SaveConfig {
+                        path: inner.config_path.clone(),
+                        config: inner.config.clone(),
+                    });
+                }
+                let updated = Self::panel_properties_from_config(&inner.config)
+                    .into_iter()
+                    .find(|p| p.key == prop_name);
+                ((updated, Vec::new()), chat_keep_update, None)
             }
-            _ => return (None, Vec::new()),
+        };
+
+        if let Some((backend, ver, enabled)) = chat_keep_update {
+            let guard = backend.read().unwrap();
+            let mut applied_ver = guard.chat_keep_version.lock().unwrap();
+            if ver > *applied_ver {
+                guard.engine.set_chat_keep(enabled);
+                *applied_ver = ver;
+            }
         }
-        inner.config_dirty = true;
-        if let Some(tx) = inner.persist_tx.as_ref() {
-            let _ = tx.send(PersistMsg::SaveConfig {
-                path: inner.config_path.clone(),
-                config: inner.config.clone(),
-            });
+        if let Some(update) = user_update {
+            self.apply_user_update(update);
         }
-        let updated = Self::panel_properties_from_config(&inner.config)
-            .into_iter()
-            .find(|p| p.key == prop_name);
-        (updated, Vec::new())
+        result
     }
 
     #[cfg(test)]
@@ -1323,7 +1502,8 @@ mod tests {
     pub(super) struct MockEngine {
         dict: HashMap<String, Vec<String>>,
         learned: HashMap<String, String>,
-        chat_keep: bool,
+        chat_keep: std::sync::atomic::AtomicBool,
+        suggest_hook: Option<TestSuggestHook>,
     }
 
     impl MockEngine {
@@ -1350,13 +1530,19 @@ mod tests {
             Self {
                 dict,
                 learned: HashMap::new(),
-                chat_keep: true,
+                chat_keep: std::sync::atomic::AtomicBool::new(true),
+                suggest_hook: None,
             }
+        }
+
+        fn with_suggest_hook(mut self, hook: TestSuggestHook) -> Self {
+            self.suggest_hook = Some(hook);
+            self
         }
 
         pub(super) fn is_word(&self, token: &str) -> bool {
             let key = token.to_ascii_lowercase();
-            if self.chat_keep && key == "lol" {
+            if self.chat_keep.load(std::sync::atomic::Ordering::Relaxed) && key == "lol" {
                 return false;
             }
             self.dict.contains_key(&key)
@@ -1368,6 +1554,9 @@ mod tests {
             _prev_word: Option<&str>,
             n: usize,
         ) -> Vec<String> {
+            if let Some(ref hook) = self.suggest_hook {
+                hook(roman);
+            }
             let key = roman.to_ascii_lowercase();
             let mut out = Vec::new();
             if let Some(w) = self.learned.get(&key) {
@@ -1399,8 +1588,9 @@ mod tests {
             self.learned.clear();
         }
 
-        pub(super) fn set_chat_keep(&mut self, enabled: bool) {
-            self.chat_keep = enabled;
+        pub(super) fn set_chat_keep(&self, enabled: bool) {
+            self.chat_keep
+                .store(enabled, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
@@ -2360,6 +2550,301 @@ mod tests {
         );
 
         reload_thread.join().unwrap();
+
+        let _ = std::fs::remove_file(&cp);
+        let _ = std::fs::remove_file(&lp);
+    }
+
+    #[test]
+    fn concurrent_inference_panel_callbacks_and_idle_reclaim_guard() {
+        let cp = temp_path("concurrent-infer", "cfg");
+        let lp = temp_path("concurrent-infer", "tsv");
+        let _ = std::fs::remove_file(&cp);
+        let _ = std::fs::remove_file(&lp);
+
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let h_entered = Arc::clone(&entered);
+        let h_release = Arc::clone(&release);
+        let hook: TestSuggestHook = Arc::new(move |roman: &str| {
+            if roman == "namaste" {
+                {
+                    let (lock, cv) = &*h_entered;
+                    *lock.lock().unwrap() = true;
+                    cv.notify_all();
+                }
+                {
+                    let (rlock, rcv) = &*h_release;
+                    let mut open = rlock.lock().unwrap();
+                    while !*open {
+                        open = rcv.wait(open).unwrap();
+                    }
+                }
+            }
+        });
+
+        let cfg = Config {
+            danda: true,
+            nepali_digits: false,
+            chat_keep: true,
+            idle_secs: 0,
+            output_format: OutputFormat::Unicode,
+        };
+        let shared = Arc::new(SharedEngine::with_backend(
+            EngineBackend::Mock(MockEngine::new().with_suggest_hook(hook)),
+            cp.clone(),
+            lp.clone(),
+            cfg,
+        ));
+
+        let slow_shared = Arc::clone(&shared);
+        let slow_thread = std::thread::spawn(move || {
+            slow_shared.suggest_for_preedit("namaste", None).unwrap()
+        });
+
+        // Wait until slow_thread is actively inside suggest_with_context
+        {
+            let (lock, cv) = &*entered;
+            let mut started = lock.lock().unwrap();
+            while !*started {
+                started = cv.wait(started).unwrap();
+            }
+        }
+
+        // 1. Concurrent inference from another context runs in parallel without blocking
+        let t_suggest = Instant::now();
+        let cands = shared.suggest_for_preedit("nepal", None).unwrap();
+        assert_eq!(cands[0], "नेपाल");
+        assert!(
+            t_suggest.elapsed() < Duration::from_millis(50),
+            "concurrent suggest_for_preedit must not block on another context's inference"
+        );
+
+        // 2. panel_properties() returns immediately without blocking on inference
+        let t_props = Instant::now();
+        let props = shared.panel_properties();
+        assert_eq!(props.len(), 5);
+        assert!(
+            t_props.elapsed() < Duration::from_millis(50),
+            "panel_properties must not block during inference"
+        );
+
+        // 3. activate_property() for config and chat_keep returns immediately and updates live backend
+        let t_preeti = Instant::now();
+        let (updated_preeti, _) = shared.activate_property(PROP_PREETI, PROP_STATE_CHECKED);
+        assert!(updated_preeti.is_some_and(|p| p.checked));
+        assert!(t_preeti.elapsed() < Duration::from_millis(50));
+
+        let t_chat = Instant::now();
+        let (updated_chat, _) = shared.activate_property(PROP_CHAT_KEEP, PROP_STATE_UNCHECKED);
+        assert!(updated_chat.is_some_and(|p| !p.checked));
+        assert!(t_chat.elapsed() < Duration::from_millis(50));
+        // Live backend immediately reflects chat_keep=false while first context is still in inference
+        let lol_cands = shared.suggest_for_preedit("lol", None).unwrap();
+        assert_eq!(lol_cands[0], "लोल");
+
+        // 4. reclaim_if_idle() must hold off while an inference reader holds the backend Arc
+        // (even though active_preedits == 0 and idle_secs == 0)
+        assert!(!shared.reclaim_if_idle());
+        assert!(shared.is_loaded());
+
+        // Release the blocked inference reader
+        {
+            let (rlock, rcv) = &*release;
+            *rlock.lock().unwrap() = true;
+            rcv.notify_all();
+        }
+        let slow_cands = slow_thread.join().unwrap();
+        assert_eq!(slow_cands[0], "नमस्ते");
+
+        // Once all readers drop their backend Arc, idle reclamation succeeds
+        assert!(shared.reclaim_if_idle());
+        assert!(!shared.is_loaded());
+
+        let _ = std::fs::remove_file(&cp);
+        let _ = std::fs::remove_file(&lp);
+    }
+
+    #[test]
+    fn version_ordered_learned_word_updates_handle_out_of_order_and_concurrent_mutations() {
+        let (shared, cp, lp) = mock_shared("versioned-user", Config::default());
+
+        // Part 1: Deterministic out-of-order apply_user_update delivery
+        let (u1, u2, u3) = {
+            let mut inner = shared.inner.lock().unwrap();
+            let u1 = SharedEngine::record_pick_locked(&mut inner, "kam", "कम").unwrap();
+            let u2 = SharedEngine::record_pick_locked(&mut inner, "kam", "कम्").unwrap();
+            let u3 = SharedEngine::record_pick_locked(&mut inner, "nepal", "नेपाल्").unwrap();
+            (u1, u2, u3)
+        };
+
+        // Deliver v3 first (gap from v0 -> v3 triggers snapshot resync)
+        shared.apply_user_update(u3);
+        assert_eq!(shared.suggest_for_preedit("kam", None).unwrap()[0], "कम्");
+        assert_eq!(
+            shared.suggest_for_preedit("nepal", None).unwrap()[0],
+            "नेपाल्"
+        );
+
+        // Stale v1 and v2 arriving afterwards must be ignored (must not revert "kam" to "कम")
+        shared.apply_user_update(u1);
+        shared.apply_user_update(u2);
+        assert_eq!(shared.suggest_for_preedit("kam", None).unwrap()[0], "कम्");
+        assert_eq!(
+            shared.suggest_for_preedit("nepal", None).unwrap()[0],
+            "नेपाल्"
+        );
+
+        // Out-of-order forget (v4) followed by learn (v5): deliver v5 first, then stale v4
+        let (u4, u5) = {
+            let mut inner = shared.inner.lock().unwrap();
+            let (removed, u4) = SharedEngine::forget_locked(&mut inner, "nepal");
+            assert!(removed);
+            let u5 = SharedEngine::record_pick_locked(&mut inner, "ram", "रम").unwrap();
+            (u4.unwrap(), u5)
+        };
+        shared.apply_user_update(u5);
+        shared.apply_user_update(u4);
+        assert_eq!(
+            shared.suggest_for_preedit("nepal", None).unwrap()[0],
+            "नेपाल"
+        );
+        assert_eq!(shared.suggest_for_preedit("ram", None).unwrap()[0], "रम");
+
+        // Out-of-order learn (v6) followed by clear (v7): deliver v7 first, then stale v6
+        let (u6, u7) = {
+            let mut inner = shared.inner.lock().unwrap();
+            let u6 = SharedEngine::record_pick_locked(&mut inner, "kam", "कम").unwrap();
+            let (_, u7) = SharedEngine::clear_learned_locked(&mut inner);
+            (u6, u7.unwrap())
+        };
+        shared.apply_user_update(u7);
+        shared.apply_user_update(u6);
+        assert_eq!(shared.suggest_for_preedit("kam", None).unwrap()[0], "काम");
+        assert_eq!(shared.suggest_for_preedit("ram", None).unwrap()[0], "राम");
+
+        // Part 2: Concurrent writers and readers converge to exact inner.user_version
+        let mut handles = Vec::new();
+        for tid in 0..4 {
+            let s = Arc::clone(&shared);
+            handles.push(std::thread::spawn(move || {
+                for step in 0..25 {
+                    match (tid + step) % 4 {
+                        0 => s.record_pick("kam", "कम्"),
+                        1 => {
+                            let _ = s.forget("kam");
+                        }
+                        2 => s.record_pick("nepal", "नेपाल्"),
+                        _ => {
+                            let _ = s.suggest_for_preedit("kam", None).unwrap();
+                        }
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        let (expected_version, expected_user, backend) = {
+            let inner = shared.inner.lock().unwrap();
+            (
+                inner.user_version,
+                inner.user.clone(),
+                Arc::clone(inner.backend.as_ref().unwrap()),
+            )
+        };
+        let vb = backend.read().unwrap();
+        assert_eq!(vb.user_version, expected_version);
+        drop(vb);
+
+        for (roman, expected_top) in [
+            (
+                "kam",
+                expected_user
+                    .iter()
+                    .find(|(r, _)| r == "kam")
+                    .map(|(_, w)| w.as_str())
+                    .unwrap_or("काम"),
+            ),
+            (
+                "nepal",
+                expected_user
+                    .iter()
+                    .find(|(r, _)| r == "nepal")
+                    .map(|(_, w)| w.as_str())
+                    .unwrap_or("नेपाल"),
+            ),
+        ] {
+            assert_eq!(
+                shared.suggest_for_preedit(roman, None).unwrap()[0],
+                expected_top
+            );
+        }
+
+        let _ = std::fs::remove_file(&cp);
+        let _ = std::fs::remove_file(&lp);
+    }
+
+    #[test]
+    fn latency_panel_properties_and_concurrent_suggest_during_slow_inference() {
+        let cp = temp_path("latency-inference", "cfg");
+        let lp = temp_path("latency-inference", "tsv");
+        let _ = std::fs::remove_file(&cp);
+        let _ = std::fs::remove_file(&lp);
+
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let h_entered = Arc::clone(&entered);
+        let hook: TestSuggestHook = Arc::new(move |roman: &str| {
+            if roman == "namaste" {
+                let (lock, cv) = &*h_entered;
+                *lock.lock().unwrap() = true;
+                cv.notify_all();
+                std::thread::sleep(Duration::from_millis(150));
+            }
+        });
+
+        let shared = Arc::new(SharedEngine::with_backend(
+            EngineBackend::Mock(MockEngine::new().with_suggest_hook(hook)),
+            cp.clone(),
+            lp.clone(),
+            Config::default(),
+        ));
+
+        let slow_shared = Arc::clone(&shared);
+        let slow_thread = std::thread::spawn(move || {
+            slow_shared.suggest_for_preedit("namaste", None).unwrap()
+        });
+
+        {
+            let (lock, cv) = &*entered;
+            let mut started = lock.lock().unwrap();
+            while !*started {
+                started = cv.wait(started).unwrap();
+            }
+        }
+
+        let props_start = Instant::now();
+        let props = shared.panel_properties();
+        let props_elapsed = props_start.elapsed();
+        assert_eq!(props.len(), 5);
+
+        let suggest_start = Instant::now();
+        let cands = shared.suggest_for_preedit("nepal", None).unwrap();
+        let suggest_elapsed = suggest_start.elapsed();
+        assert_eq!(cands[0], "नेपाल");
+
+        let slow_cands = slow_thread.join().unwrap();
+        assert_eq!(slow_cands[0], "नमस्ते");
+
+        assert!(
+            props_elapsed < Duration::from_millis(25),
+            "panel_properties must not block during slow inference (took {props_elapsed:?})"
+        );
+        assert!(
+            suggest_elapsed < Duration::from_millis(25),
+            "second suggest_for_preedit must not block during slow inference (took {suggest_elapsed:?})"
+        );
 
         let _ = std::fs::remove_file(&cp);
         let _ = std::fs::remove_file(&lp);
