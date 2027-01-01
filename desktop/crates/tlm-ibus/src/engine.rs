@@ -1035,6 +1035,7 @@ impl SharedEngine {
         (cleared, update)
     }
 
+    #[cfg(test)]
     pub fn forget(&self, roman: &str) -> bool {
         let (removed, update) = {
             let mut inner = self.inner.lock().unwrap();
@@ -1044,18 +1045,6 @@ impl SharedEngine {
             self.apply_user_update(update);
         }
         removed
-    }
-
-    #[allow(dead_code)]
-    pub fn clear_learned(&self) -> usize {
-        let (cleared, update) = {
-            let mut inner = self.inner.lock().unwrap();
-            self.clear_learned_locked(&mut inner)
-        };
-        if let Some(update) = update {
-            self.apply_user_update(update);
-        }
-        cleared
     }
 
     #[cfg(test)]

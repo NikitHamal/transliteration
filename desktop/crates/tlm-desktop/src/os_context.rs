@@ -11,9 +11,6 @@ use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-#[allow(dead_code)]
-pub const DEFAULT_CACHE_TTL: Duration = Duration::from_millis(120);
-
 /// Snapshot of the currently focused OS application and password-input status.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FocusContext {
@@ -56,11 +53,6 @@ pub struct FocusCache<F = fn(&mut PlatformState) -> FocusContext> {
 }
 
 impl FocusCache<fn(&mut PlatformState) -> FocusContext> {
-    #[allow(dead_code)]
-    pub fn new() -> Self {
-        Self::with_ttl(DEFAULT_CACHE_TTL)
-    }
-
     pub fn with_ttl(ttl: Duration) -> Self {
         Self {
             ttl,
