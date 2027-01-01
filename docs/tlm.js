@@ -8,6 +8,10 @@ export const JOIN_DEFAULT = ['ले', 'लाई', 'मा', 'बाट', 'द�
 // s14: informal-typing views. normRoman collapses 3+ repeated ASCII letter runs to one char (paraaaa -> para, merooo -> mero); altRoman rewrites chat conventions
 // (ye->ya, te->tya, v->bh) so the model can score words typed the way people really text.
 export const normRoman = (w) => w.replace(/([a-zA-Z])\1{2,}/g, '$1');
+export const normRoman2 = (w) => w.replace(/([a-zA-Z])\1{2,}/g, '$1$1');
+const NON_TRAIL_RUN3_RE = /([a-zA-Z])\1{2,}(?!\1)[a-zA-Z]/;
+const hasNonTrailingRun3 = (w) => NON_TRAIL_RUN3_RE.test(w);
+const TRAIL_VV_RE = /([aeiou])\1$/;
 const ALT_EY_RE = /([bcdfghjklmnpqrstvwxz])ey(?=$|[bcdfghjklmnpqrstvwxz])/g;
 const ALT_AY_AE_RE = /([bcdfghjklmnpqrstvwxz])(?:ay|ae)$/;
 const ALT_AYERA_RE = /([bcdfghjklmnpqrstvwxz])ayera$/;
@@ -70,6 +74,9 @@ export function altRoman(w) {
   if (NEPALI_6_EXCL.has(a.toLowerCase())) return a;
   if (a.includes('6') && /[a-zA-Z]/.test(a)) {
     a = a.replace(/6(?=[aeiou])/g, 'chh').replace(/6(?=[nN])/g, 'chha').replace(/([A-Za-z]{2,})6$/, '$1chha');
+  }
+  if (a.length >= 3 && TRAIL_VV_RE.test(a)) {
+    a = a.slice(0, -1);
   }
   if (a.length >= 4) {
     a = a.replace(/^ye(?=[a-z]{2})/, 'ya').replace(/^te(?=[sht])/, 'tya');
@@ -1330,7 +1337,17 @@ export class Transliterator {
   /** ranked candidates [[devanagari, score, kind]] best first for ONE roman word */
   async rankWord(roman, { lang = 'ne', topn = 5, alwaysBeam = false, sent = false, devanagariDigits = true } = {}) {
     if (lang === 'hi') await this.ensureLexHi();
-    const w = normRoman(roman.toLowerCase()), ck = `${lang}|${alwaysBeam ? 1 : 0}|${sent ? 1 : 0}|${w}`;
+    const rl = roman.toLowerCase();
+    const w1 = normRoman(rl), w2 = normRoman2(rl);
+    let w = w1, elongAlt = null;
+    if (w2 !== w1 && lang === 'ne') {
+      if ((this.direct.has(w2) && !this.direct.has(w1)) || (!this.direct.has(w1) && hasNonTrailingRun3(rl))) {
+        w = w2; elongAlt = w1;
+      } else {
+        w = w1; elongAlt = w2;
+      }
+    }
+    const ck = `${lang}|${alwaysBeam ? 1 : 0}|${sent ? 1 : 0}|${w}${elongAlt ? '|' + elongAlt : ''}`;
     if (lang === 'ne') {
       const sp = splitNepaliNumSuf(w);
       if (sp) {
@@ -1348,7 +1365,7 @@ export class Transliterator {
     let res = this.cache.get(ck);
     if (!res) {
       const P = this.P, e = await this._encode(w, lang), pool = new Map();
-      let alt = null, ea = null;
+      const activeAlts = [];
       try {
       const isCom = lang === 'ne' && this._capCommon(w), capOn = ENS.cap !== null && sent && lang === 'ne' && !isCom; e.cap = capOn; e.capv = capOn ? this._capVal(w) : null; e.swc = !sent && isCom;   // s38/s41 multi-word cap gate + single-word common protection
       if (lang === 'ne') {
@@ -1357,14 +1374,34 @@ export class Transliterator {
         const names = [...pool.keys()].filter((n) => pool.get(n)[2] === null);
         if (names.length) (await this._score(e, names)).forEach((s, i) => { pool.get(names[i])[2] = s; });
       }
-      // s14: informal-typing view (v->bh, ye->ya, te->tya, -Co->-Cyo): candidates from both views, lp = max(lp(w), lp(alt) - alt_pen)
-      if (lang === 'ne') { const a = altRoman(w); if (a !== w) { alt = a; ea = await this._encode(a, lang); ea.cap = capOn; ea.capv = e.capv; ea.swc = e.swc; } }
-      if (alt) {
-        for (const [n, [kind, f]] of this.lexCands(alt)) if (!pool.has(n)) pool.set(n, [kind, f, kind === 'keep_comp' ? 0 : null]);
+      // s14: informal-typing & elongation views: candidates from all views, lp = max(lp(w), lp(alt) - alt_pen)
+      const altViews = [];
+      if (lang === 'ne') {
+        if (elongAlt && elongAlt !== w) altViews.push(elongAlt);
+        const a = altRoman(w);
+        if (a !== w && !(this.direct.has(w) && w.length >= 3 && TRAIL_VV_RE.test(w) && a === w.slice(0, -1))) {
+          if (!altViews.includes(a)) altViews.push(a);
+        }
+      }
+      if (altViews.length) {
+        for (const av of altViews) {
+          for (const [n, [kind, f]] of this.lexCands(av)) if (!pool.has(n)) pool.set(n, [kind, f, kind === 'keep_comp' ? 0 : null]);
+          (this.direct.get(av) || []).forEach((n, pos) => {
+            if (!pool.has(n)) pool.set(n, ['direct', pos, null]);
+            else if (pos === 0 && pool.get(n)[0] !== 'direct') { pool.get(n)[0] = 'direct'; pool.get(n)[1] = pos; }
+          });
+        }
         const nul = [...pool.keys()].filter((n) => pool.get(n)[2] === null);
         if (nul.length) (await this._score(e, nul)).forEach((s, i) => { pool.get(nul[i])[2] = s; });
-        const all = [...pool.keys()].filter((n) => pool.get(n)[0] !== 'keep_comp');
-        if (all.length) (await this._score(ea, all)).forEach((s, i) => { const v = pool.get(all[i]); v[2] = Math.max(v[2], s - P.alt_pen); });
+        let mxAlt = -1e9; for (const v of pool.values()) mxAlt = Math.max(mxAlt, v[2]);
+        for (const av of altViews) {
+          if (!pool.size || mxAlt < -P.alt_pen || this.direct.has(av)) {
+            const ea = await this._encode(av, lang); ea.cap = capOn; ea.capv = e.capv; ea.swc = e.swc;
+            activeAlts.push([av, ea]);
+            const all = [...pool.keys()].filter((n) => pool.get(n)[0] !== 'keep_comp');
+            if (all.length) (await this._score(ea, all)).forEach((s, i) => { const v = pool.get(all[i]); v[2] = Math.max(v[2], s - P.alt_pen); });
+          }
+        }
       }
       let mx = -1e9; for (const v of pool.values()) mx = Math.max(mx, v[2]);
       if (alwaysBeam || lang !== 'ne' || !pool.size || (!sent && pool.size < 3) || mx < ((sent && P.sh_beam != null) ? Math.max(P.beam_thr, P.sh_beam) : P.beam_thr)) {
@@ -1374,15 +1411,15 @@ export class Transliterator {
           if (c2.length) (await this._score(e, c2.map((x) => x[0]))).forEach((sc, i) => { pool.get(c2[i][0])[2] = sc; });
         }
         const addW = [];
-        for (const [n, lp] of await this._beam(e, P.K)) { if (pool.has(n)) pool.get(n)[2] = alt ? Math.max(pool.get(n)[2], lp) : lp; else if (fsmOk(n)) { pool.set(n, ['beam', 0, lp]); addW.push(n); } }
-        if (alt) {
+        for (const [n, lp] of await this._beam(e, P.K)) { if (pool.has(n)) pool.get(n)[2] = activeAlts.length ? Math.max(pool.get(n)[2], lp) : lp; else if (fsmOk(n)) { pool.set(n, ['beam', 0, lp]); addW.push(n); } }
+        for (const [, ea] of activeAlts) {
           const addA = [];
           for (const [n, lp] of await this._beam(ea, P.K)) { if (pool.has(n)) pool.get(n)[2] = Math.max(pool.get(n)[2], lp - P.alt_pen); else if (fsmOk(n)) { pool.set(n, ['beam', 0, lp - P.alt_pen]); addA.push(n); } }
           if (addA.length) (await this._score(e, addA)).forEach((s, i) => { const v = pool.get(addA[i]); v[2] = Math.max(v[2], s); });
           if (addW.length) (await this._score(ea, addW)).forEach((s, i) => { const v = pool.get(addW[i]); v[2] = Math.max(v[2], s - P.alt_pen); });
         }
       }
-      } finally { this._disposeEnc(e); this._disposeEnc(ea); }
+      } finally { this._disposeEnc(e); for (const [, ea] of activeAlts) this._disposeEnc(ea); }
       const best = new Map();
       if (this.rr && lang === 'ne' && pool.size) {
         for (const { n, m, x, hs } of this._features(w, pool, sent)) { const sc = hs + this._mlp(x); if (!best.has(m) || sc > best.get(m)[0]) best.set(m, [sc, pool.get(n)[0]]); }
@@ -1441,12 +1478,22 @@ export class Transliterator {
     }
     return this;
   }
+  _inKeepNorm(k) {
+    if (!k) return false;
+    if (this.keep.has(k)) return true;
+    const n1 = normRoman(k);
+    if (n1 !== k) {
+      if (this.keep.has(n1)) return true;
+      const n2 = normRoman2(k);
+      if (n2 !== n1 && this.keep.has(n2)) return true;
+    }
+    return false;
+  }
   keepsLatin(t) {
     const k = t.replaceAll('\u2019', "'").toLowerCase().replace(/'+$/, '');
-    if (this.keep.has(k)) return true;
+    if (this._inKeepNorm(k)) return true;
     if (k.includes('-')) {
-      const stripped = k.replaceAll('-', '');
-      if (stripped && this.keep.has(stripped)) return true;
+      if (this._inKeepNorm(k.replaceAll('-', ''))) return true;
     }
     return (k.includes("'") && EN_CONTRACTION_RE.test(k)) || (t.length >= 2 && t === t.toUpperCase());
   }

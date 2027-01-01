@@ -3,7 +3,10 @@
 //! playground and the browser extension, so the three give the same answers.
 
 use crate::freqtab::FreqTab;
-use crate::keys::{alt_roman, dkey, hdkey, is_nepali_6, is_nepali_num_suf, nepali_num_split_map, nokey, norm_roman, rkey, split_nepali_num_suf};
+use crate::keys::{
+    alt_roman, dkey, has_non_trailing_run3, hdkey, is_nepali_6, is_nepali_num_suf, nepali_num_split_map, nokey,
+    norm_roman, norm_roman2, rkey, split_nepali_num_suf,
+};
 use crate::lex::Lex;
 use crate::lm::CompactLM;
 use crate::net::{Seq2Seq, Weights};
@@ -814,7 +817,20 @@ impl Hybrid {
 
     /// Ranked candidates for one roman word, best first (at most 12 are kept).
     pub fn rank(&self, roman: &str, sent: bool) -> Vec<Ranked> {
-        let w = norm_roman(&roman.to_lowercase());
+        let rl = roman.to_lowercase();
+        let w1 = norm_roman(&rl);
+        let w2 = norm_roman2(&rl);
+        let (w, elong_alt): (String, Option<String>) = if w2 != w1 {
+            if (self.direct.contains_key(&w2) && !self.direct.contains_key(&w1))
+                || (!self.direct.contains_key(&w1) && has_non_trailing_run3(&rl))
+            {
+                (w2, Some(w1))
+            } else {
+                (w1, Some(w2))
+            }
+        } else {
+            (w1, None)
+        };
         if let Some((digits, suf)) = split_nepali_num_suf(&w) {
             let prefix: String = digits
                 .chars()
@@ -838,11 +854,14 @@ impl Hybrid {
                 return self.rank(&expanded, sent);
             }
         }
-        let ck = format!("{}|{}", sent as u8, w);
+        let ck = match &elong_alt {
+            Some(ea) => format!("{}|{}|{}", sent as u8, w, ea),
+            None => format!("{}|{}", sent as u8, w),
+        };
         if let Some(r) = self.cache.lock().unwrap().get(&ck) {
             return r.clone();
         }
-        let res = self.rank_uncached(&w, sent);
+        let res = self.rank_uncached(&w, elong_alt.as_deref(), sent);
         let mut c = self.cache.lock().unwrap();
         if c.len() > 2000 {
             c.clear();
@@ -889,7 +908,7 @@ impl Hybrid {
         cands
     }
 
-    fn rank_uncached(&self, w: &str, sent: bool) -> Vec<Ranked> {
+    fn rank_uncached(&self, w: &str, elong_alt: Option<&str>, sent: bool) -> Vec<Ranked> {
         let p = &self.p;
         let e = self.encode(w);
         let mut pool = Pool::default();
@@ -903,32 +922,65 @@ impl Hybrid {
             }
         }
         self.fill_scores(&mut pool, &e);
+        let mut alt_views: Vec<String> = Vec::new();
+        if let Some(ea_w) = elong_alt {
+            if ea_w != w {
+                alt_views.push(ea_w.to_string());
+            }
+        }
         let a = alt_roman(w);
-        let alt = a != w;
-        if alt {
-            for (n, kind, f) in self.lex_cands(&a) {
-                if !pool.has(&n) {
-                    let lp = if kind == Kind::KeepComp { Some(0.0) } else { None };
-                    pool.push(n, kind, f, lp);
+        let wb = w.as_bytes();
+        let is_direct_trail_vv = self.direct.contains_key(w)
+            && wb.len() >= 3
+            && wb[wb.len() - 1] == wb[wb.len() - 2]
+            && matches!(wb[wb.len() - 1], b'a' | b'e' | b'i' | b'o' | b'u')
+            && a == w[..w.len() - 1];
+        if a != w && !is_direct_trail_vv && !alt_views.contains(&a) {
+            alt_views.push(a);
+        }
+        if !alt_views.is_empty() {
+            for av in &alt_views {
+                for (n, kind, f) in self.lex_cands(av) {
+                    if !pool.has(&n) {
+                        let lp = if kind == Kind::KeepComp { Some(0.0) } else { None };
+                        pool.push(n, kind, f, lp);
+                    }
+                }
+                if let Some(ds) = self.direct.get(av.as_str()) {
+                    for (pos, n) in ds.iter().enumerate() {
+                        if let Some(&i) = pool.idx.get(n) {
+                            if pos == 0 && pool.items[i].kind != Kind::Direct {
+                                pool.items[i].kind = Kind::Direct;
+                                pool.items[i].f = 0.0;
+                            }
+                        } else {
+                            pool.push(n.clone(), Kind::Direct, pos as f64, None);
+                        }
+                    }
                 }
             }
             self.fill_scores(&mut pool, &e);
         }
         let mut mx = pool.items.iter().map(|i| i.lp.unwrap_or(-1e9)).fold(-1e9, f64::max);
-        let ea = if alt && (pool.items.is_empty() || mx < -p.alt_pen) {
-            Some(self.encode(&a))
-        } else {
-            None
-        };
-        if let Some(ea) = &ea {
-            let idx_score: Vec<usize> = (0..pool.items.len()).filter(|&i| pool.items[i].kind != Kind::KeepComp).collect();
-            let names: Vec<String> = idx_score.iter().map(|&i| pool.items[i].n.clone()).collect();
-            if !names.is_empty() {
-                for (s, &i) in self.score(ea, &names).into_iter().zip(&idx_score) {
-                    let it = &mut pool.items[i];
-                    it.lp = Some(it.lp.unwrap_or(-1e9).max(s - p.alt_pen));
+        let mut active_eas = Vec::new();
+        for av in &alt_views {
+            if pool.items.is_empty()
+                || mx < -p.alt_pen
+                || self.direct.contains_key(av.as_str())
+            {
+                let ea = self.encode(av);
+                let idx_score: Vec<usize> = (0..pool.items.len()).filter(|&i| pool.items[i].kind != Kind::KeepComp).collect();
+                let names: Vec<String> = idx_score.iter().map(|&i| pool.items[i].n.clone()).collect();
+                if !names.is_empty() {
+                    for (s, &i) in self.score(&ea, &names).into_iter().zip(&idx_score) {
+                        let it = &mut pool.items[i];
+                        it.lp = Some(it.lp.unwrap_or(-1e9).max(s - p.alt_pen));
+                    }
                 }
+                active_eas.push(ea);
             }
+        }
+        if !active_eas.is_empty() {
             mx = pool.items.iter().map(|i| i.lp.unwrap_or(-1e9)).fold(-1e9, f64::max);
         }
         let thr = if sent { p.beam_thr.max(p.sh_beam) } else { p.beam_thr };
@@ -942,15 +994,15 @@ impl Hybrid {
             for (n, lp) in self.beam(&e, p.k) {
                 if let Some(&i) = pool.idx.get(&n) {
                     let cur = pool.items[i].lp.unwrap_or(-1e9);
-                    pool.items[i].lp = Some(if ea.is_some() { cur.max(lp) } else { lp });
+                    pool.items[i].lp = Some(if !active_eas.is_empty() { cur.max(lp) } else { lp });
                 } else if fsm_ok(&n) {
                     pool.push(n.clone(), Kind::Beam, 0.0, Some(lp));
                     add_w.push(n);
                 }
             }
             mx = pool.items.iter().map(|i| i.lp.unwrap_or(-1e9)).fold(-1e9, f64::max);
-            if let Some(ea) = &ea {
-                if mx < -p.alt_pen {
+            if mx < -p.alt_pen {
+                for ea in &active_eas {
                     #[cfg(test)]
                     self.alt_beam_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let mut add_a: Vec<String> = Vec::new();
@@ -1103,15 +1155,35 @@ impl Hybrid {
         }
     }
 
+    fn is_active_keep_norm(&self, k: &str) -> bool {
+        if k.is_empty() {
+            return false;
+        }
+        if self.is_active_keep(k) {
+            return true;
+        }
+        let n1 = norm_roman(k);
+        if n1 != k {
+            if self.is_active_keep(&n1) {
+                return true;
+            }
+            let n2 = norm_roman2(k);
+            if n2 != n1 && self.is_active_keep(&n2) {
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn keeps_latin(&self, t: &str) -> bool {
         let lower = t.replace('\u{2019}', "'").to_lowercase();
         let k = lower.trim_end_matches('\'');
-        if self.is_active_keep(k) {
+        if self.is_active_keep_norm(k) {
             return true;
         }
         if k.contains('-') {
             let stripped = k.replace('-', "");
-            if !stripped.is_empty() && self.is_active_keep(&stripped) {
+            if self.is_active_keep_norm(&stripped) {
                 return true;
             }
         }
