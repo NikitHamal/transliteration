@@ -91,20 +91,57 @@ const SUF_DEFAULT = { haru: 'हरू', haroo: 'हरू', harulai: 'हरू
 // ---------------------------------------------------------------- phonetic skeleton keys
 const DC = { 'क': 'k', 'ख': 'K', 'ग': 'g', 'घ': 'G', 'ङ': 'n', 'च': 'C', 'छ': 'C', 'ज': 'j', 'झ': 'Z', 'ञ': 'n', 'ट': 't', 'ठ': 'T', 'ड': 'd', 'ढ': 'D', 'ण': 'n', 'त': 't', 'थ': 'T', 'द': 'd', 'ध': 'D', 'न': 'n', 'प': 'p', 'फ': 'P', 'ब': 'b', 'भ': 'B', 'म': 'm', 'य': 'y', 'र': 'r', 'ल': 'l', 'व': 'b', 'श': 's', 'ष': 's', 'स': 's', 'ह': 'h', 'ळ': 'l' };
 const DV = { 'अ': 'a', 'आ': 'a', 'इ': 'i', 'ई': 'i', 'उ': 'u', 'ऊ': 'u', 'ऋ': 'ri', 'ए': 'e', 'ऐ': 'ai', 'ओ': 'o', 'औ': 'au', 'ा': 'a', 'ि': 'i', 'ी': 'i', 'ु': 'u', 'ू': 'u', 'ृ': 'ri', 'े': 'e', 'ै': 'ai', 'ो': 'o', 'ौ': 'au', 'ॉ': 'o' };
-const LAB = new Set('पफबभम');
-const NUK = [['क़', 'क'], ['ख़', 'ख'], ['ग़', 'ग'], ['ज़', 'ज'], ['ड़', 'ड'], ['ढ़', 'ढ'], ['फ़', 'फ']];
+const DKEY_1 = new Uint8Array(128);
+const DKEY_2 = new Uint8Array(128);
+for (const [ch, v] of Object.entries(DC)) DKEY_1[ch.charCodeAt(0) - 0x0900] = v.charCodeAt(0);
+for (const [ch, v] of Object.entries(DV)) {
+  const idx = ch.charCodeAt(0) - 0x0900;
+  DKEY_1[idx] = v.charCodeAt(0);
+  if (v.length > 1) DKEY_2[idx] = v.charCodeAt(1);
+}
+DKEY_1[0x0903 - 0x0900] = 104; // 'ः' -> 'h'
+const LAB_T = new Uint8Array(128);
+for (const ch of 'पफबभम') LAB_T[ch.charCodeAt(0) - 0x0900] = 1;
+const HD_T = new Array(128).fill('');
+HD_T[0x0940 - 0x0900] = 'ि'; HD_T[0x0942 - 0x0900] = 'ु'; HD_T[0x0908 - 0x0900] = 'इ'; HD_T[0x090A - 0x0900] = 'उ';
+HD_T[0x0901 - 0x0900] = 'ं'; HD_T[0x0936 - 0x0900] = 'स'; HD_T[0x0937 - 0x0900] = 'स';
 const finish = (s) => (s.slice(0, 1) + s.slice(1).replaceAll('a', '')).replace(/(.)\1+/g, '$1');
 export function dkey(w) {
-  w = w.normalize('NFC').replaceAll('क्ष', 'C').replaceAll('ज्ञ', 'J');
-  for (const [a, b] of NUK) w = w.replaceAll(a, b);
-  const cs = Array.from(w); let out = '';
-  for (let i = 0; i < cs.length; i++) {
-    const ch = cs[i];
-    if (DC[ch]) out += DC[ch]; else if (DV[ch]) out += DV[ch];
-    else if (ch === 'ं' || ch === 'ँ') out += LAB.has(cs[i + 1] || '') ? 'm' : 'n';
-    else if (ch === 'ः') out += 'h'; else if (ch === 'C' || ch === 'J') out += ch;
+  let normalized = false;
+  for (;;) {
+    let out = '', last = 0, restart = false;
+    const len = w.length;
+    for (let i = 0; i < len; i++) {
+      const c = w.charCodeAt(i);
+      if (c >= 0x0900 && c <= 0x097F) {
+        if (!normalized && (c === 0x093C || (c >= 0x0951 && c <= 0x095F))) {
+          w = w.normalize('NFC'); normalized = true; restart = true; break;
+        }
+        let c1 = 0, c2 = 0;
+        if (c === 0x0915 && i + 2 < len && w.charCodeAt(i + 1) === 0x094D && w.charCodeAt(i + 2) === 0x0937) {
+          c1 = 67; i += 2; // 'क्ष' -> 'C'
+        } else if (c === 0x091C && i + 2 < len && w.charCodeAt(i + 1) === 0x094D && w.charCodeAt(i + 2) === 0x091E) {
+          c1 = 74; i += 2; // 'ज्ञ' -> 'J'
+        } else if (c === 0x0902 || c === 0x0901) {
+          const nc = i + 1 < len ? w.charCodeAt(i + 1) : 0;
+          c1 = (nc >= 0x0900 && nc <= 0x097F && LAB_T[nc - 0x0900]) ? 109 : 110; // 'm' : 'n'
+        } else {
+          const idx = c - 0x0900;
+          c1 = DKEY_1[idx];
+          c2 = DKEY_2[idx];
+        }
+        if (c1) {
+          if (c1 !== 97 || last === 0) { if (c1 !== last) { out += String.fromCharCode(c1); last = c1; } }
+          if (c2 && c2 !== last) { out += String.fromCharCode(c2); last = c2; }
+        }
+      } else if (c === 67 || c === 74) {
+        if (c !== last) { out += String.fromCharCode(c); last = c; }
+      } else if (!normalized && c >= 0x80) {
+        w = w.normalize('NFC'); normalized = true; restart = true; break;
+      }
+    }
+    if (!restart) return out;
   }
-  return finish(out);
 }
 const RCL = [['kshy', 'C'], ['ksh', 'C'], ['chh', 'C'], ['ch', 'C'], ['gny', 'J'], ['gy', 'J'], ['jny', 'J'], ['jn', 'J'], ['sh', 's'], ['kh', 'K'], ['gh', 'G'], ['th', 'T'], ['dh', 'D'], ['ph', 'P'], ['bh', 'B'], ['jh', 'Z'], ['ee', 'i'], ['ii', 'i'], ['oo', 'u'], ['uu', 'u'], ['ks', 'C']];
 const RSG = { x: 'C', f: 'P', w: 'b', v: 'b', z: 'j', q: 'k', c: 'C', '6': 'C' };
@@ -118,9 +155,31 @@ export function rkey(r) {
 }
 const nokey = (k) => k.replaceAll('n', '');
 export function hdkey(w) {
-  w = w.normalize('NFC');
-  w = w.replaceAll('ी', 'ि').replaceAll('ू', 'ु').replaceAll('ई', 'इ').replaceAll('ऊ', 'उ').replaceAll('ँ', 'ं').replaceAll('श', 'स').replaceAll('ष', 'स');
-  return w.replace(/[ङञणन]्/g, 'ं');
+  let normalized = false;
+  for (;;) {
+    let out = '', start = 0, restart = false;
+    const len = w.length;
+    for (let i = 0; i < len; i++) {
+      const c = w.charCodeAt(i);
+      if (c >= 0x0900 && c <= 0x097F) {
+        if (!normalized && (c === 0x093C || (c >= 0x0951 && c <= 0x095F))) {
+          w = w.normalize('NFC'); normalized = true; restart = true; break;
+        }
+        const rep = HD_T[c - 0x0900];
+        if (rep) {
+          out += w.slice(start, i) + rep;
+          start = i + 1;
+        } else if ((c === 0x0919 || c === 0x091E || c === 0x0923 || c === 0x0928) && i + 1 < len && w.charCodeAt(i + 1) === 0x094D) {
+          out += w.slice(start, i) + 'ं';
+          i++;
+          start = i + 1;
+        }
+      } else if (!normalized && c >= 0x80) {
+        w = w.normalize('NFC'); normalized = true; restart = true; break;
+      }
+    }
+    if (!restart) return start === 0 ? w : out + w.slice(start);
+  }
 }
 
 const KINDS = ['lex', 'lex_nn', 'comp', 'comp2', 'direct', 'beam'];
@@ -186,15 +245,244 @@ export class CtxScorer {
   }
 }
 
+const LEX_SORTED_TAG = Symbol.for('tlm.sorted');
+const LEX_IDX_CACHE = 'tlm-lex-index-v1';
+
 export class Lexicon {
-  constructor(text) {
-    this.freq = new Map(); this.full = new Map(); this.nn = new Map(); this.snap = new Map();
-    const rows = [];
-    for (const l of text.split('\n')) { const p = l.split('\t'); if (p.length < 2) continue; const c = parseInt(p[1], 10); this.freq.set(p[0], c); rows.push([p[0], c]); }
-    rows.sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
-    const push = (m, k, w) => { const a = m.get(k); if (a) a.push(w); else m.set(k, [w]); };
-    for (const [w] of rows) { const k = dkey(w); push(this.full, k, w); push(this.nn, nokey(k), w); const h = hdkey(w); if (!this.snap.has(h)) this.snap.set(h, w); }
+  constructor(text, { index = true, snapMin = 30 } = {}) {
+    const freq = new Map(), full = new Map(), nn = new Map(), snap = new Map();
+    this.freq = freq; this.full = full; this.nn = nn; this.snap = snap;
+    this._indexed = !!index;
+    const words = index ? [] : null, freqs = index ? [] : null;
+    let sorted = true, prevC = Infinity, prevW = '', pos = 0;
+    const len = text.length;
+    while (pos < len) {
+      let end = text.indexOf('\n', pos);
+      if (end === -1) end = len;
+      const tab = text.indexOf('\t', pos);
+      if (tab !== -1 && tab < end) {
+        const w = text.slice(pos, tab);
+        let c = 0, j = tab + 1;
+        while (j < end && text.charCodeAt(j) === 32) j++;
+        const d0 = j;
+        while (j < end) {
+          const d = text.charCodeAt(j) - 48;
+          if (d < 0 || d > 9) break;
+          c = c * 10 + d;
+          j++;
+        }
+        if (j === d0) c = parseInt(text.slice(tab + 1, end), 10);
+        const prevSize = freq.size;
+        freq.set(w, c);
+        if (sorted && (freq.size === prevSize || !(c <= prevC) || (c === prevC && w <= prevW))) sorted = false;
+        prevC = c; prevW = w;
+        if (index) {
+          words.push(w); freqs.push(c);
+        }
+      }
+      pos = end + 1;
+    }
+    if (sorted) Object.defineProperty(freq, LEX_SORTED_TAG, { value: true });
+    if (!index) return;
+    const n = words.length;
+    if (sorted) {
+      for (let i = 0; i < n; i++) {
+        const w = words[i], k = dkey(w);
+        let a = full.get(k); if (a) a.push(w); else full.set(k, [w]);
+        const nk = nokey(k);
+        a = nn.get(nk); if (a) a.push(w); else nn.set(nk, [w]);
+        if (freqs[i] >= snapMin) {
+          const h = hdkey(w);
+          if (!snap.has(h)) snap.set(h, w);
+        }
+      }
+    } else {
+      const order = new Array(n);
+      for (let i = 0; i < n; i++) order[i] = i;
+      order.sort((i, j) => freqs[j] - freqs[i] || (words[i] < words[j] ? -1 : words[i] > words[j] ? 1 : 0));
+      for (let o = 0; o < n; o++) {
+        const i = order[o], w = words[i], k = dkey(w);
+        let a = full.get(k); if (a) a.push(w); else full.set(k, [w]);
+        const nk = nokey(k);
+        a = nn.get(nk); if (a) a.push(w); else nn.set(nk, [w]);
+        if (freqs[i] >= snapMin) {
+          const h = hdkey(w);
+          if (!snap.has(h)) snap.set(h, w);
+        }
+      }
+    }
   }
+  ensureIndexed({ snapMin = 30 } = {}) {
+    if (this._indexed) return;
+    this._indexed = true;
+    const rows = [...this.freq.entries()].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+    for (const [w, c] of rows) {
+      const k = dkey(w);
+      let a = this.full.get(k); if (a) a.push(w); else this.full.set(k, [w]);
+      const nk = nokey(k);
+      a = this.nn.get(nk); if (a) a.push(w); else this.nn.set(nk, [w]);
+      if (c >= snapMin) {
+        const h = hdkey(w);
+        if (!this.snap.has(h)) this.snap.set(h, w);
+      }
+    }
+  }
+}
+
+/** Build a compact bucketed binary snapshot (TLX1) from a Lexicon or raw TSV string. */
+export function buildLexSnapshot(lexOrRaw, { snapMin = 30 } = {}) {
+  const lex = typeof lexOrRaw === 'string' ? new Lexicon(lexOrRaw, { snapMin }) : lexOrRaw;
+  lex.ensureIndexed({ snapMin });
+  const enc = new TextEncoder();
+  const chunks = [];
+  let offset = 0;
+  const packMap = (map, valEncoder, prefixLen = 1) => {
+    const groups = new Map();
+    for (const [k, v] of map) {
+      const b = k.length ? k.slice(0, prefixLen) : '';
+      let arr = groups.get(b);
+      if (!arr) { arr = []; groups.set(b, arr); }
+      arr.push(`${k}\t${valEncoder(v)}`);
+    }
+    const dir = {};
+    for (const [b, lines] of groups) {
+      const bytes = enc.encode(lines.join('\n'));
+      dir[b] = [offset, bytes.byteLength];
+      chunks.push(bytes);
+      offset += bytes.byteLength;
+    }
+    return dir;
+  };
+  const headerObj = {
+    v: 1,
+    snapMin,
+    size: lex.freq.size,
+    freq: packMap(lex.freq, (v) => String(v)),
+    full: packMap(lex.full, (v) => v.join('|'), 2),
+    nn: packMap(lex.nn, (v) => v.join('|'), 2),
+    snap: packMap(lex.snap, (v) => v),
+  };
+  const hdrBytes = enc.encode(JSON.stringify(headerObj));
+  const total = 8 + hdrBytes.byteLength + offset;
+  const out = new Uint8Array(total);
+  out[0] = 84; out[1] = 76; out[2] = 88; out[3] = 49; // 'TLX1'
+  new DataView(out.buffer).setUint32(4, hdrBytes.byteLength, true);
+  out.set(hdrBytes, 8);
+  let pos = 8 + hdrBytes.byteLength;
+  for (const ch of chunks) { out.set(ch, pos); pos += ch.byteLength; }
+  return out;
+}
+
+class _LazyBucketMap {
+  constructor(buf, baseOff, dir, valDecoder, prefixLen = 1) {
+    this._buf = buf;
+    this._base = baseOff;
+    this._dir = dir;
+    this._dec = valDecoder;
+    this._plen = prefixLen;
+    this._loaded = new Map();
+    this._td = new TextDecoder();
+  }
+  _loadBucket(b) {
+    let m = this._loaded.get(b);
+    if (m !== undefined) return m;
+    const span = this._dir[b];
+    if (!span) { this._loaded.set(b, null); return null; }
+    const [off, len] = span;
+    if (off < 0 || len < 0 || this._base + off + len > this._buf.byteLength) {
+      throw new Error('TLX1 snapshot truncated');
+    }
+    const txt = this._td.decode(this._buf.subarray(this._base + off, this._base + off + len));
+    m = new Map();
+    if (txt.length) {
+      for (const line of txt.split('\n')) {
+        const t = line.indexOf('\t');
+        if (t >= 0) m.set(line.slice(0, t), this._dec(line.slice(t + 1)));
+      }
+    }
+    this._loaded.set(b, m);
+    return m;
+  }
+  _bucket(k) {
+    if (typeof k !== 'string') return null;
+    const b = k.length ? k.slice(0, this._plen) : '';
+    return this._loadBucket(b);
+  }
+  get(k) { const m = this._bucket(k); return m ? m.get(k) : undefined; }
+  has(k) { const m = this._bucket(k); return m ? m.has(k) : false; }
+  *entries() {
+    for (const b of Object.keys(this._dir)) {
+      const m = this._loadBucket(b);
+      if (m) yield* m.entries();
+    }
+  }
+  [Symbol.iterator]() { return this.entries(); }
+}
+
+/** Drop-in lazy bucketed Lexicon reader backed by a TLX1 binary snapshot. */
+export class IndexedLexicon {
+  constructor(bytes, { expectedSnapMin = null } = {}) {
+    const buf = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    if (buf.byteLength < 12 || buf[0] !== 84 || buf[1] !== 76 || buf[2] !== 88 || buf[3] !== 49) {
+      throw new Error('Invalid TLX1 magic');
+    }
+    const hdrLen = new DataView(buf.buffer, buf.byteOffset, buf.byteLength).getUint32(4, true);
+    if (hdrLen <= 0 || 8 + hdrLen > buf.byteLength) throw new Error('Corrupt TLX1 header');
+    const hdr = JSON.parse(new TextDecoder().decode(buf.subarray(8, 8 + hdrLen)));
+    if (hdr.v !== 1 || !hdr.freq || !hdr.full || !hdr.nn || !hdr.snap) {
+      throw new Error('Unsupported TLX1 schema');
+    }
+    if (expectedSnapMin !== null && hdr.snapMin !== expectedSnapMin) {
+      throw new Error('TLX1 snapMin mismatch');
+    }
+    const baseOff = 8 + hdrLen;
+    for (const sec of [hdr.freq, hdr.full, hdr.nn, hdr.snap]) {
+      for (const k in sec) {
+        const [off, len] = sec[k];
+        if (typeof off !== 'number' || typeof len !== 'number' || off < 0 || len < 0 || baseOff + off + len > buf.byteLength) {
+          throw new Error('Truncated TLX1 payload');
+        }
+      }
+    }
+    this.snapMin = hdr.snapMin;
+    this.size = hdr.size || 0;
+    this._indexed = true;
+    this.freq = new _LazyBucketMap(buf, baseOff, hdr.freq, (v) => parseInt(v, 10));
+    this.full = new _LazyBucketMap(buf, baseOff, hdr.full, (v) => v.split('|'), 2);
+    this.nn = new _LazyBucketMap(buf, baseOff, hdr.nn, (v) => v.split('|'), 2);
+    this.snap = new _LazyBucketMap(buf, baseOff, hdr.snap, (v) => v);
+  }
+  ensureIndexed() {}
+}
+
+/** Load a cached TLX1 IndexedLexicon from Cache API when available, or parse raw TSV and populate cache in background. */
+export async function loadOrBuildLexicon(rawTsv, { snapMin = 30, cacheKey = null, cache = true, cacheName = LEX_IDX_CACHE, cacheStorage = undefined } = {}) {
+  const storage = cacheStorage !== undefined ? cacheStorage : (typeof caches !== 'undefined' ? caches : null);
+  if (cache && cacheKey && storage) {
+    try {
+      const c = await storage.open(cacheName);
+      const hit = await c.match(cacheKey);
+      if (hit) {
+        try {
+          const bytes = new Uint8Array(await hit.arrayBuffer());
+          return new IndexedLexicon(bytes, { expectedSnapMin: snapMin });
+        } catch (_) {
+          // Corrupt or truncated snapshot: evict and fall back cleanly to raw TSV
+          c.delete(cacheKey).catch(() => {});
+        }
+      }
+      const lex = new Lexicon(rawTsv, { snapMin });
+      // Build and persist TLX1 snapshot in background without blocking return
+      Promise.resolve().then(() => {
+        const snap = buildLexSnapshot(lex, { snapMin });
+        if (typeof Response !== 'undefined') {
+          return c.put(cacheKey, new Response(snap, { headers: { 'Content-Type': 'application/octet-stream' } }));
+        }
+      }).catch(() => {});
+      return lex;
+    } catch (_) {}
+  }
+  return new Lexicon(rawTsv, { snapMin });
 }
 
 /** One int8 seq2seq member (encoder + one-step decoder + its own vocab). An ensemble = mean teacher-forced log-prob over members. */
@@ -379,6 +667,26 @@ export class Transliterator {
     this.rr = null; this.cx = null; this.lm = null; this.ft = null;
     this.suf = Object.entries(cfg.suffixes || SUF_DEFAULT); this.JOIN = new Set(cfg.join || JOIN_DEFAULT);
     this.definitive = new Set(); this.cache = new Map(); this.fastCache = new Map(); this.sentenceCache = new Map(); this._cacheVersion = 0; this.stats = { beam: 0, words: 0 };
+    this._loadLexHi = null;
+    this._lexHiPromise = null;
+  }
+  /** Lazily load and memoize lex_hi.tsv on first lang === 'hi' request. */
+  async ensureLexHi() {
+    if (this.lex?.hi) return this.lex.hi;
+    if (!this._loadLexHi) return null;
+    if (!this._lexHiPromise) {
+      this._lexHiPromise = Promise.resolve()
+        .then(() => this._loadLexHi())
+        .then((lexHi) => {
+          if (this.lex) this.lex.hi = lexHi;
+          return lexHi;
+        })
+        .catch((e) => {
+          this._lexHiPromise = null;
+          throw e;
+        });
+    }
+    return this._lexHiPromise;
   }
   /** the frequency table named in config.hybrid.freq_tab, or null (older bundles, failed fetch): scoring then uses the lexicon */
   static _loadFreqTab(L, cfgo) {
@@ -386,7 +694,7 @@ export class Transliterator {
     return Promise.resolve().then(() => L(n)).then((u) => new FreqTab(u)).catch(() => null);
   }
   /** loader(name) -> Uint8Array | string ; defaults to fetch(base + '/' + name) */
-  static async create({ ort, gguf = null, backend = 'auto', wasmOpts = undefined, base = './model', loader, sessionOptions = { executionProviders: ['wasm'], graphOptimizationLevel: 'all' }, quant = 'int8', useCtx = true, chatKeep = true }) {
+  static async create({ ort, gguf = null, backend = 'auto', wasmOpts = undefined, base = './model', loader, sessionOptions = { executionProviders: ['wasm'], graphOptimizationLevel: 'all' }, quant = 'int8', useCtx = true, chatKeep = true, lex = null, cache = true, lexCacheVersion = null, lexCacheName = LEX_IDX_CACHE, cacheStorage = undefined }) {
     if (backend !== 'auto' && backend !== 'gguf' && backend !== 'onnx') {
       throw new Error(`Transliterator: invalid backend "${backend}" (use 'auto' | 'gguf' | 'onnx')`);
     }
@@ -398,12 +706,12 @@ export class Transliterator {
     let useGguf = false;
     let resolvedGguf = null;
     let resolvedOrt = null;
-    let vocab, cfg, lne, lhi, dne, primary;
+    let vocab, cfg, lne, dne, primary;
     if (wantGguf) {
       try {
         resolvedGguf = gguf ? await resolveLazy(gguf) : await import('./js/gguf-session.js').catch(() => import('./gguf-session.js'));
         let modelB;
-        [modelB, vocab, cfg, lne, lhi, dne] = await Promise.all([L('model.q8_0.gguf'), L('vocab.json'), L('config.json'), L('lex_ne.tsv'), L('lex_hi.tsv'), L('direct_ne.tsv')]);
+        [modelB, vocab, cfg, lne, dne] = await Promise.all([L('model.q8_0.gguf'), L('vocab.json'), L('config.json'), lex ? null : L('lex_ne.tsv'), L('direct_ne.tsv')]);
         primary = await resolvedGguf.GgufSeq2Seq.create(modelB, J(vocab), J(cfg), wasmOpts);
         useGguf = true;
       } catch (e) {
@@ -414,7 +722,7 @@ export class Transliterator {
     if (!useGguf) {
       resolvedOrt = await resolveLazy(ort);
       let encB, decB;
-      [encB, decB, vocab, cfg, lne, lhi, dne] = await Promise.all([L(`encoder.${quant}.onnx`), L(`decoder.${quant}.onnx`), L('vocab.json'), L('config.json'), L('lex_ne.tsv'), L('lex_hi.tsv'), L('direct_ne.tsv')]);
+      [encB, decB, vocab, cfg, lne, dne] = await Promise.all([L(`encoder.${quant}.onnx`), L(`decoder.${quant}.onnx`), L('vocab.json'), L('config.json'), lex ? null : L('lex_ne.tsv'), L('direct_ne.tsv')]);
       const enc = await resolvedOrt.InferenceSession.create(encB, sessionOptions), dec = await resolvedOrt.InferenceSession.create(decB, sessionOptions);
       primary = new Seq2Seq(resolvedOrt, enc, dec, J(vocab), J(cfg));
     }
@@ -429,9 +737,18 @@ export class Transliterator {
         members.push(new Seq2Seq(resolvedOrt, await resolvedOrt.InferenceSession.create(eB, sessionOptions), await resolvedOrt.InferenceSession.create(dB, sessionOptions), J(vB), J(cB)));
       }
     }
-    const T = new Transliterator(resolvedOrt, members, cfgo, { ne: new Lexicon(S(lne)), hi: new Lexicon(S(lhi)) }, direct, { chatKeep });
+    const snapMin = cfgo.hybrid?.snap_min ?? 30;
+    const lneStr = lex ? null : S(lne);
+    const cacheVer = lexCacheVersion || base;
+    const lexCacheKey = lneStr ? `https://tlm.local/lex-idx/v1/${encodeURIComponent(cacheVer)}/${snapMin}/${lneStr.length}` : null;
+    const lexObj = lex || {
+      ne: await loadOrBuildLexicon(lneStr, { snapMin, cacheKey: lexCacheKey, cache, cacheName: lexCacheName, cacheStorage }),
+      hi: null,
+    };
+    const T = new Transliterator(resolvedOrt, members, cfgo, lexObj, direct, { chatKeep });
     T.backend = useGguf ? 'gguf' : 'onnx';
     T.definitive = definitive;
+    T._loadLexHi = async () => new Lexicon(S(await L('lex_hi.tsv')), { index: false });
     if (cfgo.rerank) { T.rr = J(await L('rerank.json')); T.P.beam_thr = T.rr.beam_thr; }
     if (cfgo.ctx && useCtx) {
       if (useGguf) {
@@ -570,12 +887,12 @@ export class Transliterator {
   _b(f) { const P = this.P; return f >= P.fmin ? P.lam * Math.log1p(f) + P.mu - (f <= P.gen_max ? P.gen_pen : 0) : P.oov; }
   _prior(w, kind, f, lang, lp = 0, rkW = null, hasStrongLex = false) {
     const P = this.P, L = this.lex[lang];
-    if (kind === 'beam') return L.freq.has(w) && !(hasStrongLex && rkW != null && dkey(w) !== rkW) ? this._b(L.freq.get(w)) : P.oov + (lp >= P.conf_lp ? P.oov_conf : 0);
+    if (kind === 'beam') return L && L.freq.has(w) && !(hasStrongLex && rkW != null && dkey(w) !== rkW) ? this._b(L.freq.get(w)) : P.oov + (lp >= P.conf_lp ? P.oov_conf : 0);
     if (kind === 'direct') return P.direct - P.direct_step * f + (lp < P.dfloor ? P.dfloor - lp : 0);   // s14: a curated direct entry cannot be sunk by an overconfident model
     if (kind === 'comp2') return this._b(f) - P.comp2_pen;
     if (kind === 'lex') return this._b(f);
     if (kind === 'lex_nn') return this._b(f) - P.nn_pen;
-    if (kind === 'comp') return L.freq.has(w) ? this._b(L.freq.get(w)) : this._b(f) - P.comp_pen;
+    if (kind === 'comp') return L && L.freq.has(w) ? this._b(L.freq.get(w)) : this._b(f) - P.comp_pen;
     if (kind === 'keep_comp') return P.direct;
     return 0;
   }
@@ -653,6 +970,7 @@ export class Transliterator {
   }
   /** ranked candidates [[devanagari, score, kind]] best first for ONE roman word */
   async rankWord(roman, { lang = 'ne', topn = 5, alwaysBeam = false, sent = false, devanagariDigits = true } = {}) {
+    if (lang === 'hi') await this.ensureLexHi();
     const w = normRoman(roman.toLowerCase()), ck = `${lang}|${alwaysBeam ? 1 : 0}|${sent ? 1 : 0}|${w}`;
     if (lang === 'ne') {
       const sp = splitNepaliNumSuf(w);
@@ -801,6 +1119,7 @@ export class Transliterator {
   // Greedy decoding is independent of surrounding words. Cache empty beams as null
   // so the fallback preserves the current input's original casing.
   async _fastWord(token, lang, fallback = token) {
+    if (lang === 'hi') await this.ensureLexHi();
     const word = token.toLowerCase(), key = lang + '|' + word;
     let result = this.fastCache.get(key);
     if (result === undefined) {
@@ -890,6 +1209,7 @@ export class Transliterator {
     return rawChunks;
   }
   async _analyzeUnit(text, { lang, mode, sent, devanagariDigits = true }) {
+    if (lang === 'hi') await this.ensureLexHi();
     const toks = this._expandTokens(text.match(TOKEN_RE) || []), segs = [], ranked = new Map();
     let wordCount = 0;
     for (let i = 0; i < toks.length; i++) {
@@ -913,7 +1233,7 @@ export class Transliterator {
         else { const r = await this.rankWord(t, { lang, topn: 5, sent, devanagariDigits }); ranked.set(segs.length, r); out = this._pick(r) || t; alts = r.map((x) => x[0]); if (!alts.includes(out)) alts.unshift(out); alts = [out, ...alts.filter((a) => a !== out)]; }
         wordCount++;
         this.stats.words++;
-        segs.push({ src: t, out, word: true, alts, low: mode !== 'fast' && !this.lex[lang].freq.has(out) });
+        segs.push({ src: t, out, word: true, alts, low: mode !== 'fast' && !this.lex[lang]?.freq.has(out) });
       } else if (/^\d+(?:[.,]\d+)*$/.test(t) && lang === 'ne') segs.push({ src: t, out: t.replace(/\d/g, (d) => DEV_DIGITS[+d]), word: false });
       else if (t === '.') {
         const nxt = i + 1 < toks.length ? toks[i + 1] : ''; let prev = ''; for (let j = segs.length - 1; j >= 0; j--) { if (segs[j].out.includes('\n')) break; if (!/^\s+$/.test(segs[j].out)) { prev = segs[j].out; break; } }
