@@ -13,8 +13,9 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::task::{Context, Poll, Waker};
+use std::time::Duration;
 use zbus::connection::Builder;
 use zbus::interface;
 use zbus::object_server::SignalEmitter;
@@ -311,9 +312,18 @@ enum ContextRequest {
     Reset {
         reply: OneshotSender<Vec<Action>>,
     },
+    SetContentType {
+        purpose: u32,
+        hints: u32,
+        reply: OneshotSender<Vec<Action>>,
+    },
+    FocusIn {
+        reply: OneshotSender<Vec<PanelProperty>>,
+    },
     Destroy {
         reply: OneshotSender<Vec<Action>>,
     },
+    #[cfg(test)]
     PanelProperties {
         reply: OneshotSender<Vec<PanelProperty>>,
     },
@@ -325,11 +335,14 @@ enum ContextRequest {
 }
 
 struct IbusEngineObject {
+    path: OwnedObjectPath,
     tx: Mutex<Option<mpsc::Sender<ContextRequest>>>,
 }
 
 impl IbusEngineObject {
     fn spawn(id: u64, shared: Arc<SharedEngine>) -> Result<Self, String> {
+        let path = OwnedObjectPath::try_from(format!("/org/freedesktop/IBus/Engine/{id}"))
+            .map_err(|e| format!("invalid engine object path: {e}"))?;
         let (tx, rx) = mpsc::channel::<ContextRequest>();
         std::thread::Builder::new()
             .name(format!("tlm-ibus-ctx-{id}"))
@@ -356,10 +369,21 @@ impl IbusEngineObject {
                         ContextRequest::Reset { reply } => {
                             reply.send(state.reset());
                         }
+                        ContextRequest::SetContentType {
+                            purpose,
+                            hints,
+                            reply,
+                        } => {
+                            reply.send(state.set_content_type(purpose, hints));
+                        }
+                        ContextRequest::FocusIn { reply } => {
+                            reply.send(state.focus_in());
+                        }
                         ContextRequest::Destroy { reply } => {
                             reply.send(state.reset());
                             break;
                         }
+                        #[cfg(test)]
                         ContextRequest::PanelProperties { reply } => {
                             reply.send(state.panel_properties());
                         }
@@ -375,6 +399,7 @@ impl IbusEngineObject {
             })
             .map_err(|e| format!("failed to spawn context worker: {e}"))?;
         Ok(Self {
+            path,
             tx: Mutex::new(Some(tx)),
         })
     }
@@ -440,7 +465,7 @@ impl IbusEngineObject {
 
     async fn emit_register_properties(&self, emitter: &SignalEmitter<'_>) {
         if let Some(props) = self
-            .call(|reply| ContextRequest::PanelProperties { reply })
+            .call(|reply| ContextRequest::FocusIn { reply })
             .await
         {
             let _ = Self::register_properties(emitter, make_ibus_prop_list(&props)).await;
@@ -564,9 +589,31 @@ impl IbusEngineObject {
 
     async fn set_capabilities(&self, _cap: u32) {}
 
-    async fn destroy(&self, #[zbus(signal_emitter)] emitter: SignalEmitter<'_>) {
+    async fn set_content_type(
+        &self,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
+        purpose: u32,
+        hints: u32,
+    ) {
+        let actions = self
+            .call(|reply| ContextRequest::SetContentType {
+                purpose,
+                hints,
+                reply,
+            })
+            .await
+            .unwrap_or_default();
+        self.emit_actions(&emitter, actions).await;
+    }
+
+    async fn destroy(
+        &self,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
+        #[zbus(object_server)] server: &zbus::ObjectServer,
+    ) {
         let actions = self.call_destroy().await;
         self.emit_actions(&emitter, actions).await;
+        let _ = server.remove::<Self, _>(&self.path).await;
     }
 
     #[zbus(signal)]
@@ -603,9 +650,41 @@ impl IbusEngineObject {
     async fn update_property(emitter: &SignalEmitter<'_>, prop: OwnedVariant) -> zbus::Result<()>;
 }
 
+#[derive(Clone, Default)]
+struct ShutdownSignal {
+    inner: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl ShutdownSignal {
+    fn trigger(&self) {
+        let (lock, cv) = &*self.inner;
+        let mut stop = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *stop = true;
+        cv.notify_all();
+    }
+
+    fn is_triggered(&self) -> bool {
+        let (lock, _) = &*self.inner;
+        *lock.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn wait_timeout(&self, timeout: Duration) -> bool {
+        let (lock, cv) = &*self.inner;
+        let stop = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if *stop {
+            return true;
+        }
+        let (stop, _) = cv
+            .wait_timeout(stop, timeout)
+            .unwrap_or_else(|e| e.into_inner());
+        *stop
+    }
+}
+
 struct IbusFactory {
     next_id: AtomicU64,
     shared_engine: Arc<SharedEngine>,
+    shutdown: ShutdownSignal,
 }
 
 #[interface(name = "org.freedesktop.IBus.Factory")]
@@ -616,11 +695,9 @@ impl IbusFactory {
         _engine_name: &str,
     ) -> zbus::fdo::Result<OwnedObjectPath> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let path_str = format!("/org/freedesktop/IBus/Engine/{id}");
-        let path = OwnedObjectPath::try_from(path_str)
-            .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
         let obj = IbusEngineObject::spawn(id, Arc::clone(&self.shared_engine))
             .map_err(zbus::fdo::Error::Failed)?;
+        let path = obj.path.clone();
         server
             .at(&path, obj)
             .await
@@ -628,7 +705,53 @@ impl IbusFactory {
         Ok(path)
     }
 
-    async fn destroy(&self) {}
+    async fn destroy(&self) {
+        self.shutdown.trigger();
+    }
+}
+
+fn run_daemon_loop(
+    conn: zbus::Connection,
+    shared_engine: Arc<SharedEngine>,
+    shutdown: ShutdownSignal,
+    idle_interval: Duration,
+) {
+    let conn_watch = conn.clone();
+    let shutdown_watch = shutdown.clone();
+    let watcher = std::thread::Builder::new()
+        .name("tlm-ibus-dbus-watch".into())
+        .spawn(move || {
+            zbus::block_on(async move {
+                conn_watch.closed().await;
+            });
+            shutdown_watch.trigger();
+        })
+        .ok();
+
+    // Periodic idle memory reclamation loop while zbus handles D-Bus calls on its internal executor.
+    // Exits promptly when IbusFactory::destroy is called or the IBus D-Bus socket closes.
+    while !shutdown.is_triggered() && !conn.is_closed() {
+        if shutdown.wait_timeout(idle_interval) {
+            break;
+        }
+        if conn.is_closed() {
+            break;
+        }
+        shared_engine.reclaim_if_idle();
+    }
+
+    if !conn.is_closed() {
+        // Give any in-flight Destroy reply a brief moment to flush before closing the socket.
+        std::thread::sleep(Duration::from_millis(10));
+        let _ = zbus::block_on(conn.close());
+    } else {
+        drop(conn);
+    }
+
+    if let Some(handle) = watcher {
+        let _ = handle.join();
+    }
+    shared_engine.flush_persistence();
 }
 
 pub fn run_ibus_daemon() -> Result<(), String> {
@@ -646,12 +769,14 @@ pub fn run_ibus_daemon() -> Result<(), String> {
         cfg,
     ));
 
+    let shutdown = ShutdownSignal::default();
     let factory = IbusFactory {
         next_id: AtomicU64::new(1),
         shared_engine: Arc::clone(&shared_engine),
+        shutdown: shutdown.clone(),
     };
 
-    let _conn = zbus::block_on(async {
+    let conn = zbus::block_on(async {
         Builder::address(addr.as_str())
             .name(BUS_NAME)
             .serve_at(FACTORY_PATH, factory)
@@ -660,11 +785,8 @@ pub fn run_ibus_daemon() -> Result<(), String> {
             .map_err(|e| format!("cannot connect to IBus daemon at '{addr}': {e}"))
     })?;
 
-    // Periodic idle memory reclamation loop while zbus handles D-Bus calls on its internal executor
-    loop {
-        std::thread::sleep(std::time::Duration::from_secs(5));
-        shared_engine.reclaim_if_idle();
-    }
+    run_daemon_loop(conn, shared_engine, shutdown, Duration::from_secs(5));
+    Ok(())
 }
 
 #[cfg(test)]
@@ -742,7 +864,7 @@ mod tests {
                 .call(|reply| ContextRequest::PanelProperties { reply })
                 .await
                 .unwrap();
-            assert_eq!(props.len(), 5);
+            assert_eq!(props.len(), 6);
 
             let destroy_actions = ctx1.call_destroy().await;
             assert!(destroy_actions.contains(&Action::HidePreedit));
@@ -753,6 +875,317 @@ mod tests {
                 .await;
             assert!(after_destroy.is_none());
         });
+
+        let _ = std::fs::remove_file(&cp);
+        let _ = std::fs::remove_file(&lp);
+    }
+
+    struct PrivateDbusDaemon {
+        child: std::process::Child,
+        address: String,
+    }
+
+    impl PrivateDbusDaemon {
+        fn start() -> Self {
+            use std::io::{BufRead, BufReader};
+            use std::process::{Command, Stdio};
+
+            let mut child = Command::new("dbus-daemon")
+                .args(["--session", "--print-address=1", "--nofork"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("dbus-daemon must be available for D-Bus lifecycle tests");
+            let stdout = child.stdout.take().expect("piped stdout");
+            let mut reader = BufReader::new(stdout);
+            let mut line = String::new();
+            reader
+                .read_line(&mut line)
+                .expect("read dbus-daemon address");
+            let address = line.trim().to_string();
+            assert!(!address.is_empty(), "dbus-daemon returned empty address");
+            Self { child, address }
+        }
+
+        fn kill_now(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    impl Drop for PrivateDbusDaemon {
+        fn drop(&mut self) {
+            self.kill_now();
+        }
+    }
+
+    #[test]
+    fn ibus_engine_destroy_removes_object_from_object_server_and_supports_set_content_type() {
+        use crate::engine::{INPUT_HINT_NONE, INPUT_PURPOSE_FREE_FORM, INPUT_PURPOSE_PASSWORD};
+
+        let daemon = PrivateDbusDaemon::start();
+        let dir = std::env::temp_dir();
+        let cp = dir.join(format!("tlm-ibus-dbus-rm-{}.cfg", std::process::id()));
+        let lp = dir.join(format!("tlm-ibus-dbus-rm-{}.tsv", std::process::id()));
+        let _ = std::fs::remove_file(&cp);
+        let _ = std::fs::remove_file(&lp);
+
+        let shared = Arc::new(SharedEngine::new(
+            None,
+            cp.clone(),
+            lp.clone(),
+            config::Config::default(),
+        ));
+        let shutdown = ShutdownSignal::default();
+        let factory = IbusFactory {
+            next_id: AtomicU64::new(1),
+            shared_engine: Arc::clone(&shared),
+            shutdown,
+        };
+
+        zbus::block_on(async {
+            let server_conn = Builder::address(daemon.address.as_str())
+                .name(BUS_NAME)
+                .serve_at(FACTORY_PATH, factory)
+                .build()
+                .await
+                .expect("server connect");
+
+            let client_conn = Builder::address(daemon.address.as_str())
+                .build()
+                .await
+                .expect("client connect");
+
+            // Create engine via D-Bus factory
+            let reply = client_conn
+                .call_method(
+                    Some(BUS_NAME),
+                    FACTORY_PATH,
+                    Some("org.freedesktop.IBus.Factory"),
+                    "CreateEngine",
+                    &("tlm-nepali",),
+                )
+                .await
+                .expect("CreateEngine should succeed");
+            let engine_path: OwnedObjectPath = reply.body().deserialize().expect("engine path");
+            assert_eq!(engine_path.as_str(), "/org/freedesktop/IBus/Engine/1");
+
+            // Confirm SetContentType(PASSWORD) bypasses key events over D-Bus
+            client_conn
+                .call_method(
+                    Some(BUS_NAME),
+                    engine_path.as_str(),
+                    Some("org.freedesktop.IBus.Engine"),
+                    "SetContentType",
+                    &(INPUT_PURPOSE_PASSWORD, INPUT_HINT_NONE),
+                )
+                .await
+                .expect("SetContentType(PASSWORD) should succeed");
+            let handled_pw: bool = client_conn
+                .call_method(
+                    Some(BUS_NAME),
+                    engine_path.as_str(),
+                    Some("org.freedesktop.IBus.Engine"),
+                    "ProcessKeyEvent",
+                    &('a' as u32, 0u32, 0u32),
+                )
+                .await
+                .expect("ProcessKeyEvent in password mode")
+                .body()
+                .deserialize()
+                .unwrap();
+            assert!(!handled_pw, "password content type must bypass transliteration");
+
+            // Restoring FREE_FORM resumes handling
+            client_conn
+                .call_method(
+                    Some(BUS_NAME),
+                    engine_path.as_str(),
+                    Some("org.freedesktop.IBus.Engine"),
+                    "SetContentType",
+                    &(INPUT_PURPOSE_FREE_FORM, INPUT_HINT_NONE),
+                )
+                .await
+                .expect("SetContentType(FREE_FORM) should succeed");
+            let handled_ff: bool = client_conn
+                .call_method(
+                    Some(BUS_NAME),
+                    engine_path.as_str(),
+                    Some("org.freedesktop.IBus.Engine"),
+                    "ProcessKeyEvent",
+                    &('a' as u32, 0u32, 0u32),
+                )
+                .await
+                .expect("ProcessKeyEvent in free-form mode")
+                .body()
+                .deserialize()
+                .unwrap();
+            assert!(handled_ff, "free-form content type must resume handling");
+
+            // Destroy engine and confirm the object is removed from ObjectServer
+            client_conn
+                .call_method(
+                    Some(BUS_NAME),
+                    engine_path.as_str(),
+                    Some("org.freedesktop.IBus.Engine"),
+                    "Destroy",
+                    &(),
+                )
+                .await
+                .expect("Engine Destroy should succeed");
+
+            assert!(
+                server_conn
+                    .object_server()
+                    .interface::<_, IbusEngineObject>(&engine_path)
+                    .await
+                    .is_err(),
+                "destroyed engine path must be removed from ObjectServer"
+            );
+
+            let after_destroy = client_conn
+                .call_method(
+                    Some(BUS_NAME),
+                    engine_path.as_str(),
+                    Some("org.freedesktop.IBus.Engine"),
+                    "Reset",
+                    &(),
+                )
+                .await;
+            assert!(
+                after_destroy.is_err(),
+                "calling Reset on destroyed engine path must fail with UnknownObject"
+            );
+
+            let _ = client_conn.close().await;
+            let _ = server_conn.close().await;
+        });
+
+        let _ = std::fs::remove_file(&cp);
+        let _ = std::fs::remove_file(&lp);
+    }
+
+    #[test]
+    fn ibus_factory_destroy_terminates_daemon_loop_and_flushes_persistence() {
+        let daemon = PrivateDbusDaemon::start();
+        let dir = std::env::temp_dir();
+        let cp = dir.join(format!("tlm-ibus-dbus-factory-{}.cfg", std::process::id()));
+        let lp = dir.join(format!("tlm-ibus-dbus-factory-{}.tsv", std::process::id()));
+        let _ = std::fs::remove_file(&cp);
+        let _ = std::fs::remove_file(&lp);
+
+        let shared = Arc::new(SharedEngine::new(
+            None,
+            cp.clone(),
+            lp.clone(),
+            config::Config::default(),
+        ));
+        let shutdown = ShutdownSignal::default();
+        let factory = IbusFactory {
+            next_id: AtomicU64::new(1),
+            shared_engine: Arc::clone(&shared),
+            shutdown: shutdown.clone(),
+        };
+
+        let server_conn = zbus::block_on(async {
+            Builder::address(daemon.address.as_str())
+                .name(BUS_NAME)
+                .serve_at(FACTORY_PATH, factory)
+                .build()
+                .await
+                .expect("server connect")
+        });
+
+        let shared_for_loop = Arc::clone(&shared);
+        let loop_thread = std::thread::spawn(move || {
+            run_daemon_loop(
+                server_conn,
+                shared_for_loop,
+                shutdown,
+                Duration::from_secs(60),
+            );
+        });
+
+        // Queue a config change and then invoke Factory.Destroy over D-Bus
+        shared.activate_property(PROP_PREETI, PROP_STATE_CHECKED);
+        zbus::block_on(async {
+            let client_conn = Builder::address(daemon.address.as_str())
+                .build()
+                .await
+                .expect("client connect");
+            client_conn
+                .call_method(
+                    Some(BUS_NAME),
+                    FACTORY_PATH,
+                    Some("org.freedesktop.IBus.Factory"),
+                    "Destroy",
+                    &(),
+                )
+                .await
+                .expect("Factory.Destroy should succeed");
+            let _ = client_conn.close().await;
+        });
+
+        let start = std::time::Instant::now();
+        loop_thread.join().expect("daemon loop thread must exit cleanly");
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "daemon loop must exit promptly on Factory.Destroy"
+        );
+
+        let persisted = config::load_from(&cp);
+        assert!(
+            persisted.output_format.is_preeti(),
+            "shutdown must flush pending persistence to disk"
+        );
+
+        let _ = std::fs::remove_file(&cp);
+        let _ = std::fs::remove_file(&lp);
+    }
+
+    #[test]
+    fn dbus_disconnect_terminates_daemon_loop_cleanly() {
+        let mut daemon = PrivateDbusDaemon::start();
+        let dir = std::env::temp_dir();
+        let cp = dir.join(format!("tlm-ibus-dbus-disc-{}.cfg", std::process::id()));
+        let lp = dir.join(format!("tlm-ibus-dbus-disc-{}.tsv", std::process::id()));
+        let _ = std::fs::remove_file(&cp);
+        let _ = std::fs::remove_file(&lp);
+
+        let shared = Arc::new(SharedEngine::new(
+            None,
+            cp.clone(),
+            lp.clone(),
+            config::Config::default(),
+        ));
+        let shutdown = ShutdownSignal::default();
+        let factory = IbusFactory {
+            next_id: AtomicU64::new(1),
+            shared_engine: Arc::clone(&shared),
+            shutdown: shutdown.clone(),
+        };
+
+        let server_conn = zbus::block_on(async {
+            Builder::address(daemon.address.as_str())
+                .name(BUS_NAME)
+                .serve_at(FACTORY_PATH, factory)
+                .build()
+                .await
+                .expect("server connect")
+        });
+
+        let loop_thread = std::thread::spawn(move || {
+            run_daemon_loop(server_conn, shared, shutdown, Duration::from_secs(60));
+        });
+
+        // Simulate ibus-daemon exiting or session logout by killing the D-Bus daemon
+        let start = std::time::Instant::now();
+        daemon.kill_now();
+        loop_thread.join().expect("daemon loop thread must exit cleanly on disconnect");
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "daemon loop must exit promptly when D-Bus connection closes"
+        );
 
         let _ = std::fs::remove_file(&cp);
         let _ = std::fs::remove_file(&lp);
