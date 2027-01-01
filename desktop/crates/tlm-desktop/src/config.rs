@@ -297,6 +297,8 @@ pub struct Config {
     pub hotkey_preset: HotkeyPreset,
     /// Per-action global shortcut bindings.
     pub hotkeys: Hotkeys,
+    /// Whether the user has completed or dismissed the first-run welcome dialog.
+    pub onboarding_completed: bool,
 }
 
 impl Default for Config {
@@ -313,6 +315,7 @@ impl Default for Config {
             remember_per_app: true,
             hotkey_preset,
             hotkeys: Hotkeys::from_preset(hotkey_preset),
+            onboarding_completed: false,
         }
     }
 }
@@ -371,6 +374,9 @@ pub fn load_from(p: &Path) -> Config {
                 "output_format" => c.output_format = OutputFormat::parse(val),
                 "excluded_apps" => c.excluded_apps = parse_excluded_apps(val),
                 "remember_per_app" => c.remember_per_app = tlm_common::config::parse_bool(val),
+                "onboarding_completed" => {
+                    c.onboarding_completed = tlm_common::config::parse_bool(val);
+                }
                 "hotkey_preset" => {
                     if let Some(preset) = HotkeyPreset::from_str(val) {
                         parsed_preset = Some(preset);
@@ -451,7 +457,7 @@ pub fn save_to(p: &Path, cfg: &Config) -> io::Result<()> {
         .collect::<Vec<_>>()
         .join(",");
     let mut text = format!(
-        "enabled={}\ndanda={}\n{}={}\nchat_keep={}\nidle_secs={}\noutput_format={}\nexcluded_apps={}\nremember_per_app={}\nhotkey_preset={}\n",
+        "enabled={}\ndanda={}\n{}={}\nchat_keep={}\nidle_secs={}\noutput_format={}\nexcluded_apps={}\nremember_per_app={}\nonboarding_completed={}\nhotkey_preset={}\n",
         if cfg.enabled { 1 } else { 0 },
         if cfg.danda { 1 } else { 0 },
         tlm_common::config::KEY_NEPALI_DIGITS,
@@ -461,6 +467,7 @@ pub fn save_to(p: &Path, cfg: &Config) -> io::Result<()> {
         cfg.output_format.as_str(),
         excluded,
         if cfg.remember_per_app { 1 } else { 0 },
+        if cfg.onboarding_completed { 1 } else { 0 },
         cfg.hotkey_preset.as_str(),
     );
     for action in HotkeyAction::ALL {
@@ -505,12 +512,17 @@ mod tests {
             remember_per_app: false,
             hotkey_preset: HotkeyPreset::Custom,
             hotkeys: custom_hotkeys,
+            onboarding_completed: true,
         };
         save_to(&file, &custom).expect("save_to should succeed");
         let raw = fs::read_to_string(&file).expect("config file should be readable");
         assert!(
             raw.lines().any(|line| line == "remember_per_app=0"),
             "expected remember_per_app=0 in saved config:\n{raw}"
+        );
+        assert!(
+            raw.lines().any(|line| line == "onboarding_completed=1"),
+            "expected onboarding_completed=1 in saved config:\n{raw}"
         );
         assert_eq!(load_from(&file), custom);
 
@@ -525,6 +537,7 @@ mod tests {
             remember_per_app: true,
             hotkey_preset: HotkeyPreset::CtrlShift,
             hotkeys: Hotkeys::from_preset(HotkeyPreset::CtrlShift),
+            onboarding_completed: false,
         };
         save_to(&file, &clamped).expect("save_to should clamp");
         let loaded = load_from(&file);
@@ -534,6 +547,7 @@ mod tests {
         assert_eq!(loaded.output_format, OutputFormat::Unicode);
         assert!(loaded.excluded_apps.is_empty(), "explicit empty excluded_apps must round-trip");
         assert!(loaded.remember_per_app);
+        assert!(!loaded.onboarding_completed);
         assert_eq!(loaded.hotkey_preset, HotkeyPreset::CtrlShift);
         assert_eq!(loaded.hotkeys, Hotkeys::from_preset(HotkeyPreset::CtrlShift));
 
@@ -561,6 +575,7 @@ mod tests {
         assert_eq!(loaded.output_format, OutputFormat::Preeti);
         assert_eq!(loaded.excluded_apps, default_excluded_apps());
         assert!(loaded.remember_per_app, "legacy config without remember_per_app should default to true");
+        assert!(!loaded.onboarding_completed, "legacy config without onboarding_completed should default to false");
         assert_eq!(loaded.hotkey_preset, HotkeyPreset::platform_default());
         assert_eq!(loaded.hotkeys, Hotkeys::from_preset(HotkeyPreset::platform_default()));
         assert!(loaded.is_app_excluded("com.apple.Terminal"));
@@ -680,6 +695,29 @@ mod tests {
             swapped.hotkeys.fix,
             Some(crate::hotkeys::HotkeyChord::parse("Ctrl+Alt+Space").unwrap())
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn onboarding_completed_defaults_false_and_round_trips() {
+        let dir = std::env::temp_dir().join(format!("tlm-cfg-onboard-{}", std::process::id()));
+        let file = dir.join("config");
+        let _ = fs::remove_dir_all(&dir);
+
+        let fresh = load_from(&file);
+        assert!(!fresh.onboarding_completed, "fresh config must default onboarding_completed to false");
+
+        let mut updated = fresh;
+        updated.onboarding_completed = true;
+        save_to(&file, &updated).expect("save_to should succeed");
+        let reloaded = load_from(&file);
+        assert!(reloaded.onboarding_completed, "onboarding_completed=true must persist");
+
+        updated.onboarding_completed = false;
+        save_to(&file, &updated).expect("save_to should succeed");
+        let reloaded_false = load_from(&file);
+        assert!(!reloaded_false.onboarding_completed, "onboarding_completed=false must persist");
 
         let _ = fs::remove_dir_all(&dir);
     }

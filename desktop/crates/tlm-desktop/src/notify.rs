@@ -107,7 +107,7 @@ fn injector_message_for(platform: Platform) -> (&'static str, &'static str) {
     match platform {
         Platform::MacOs => (
             "Accessibility permission needed",
-            "Allow Nepali Typing in System Settings > Privacy & Security > Accessibility, then click Retry Setup in the menu.",
+            "Allow Nepali Typing in System Settings > Privacy & Security > Accessibility. Typing starts automatically once permission is enabled.",
         ),
         Platform::Linux => (
             "Cannot type Nepali text",
@@ -124,7 +124,7 @@ fn listener_message_for(platform: Platform) -> (&'static str, &'static str) {
     match platform {
         Platform::MacOs => (
             "Keyboard permission needed",
-            "Allow Nepali Typing in System Settings > Privacy & Security > Accessibility and Input Monitoring, then click Retry Setup in the menu.",
+            "Allow Nepali Typing in System Settings > Privacy & Security > Accessibility and Input Monitoring. Typing starts automatically once permission is enabled.",
         ),
         Platform::Linux => (
             "Cannot listen for shortcuts",
@@ -363,5 +363,30 @@ mod tests {
             }
         }
         assert!(!APP_NAME.contains("TransliterationLM"));
+    }
+
+    #[test]
+    fn macos_permission_notifications_mention_automatic_start() {
+        let (inj_title, inj_body) = injector_message_for(Platform::MacOs);
+        assert!(inj_title.contains("Accessibility"));
+        assert!(
+            inj_body.contains("automatically"),
+            "expected macOS injector notification to state typing starts automatically: {inj_body:?}"
+        );
+        assert!(
+            !inj_body.contains("Retry Setup"),
+            "macOS injector notification should not require manual Retry Setup: {inj_body:?}"
+        );
+
+        let (lst_title, lst_body) = listener_message_for(Platform::MacOs);
+        assert!(lst_title.contains("Keyboard permission"));
+        assert!(
+            lst_body.contains("automatically"),
+            "expected macOS listener notification to state typing starts automatically: {lst_body:?}"
+        );
+        assert!(
+            !lst_body.contains("Retry Setup"),
+            "macOS listener notification should not require manual Retry Setup: {lst_body:?}"
+        );
     }
 }

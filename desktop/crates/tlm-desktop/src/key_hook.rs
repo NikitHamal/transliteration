@@ -142,6 +142,27 @@ impl Default for GrabController {
     }
 }
 
+/// Returns true when Accessibility trust is granted for this process on macOS.
+/// On non-macOS platforms this always returns true.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn is_accessibility_trusted() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos_tap::is_accessibility_trusted()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        true
+    }
+}
+
+/// Checks macOS Accessibility trust and displays the native system prompt when missing.
+#[cfg(target_os = "macos")]
+#[allow(dead_code)]
+pub fn prompt_accessibility_trust() -> bool {
+    macos_tap::prompt_accessibility_trust()
+}
+
 /// Runs the platform active key grabber loop on the current thread until shutdown or fatal error.
 ///
 /// The callback must be lock-light (< 2 ms). Returning `KeyDecision::Suppress` blocks OS delivery
@@ -723,9 +744,13 @@ mod macos_grab {
     type CFRunLoopSourceRef = *mut c_void;
     type CFRunLoopRef = *mut c_void;
     type CFStringRef = *const c_void;
+    type CFDictionaryRef = *const c_void;
     type CGEventType = u32;
     type CGEventMask = u64;
     type CGEventFlags = u64;
+
+    static ACCESSIBILITY_PROMPTED: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
 
     const K_CG_HID_EVENT_TAP: u32 = 0;
     const K_CG_HEAD_INSERT_EVENT_TAP: u32 = 0;
@@ -779,6 +804,17 @@ mod macos_grab {
     #[link(name = "CoreFoundation", kind = "framework")]
     extern "C" {
         static kCFRunLoopCommonModes: CFStringRef;
+        static kCFBooleanTrue: *const c_void;
+        static kCFTypeDictionaryKeyCallBacks: u8;
+        static kCFTypeDictionaryValueCallBacks: u8;
+        fn CFDictionaryCreate(
+            allocator: *const c_void,
+            keys: *const *const c_void,
+            values: *const *const c_void,
+            num_values: isize,
+            key_callbacks: *const c_void,
+            value_callbacks: *const c_void,
+        ) -> CFDictionaryRef;
         fn CFMachPortCreateRunLoopSource(
             allocator: *const c_void,
             port: CFMachPortRef,
@@ -788,6 +824,41 @@ mod macos_grab {
         fn CFRunLoopAddSource(rl: CFRunLoopRef, source: CFRunLoopSourceRef, mode: CFStringRef);
         fn CFRunLoopRun();
         fn CFRelease(cf: *const c_void);
+    }
+
+    #[link(name = "ApplicationServices", kind = "framework")]
+    extern "C" {
+        static kAXTrustedCheckOptionPrompt: CFStringRef;
+        fn AXIsProcessTrusted() -> u8;
+        fn AXIsProcessTrustedWithOptions(options: CFDictionaryRef) -> u8;
+    }
+
+    pub fn is_accessibility_trusted() -> bool {
+        // SAFETY: `AXIsProcessTrusted` takes no arguments and returns a C Boolean (`u8`).
+        unsafe { AXIsProcessTrusted() != 0 }
+    }
+
+    pub fn prompt_accessibility_trust() -> bool {
+        // SAFETY: All CoreFoundation symbols are immutable static framework constants;
+        // the created dictionary is released immediately after the synchronous trust check.
+        unsafe {
+            let keys = [kAXTrustedCheckOptionPrompt as *const c_void];
+            let values = [kCFBooleanTrue];
+            let options = CFDictionaryCreate(
+                std::ptr::null(),
+                keys.as_ptr(),
+                values.as_ptr(),
+                1,
+                &kCFTypeDictionaryKeyCallBacks as *const u8 as *const c_void,
+                &kCFTypeDictionaryValueCallBacks as *const u8 as *const c_void,
+            );
+            if options.is_null() {
+                return AXIsProcessTrusted() != 0;
+            }
+            let trusted = AXIsProcessTrustedWithOptions(options) != 0;
+            CFRelease(options);
+            trusted
+        }
     }
 
     struct TapContext {
@@ -909,6 +980,14 @@ mod macos_grab {
             callback: Box::new(callback),
         });
         let ctx_ptr: *mut TapContext = &mut *ctx;
+
+        // Prompt once for macOS Accessibility trust before the initial event tap attempt so
+        // the native system permission dialog appears immediately instead of failing silently.
+        if !is_accessibility_trusted()
+            && !ACCESSIBILITY_PROMPTED.swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            let _ = prompt_accessibility_trust();
+        }
 
         // SAFETY: `ctx` stays pinned on the heap for the entire lifetime of `CFRunLoopRun`.
         unsafe {
