@@ -45,6 +45,19 @@ function splitNepaliNumSuf(w) {
   if (rawSuf.toLowerCase() === 'ma' && rawSuf !== 'ma' && rawSuf !== 'MA') return null;
   return [digits, rawSuf.toLowerCase()];
 }
+const EN_V_SUFFIXES = ['ive', 'ice', 've', 'ves', 'ved', 'ving', 'ver', 'vers', 'very', 'vel', 'vey', 'ment', 'tion', 'sion', 'ble', 'ous', 'ity', 'ize', 'ise', 'vent', 'view'];
+const EN_V_PREFIXES = ['over', 'ever', 'very', 'video', 'visit', 'value', 'valid', 'verify', 'virtual', 'visual', 'virus', 'voice', 'vote'];
+const EN_V_CLUSTERS = ['lv', 'nv', 'cv', 'dv', 'vl', 'vr', 'vt'];
+const EN_COMP2_SUFFIXES = ['tion', 'sion', 'ment', 'ness', 'able', 'ible', 'ical', 'ious', 'eous', 'tial', 'cial', 'ual', 'ist', 'ism', 'ity', 'ive', 'ize', 'ise', 'ing', 'ous', 'ful', 'less', 'ship', 'ward'];
+const COMP2_MIN_FREQ = 50;
+function isEnglishVWord(w) {
+  const al = w.toLowerCase();
+  if (EN_V_SUFFIXES.some((s) => al.endsWith(s)) || EN_V_PREFIXES.some((p) => al.startsWith(p))) return true;
+  return EN_V_CLUSTERS.some((cl) => al.includes(cl));
+}
+function isEnglishComp2(rl) {
+  return EN_COMP2_SUFFIXES.some((s) => rl.endsWith(s));
+}
 export function altRoman(w) {
   let a = w;
   const m = NEPALI_NUM_WORD_RE.exec(a);
@@ -59,7 +72,9 @@ export function altRoman(w) {
     a = a.replace(/6(?=[aeiou])/g, 'chh').replace(/6(?=[nN])/g, 'chha').replace(/([A-Za-z]{2,})6$/, '$1chha');
   }
   if (a.length >= 4) {
-    a = a.replace(/^ye(?=[a-z]{2})/, 'ya').replace(/^te(?=[sht])/, 'tya').replace(/vh?/g, 'bh').replace(/irakhe/, 'irahe').replaceAll('eo', 'yo');
+    a = a.replace(/^ye(?=[a-z]{2})/, 'ya').replace(/^te(?=[sht])/, 'tya');
+    if (!isEnglishVWord(a)) a = a.replace(/vh?/g, 'bh');
+    a = a.replace(/irakhe/, 'irahe').replaceAll('eo', 'yo');
     a = a.replace(ALT_AYERA_RE, '$1aera').replace(ALT_IYENA_RE, '$1iena$2').replace(ALT_NUBHAKO_RE, 'nubhaek$1');
   }
   if (a.length >= 3) {
@@ -930,7 +945,7 @@ export class Transliterator {
     if (this.P.alt_pen === undefined) this.P.alt_pen = 1.5;
     if (this.P.dfloor === undefined) this.P.dfloor = -4.0;
     this.rr = null; this.cx = null; this.lm = null; this.ft = null;
-    this.suf = Object.entries(cfg.suffixes || SUF_DEFAULT); this.JOIN = new Set(cfg.join || JOIN_DEFAULT);
+    this.suf = Array.isArray(cfg.suffixes) ? cfg.suffixes : Object.entries(cfg.suffixes || SUF_DEFAULT); this.JOIN = new Set(cfg.join || JOIN_DEFAULT);
     this.definitive = new Set(); this.cache = new Map(); this.fastCache = new Map(); this.sentenceCache = new Map(); this._cacheVersion = 0; this.stats = { beam: 0, words: 0 };
     this._loadLexHi = null;
     this._lexHiPromise = null;
@@ -1118,7 +1133,7 @@ export class Transliterator {
     for (const [sr, sd] of this.suf) {
       if (rl.endsWith(sr) && rl.length - sr.length >= 3) {
         const stemR = rl.slice(0, -sr.length);
-        if (this.keep.has(stemR) && !this.direct.has(stemR)) {
+        if (this.keep.has(stemR) && (this.chatKeep || !this.direct.has(stemR))) {
           if (!best || sr.length > best[0].length) best = [sr, stemR, sd];
         }
       }
@@ -1163,18 +1178,28 @@ export class Transliterator {
         }
       }
     }
+    const topLex = L.full.get(k);
+    const topLexFreq = (topLex && topLex.length) ? (L.freq.get(topLex[0]) || 0) : 0;
     for (const [sr, sd] of this.suf) {
       if (rl.endsWith(sr) && rl.length - sr.length >= 2) {
         const sk = rkey(rl.slice(0, -sr.length)); if (!sk) continue;
         const stemR = rl.slice(0, -sr.length);
-        const stems = (L.full.get(sk) || []).slice(0, P.n_stem);
+        const dirStems = this.direct.get(stemR) || [];
+        const stems = [];
+        for (const w of dirStems) if (!stems.includes(w)) stems.push(w);
+        for (const w of (L.full.get(sk) || []).slice(0, P.n_stem)) if (!stems.includes(w)) stems.push(w);
         for (const w of (L.nn.get(nokey(sk)) || []).slice(0, 2)) if (!stems.includes(w)) stems.push(w);
-        for (const w of (this.direct.get(stemR) || [])) if (!stems.includes(w)) stems.push(w);
+        const promoteDirect = dirStems.length > 0 && stemR.length >= 3 && !this.direct.has(rl) && topLexFreq < 100;
         for (const st of stems) {
           if (this.JOIN.has(st)) continue;
           const w = st + sd;
-          const sf = L.freq.has(st) ? L.freq.get(st) : 500;
-          if (!out.has(w)) out.set(w, ['comp', L.freq.has(w) ? Math.max(L.freq.get(w), sf) : sf]);
+          const dirIdx = promoteDirect ? dirStems.indexOf(st) : -1;
+          if (dirIdx >= 0) {
+            if (!out.has(w) || out.get(w)[0] !== 'direct') out.set(w, ['direct', dirIdx]);
+          } else if (!out.has(w)) {
+            const sf = L.freq.has(st) ? L.freq.get(st) : 500;
+            out.set(w, ['comp', L.freq.has(w) ? Math.max(L.freq.get(w), sf) : sf]);
+          }
         }
       }
     }
@@ -1184,10 +1209,13 @@ export class Transliterator {
   }
   comp2Cands(roman) {
     const rl = roman.toLowerCase().replace(/[^a-z]/g, ''), L = this.lex.ne, out = new Map();
-    if (rl.length < 9) return out;
+    if (rl.length < 9 || isEnglishComp2(rl)) return out;
     for (let i = 3; i < rl.length - 2; i++) {
       for (const x of (L.full.get(rkey(rl.slice(0, i))) || []).slice(0, 2)) for (const y of (L.full.get(rkey(rl.slice(i))) || []).slice(0, 2)) {
-        if ([...x].length >= 2 && [...y].length >= 2 && !out.has(x + y)) out.set(x + y, ['comp2', Math.min(L.freq.get(x), L.freq.get(y))]);
+        if ([...x].length >= 2 && [...y].length >= 2 && !out.has(x + y)) {
+          const mf = Math.min(L.freq.get(x), L.freq.get(y));
+          if (mf >= COMP2_MIN_FREQ) out.set(x + y, ['comp2', mf]);
+        }
       }
     }
     return out;

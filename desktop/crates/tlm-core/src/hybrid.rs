@@ -479,7 +479,7 @@ impl Hybrid {
             if rl.ends_with(sr.as_str()) && rl.len() - sr.len() >= 3 {
                 let stem_r = &rl[..rl.len() - sr.len()];
                 if self.is_active_keep(stem_r)
-                    && !self.direct.contains_key(stem_r)
+                    && (self.chat_keep() || !self.direct.contains_key(stem_r))
                     && best.is_none_or(|(bsr, _, _)| sr.len() > bsr.len())
                 {
                     best = Some((sr.as_str(), stem_r, sd.as_str()));
@@ -559,6 +559,7 @@ impl Hybrid {
                 }
             }
         }
+        let top_lex_freq = self.lex.full_with_freq(&k).next().map(|(_, f)| f).unwrap_or(0);
         for (sr, sd) in &self.suffixes {
             if rl.ends_with(sr.as_str()) && rl.len() - sr.len() >= 2 {
                 let stem_r = &rl[..rl.len() - sr.len()];
@@ -566,26 +567,47 @@ impl Hybrid {
                 if sk.is_empty() {
                     continue;
                 }
-                let mut stems: Vec<(&str, Option<u32>)> =
-                    self.lex.full_with_freq(&sk).take(p.n_stem).map(|(w, f)| (w, Some(f))).collect();
-                for (w, f) in self.lex.nn_with_freq(&nokey(&sk)).take(2) {
-                    if !stems.iter().any(|(s, _)| *s == w) {
-                        stems.push((w, Some(f)));
-                    }
-                }
-                if let Some(ds) = self.direct.get(stem_r) {
-                    for w in ds {
+                let dir_stems = self.direct.get(stem_r);
+                let mut stems: Vec<(&str, Option<u32>, Option<usize>)> = Vec::new();
+                if let Some(ds) = dir_stems {
+                    for (idx, w) in ds.iter().enumerate() {
                         let ws = w.as_str();
-                        if !stems.iter().any(|(s, _)| *s == ws) {
-                            stems.push((ws, None));
+                        if !stems.iter().any(|(s, _, _)| *s == ws) {
+                            stems.push((ws, None, Some(idx)));
                         }
                     }
                 }
-                for (st, st_freq) in stems {
+                for (w, f) in self.lex.full_with_freq(&sk).take(p.n_stem) {
+                    if !stems.iter().any(|(s, _, _)| *s == w) {
+                        stems.push((w, Some(f), None));
+                    }
+                }
+                for (w, f) in self.lex.nn_with_freq(&nokey(&sk)).take(2) {
+                    if !stems.iter().any(|(s, _, _)| *s == w) {
+                        stems.push((w, Some(f), None));
+                    }
+                }
+                let promote_direct = dir_stems.is_some_and(|ds| !ds.is_empty())
+                    && stem_r.len() >= 3
+                    && !self.direct.contains_key(&rl)
+                    && top_lex_freq < 100;
+                for (st, st_freq, dir_idx) in stems {
                     if self.join.contains(st) {
                         continue;
                     }
                     let w = format!("{st}{sd}");
+                    if let (true, Some(idx)) = (promote_direct, dir_idx) {
+                        if let Some(existing) = out.iter_mut().find(|(ow, _, _)| *ow == w) {
+                            if existing.1 != Kind::Direct {
+                                existing.1 = Kind::Direct;
+                                existing.2 = idx as f64;
+                            }
+                        } else {
+                            seen.insert(w.clone());
+                            out.push((w, Kind::Direct, idx as f64));
+                        }
+                        continue;
+                    }
                     if seen.contains(&w) {
                         continue;
                     }
@@ -609,9 +631,15 @@ impl Hybrid {
     }
 
     fn comp2_cands(&self, roman: &str) -> Vec<(String, f64)> {
+        const EN_COMP2_SUFFIXES: &[&str] = &[
+            "tion", "sion", "ment", "ness", "able", "ible", "ical", "ious", "eous",
+            "tial", "cial", "ual", "ist", "ism", "ity", "ive", "ize", "ise", "ing",
+            "ous", "ful", "less", "ship", "ward",
+        ];
+        const COMP2_MIN_FREQ: u32 = 50;
         let rl: String = roman.to_lowercase().chars().filter(|c| c.is_ascii_lowercase()).collect();
         let mut out: Vec<(String, f64)> = Vec::new();
-        if rl.len() < 9 {
+        if rl.len() < 9 || EN_COMP2_SUFFIXES.iter().any(|s| rl.ends_with(s)) {
             return out;
         }
         for i in 3..rl.len() - 2 {
@@ -622,9 +650,10 @@ impl Hybrid {
             let right: Vec<(&str, u32)> = self.lex.full_with_freq(&rkey(&rl[i..])).take(2).collect();
             for &(x, fx) in &left {
                 for &(y, fy) in &right {
+                    let mf = fx.min(fy);
                     let w = format!("{x}{y}");
-                    if x.chars().count() >= 2 && y.chars().count() >= 2 && !out.iter().any(|o| o.0 == w) {
-                        out.push((w, fx.min(fy) as f64));
+                    if mf >= COMP2_MIN_FREQ && x.chars().count() >= 2 && y.chars().count() >= 2 && !out.iter().any(|o| o.0 == w) {
+                        out.push((w, mf as f64));
                     }
                 }
             }
@@ -1440,6 +1469,61 @@ mod tests {
             0,
             "samvidhan should skip alternate beam decoding once primary beam beats -alt_pen"
         );
+    }
+
+    #[test]
+    fn alt_roman_v_guard_skips_english_oovs_and_keeps_nepali_v_to_bh() {
+        for en_v in ["live", "service", "active", "device", "server", "delivery", "level", "positive"] {
+            assert_eq!(alt_roman(en_v), en_v, "expected alt_roman({en_v:?}) unchanged");
+        }
+        assert!(!alt_roman("survey").contains("bh"));
+        for (ne_v, want) in [
+            ("vanda", "bhanda"),
+            ("vayo", "bhayo"),
+            ("vannu", "bhannu"),
+            ("gharvanda", "gharbhanda"),
+            ("vayerw", "bhayera"),
+        ] {
+            assert_eq!(alt_roman(ne_v), want, "expected alt_roman({ne_v:?}) == {want:?}");
+        }
+    }
+
+    #[cfg(feature = "bundled")]
+    #[test]
+    fn keep_stem_split_direct_precedence_and_comp2_guards() {
+        let mut h = Hybrid::new(
+            include_str!("../../../data/lex_ne.tsv"),
+            include_str!("../../../data/direct_ne.tsv"),
+            include_str!("../../../data/model.meta"),
+            include_bytes!("../../../data/s2s.tlmw").to_vec(),
+        )
+        .expect("bundled hybrid");
+        h.chat_keep_words.insert("app".to_string());
+        h.chat_keep_words.insert("link".to_string());
+        h.chat_keep_words.insert("file".to_string());
+        h.direct.insert("app".to_string(), vec!["एप".to_string()]);
+        h.direct.insert("link".to_string(), vec!["लिङ्क".to_string(), "लिंक".to_string()]);
+        h.direct.insert("file".to_string(), vec!["फाइल".to_string()]);
+
+        // chat_keep=true: keep_stem_split matches active keep stems even when in direct
+        h.set_chat_keep(true);
+        assert_eq!(h.keep_stem_split("appma"), Some(("app".to_string(), "मा".to_string())));
+        assert_eq!(h.keep_stem_split("linkko"), Some(("link".to_string(), "को".to_string())));
+
+        // chat_keep=false: direct-stem precedence emits Direct for एपमा, लिङ्कको, फाइलको
+        h.set_chat_keep(false);
+        assert_eq!(h.keep_stem_split("appma"), None);
+        let appma_cands = h.lex_cands("appma");
+        assert!(appma_cands.iter().any(|(w, k, _)| w == "एपमा" && *k == Kind::Direct));
+        let linkko_cands = h.lex_cands("linkko");
+        assert!(linkko_cands.iter().any(|(w, k, _)| w == "लिङ्कको" && *k == Kind::Direct));
+        let fileko_cands = h.lex_cands("fileko");
+        assert!(fileko_cands.iter().any(|(w, k, _)| w == "फाइलको" && *k == Kind::Direct));
+
+        // comp2_cands guards: block English OOV fabrications while preserving genuine Nepali compounds
+        assert!(h.comp2_cands("terrorist").is_empty());
+        assert!(h.comp2_cands("spiritual").is_empty());
+        assert!(h.comp2_cands("shreebhagawan").iter().any(|(w, _)| w == "श्रीभगवान"));
     }
 
     #[test]

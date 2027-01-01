@@ -395,6 +395,23 @@ pub fn norm_roman(w: &str) -> String {
     out
 }
 
+const EN_V_SUFFIXES: &[&str] = &[
+    "ive", "ice", "ve", "ves", "ved", "ving", "ver", "vers", "very", "vel", "vey",
+    "ment", "tion", "sion", "ble", "ous", "ity", "ize", "ise", "vent", "view",
+];
+const EN_V_PREFIXES: &[&str] = &[
+    "over", "ever", "very", "video", "visit", "value", "valid", "verify",
+    "virtual", "visual", "virus", "voice", "vote",
+];
+const EN_V_CLUSTERS: &[&str] = &["lv", "nv", "cv", "dv", "vl", "vr", "vt"];
+
+fn is_english_v_word(w: &str) -> bool {
+    let al = w.to_ascii_lowercase();
+    EN_V_SUFFIXES.iter().any(|s| al.ends_with(s))
+        || EN_V_PREFIXES.iter().any(|p| al.starts_with(p))
+        || EN_V_CLUSTERS.iter().any(|cl| al.contains(cl))
+}
+
 /// Chat-style rewrites (`6` to `chh`/`chha`, `ye` to `ya`, `te` to `tya`, `v` to `bh`, `eo` to `yo`, `-ey` to `-e`, `-Cw` to `-Ca`, digit-suffix) so the model can score how people really text.
 pub fn alt_roman(w: &str) -> String {
     let bs = w.as_bytes();
@@ -441,7 +458,7 @@ pub fn alt_roman(w: &str) -> String {
         } else if a.starts_with("te") && matches!(b.get(2), Some(b's' | b'h' | b't')) {
             a = format!("tya{}", &a[2..]);
         }
-        if a.contains('v') {
+        if a.contains('v') && !is_english_v_word(&a) {
             let bs = a.as_bytes();
             let mut out = String::with_capacity(a.len() + 2);
             let mut i = 0;

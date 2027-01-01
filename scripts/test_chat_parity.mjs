@@ -119,3 +119,70 @@ test('Transliterator splits multi-digit and time/duration counters and preserves
   }
 });
 
+test('Unified keep policy: keepStemSplit, direct-stem precedence, comp2Cands guard, and altRoman v->bh guard', async () => {
+  const cfg = {
+    keep: ['preeti'],
+    keep_tiers: { chat: ['app', 'link', 'file', 'live', 'service', 'offer', 'recharge'] },
+  };
+  const lex = {
+    ne: new Lexicon([
+      'अप\t100',
+      'अपमा\t4',
+      'आँपमा\t7',
+      'एप\t83',
+      'लिनको\t54',
+      'लिङ्क\t285',
+      'फैलाएको\t23',
+      'फाइल\t227',
+      'सीताले\t168',
+      'सित\t500',
+      'श्री\t1419',
+      'भगवान\t1419',
+      'तेरो\t11',
+      'रिश्ता\t11',
+      'स्पिरिट\t10',
+      'उल\t10',
+    ].join('\n') + '\n'),
+    hi: new Lexicon(''),
+  };
+  const direct = new Map([
+    ['app', ['एप']],
+    ['link', ['लिङ्क', 'लिंक']],
+    ['file', ['फाइल']],
+    ['sita', ['सित']],
+  ]);
+  const T = new Transliterator(null, [], cfg, lex, direct, { chatKeep: true });
+  T._encode = async (w) => ({ w });
+  T._disposeEnc = () => {};
+  T._score = async (_e, names) => names.map(() => -0.5);
+  T._beam = async () => [];
+
+  // chatKeep=true: keepStemSplit matches active keep stems even when stem is in direct
+  assert.deepEqual(T.keepStemSplit('appma'), ['app', 'मा']);
+  assert.deepEqual(T.keepStemSplit('linkko'), ['link', 'को']);
+  assert.equal((await T.rankWord('appma'))[0][0], 'appमा');
+  assert.equal((await T.rankWord('linkko'))[0][0], 'linkको');
+
+  // chatKeep=false: direct-stem precedence resolves appma -> एपमा, linkko -> लिङ्कको, fileko -> फाइलको; preserves sitale -> सीताले
+  T.setChatKeep(false);
+  assert.equal(T.keepStemSplit('appma'), null);
+  assert.equal((await T.rankWord('appma'))[0][0], 'एपमा');
+  assert.equal((await T.rankWord('linkko'))[0][0], 'लिङ्कको');
+  assert.equal((await T.rankWord('fileko'))[0][0], 'फाइलको');
+  assert.equal((await T.rankWord('sitale'))[0][0], 'सीताले');
+
+  // comp2Cands guards
+  assert.equal(T.comp2Cands('terrorist').size, 0);
+  assert.equal(T.comp2Cands('spiritual').size, 0);
+  assert.equal(T.comp2Cands('shreebhagawan').has('श्रीभगवान'), true);
+
+  // altRoman v -> bh guards
+  for (const w of ['live', 'service', 'active', 'device', 'server', 'delivery', 'level', 'positive']) {
+    assert.equal(altRoman(w), w, `altRoman(${w}) should skip v->bh`);
+  }
+  assert.equal(altRoman('survey').includes('bh'), false);
+  for (const [inp, want] of [['vanda', 'bhanda'], ['vayo', 'bhayo'], ['vannu', 'bhannu'], ['gharvanda', 'gharbhanda'], ['vayerw', 'bhayera']]) {
+    assert.equal(altRoman(inp), want, `altRoman(${inp})`);
+  }
+});
+
