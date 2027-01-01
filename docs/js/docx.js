@@ -544,17 +544,23 @@ export async function convertDocx(buffer, direction = 'preeti2uni', opts = {}) {
         const paraEl = findParentParagraph(runEl);
         const font = resolveRunFont(runEl, paraEl, styleInfo);
         const matched = matchLegacyFont(font);
+        const converter = overrideLegacy || matched;
         if (!matched) {
           const combined = tEls.map((t) => t.textContent || '').join('');
-          const trimmedFont = typeof font === 'string' ? font.trim() : '';
-          if (trimmedFont && /\S/.test(combined)) {
-            if (!skippedFontCounts[trimmedFont]) skippedFontOrder.push(trimmedFont);
-            skippedFontCounts[trimmedFont] = (skippedFontCounts[trimmedFont] || 0) + 1;
+          const hasNonWhitespace = /\S/.test(combined);
+          if (!overrideLegacy) {
+            const trimmedFont = typeof font === 'string' ? font.trim() : '';
+            if (trimmedFont && hasNonWhitespace) {
+              if (!skippedFontCounts[trimmedFont]) skippedFontOrder.push(trimmedFont);
+              skippedFontCounts[trimmedFont] = (skippedFontCounts[trimmedFont] || 0) + 1;
+            }
+            continue;
           }
-          continue;
+          if (!hasNonWhitespace || DEVA_RE.test(combined)) {
+            continue;
+          }
         }
 
-        const converter = overrideLegacy || matched;
         let runHasText = false;
         for (const tEl of tEls) {
           const orig = tEl.textContent || '';

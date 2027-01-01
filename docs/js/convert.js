@@ -21,7 +21,7 @@ const sinPreview = $('sin-preview'), previewBtn = $('s-preview'), stripHtmlBtn =
 const legacyFontHost = $('legacy-font-host'), legacyTargetBadge = $('legacy-target-badge'), docxNoticeEl = $('s-docx-notice');
 
 let segs = [], timer = 0, rseq = 0, active = false, saveT = 0, flashRaf = 0;
-let docxState = null; // { name, buffer, blob, dir, convertedRuns, totalRuns, untouchedRuns, fontSummary, sourceText, outputText, detached }
+let docxState = null; // { name, buffer, blob, dir, legacyFont, convertedRuns, totalRuns, untouchedRuns, fontSummary, sourceText, outputText, detached }
 
 const outText = () => segs.map((s) => s.out).join('');
 const baseName = () => {
@@ -70,7 +70,7 @@ function renderDocxNotice() {
     const label = unrecognized.length === 1 ? 'font' : 'fonts';
     docxNoticeEl.replaceChildren(
       icon('alert', 'ic'),
-      h('span', {}, `Skipped unrecognized ${label}: ${unrecognized.join(', ')}. Supported legacy fonts: ${supportedFontsText()}.`),
+      h('span', {}, `Skipped unrecognized ${label}: ${unrecognized.join(', ')}. Choose a font from the Legacy font menu to convert skipped runs (auto-detected fonts: ${supportedFontsText()}).`),
     );
     docxNoticeEl.hidden = false;
     return;
@@ -129,29 +129,40 @@ function clearDocxState() {
   renderFileBar();
 }
 
-function zeroBlocksNoticeMessage(summary) {
+function zeroBlocksNoticeMessage(summary, legacyFont = 'auto') {
   const detected = summary?.skipped || [];
+  if (legacyFont && legacyFont !== 'auto') {
+    return '0 text blocks converted. No convertible legacy runs were found (runs that already contain Unicode Devanagari are left unchanged).';
+  }
   if (detected.length) {
     const plural = detected.length === 1 ? 'font' : 'fonts';
-    return `0 text blocks converted. Detected skipped ${plural}: ${detected.join(', ')}. Supported legacy fonts: ${supportedFontsText()}. Re-save in a supported font or paste the text and select a font.`;
+    return `0 text blocks converted. Detected skipped ${plural}: ${detected.join(', ')}. Choose a font from the Legacy font menu to convert skipped runs (auto-detected fonts: ${supportedFontsText()}).`;
   }
-  return `0 text blocks converted. No supported legacy Nepali font runs were found in this document. Supported fonts: ${supportedFontsText()}.`;
+  return `0 text blocks converted. No supported legacy Nepali font runs were detected in Auto mode. Choose a font from the Legacy font menu to convert runs (auto-detected fonts: ${supportedFontsText()}).`;
 }
 
 function restoreDocxState() {
   if (!docxState) return;
   docxState.detached = false;
+  let uiChanged = false;
   if ((S.dir || 'fwd') !== docxState.dir) {
     set({ dir: docxState.dir });
     dir.set(docxState.dir, false);
-    skin();
+    uiChanged = true;
   }
+  const targetLegacyFont = docxState.legacyFont || 'auto';
+  if ((S.legacyFont || 'auto') !== targetLegacyFont) {
+    set({ legacyFont: targetLegacyFont });
+    if (legacyFontSel) legacyFontSel.set(targetLegacyFont);
+    uiChanged = true;
+  }
+  if (uiChanged) skin();
   sin.value = docxState.sourceText;
   doc.set('convert', docxState.sourceText);
   updateInputPreview();
   renderFileBar();
   if (docxState.dir === 'preeti2uni' && docxState.convertedRuns === 0) {
-    paintNotice(zeroBlocksNoticeMessage(docxState.fontSummary));
+    paintNotice(zeroBlocksNoticeMessage(docxState.fontSummary, docxState.legacyFont));
     const skipped = docxState.fontSummary?.skipped || [];
     $('s-stat').textContent = skipped.length
       ? `0 text blocks converted · Skipped: ${skipped.join(', ')}`
@@ -179,7 +190,7 @@ const dir = seg($('dir-seg'), [
   set({ dir: v });
   if (docxState && !docxState.detached && (v === 'preeti2uni' || v === 'uni2preeti')) {
     skin();
-    processDocxBuffer(docxState.buffer, docxState.name, v);
+    processDocxBuffer(docxState.buffer, docxState.name, v, { legacyFont: S.legacyFont || 'auto' });
     return;
   }
   if (docxState && !docxState.detached) {
@@ -436,16 +447,18 @@ function clearNotice() {
 async function processDocxBuffer(buffer, name, targetDir, { switchedDir = false, legacyFont = 'auto' } = {}) {
   const my = ++rseq;
   const t0 = performance.now();
+  const appliedLegacyFont = legacyFont === 'auto' || getLegacyFont(legacyFont) ? legacyFont : 'auto';
   clearNotice();
   $('s-stat').textContent = 'Converting .docx…';
   try {
-    const res = await convertDocx(buffer, targetDir, { legacyFont });
+    const res = await convertDocx(buffer, targetDir, { legacyFont: appliedLegacyFont });
     if (my !== rseq) return;
     docxState = {
       name,
       buffer,
       blob: res.blob,
       dir: targetDir,
+      legacyFont: appliedLegacyFont,
       convertedRuns: res.convertedRuns,
       totalRuns: res.totalRuns,
       untouchedRuns: res.untouchedRuns,
@@ -460,7 +473,7 @@ async function processDocxBuffer(buffer, name, targetDir, { switchedDir = false,
     updateInputPreview();
     const dt = performance.now() - t0;
     if (targetDir === 'preeti2uni' && res.convertedRuns === 0) {
-      paintNotice(zeroBlocksNoticeMessage(res.fontSummary));
+      paintNotice(zeroBlocksNoticeMessage(res.fontSummary, appliedLegacyFont));
       const skipped = res.fontSummary?.skipped || [];
       $('s-stat').textContent = skipped.length
         ? `0 text blocks converted · Skipped: ${skipped.join(', ')}  ${dt.toFixed(1)} ms`
@@ -516,7 +529,7 @@ async function handleFile(file) {
     }
     try {
       const buffer = await file.arrayBuffer();
-      await processDocxBuffer(buffer, name, targetDir, { switchedDir, legacyFont: 'auto' });
+      await processDocxBuffer(buffer, name, targetDir, { switchedDir, legacyFont: S.legacyFont || 'auto' });
     } catch (err) {
       clearDocxState();
       paintNotice(err?.message || 'Failed to read .docx file.');
@@ -677,7 +690,7 @@ $('s-file-clear').onclick = () => {
     action: 'Undo',
     onAction: () => {
       docxState = prevDocx;
-      if ((S.dir || 'fwd') !== docxState.dir || sin.value !== docxState.sourceText) {
+      if ((S.dir || 'fwd') !== docxState.dir || (docxState.dir === 'preeti2uni' && (S.legacyFont || 'auto') !== (docxState.legacyFont || 'auto')) || sin.value !== docxState.sourceText) {
         docxState.detached = true;
       }
       renderFileBar();
@@ -747,7 +760,7 @@ $('s-clear').onclick = () => {
     action: 'Undo',
     onAction: () => {
       docxState = prevDocx;
-      if (docxState && ((S.dir || 'fwd') !== docxState.dir || prevText !== docxState.sourceText)) {
+      if (docxState && ((S.dir || 'fwd') !== docxState.dir || (docxState.dir === 'preeti2uni' && (S.legacyFont || 'auto') !== (docxState.legacyFont || 'auto')) || prevText !== docxState.sourceText)) {
         docxState.detached = true;
       }
       renderFileBar();
