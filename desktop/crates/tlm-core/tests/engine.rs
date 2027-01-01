@@ -130,3 +130,36 @@ fn confidence_gated_beam_and_alt_roman_parity() {
     assert!(!c.is_empty() && c.len() <= 5, "samvidhan: {c:?}");
     assert_eq!(c[0], "संविधान", "samvidhan");
 }
+
+#[test]
+fn load_dir_loads_v11_freq_tab_from_disk() {
+    let data_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+    let e = Engine::load_dir(&data_dir).expect("staged desktop/data should load from disk");
+    assert!(
+        e.model_name().is_some_and(|m| m.starts_with("v11")),
+        "expected v11 model from disk, got {:?}",
+        e.model_name()
+    );
+    assert!(e.has_context_lm(), "expected disk-loaded v11 CompactLM");
+    assert!(e.has_freq_tab(), "expected disk-loaded v11 freq_ne.bin");
+    assert_eq!(top(&e, "ali"), "अलि");
+    assert_eq!(top(&e, "baje"), "बजे");
+    assert_eq!(top(&e, "ki"), "कि");
+}
+
+#[test]
+fn load_dir_without_freq_tab_succeeds_with_fallback() {
+    let data_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let tmp = std::env::temp_dir().join(format!("tlm_core_no_freq_{}_{nanos}", std::process::id()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    for file in ["lex_ne.tsv", "direct_ne.tsv", "model.meta", "s2s.tlmw"] {
+        std::fs::copy(data_dir.join(file), tmp.join(file)).unwrap();
+    }
+    let e = Engine::load_dir(&tmp).expect("legacy model directory without freq_ne.bin should still load");
+    assert!(!e.has_freq_tab(), "engine without freq_ne.bin should report has_freq_tab() == false");
+    let _ = std::fs::remove_dir_all(&tmp);
+}

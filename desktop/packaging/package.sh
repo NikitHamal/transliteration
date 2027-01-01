@@ -14,7 +14,11 @@ if [[ "$TARGET" == *linux* ]] && [ -f "$BIN/tlm-ibus" ]; then
   cp "$BIN/tlm-ibus" "$STAGE/"
   sed "s|<version>[^<]*</version>|<version>$VERSION</version>|" "$ROOT/packaging/transliterationlm.xml" > "$STAGE/transliterationlm.xml"
 fi
-cp "$ROOT"/data/{lex_ne.tsv,direct_ne.tsv,model.meta,s2s.tlmw} "$STAGE/data/"
+if [ ! -f "$ROOT/data/freq_ne.bin" ] || [ ! -s "$ROOT/data/freq_ne.bin" ]; then
+  echo "error: required model file missing or empty: $ROOT/data/freq_ne.bin" >&2
+  exit 1
+fi
+cp "$ROOT"/data/{lex_ne.tsv,direct_ne.tsv,model.meta,s2s.tlmw,freq_ne.bin} "$STAGE/data/"
 if [ -f "$ROOT/data/subword_lm.tsv" ]; then
   cp "$ROOT/data/subword_lm.tsv" "$STAGE/data/"
 fi
