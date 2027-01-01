@@ -243,6 +243,7 @@ export class GgufCtxScorer {
     this.wasm = wasm;
     this._ptr = handle;
     this._scratch = { ptr: 0, cap: 0 };
+    this.cache = new Map();
     this.vocab = new Map(vocabLines.map((w, i) => [w, i]));
     if (_modelRegistry) {
       _modelRegistry.register(this, { wasm, fn: '_tlm_ctx_free', ptr: handle, scratch: this._scratch }, this);
@@ -269,6 +270,7 @@ export class GgufCtxScorer {
   }
 
   dispose() {
+    this.cache.clear();
     if (this._ptr) {
       if (_modelRegistry) _modelRegistry.unregister(this);
       if (this._scratch.ptr) {
@@ -282,9 +284,17 @@ export class GgufCtxScorer {
   }
 
   async score(win, cand) {
-    const wasm = this.wasm;
     const k = cand.length;
     if (!k) return new Float32Array(0);
+    // Edits can change either the context window or the ordered candidate IDs.
+    const key = `${win.join(',')}|${cand.join(',')}`;
+    const hit = this.cache.get(key);
+    if (hit !== undefined) {
+      this.cache.delete(key);
+      this.cache.set(key, hit);
+      return hit.slice();
+    }
+    const wasm = this.wasm;
     const basePtr = ensureScratch(wasm, this._scratch, (11 + k + k) * 4);
     const winPtr = basePtr;
     const candPtr = winPtr + 11 * 4;
@@ -298,6 +308,8 @@ export class GgufCtxScorer {
     const ob = outPtr >> 2;
     const out = new Float32Array(k);
     for (let i = 0; i < k; i++) out[i] = wasm.HEAPF32[ob + i];
+    this.cache.set(key, out.slice());
+    if (this.cache.size > 4096) this.cache.delete(this.cache.keys().next().value);
     return out;
   }
 }

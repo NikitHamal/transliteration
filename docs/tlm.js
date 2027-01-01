@@ -237,11 +237,22 @@ class CompactLM {
 }
 
 export class CtxScorer {
-  constructor(ort, sess, words) { this.ort = ort; this.sess = sess; this.vocab = new Map(words.map((w, i) => [w, i])); }
+  constructor(ort, sess, words) { this.ort = ort; this.sess = sess; this.cache = new Map(); this.vocab = new Map(words.map((w, i) => [w, i])); }
   async score(win, cand) {
+    // Edits can change either the context window or the ordered candidate IDs.
+    const key = `${win.join(',')}|${cand.join(',')}`;
+    const hit = this.cache.get(key);
+    if (hit !== undefined) {
+      this.cache.delete(key);
+      this.cache.set(key, hit);
+      return hit.slice();
+    }
     const T = this.ort.Tensor;
     const r = await this.sess.run({ ctx: new T('int64', BigInt64Array.from(win, BigInt), [1, win.length]), cand: new T('int64', BigInt64Array.from(cand, BigInt), [1, cand.length]) });
-    return Array.from(r.logits.data);
+    const logits = Array.from(r.logits.data);
+    this.cache.set(key, logits.slice());
+    if (this.cache.size > 4096) this.cache.delete(this.cache.keys().next().value);
+    return logits;
   }
 }
 

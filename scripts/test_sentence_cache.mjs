@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { Lexicon, Transliterator } from '../docs/tlm.js';
+import { CtxScorer, Lexicon, Transliterator } from '../docs/tlm.js';
+import { GgufCtxScorer } from '../docs/js/gguf-session.js';
 
 function makeStubEngine({ chatKeep = true, withCtx = false } = {}) {
   const cfg = {
@@ -281,4 +282,108 @@ test('_ctxSentence scopes contextual rescoring to individual sentences', async (
   assert.equal(res.find((s) => s.src === 'kam').out, 'काम');
   assert.equal(joinCalls, 2, '_ctxSentence should only join the two sentences containing ambiguous words');
   assert.ok(maxJoinLen < res.length, `expected sentence-scoped _join slice (${maxJoinLen}) < full doc (${res.length})`);
+});
+
+test('GgufCtxScorer caches 4096 (win, cand) entries with LRU eviction, defensive Float32Array copies, and dispose cleanup', async () => {
+  const buf = new ArrayBuffer(4096);
+  const heap32 = new Int32Array(buf);
+  const heapF32 = new Float32Array(buf);
+  let scoreCalls = 0;
+  let freedHandle = 0;
+  const mockWasm = {
+    HEAP32: heap32,
+    HEAPF32: heapF32,
+    _malloc(bytes) { return bytes <= buf.byteLength ? 64 : 0; },
+    _free() {},
+    _tlm_ctx_free(h) { freedHandle = h; },
+    _tlm_ctx_score(_ptr, winPtr, candPtr, k, outPtr) {
+      scoreCalls++;
+      const wb = winPtr >> 2;
+      const cb = candPtr >> 2;
+      const ob = outPtr >> 2;
+      const w0 = heap32[wb];
+      for (let i = 0; i < k; i++) {
+        heapF32[ob + i] = w0 * 0.25 + heap32[cb + i] * 0.5;
+      }
+      return k;
+    },
+  };
+
+  const scorer = new GgufCtxScorer(mockWasm, 42, ['<pad>', '<unk>']);
+  const empty = await scorer.score([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], []);
+  assert.ok(empty instanceof Float32Array && empty.length === 0);
+  assert.equal(scoreCalls, 0);
+
+  const win = [1, 2, 3, 4, 5, 2, 6, 7, 8, 9, 10];
+  const cand = [10, 20];
+  const r1 = await scorer.score(win, cand);
+  const expected = Array.from(r1);
+  r1[0] = -999;
+
+  const r2 = await scorer.score(win, cand);
+  assert.equal(scoreCalls, 1);
+  assert.ok(r2 instanceof Float32Array);
+  assert.deepEqual(Array.from(r2), expected);
+  r2[1] = 999;
+
+  const r3 = await scorer.score(win, cand);
+  assert.equal(scoreCalls, 1);
+  assert.deepEqual(Array.from(r3), expected);
+
+  scorer.cache.clear();
+  scoreCalls = 0;
+  const makeWin = (id) => [id, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+  for (let i = 0; i < 4096; i++) await scorer.score(makeWin(i), [1, 2]);
+  assert.equal(scorer.cache.size, 4096);
+  await scorer.score(makeWin(0), [1, 2]);
+  assert.equal(scoreCalls, 4096);
+  await scorer.score(makeWin(4096), [1, 2]);
+  assert.equal(scoreCalls, 4097);
+  assert.equal(scorer.cache.size, 4096);
+  await scorer.score(makeWin(0), [1, 2]);
+  assert.equal(scoreCalls, 4097);
+  await scorer.score(makeWin(1), [1, 2]);
+  assert.equal(scoreCalls, 4098);
+
+  scorer.dispose();
+  assert.equal(scorer.cache.size, 0);
+  assert.equal(freedHandle, 42);
+});
+
+test('ONNX CtxScorer caches 4096 (win, cand) entries with LRU eviction and defensive array copies', async () => {
+  let runCalls = 0;
+  const mockOrt = {
+    Tensor: class { constructor(type, data, dims) { this.type = type; this.data = data; this.dims = dims; } },
+  };
+  const mockSess = {
+    async run(feeds) {
+      runCalls++;
+      const w0 = Number(feeds.ctx.data[0]);
+      const k = feeds.cand.dims[1];
+      const data = new Float32Array(k);
+      for (let i = 0; i < k; i++) data[i] = w0 + i * 0.5;
+      return { logits: { data } };
+    },
+  };
+
+  const cx = new CtxScorer(mockOrt, mockSess, ['<pad>', '<unk>']);
+  const makeWin = (id) => [id, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+  const r1 = await cx.score(makeWin(0), [1, 2]);
+  const expected = r1.slice();
+  r1[0] = -123;
+  const r2 = await cx.score(makeWin(0), [1, 2]);
+  assert.equal(runCalls, 1);
+  assert.deepEqual(r2, expected);
+
+  for (let i = 1; i < 4096; i++) await cx.score(makeWin(i), [1, 2]);
+  assert.equal(cx.cache.size, 4096);
+  await cx.score(makeWin(0), [1, 2]);
+  assert.equal(runCalls, 4096);
+  await cx.score(makeWin(4096), [1, 2]);
+  assert.equal(runCalls, 4097);
+  assert.equal(cx.cache.size, 4096);
+  await cx.score(makeWin(0), [1, 2]);
+  assert.equal(runCalls, 4097);
+  await cx.score(makeWin(1), [1, 2]);
+  assert.equal(runCalls, 4098);
 });
