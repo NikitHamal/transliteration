@@ -116,9 +116,27 @@ test('buildHtmlDocument produces valid UTF-8 HTML5 output', () => {
   assert.match(doc1, /<!doctype html>/i);
   assert.match(doc1, /<meta charset="utf-8">/i);
   assert.match(doc1, /<p>नेपाल<br>नमस्ते<\/p>/);
+  assert.match(doc1, /font-family:'Noto Sans Devanagari'/);
 
   const doc2 = buildHtmlDocument('<p>नेपाल</p>', { dir: 'preeti2uni', preserveHtml: true });
   assert.match(doc2, /<p>नेपाल<\/p>/);
+
+  const docUni2Preeti = buildHtmlDocument('g]kfn', { dir: 'uni2preeti', preserveHtml: false });
+  assert.match(docUni2Preeti, /font-family:'Preeti', monospace;/);
+
+  const docRom2Preeti = buildHtmlDocument('g]kfn', { dir: 'rom2preeti', preserveHtml: false });
+  assert.match(docRom2Preeti, /font-family:'Preeti', monospace;/);
+});
+
+test('buildDocxFromText applies custom Preeti font to styles and runs', async () => {
+  const bytes = await buildDocxFromText('g]kfn', { font: 'Preeti' });
+  const entries = unzipEntries(bytes);
+  const byName = new Map(entries.map((e) => [e.name, e]));
+  const stylesXml = dec.decode(await readEntryBytes(byName.get('word/styles.xml')));
+  const docXml = dec.decode(await readEntryBytes(byName.get('word/document.xml')));
+  assert.match(stylesXml, /w:ascii="Preeti"/);
+  assert.match(docXml, /w:ascii="Preeti"/);
+  assert.match(docXml, /<w:t>g\]kfn<\/w:t>/);
 });
 
 test('buildDocxFromText outputs a valid ZIP archive with OOXML parts and Devanagari paragraphs', async () => {

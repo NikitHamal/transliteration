@@ -6,6 +6,7 @@ import { romanize, WORD_RE } from './tools.js';
 import { preetiToUnicode, unicodeToPreeti, legacyToUnicode, getLegacyFonts, getLegacyFont } from './preeti.js';
 import {
   convertDocx,
+  buildDocxFromText,
   formatFontSummary,
   DOCX_MIME,
   MAX_DOCX_BYTES,
@@ -370,11 +371,32 @@ function wordMenu(i, node, e) {
     ] });
 }
 
-function downloadFormat(fmt) {
+async function downloadFormat(fmt) {
   if (fmt === 'docx') {
-    if (!docxState?.blob) return;
-    download(dlName('docx'), docxState.blob, DOCX_MIME);
-    toast('Downloaded .docx');
+    if (docxState?.blob && !docxState.detached) {
+      download(dlName('docx'), docxState.blob, DOCX_MIME);
+      toast('Downloaded .docx');
+      return;
+    }
+    const text = outText();
+    if (!text) {
+      if (docxState?.blob) {
+        download(dlName('docx'), docxState.blob, DOCX_MIME);
+        toast('Downloaded .docx');
+      }
+      return;
+    }
+    try {
+      const d = S.dir || 'fwd';
+      const font = (d === 'uni2preeti' || d === 'rom2preeti') ? 'Preeti' : 'Noto Sans Devanagari';
+      const bytes = await buildDocxFromText(text, { font });
+      const blob = new Blob([bytes], { type: DOCX_MIME });
+      download(dlName('docx'), blob, DOCX_MIME);
+      toast('Downloaded .docx');
+    } catch (e) {
+      console.error(e);
+      toast('Could not export .docx');
+    }
     return;
   }
   const text = outText();
@@ -391,18 +413,15 @@ function downloadFormat(fmt) {
 
 function outMenu(e) {
   e.preventDefault(); const has = segs.length > 0;
+  const hasDocx = has || !!docxState?.blob;
   const items = [
     { icon: 'copy', label: 'Copy all', run: copyOut, disabled: !has },
     { icon: 'send', label: 'Add to editor', run: () => document.dispatchEvent(new CustomEvent('tlm:send', { detail: outText() })), disabled: !has },
     { sep: true },
-  ];
-  if (docxState?.blob) {
-    items.push({ icon: 'file', label: 'Download .docx', run: () => downloadFormat('docx') });
-  }
-  items.push(
+    { icon: 'file', label: 'Download .docx', run: () => downloadFormat('docx'), disabled: !hasDocx },
     { icon: 'download', label: 'Download .txt', run: () => downloadFormat('txt'), disabled: !has },
     { icon: 'code', label: 'Download .html', run: () => downloadFormat('html'), disabled: !has },
-  );
+  ];
   openContext({ x: e.clientX, y: e.clientY, items });
 }
 function inMenu(e) {
@@ -789,14 +808,11 @@ const dlBtn = $('s-dl');
 dlBtn.onclick = () => {
   if (!segs.length && !docxState?.blob) return;
   if (dlBtn.getAttribute('aria-expanded') === 'true') return closeMenu();
-  const items = [];
-  if (docxState?.blob) {
-    items.push({ value: 'docx', label: 'Word (.docx)', icon: 'file' }, { sep: true });
-  }
-  items.push(
+  const items = [
+    { value: 'docx', label: 'Word (.docx)', icon: 'file' },
     { value: 'txt', label: 'Plain text (.txt)', icon: 'download' },
     { value: 'html', label: 'Web page (.html)', icon: 'code' },
-  );
+  ];
   openMenu(dlBtn, items, { align: 'end', onPick: downloadFormat });
 };
 

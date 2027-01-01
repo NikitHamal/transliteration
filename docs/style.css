@@ -475,7 +475,7 @@ kbd { font: 500 10px/1 var(--font-mono); padding: 3px 5px; border-radius: 6px; b
   .foot .btn.filled { width: auto; padding: 0 16px; } .foot .btn.filled .lb2 { display: inline; } .foot .btn.filled .ic { margin-left: -4px; }
   .tiles { grid-template-columns: repeat(2, 1fr); }
 }
-@media (max-width: 480px) { .fs-grp, #ime-docs, #ime-stat { display: none; }
+@media (max-width: 480px) { .fs-grp, #ime-docs, #ime-stat, #ime-print { display: none; }
   .foot .count { white-space: nowrap; flex: none; } .fb-row .btn.sm { padding: 0 10px; } }
 
 @media (prefers-reduced-motion: reduce) {
@@ -873,10 +873,37 @@ kbd { font-size: 10.5px; padding: 3px 5px; border-radius: 6px; }
 }
 @media (max-width: 839px) {
   .voice-bar { margin: 0 10px 6px; padding: 6px 10px; gap: 8px; }
+  .foot { padding: 3px 10px 10px 14px; gap: 6px; flex-wrap: wrap; }
+  .foot .count { margin-left: -11px; }
+  .foot .btn { width: 34px; height: 34px; padding: 0; border-radius: 10px; }
+  .foot .btn.filled { width: auto; padding: 0 14px; }
+}
+@media (max-width: 640px) {
+  .tools > .icon-btn,
+  .grp > .icon-btn,
+  .grp > .icon-btn:first-child,
+  .grp > .icon-btn:last-child,
+  .grp > .icon-btn:only-child,
+  .grp > .icon-btn:active,
+  .pane-tools .icon-btn { width: 44px; height: 44px; min-width: 44px; min-height: 44px; }
+  .foot .btn { width: 44px; height: 44px; min-width: 44px; min-height: 44px; padding: 0; border-radius: 12px; }
+  .foot .btn.filled { width: auto; min-width: 44px; padding: 0 14px; }
+  .pane-tools { flex-wrap: wrap; }
+  .pane-tools .btn { min-width: 44px; min-height: 44px; height: 44px; }
+}
+@media (pointer: coarse) {
+  .tools > .icon-btn,
+  .grp > .icon-btn,
+  .grp > .icon-btn:first-child,
+  .grp > .icon-btn:last-child,
+  .grp > .icon-btn:only-child,
+  .grp > .icon-btn:active,
+  .pane-tools .icon-btn { width: 44px; height: 44px; min-width: 44px; min-height: 44px; }
+  .foot .btn,
+  .pane-tools .btn { min-width: 44px; min-height: 44px; height: 44px; }
 }
 @media (max-width: 480px) {
   .tools { gap: 4px; padding: 8px 8px 4px; }
-  .tools > .icon-btn { width: 28px; height: 28px; }
   .voice-label { font-size: 11px; }
   .voice-interim { font-size: 12px; text-align: left; }
   .voice-stop { height: 24px; padding: 0 10px; font-size: 11px; }
