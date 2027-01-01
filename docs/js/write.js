@@ -18,7 +18,7 @@ const origMap = new Map();
 let ctxMark = null;
 const F = { open: false, q: '', cs: false, ranges: [], cur: 0 };
 
-let cands = [], candsFor = '', rawFirst = '', sel = 0, selMoved = false, seq = 0, pending = Promise.resolve(), last = null, freshT = 0, saveT = 0, countT = 0;
+let cands = [], candsFor = '', nextMode = false, rawFirst = '', sel = 0, selMoved = false, seq = 0, pending = Promise.resolve(), last = null, freshT = 0, saveT = 0, countT = 0;
 let mirrorCache = null, frameRaf = 0, fitDirty = false, fitForceShrink = false, paintDirty = false, paintTok = null;
 let lastFitLen = -1, lastFitHeight = 0, lastCountLabel = '';
 function invalidateMirror() { mirrorCache = null; }
@@ -132,6 +132,10 @@ async function ctxCands(t, plain, beforeText = ta.value.slice(Math.max(0, t.star
   const words = contextWordsBefore(beforeText, 6);
   if (!words.length) return null;
   try {
+    if (typeof T.suggestWithContext === 'function') {
+      const ctx = await T.suggestWithContext(t.tok, { leftContext: words, lang, n: 5, _ch: 'ime-ctx' });
+      if (Array.isArray(ctx) && ctx.length) return mergeContextCandidates(ctx, plain, 5);
+    }
     const segs = await T.analyze(words.join(' ') + ' ' + t.tok, { lang, mode: 'byakaran', _ch: 'ime-ctx' });
     return mergeContextCandidates(analyzedCandidates(segs, t.tok), plain, 5);
   } catch (e) {
@@ -154,7 +158,38 @@ const withPrefs = (list, t) => {
 
 async function refresh() {
   const my = ++seq, t = getTok();
-  if (!t || !core.T) { cands = []; candsFor = ''; sel = 0; selMoved = false; paint(null); return; }
+  if (!t || !core.T) {
+    cands = []; candsFor = ''; nextMode = false; sel = 0; selMoved = false;
+    if (
+      !t && core.T && typeof core.T.predictNext === 'function'
+      && S.typing === 'ne' && S.lang === 'ne' && S.ctx
+      && ta.selectionStart === ta.selectionEnd
+      && ta.selectionStart > 0 && ta.value[ta.selectionStart - 1] === ' '
+    ) {
+      const pos = ta.selectionStart;
+      const words = contextWordsBefore(ta.value.slice(Math.max(0, pos - 512), pos), 4);
+      if (words.length) {
+        const run = (async () => {
+          try {
+            const preds = await core.T.predictNext(words, { limit: 3, _ch: 'ime-next' });
+            if (my !== seq || !Array.isArray(preds) || !preds.length || getTok() || ta.selectionStart !== pos) {
+              if (my === seq) paint(null);
+              return;
+            }
+            cands = preds.slice(0, 3); candsFor = ''; nextMode = true; sel = 0; selMoved = false;
+            paint({ tok: '', start: pos, end: pos, nextWord: true });
+          } catch {
+            if (my === seq) paint(null);
+          }
+        })();
+        pending = run; await run;
+        return;
+      }
+    }
+    paint(null);
+    return;
+  }
+  nextMode = false;
   const isNewTok = candsFor !== t.tok;
   if (isNewTok) selMoved = false;
   const run = (async () => {
@@ -222,7 +257,7 @@ function setMarkedLine(el, text, relS, relE, isLast) {
   const beforeNode = document.createTextNode(before);
   const tokNode = document.createTextNode(tok);
   const mk = h('mark', { class: 'cm' });
-  mk.appendChild(tokNode);
+  mk.appendChild(relS === relE ? document.createTextNode('\u200b') : tokNode);
   const afterNode = document.createTextNode(after);
   el.replaceChildren(beforeNode, mk, afterNode);
   return { mk, beforeNode, tokNode, afterNode };
@@ -403,12 +438,20 @@ function paintNow(t) {
   const wasShown = box.classList.contains('show');
   const mk = paintMirror(t);
   if (!t || !cands.length) { box.classList.remove('show'); return; }
-  box.replaceChildren(h('span', { class: 'compose' }, t.tok));
-  cands.forEach((w, i) => {
-    const isRoman = i === cands.length - 1 && w === t.tok;
-    box.append(h('button', { type: 'button', tabindex: '-1', class: 'cand' + (i === sel ? ' sel' : '') + (isRoman ? ' rom' : ''), style: `--k:${i}`, onmousedown: (e) => e.preventDefault(), onclick: () => { commit(i, ''); if (!isRoman) refresh(); } },
-      h('span', { class: 'n' }, String(isRoman ? 0 : i + 1)), w));
-  });
+  if (t.nextWord) {
+    box.replaceChildren();
+    cands.forEach((w, i) => {
+      box.append(h('button', { type: 'button', tabindex: '-1', class: 'cand' + (i === sel ? ' sel' : ''), style: `--k:${i}`, onmousedown: (e) => e.preventDefault(), onclick: () => { commitNext(i); refresh(); } },
+        h('span', { class: 'n' }, String(i + 1)), w));
+    });
+  } else {
+    box.replaceChildren(h('span', { class: 'compose' }, t.tok));
+    cands.forEach((w, i) => {
+      const isRoman = i === cands.length - 1 && w === t.tok;
+      box.append(h('button', { type: 'button', tabindex: '-1', class: 'cand' + (i === sel ? ' sel' : '') + (isRoman ? ' rom' : ''), style: `--k:${i}`, onmousedown: (e) => e.preventDefault(), onclick: () => { commit(i, ''); if (!isRoman) refresh(); } },
+        h('span', { class: 'n' }, String(isRoman ? 0 : i + 1)), w));
+    });
+  }
   if (!wasShown) { box.classList.add('fresh'); clearTimeout(freshT); freshT = setTimeout(() => box.classList.remove('fresh'), 500); }
   place(mk);
   box.classList.add('show');
@@ -446,6 +489,16 @@ function learn(tok, word, i) {
   }
   enWords.remove(tok);
   if (word !== rawFirst) prefs.put(S.lang, tok, word); else prefs.remove(S.lang, tok);
+}
+function commitNext(i) {
+  if (!nextMode || !cands.length) return false;
+  const w = cands[i] ?? cands[0];
+  if (!w) return false;
+  const pos = ta.selectionStart, out = w + ' ';
+  replace(pos, ta.selectionEnd, out);
+  last = { from: pos, to: pos + out.length, out, orig: '' };
+  sel = 0; cands = []; candsFor = ''; nextMode = false; seq++; paint(null);
+  return true;
 }
 function commit(i, suffix) {
   const t = getTok(); if (!t || !cands.length || candsFor !== t.tok) return false;
@@ -499,6 +552,13 @@ ta.addEventListener('keydown', async (e) => {
       if (idx >= 0 && idx < cands.length) { e.preventDefault(); await pending; commit(idx, ''); if (k !== '0') refresh(); return; }
     }
   } else {
+    if (nextMode && cands.length) {
+      if (k === 'Tab') { e.preventDefault(); commitNext(sel); refresh(); return; }
+      if (k === 'Escape') { e.preventDefault(); nextMode = false; cands = []; paint(null); return; }
+      if (k === 'ArrowRight') { e.preventDefault(); sel = (sel + 1) % cands.length; updateSel(); return; }
+      if (k === 'ArrowLeft') { e.preventDefault(); sel = (sel - 1 + cands.length) % cands.length; updateSel(); return; }
+      nextMode = false; cands = []; paint(null);
+    }
     if (k === 'Backspace' && revert()) { e.preventDefault(); return; }
     if (S.typing === 'ne' && S.lang === 'ne') {
       const span = tailSpanBefore(ta.value, ta.selectionStart);

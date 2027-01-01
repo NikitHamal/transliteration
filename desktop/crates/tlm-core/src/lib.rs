@@ -3,6 +3,7 @@
 //! A lexicon with phonetic keys and morphology proposes candidates, a small int8 transformer scores them and
 //! beam-searches unknown words, and spelling rules pick the final form. No runtime dependencies.
 
+pub mod context_rerank;
 mod freqtab;
 mod hybrid;
 mod keys;
@@ -14,17 +15,20 @@ pub mod preeti;
 pub mod span;
 mod texttools;
 
+pub use context_rerank::{
+    is_valid_next_word, rerank_candidates, serialize_ctx1, Ctx1Table, NextWordPredictor,
+};
 pub use freqtab::FreqTab;
 pub use hybrid::{Hybrid, Kind, Ranked};
 pub use keys::{alt_roman, dkey, norm_roman, norm_roman2, rkey};
 pub use lex::Lex;
-pub use lm::CompactLM;
+pub use lm::{lm_skel, CompactLM};
 pub use preeti::{preeti_to_unicode, unicode_to_preeti};
 pub use texttools::TextTools;
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 const DEV_DIGITS: [char; 10] = ['०', '१', '२', '३', '४', '५', '६', '७', '८', '९'];
 const NE_ABBREV: &[&str] = &["डा", "प्रा", "ई", "रू", "रु", "सं", "पं", "नं", "पृ", "स्व"];
@@ -73,6 +77,8 @@ pub const fn ascii_digit_to_devanagari(c: char) -> Option<char> {
 
 pub struct Engine {
     h: Hybrid,
+    ctx_table: Option<Ctx1Table>,
+    nwp: OnceLock<NextWordPredictor>,
     user: HashMap<String, String>,
 }
 
@@ -101,7 +107,12 @@ impl Engine {
     }
 
     pub fn from_parts(lex: &str, direct: &str, meta: &str, weights: Vec<u8>) -> Result<Engine, String> {
-        Ok(Engine { h: Hybrid::new(lex, direct, meta, weights)?, user: HashMap::new() })
+        Ok(Engine {
+            h: Hybrid::new(lex, direct, meta, weights)?,
+            ctx_table: None,
+            nwp: OnceLock::new(),
+            user: HashMap::new(),
+        })
     }
 
     /// Loads `lex_ne.tsv`, `direct_ne.tsv`, `model.meta` and `s2s.tlmw` from a directory.
@@ -123,10 +134,13 @@ impl Engine {
             .filter(|s| !s.is_empty())
             .map(|s| CompactLM::parse(&s));
         let ft = load_freq_tab(dir);
+        let ctx_table = std::fs::read(dir.join("ctx_table.bin"))
+            .ok()
+            .and_then(|b| Ctx1Table::from_bytes(b).ok());
         let h = Hybrid::with_lex(lex, &text("direct_ne.tsv")?, &text("model.meta")?, weights)?
             .with_lm(lm)
             .with_freq_tab(ft);
-        Ok(Engine { h, user: HashMap::new() })
+        Ok(Engine { h, ctx_table, nwp: OnceLock::new(), user: HashMap::new() })
     }
 
     pub fn model_name(&self) -> Option<&str> {
@@ -147,6 +161,16 @@ impl Engine {
 
     pub fn word_count(&self) -> usize {
         self.h.word_count()
+    }
+
+    /// Attach a compact binary `CTX1` context table for zero-copy contextual reranking and next-word prediction.
+    pub fn set_ctx_table(&mut self, table: Ctx1Table) {
+        self.ctx_table = Some(table);
+    }
+
+    fn get_nwp(&self) -> &NextWordPredictor {
+        self.nwp
+            .get_or_init(|| NextWordPredictor::from_lex_iter(self.h.lex().iter_words()))
     }
 
     /// Remember the word the user chose for this roman spelling.
@@ -209,17 +233,252 @@ impl Engine {
         if !roman.chars().any(|c| c.is_ascii_alphabetic()) {
             return vec![roman.to_string()];
         }
+        let tl = roman.to_ascii_lowercase();
+        let has_user = self.user.contains_key(&tl);
+        let mut ranked = self.h.rank_with_context(roman, prev_word, sentence);
+        if !has_user {
+            if let Some(prev) = prev_word.map(str::trim).filter(|s| !s.is_empty()) {
+                if ranked.len() >= 2 {
+                    let left = [prev.to_string()];
+                    let pairs: Vec<(String, f64)> = ranked.iter().map(|r| (r.word.clone(), r.score)).collect();
+                    let reranked = rerank_candidates(
+                        &pairs,
+                        &left,
+                        None,
+                        Some(roman),
+                        self.h.lm(),
+                        self.ctx_table.as_ref(),
+                    );
+                    let mut kind_by_word: HashMap<String, Kind> = HashMap::with_capacity(ranked.len());
+                    for r in &ranked {
+                        kind_by_word.entry(r.word.clone()).or_insert(r.kind);
+                    }
+                    ranked = reranked
+                        .into_iter()
+                        .map(|(word, score)| {
+                            let kind = kind_by_word.get(&word).copied().unwrap_or(Kind::Lex);
+                            Ranked { word, score, kind }
+                        })
+                        .collect();
+                }
+            }
+        }
         let mut out: Vec<String> = Vec::with_capacity(n + 1);
-        if let Some(w) = self.user.get(&roman.to_ascii_lowercase()) {
+        if let Some(w) = self.user.get(&tl) {
             out.push(w.clone());
         }
-        for r in self.h.rank_with_context(roman, prev_word, sentence) {
+        for r in ranked {
             if !out.contains(&r.word) {
                 out.push(r.word);
             }
         }
         out.truncate(n.max(1));
         out
+    }
+
+    /// Context-aware ranking with optional left words and optional right-context word (roman or Devanagari).
+    /// When both `left_words` and `right_context` are empty, returns exact baseline `Hybrid::rank`.
+    pub fn rank_with_context<S: AsRef<str>>(
+        &self,
+        roman: &str,
+        left_words: &[S],
+        right_context: Option<&str>,
+        n: usize,
+    ) -> Vec<Ranked> {
+        let left_vec: Vec<String> = left_words
+            .iter()
+            .map(|s| s.as_ref().trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let right_clean = right_context.map(str::trim).filter(|s| !s.is_empty());
+        let has_ctx = !left_vec.is_empty() || right_clean.is_some();
+        let mut ranked = self.h.rank(roman, has_ctx);
+        if !has_ctx || ranked.len() < 2 {
+            ranked.truncate(n.max(1));
+            return ranked;
+        }
+        let pairs: Vec<(String, f64)> = ranked.iter().map(|r| (r.word.clone(), r.score)).collect();
+        let reranked = rerank_candidates(
+            &pairs,
+            &left_vec,
+            right_clean,
+            Some(roman),
+            self.h.lm(),
+            self.ctx_table.as_ref(),
+        );
+        let mut kind_by_word: HashMap<String, Kind> = HashMap::with_capacity(ranked.len());
+        for r in &ranked {
+            kind_by_word.entry(r.word.clone()).or_insert(r.kind);
+        }
+        reranked
+            .into_iter()
+            .take(n.max(1))
+            .map(|(word, score)| {
+                let kind = kind_by_word.get(&word).copied().unwrap_or(Kind::Lex);
+                Ranked { word, score, kind }
+            })
+            .collect()
+    }
+
+    /// Context-aware top-`n` suggestions accepting both left and right context.
+    pub fn suggest_with_full_context<S: AsRef<str>>(
+        &self,
+        roman: &str,
+        left_words: &[S],
+        right_context: Option<&str>,
+        n: usize,
+    ) -> Vec<String> {
+        if !roman.chars().any(|c| c.is_ascii_alphabetic()) {
+            return vec![roman.to_string()];
+        }
+        let tl = roman.to_ascii_lowercase();
+        let mut out: Vec<String> = Vec::with_capacity(n + 1);
+        if let Some(w) = self.user.get(&tl) {
+            out.push(w.clone());
+        }
+        for r in self.rank_with_context(roman, left_words, right_context, n.max(1) + 2) {
+            if !out.contains(&r.word) {
+                out.push(r.word);
+            }
+        }
+        out.truncate(n.max(1));
+        out
+    }
+
+    /// Live IME transliteration with left-context disambiguation and 1-word retrospective re-ranking.
+    pub fn ime_transliterate(&self, text: &str) -> String {
+        let mut toks: Vec<(String, bool)> = Vec::new();
+        let mut cur = String::new();
+        let mut cur_is_word: Option<bool> = None;
+        for ch in text.chars() {
+            let is_w = ch.is_ascii_alphabetic() || ch == '\'';
+            match cur_is_word {
+                Some(w) if w == is_w => cur.push(ch),
+                Some(w) => {
+                    toks.push((std::mem::take(&mut cur), w));
+                    cur.push(ch);
+                    cur_is_word = Some(is_w);
+                }
+                None => {
+                    cur.push(ch);
+                    cur_is_word = Some(is_w);
+                }
+            }
+        }
+        if let Some(w) = cur_is_word {
+            toks.push((cur, w));
+        }
+
+        let mut out: Vec<String> = Vec::with_capacity(toks.len());
+        let mut committed_words: Vec<String> = Vec::new();
+        type PrevWordState = (usize, String, Vec<String>, Vec<(String, f64)>);
+        let mut prev_state: Option<PrevWordState> = None;
+
+        for (tok, is_w) in toks {
+            if !is_w {
+                if tok.chars().any(|c| matches!(c, '\n' | '.' | '!' | '?' | '।' | ',' | ';')) {
+                    committed_words.clear();
+                    prev_state = None;
+                }
+                out.push(tok);
+                continue;
+            }
+
+            if !self.is_word(&tok) {
+                out.push(tok.clone());
+                committed_words.push(tok);
+                prev_state = None;
+                continue;
+            }
+
+            let left_now: Vec<String> = if committed_words.len() > 4 {
+                committed_words[committed_words.len() - 4..].to_vec()
+            } else {
+                committed_words.clone()
+            };
+            let base: Vec<(String, f64)> = self
+                .h
+                .rank(&tok, !left_now.is_empty())
+                .into_iter()
+                .map(|r| (r.word, r.score))
+                .collect();
+            let cur_ranked = if base.len() >= 2 && !left_now.is_empty() {
+                rerank_candidates(
+                    &base,
+                    &left_now,
+                    None,
+                    Some(&tok),
+                    self.h.lm(),
+                    self.ctx_table.as_ref(),
+                )
+            } else {
+                base.clone()
+            };
+            let mut cur_word = cur_ranked
+                .first()
+                .map(|(w, _)| w.clone())
+                .unwrap_or_else(|| tok.clone());
+
+            if let Some((prev_out_idx, prev_roman, prev_left, prev_base)) = prev_state.take() {
+                if prev_base.len() >= 2 {
+                    let prev_reranked = rerank_candidates(
+                        &prev_base,
+                        &prev_left,
+                        Some(&cur_word),
+                        Some(&prev_roman),
+                        self.h.lm(),
+                        self.ctx_table.as_ref(),
+                    );
+                    if let Some((new_prev, _)) = prev_reranked.first() {
+                        if *new_prev != out[prev_out_idx] {
+                            out[prev_out_idx] = new_prev.clone();
+                            if let Some(last) = committed_words.last_mut() {
+                                *last = new_prev.clone();
+                            }
+                            let refreshed_left: Vec<String> = if committed_words.len() > 4 {
+                                committed_words[committed_words.len() - 4..].to_vec()
+                            } else {
+                                committed_words.clone()
+                            };
+                            if base.len() >= 2 && !refreshed_left.is_empty() {
+                                let rr = rerank_candidates(
+                                    &base,
+                                    &refreshed_left,
+                                    None,
+                                    Some(&tok),
+                                    self.h.lm(),
+                                    self.ctx_table.as_ref(),
+                                );
+                                if let Some((w, _)) = rr.first() {
+                                    cur_word = w.clone();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let out_idx = out.len();
+            out.push(cur_word.clone());
+            let left_snapshot: Vec<String> = if committed_words.len() > 4 {
+                committed_words[committed_words.len() - 4..].to_vec()
+            } else {
+                committed_words.clone()
+            };
+            committed_words.push(cur_word);
+            prev_state = Some((out_idx, tok, left_snapshot, base));
+        }
+        out.concat()
+    }
+
+    /// Top-`limit` spacebar next-word predictions given committed left Devanagari words.
+    pub fn predict_next<S: AsRef<str>>(&self, left_words: &[S], limit: usize) -> Vec<String> {
+        self.get_nwp().predict_next(
+            left_words,
+            limit,
+            self.h.lm(),
+            self.ctx_table.as_ref(),
+        )
     }
 
     /// Single best conversion of one roman word.

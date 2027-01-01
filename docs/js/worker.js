@@ -182,6 +182,26 @@ const scheduler = createJobQueue({
       const opts = job.opts || {};
       const res = (!opts.force && engine.isWord && !engine.isWord(job.word)) ? [] : await engine.candidates(job.word, opts);
       self.postMessage({ type: 'res', id: job.id, result: res });
+    } else if (job.op === 'suggestWithContext') {
+      const opts = job.opts || {};
+      const res = (!opts.force && engine.isWord && !engine.isWord(job.word))
+        ? []
+        : (typeof engine.suggestWithContext === 'function'
+          ? await engine.suggestWithContext(job.word, opts)
+          : await engine.candidates(job.word, opts));
+      self.postMessage({ type: 'res', id: job.id, result: res });
+    } else if (job.op === 'imeTransliterate') {
+      const res = typeof engine.imeTransliterate === 'function'
+        ? await engine.imeTransliterate(job.text, job.opts || {})
+        : await engine.transliterate(job.text, job.opts || {});
+      self.postMessage({ type: 'res', id: job.id, result: res });
+    } else if (job.op === 'predictNext') {
+      const opts = job.opts || {};
+      const limit = typeof opts === 'number' ? opts : (opts.limit ?? 3);
+      const res = typeof engine.predictNext === 'function'
+        ? engine.predictNext(job.leftContext || [], limit)
+        : [];
+      self.postMessage({ type: 'res', id: job.id, result: res });
     } else if (job.op === 'analyze') {
       const res = await engine.analyze(job.text, job.opts || {});
       self.postMessage({ type: 'res', id: job.id, result: res });

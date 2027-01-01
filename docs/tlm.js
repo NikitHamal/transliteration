@@ -345,11 +345,24 @@ class _LazyCLM1Map {
   }
   get(k) { const m = this._bucket(k); return m ? m.get(k) : undefined; }
   has(k) { const m = this._bucket(k); return m ? m.has(k) : false; }
+  forPrev(ps) {
+    if (typeof ps !== 'string' || !ps.length) return [];
+    const bk = ps.length >= this._plen ? ps.slice(0, this._plen) : (ps + '\t').slice(0, this._plen);
+    const m = this._bucket(bk);
+    if (!m) return [];
+    const prefix = ps + '\t';
+    const items = [];
+    for (const [k, cnt] of m) {
+      if (k.startsWith(prefix)) items.push([k.slice(prefix.length), cnt]);
+    }
+    items.sort((a, b) => (b[1] - a[1]) || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+    return items;
+  }
 }
 
 export class CompactLM {
   constructor(input) {
-    this._sk = new Map(); this._lp = new Map();
+    this._sk = new Map(); this._lp = new Map(); this._byPrev = null;
     const bin = _toUint8Array(input);
     if (bin) {
       this._initClm1(bin);
@@ -422,6 +435,26 @@ export class CompactLM {
     this.b = new _LazyCLM1Map(buf, baseOff, hdr.b, (v) => parseFloat(v), bPlen, true);
   }
   sk(w) { let r = this._sk.get(w); if (r === undefined) { if (this._sk.size > 100000) this._sk.clear(); r = lmSkel(w); this._sk.set(w, r); } return r; }
+  bigramsFor(prevSk) {
+    if (!prevSk) return [];
+    if (typeof this.b.forPrev === 'function') return this.b.forPrev(prevSk);
+    if (!this._byPrev) {
+      const byPrev = new Map();
+      for (const [k, cnt] of this.b) {
+        const t = k.indexOf('\t');
+        if (t <= 0) continue;
+        const p0 = k.slice(0, t), s = k.slice(t + 1);
+        let arr = byPrev.get(p0);
+        if (!arr) { arr = []; byPrev.set(p0, arr); }
+        arr.push([s, cnt]);
+      }
+      for (const arr of byPrev.values()) {
+        arr.sort((a, b) => (b[1] - a[1]) || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+      }
+      this._byPrev = byPrev;
+    }
+    return this._byPrev.get(prevSk) || [];
+  }
   pk(s) { const u = this.u.get(s); return u ? Math.max(u[2], 0.5) / this.NB : 1e-7; }
   _kn(ps, s) {
     let c1, nf;
@@ -967,6 +1000,7 @@ export class Transliterator {
     if (this.P.alt_pen === undefined) this.P.alt_pen = 1.5;
     if (this.P.dfloor === undefined) this.P.dfloor = -1.5;
     this.rr = null; this.cx = null; this.lm = null; this.ft = null;
+    this.ctxTable = null; this._nwp = null;
     this.suf = Array.isArray(cfg.suffixes) ? cfg.suffixes : Object.entries(cfg.suffixes || SUF_DEFAULT); this.JOIN = new Set(cfg.join || JOIN_DEFAULT);
     this.definitive = new Set(); this.cache = new Map(); this.fastCache = new Map(); this.sentenceCache = new Map(); this._cacheVersion = 0; this.stats = { beam: 0, words: 0 };
     this._loadLexHi = null;
@@ -1481,6 +1515,119 @@ export class Transliterator {
   /** IME chips: ranked words only */
   async candidates(word, { lang = 'ne', n = 5 } = {}) { return (await this.rankWord(word, { lang, topn: n })).map((x) => x[0]); }
   async suggest(prefix, lang = 'ne', k = 3) { return this.candidates(prefix, { lang, n: k }); }
+
+  _getNwp() {
+    if (!this._nwp || this._nwp.lm !== this.lm || this._nwp.ctxTable !== this.ctxTable) {
+      const neLex = this.lex?.ne || this.lex || null;
+      this._nwp = new NextWordPredictor({ lex: neLex, lexFreq: neLex ? neLex.freq : null, lm: this.lm, ctxTable: this.ctxTable });
+    }
+    return this._nwp;
+  }
+
+  /** Context-aware single-word candidate ranking with optional left/right context.
+   *  Uncontextualized calls return base candidates unchanged. */
+  async rankWordWithContext(roman, { leftContext = [], rightContext = null, lang = 'ne', topn = 5, sent = null } = {}) {
+    if (!roman || !/[A-Za-z]/.test(roman)) return [[roman, 0, 'pass']];
+    const hasCtx = (Array.isArray(leftContext) ? leftContext.length > 0 : Boolean(leftContext && String(leftContext).trim())) || Boolean(rightContext && String(rightContext).trim());
+    const effSent = sent === null ? hasCtx : Boolean(sent);
+    const base = await this.rankWord(roman, { lang, topn: Math.max(topn, 8), sent: effSent });
+    if (!hasCtx || lang !== 'ne' || base.length < 2) return base.slice(0, topn);
+    const pairs = base.map(([w, s]) => [w, s]);
+    const kindMap = new Map(base.map(([w, , k]) => [w, k]));
+    const reranked = rerankCandidates(pairs, leftContext, rightContext, {
+      roman,
+      lm: this.lm,
+      ctxTable: this.ctxTable,
+    });
+    return reranked.slice(0, topn).map(([w, s]) => [w, s, kindMap.get(w) || 'ctx']);
+  }
+
+  /** Up to `n` Devanagari candidates disambiguated by optional left and right context. */
+  async suggestWithContext(roman, { leftContext = [], rightContext = null, lang = 'ne', n = 5 } = {}) {
+    return (await this.rankWordWithContext(roman, { leftContext, rightContext, lang, topn: n })).map((x) => x[0]);
+  }
+
+  /** Multi-word IME transliteration with left-context + 1-word retrospective re-ranking on commit. */
+  async imeTransliterate(text, { lang = 'ne', devanagariDigits = false } = {}) {
+    const toks = this._expandTokens(text.match(TOKEN_RE) || []);
+    const enIdx = this._englishClauseIndices(toks);
+    const out = [...toks];
+    const lm = lang === 'ne' ? this.lm : null;
+    const leftCtx = [];
+    let lastWord = null; // { idx, roman, prevLeft, baseCands }
+
+    for (let i = 0; i < toks.length; i++) {
+      const tok = toks[i];
+      if (/^\s+$/.test(tok)) {
+        if (tok.includes('\n')) {
+          leftCtx.length = 0;
+          lastWord = null;
+        }
+        continue;
+      }
+      if (!enIdx.has(i) && this.isWord(tok)) {
+        if (lang === 'ne') {
+          const base = (await this.rankWord(tok, { lang, topn: 8, sent: leftCtx.length > 0 })).map(([w, s]) => [w, s]);
+          let curRanked = rerankCandidates(base, leftCtx, null, { roman: tok, lm, ctxTable: this.ctxTable });
+          let curWord = curRanked.length ? curRanked[0][0] : tok;
+          if (lastWord !== null) {
+            const pReranked = rerankCandidates(lastWord.baseCands, lastWord.prevLeft, curWord, {
+              roman: lastWord.roman,
+              lm,
+              ctxTable: this.ctxTable,
+            });
+            if (pReranked.length && pReranked[0][0] !== out[lastWord.idx]) {
+              const newPrev = pReranked[0][0];
+              out[lastWord.idx] = newPrev;
+              if (leftCtx.length) leftCtx[leftCtx.length - 1] = newPrev;
+              curRanked = rerankCandidates(base, leftCtx, null, { roman: tok, lm, ctxTable: this.ctxTable });
+              curWord = curRanked.length ? curRanked[0][0] : tok;
+            }
+          }
+          out[i] = curWord;
+          const prevLeftSnap = leftCtx.slice(-4);
+          leftCtx.push(curWord);
+          lastWord = { idx: i, roman: tok, prevLeft: prevLeftSnap, baseCands: base };
+        } else {
+          const r = await this.rankWord(tok, { lang, topn: 1, sent: leftCtx.length > 0 });
+          out[i] = r.length ? r[0][0] : tok;
+          lastWord = null;
+        }
+      } else if (devanagariDigits && /^\d+(?:[.,]\d+)*$/.test(tok) && lang === 'ne') {
+        const dOut = tok.replace(/\d/g, (d) => DEV_DIGITS[+d]);
+        out[i] = dOut;
+        leftCtx.push(dOut);
+        lastWord = null;
+      } else if (tok === '.') {
+        const nxt = i + 1 < toks.length ? toks[i + 1] : '';
+        let prev = '';
+        for (let j = i - 1; j >= 0; j--) {
+          if (out[j].includes('\n')) break;
+          if (!/^\s+$/.test(out[j])) { prev = out[j]; break; }
+        }
+        if ((nxt === '' || /^\s+$/.test(nxt)) && prev && DEVL.test(prev.slice(-1))) {
+          out[i] = '।';
+          leftCtx.length = 0;
+          lastWord = null;
+        }
+      } else if (tok === '।' || tok === '?' || tok === '!' || tok === ',' || tok === ';' || tok === ':' || tok === '—') {
+        leftCtx.length = 0;
+        lastWord = null;
+      } else if (DEVL.test(tok) || /^\d+(?:[.,]\d+)*$/.test(tok)) {
+        leftCtx.push(tok);
+        lastWord = null;
+      } else {
+        lastWord = null;
+      }
+    }
+    return out.join('');
+  }
+
+  /** Top-`limit` Nepali spacebar next-word predictions for the given left context. */
+  predictNext(leftContext = [], limitOrOpts = 3) {
+    const limit = typeof limitOrOpts === 'number' ? limitOrOpts : (limitOrOpts?.limit ?? 3);
+    return this._getNwp().predictNext(leftContext, limit);
+  }
 
   get chatKeep() { return this._chatKeep; }
   set chatKeep(enabled) { this.setChatKeep(enabled); }
@@ -2097,5 +2244,701 @@ export class UniTLM {
     idx.forEach((i, j) => { const d = dec[j] || []; if (d.length) { out[i] = d[0][0]; alts.set(i, d.slice(1).map((x) => x[0])); } });
     for (let i = 0; i < toks.length; i++) if (!isW[i] && devanagariDigits && /^\d+([.,]\d+)*$/.test(toks[i])) out[i] = toks[i].replace(/\d/g, (d) => DEV_DIGITS[+d]);
     return toks.map((t, i) => isW[i] ? { word: t, src: t, out: out[i], alts: alts.get(i) || [] } : { word: t, src: t, out: out[i], alts: [] });
+  }
+}
+
+// -----------------------------------------------------------------------------
+// Fast IME-time Contextual Homograph Reranker, CTX1 Binary Table, and Top-3 Next-Word Predictor
+// Mirrors desktop/crates/tlm-core/src/context_rerank.rs 1:1.
+// -----------------------------------------------------------------------------
+
+const _CTX_DEV_WORD_RE = /^[\u0900-\u0963\u0971-\u097F\u200c\u200d]+$/;
+const _CTX_HAS_DIGIT_RE = /[0-9०-९]/;
+const _CTX_NEXT_BLOCK_JOIN = new Set([
+  'ले', 'लाई', 'मा', 'बाट', 'देखि', 'सम्म', 'सँग', 'सँगै', 'भन्दा',
+  'हरू', 'हरु', 'का', 'की', 'को', 'हरूलाई', 'हरूमा', 'हरूको', 'हरूले',
+  'हरूका', 'हरूबाट', 'हरूसँग', 'प्रति', 'तिर', 'मै',
+]);
+const _CTX_VALID_SINGLE_CHAR = new Set(['म', 'र', 'त', 'छ', 'ऊ', 'न']);
+const _CTX_ACADEMY_HALANT = new Map([
+  ['छन', 'छन्'], ['हुन', 'हुन्'], ['छैनन', 'छैनन्'], ['थिएनन', 'थिएनन्'],
+  ['गर्छन', 'गर्छन्'], ['जान्छन', 'जान्छन्'], ['आउँछन', 'आउँछन्'], ['सक्छन', 'सक्छन्'],
+  ['पर्छन', 'पर्छन्'], ['हुन्छन', 'हुन्छन्'], ['बस्छन', 'बस्छन्'], ['खान्छन', 'खान्छन्'],
+  ['हेर्नुहोस', 'हेर्नुहोस्'], ['आउनुहोस', 'आउनुहोस्'], ['गर्नुहोस', 'गर्नुहोस्'], ['दिनुहोस', 'दिनुहोस्'],
+  ['बस्नुहोस', 'बस्नुहोस्'], ['लिनुहोस', 'लिनुहोस्'], ['भन्नुहोस', 'भन्नुहोस्'], ['जानुहोस', 'जानुहोस्'],
+  ['तपाई', 'तपाईं'],
+]);
+const _CTX_DEFAULT_STARTERS = ['म', 'यो', 'आज', 'तपाईं', 'हामी', 'नेपाल', 'के', 'अहिले'];
+const _CTX_DEFAULT_FALLBACK_NEXT = ['पनि', 'छ', 'र', 'हो', 'नै', 'त', 'यो', 'छैन'];
+
+const _CTX_ROMAN_LOOKAHEAD = new Map([
+  ['parxa', 'पर्छ'], ['parchha', 'पर्छ'], ['parcha', 'पर्छ'],
+  ['pardaina', 'पर्दैन'], ['paryo', 'पर्‍यो'], ['parne', 'पर्ने'], ['pareko', 'परेको'], ['parla', 'पर्ला'],
+  ['paidaina', 'पाइँदैन'], ['paaidaina', 'पाइँदैन'], ['painxa', 'पाइन्छ'], ['painchha', 'पाइन्छ'],
+  ['thalyo', 'थाल्यो'], ['thale', 'थाले'], ['thaleko', 'थालेको'], ['thalin', 'थालिन्'],
+  ['sakinxa', 'सकिन्छ'], ['sakinchha', 'सकिन्छ'], ['sakincha', 'सकिन्छ'],
+  ['sakxa', 'सक्छ'], ['sakchha', 'सक्छ'], ['sakcha', 'सक्छ'],
+  ['sakne', 'सक्ने'], ['sakdina', 'सक्दिन'], ['sakena', 'सकेन'], ['sakiena', 'सकिएन'], ['sakla', 'सक्ला'],
+  ['hudaina', 'हुँदैन'], ['hundaina', 'हुँदैन'], ['hunxa', 'हुन्छ'], ['hunchha', 'हुन्छ'], ['huncha', 'हुन्छ'],
+  ['man', 'मन'], ['mann', 'मन'], ['lagyo', 'लाग्यो'], ['lagxa', 'लाग्छ'], ['lagchha', 'लाग्छ'], ['lageko', 'लागेको'], ['lageka', 'लागेका'],
+  ['khojeko', 'खोजेको'], ['khoje', 'खोजेँ'], ['khojdai', 'खोज्दै'],
+  ['chahanxu', 'चाहन्छु'], ['chahanchhu', 'चाहन्छु'], ['chahanxa', 'चाहन्छ'], ['chahanchha', 'चाहन्छ'],
+  ['milxa', 'मिल्छ'], ['milchha', 'मिल्छ'], ['mildaina', 'मिल्दैन'],
+  ['dinuhos', 'दिनुहोस्'], ['dinus', 'दिनुस्'], ['deu', 'देऊ'], ['nadinu', 'नदिनु'],
+  ['tayar', 'तयार'], ['tayaar', 'तयार'],
+  ['pardai', 'पर्दै'], ['pariraheko', 'परिरहेको'], ['parena', 'परेन'],
+  ['piunu', 'पिउनु'], ['piun', 'पिउन'], ['piuxu', 'पिउँछु'], ['piuchhu', 'पिउँछु'], ['piye', 'पिएँ'],
+  ['lyaunu', 'ल्याउनु'], ['lyau', 'ल्याऊ'], ['chahiyo', 'चाहियो'], ['chahiyeko', 'चाहिएको'],
+  ['bagyo', 'बग्यो'], ['bharnu', 'भर्नु'], ['sakiyo', 'सकियो'],
+  ['khayo', 'खायो'], ['khaye', 'खाएँ'], ['khanxu', 'खान्छु'], ['khanchhu', 'खान्छु'],
+  ['pakaunu', 'पकाउनु'], ['pakaye', 'पकाएँ'],
+  ['janxu', 'जान्छु'], ['janchhu', 'जान्छु'], ['jaanchhu', 'जान्छु'], ['gaye', 'गएँ'], ['gayau', 'गयौँ'], ['gayo', 'गयो'],
+  ['aaye', 'आएँ'], ['aau', 'आऊ'], ['aayo', 'आयो'], ['auxa', 'आउँछ'], ['aauchha', 'आउँछ'], ['aairaheko', 'आइरहेको'],
+  ['dukhi', 'दुःखी'], ['hin', 'हीन'], ['heen', 'हीन'],
+  ['fulyo', 'फुल्यो'], ['phulyo', 'फुल्यो'], ['fulxa', 'फुल्छ'], ['phulchha', 'फुल्छ'], ['mala', 'माला'],
+  ['parnu', 'पार्नु'], ['parxa_egg', 'पार्छ'],
+  ['tara', 'तारा'], ['udayo', 'उदायो'], ['udauxa', 'उदाउँछ'], ['kiran', 'किरण'], ['ujyalo', 'उज्यालो'],
+  ['bhayo', 'भयो'], ['garnu', 'गर्नु'], ['garxu', 'गर्छु'], ['garchhu', 'गर्छु'], ['garyo', 'गर्‍यो'], ['gareko', 'गरेको'],
+  ['hanyo', 'हान्यो'], ['hannu', 'हान्नु'], ['chalaunu', 'चलाउनु'],
+  ['aama', 'आमा'], ['ama', 'आमा'], ['didi', 'दिदी'], ['bahini', 'बहिनी'], ['chhori', 'छोरी'], ['xori', 'छोरी'],
+  ['shrimati', 'श्रीमती'], ['keti', 'केटी'], ['ramri', 'राम्री'], ['sani', 'सानी'], ['chhin', 'छिन्'], ['thiin', 'थिइन्'],
+]);
+
+const _CTX_JANA_MODAL_NEXT = new Set([
+  'पर्छ', 'पर्दैन', 'पर्‍यो', 'पर्यो', 'पर्ने', 'परेको', 'पर्ला', 'पर्थ्यो',
+  'पाइँदैन', 'पाइदैन', 'पाइन्छ', 'पाइँछ',
+  'थाल्यो', 'थाले', 'थालेको', 'थालेका', 'थालिन्', 'थाल्छ', 'थाल्छु',
+  'सकिन्छ', 'सकिँदैन', 'सक्छ', 'सक्छु', 'सक्ने', 'सक्दिन', 'सक्दैन', 'सकेन', 'सकिएन', 'सक्ला', 'सक्थ्यो',
+  'हुँदैन', 'हुदैन', 'हुन्छ', 'हुने',
+  'मन', 'लाग्यो', 'लाग्छ', 'लागेको', 'लागेका', 'लाग्दैन',
+  'खोजेको', 'खोजेँ', 'खोजे', 'खोज्दै', 'खोज्छ', 'खोज्छु',
+  'चाहन्छु', 'चाहन्छ', 'चाहन्छन्', 'चाहेको', 'चाहन्थेँ',
+  'मिल्छ', 'मिल्दैन', 'तयार',
+  'दिनुहोस्', 'दिनुस्', 'देऊ', 'नदिनु', 'दिन्छु', 'दिएँ', 'दिएन',
+  'भनेको', 'भन्यो', 'भनेर', 'आटेको', 'आँटेको', 'लागेकी',
+]);
+
+const _CTX_QUANTIFIER_WORDS = new Set([
+  'एक', 'दुई', 'दुइ', 'तीन', 'तिन', 'चार', 'पाँच', 'पाच', 'छ', 'सात', 'आठ', 'नौ',
+  'दस', 'दश', 'एघार', 'बाह्र', 'तेह्र', 'चौध', 'पन्ध्र', 'सोह्र', 'सत्र', 'अठार', 'उन्नाइस',
+  'बीस', 'बिस', 'तीस', 'तिस', 'चालीस', 'चालिस', 'पचास', 'साठी', 'सत्तरी', 'असी', 'नब्बे',
+  'सय', 'हजार', 'लाख', 'करोड', 'दर्जन',
+  'कति', 'धेरै', 'थोरै', 'केही', 'केहि', 'सबै', 'प्रत्येक', 'जम्मा', 'अरू', 'अरु', 'अर्को',
+  'दुवै', 'तिनै', 'चारै', 'पाँचै', 'कयौँ', 'कयौं', 'अनेक', 'सयौँ', 'हजारौँ', 'कतिपय', 'दुइटा',
+]);
+
+const _CTX_JANA_VERB_FRAME_LEFT = new Set([
+  'घर', 'एयरपोर्ट', 'अफिस', 'कार्यालय', 'स्कुल', 'विद्यालय', 'कलेज', 'बजार', 'अस्पताल',
+  'काठमाडौँ', 'काठमाडौं', 'पोखरा', 'ललितपुर', 'भक्तपुर', 'विदेश', 'नेपाल', 'भारत', 'अमेरिका',
+  'त्यहाँ', 'यहाँ', 'कहाँ', 'उता', 'यता', 'बाहिर', 'भित्र', 'माथि', 'तल', 'टाढा', 'नजिक',
+  'गाउँ', 'सहर', 'मन्दिर', 'होटल', 'रेस्टुरेन्ट', 'सिनेमा', 'पार्क', 'बैंक', 'थाना', 'स्टेशन',
+  'भोलि', 'आज', 'अहिले', 'छिट्टै', 'सँगै', 'एक्लै', 'फेरि', 'चाँडै', 'बिहान', 'बेलुका',
+  'मलाई', 'हामीलाई', 'तिमीलाई', 'तपाईंलाई', 'उसलाई', 'उनलाई', 'घुम्न', 'भेट्न', 'पढ्न', 'काम',
+]);
+
+const _CTX_PANI_LEFT = new Set([
+  'चिसो', 'तातो', 'पिउने', 'खाने', 'शुद्ध', 'वर्षा', 'बर्सा', 'सफा', 'फोहोर',
+  'गिलास', 'बोतल', 'धारा', 'धारामा', 'इनार', 'नदी', 'खोला', 'कुवा', 'ट्याङ्की',
+  'मनतातो', 'उमालेको', 'फिल्टर', 'मिनरल', 'नुहाउने', 'झरी', 'बर्सात', 'खोलाको',
+  'नदीको', 'धाराको', 'इनारको', 'वर्षाको', 'हल्का', 'मीठो', 'मिठो', 'नुनिलो', 'गहिरो',
+  'बरफ', 'हिउँ', 'बर्षा',
+]);
+
+const _CTX_PANI_RIGHT = new Set([
+  'पर्‍यो', 'पर्यो', 'पर्छ', 'पर्दै', 'परिरहेको', 'परेन', 'पर्दैन', 'पर्ने', 'परेको',
+  'पिउनु', 'पिउन', 'पिउँछु', 'पिएँ', 'पिउँदै', 'पिएर', 'पिउँछ',
+  'ल्याउनु', 'ल्याऊ', 'ल्याइदिनुहोस्', 'ल्याइदिनुस्', 'ल्याइदेऊ',
+  'दिनुहोस्', 'दिनुस्', 'चाहियो', 'चाहिएको', 'बग्यो', 'बग्छ', 'बग्दै',
+  'भर्नु', 'भरेँ', 'सकियो', 'चिसो', 'तातो', 'उमाल्नु', 'तताउनु', 'खन्याउनु', 'छर्कनु',
+]);
+
+const _CTX_PANI_SUBJ = new Set(['म', 'तिमी', 'हामी', 'तपाईं', 'ऊ', 'उनी', 'यो', 'त्यो', 'उनीहरू', 'तिनीहरू']);
+const _CTX_DEEN = new Set(['दुःखी', 'दुखी', 'दुःख', 'हीन', 'असहाय', 'गरीब', 'गरिब', 'दयाल', 'बन्धु', 'नाथ', 'दरिद्र']);
+const _CTX_EGG_LEFT = new Set(['कुखुराको', 'हाँसको', 'उसिनेको', 'उसिनेर', 'तारेको', 'काँचो', 'अण्डा', 'कुखुरा', 'हाँस']);
+const _CTX_EGG_RIGHT = new Set(['पार्नु', 'पार्छ', 'पार्‍यो', 'पारेको', 'पार्दै', 'उसिन', 'उसिन्नु', 'तार्नु', 'फुट्यो']);
+const _CTX_FLOWER = new Set([
+  'रातो', 'पहेँलो', 'पहेलो', 'सेतो', 'नीलो', 'गुलाबी', 'गुलाबको', 'सयपत्री', 'मखमली',
+  'कमलको', 'बगैँचाको', 'बगैंचाको', 'सुन्दर', 'सुगन्धित', 'ताजा', 'फुल्छ', 'फुल्यो',
+  'फुलेको', 'फुल्दै', 'चढाउनु', 'माला', 'बगैँचा', 'बगैंचा', 'पुजा', 'पूजा', 'थुँगा',
+]);
+const _CTX_MOON = new Set([
+  'आकाशमा', 'आकाशको', 'आकाश', 'रातको', 'राति', 'पूर्णिमाको', 'पूर्णिमा', 'चम्किलो',
+  'तारा', 'उदायो', 'उदाउँछ', 'उदाएको', 'किरण', 'उज्यालो', 'चाँदनी', 'गगनमा',
+]);
+const _CTX_PURA_LEFT = new Set([
+  'काम', 'सपना', 'इच्छा', 'आशा', 'लक्ष्य', 'योजना', 'वाचा', 'कोर्स', 'पाठ', 'अध्ययन',
+  'तयारी', 'प्रक्रिया', 'जिम्मेवारी', 'कर्तव्य', 'अवधि', 'समय', 'जीवन',
+]);
+const _CTX_PURA_RIGHT = new Set([
+  'भयो', 'भएन', 'गर्नु', 'गर्छु', 'गरेँ', 'गर्‍यो', 'गर्यो', 'हुन्छ', 'हुनेछ', 'गरेको',
+  'गर्न', 'गर्दै', 'पार्नु', 'पारेँ', 'दिन', 'रात', 'वर्ष', 'महिना', 'हप्ता', 'समय', 'जीवन',
+]);
+const _CTX_ARROW = new Set([
+  'धनुष', 'धनु', 'बाण', 'कमान', 'नदीको', 'नदी', 'खोलाको', 'खोला', 'समुद्रको', 'गङ्गाको', 'बागमतीको',
+  'हान्नु', 'हान्यो', 'हान्दै', 'चलाउनु', 'चलायो', 'लाग्यो', 'निशाना',
+]);
+const _CTX_KI_FEM = new Set([
+  'आमा', 'दिदी', 'बहिनी', 'छोरी', 'श्रीमती', 'पत्नी', 'बुहारी', 'भाउजू', 'भाउजु',
+  'काकी', 'माइजू', 'माइजु', 'फुपू', 'फुपु', 'सानीमा', 'ठूलीआमा', 'ठुलीआमा', 'हजुरआमा',
+  'नातिनी', 'भतिजी', 'भान्जी', 'साली', 'सासू', 'सासु', 'नन्द', 'प्रेमिका', 'केटी',
+  'महिला', 'नारी', 'युवती', 'बालिका', 'रानी', 'राजकुमारी', 'देवी', 'शिक्षिका', 'छात्रा',
+  'राम्री', 'नराम्री', 'सुन्दरी', 'प्यारी', 'सानी', 'ठूली', 'ठुली', 'काली', 'गोरी',
+  'जेठी', 'माइली', 'साइली', 'कान्छी', 'एक्ली', 'थिइन्', 'छिन्', 'भइन्', 'गएकी', 'आएकी',
+]);
+const _CTX_KI_NON_POSS = new Set([
+  '', 'हो', 'होइन', 'छ', 'छैन', 'थियो', 'भन्यो', 'भनेँ', 'भन्छन्', 'सोध्यो', 'थाहा',
+  'र', 'तर', 'अनि', 'पनि', 'त', 'कि', 'वा', 'अथवा',
+]);
+const _CTX_KHAN_INF_NEXT = new Set([
+  ..._CTX_JANA_MODAL_NEXT,
+  'जान्छु', 'गएँ', 'गयौँ', 'गयो', 'गएको', 'आएँ', 'आऊ', 'आयो', 'आउनुहोस्', 'बसेँ', 'बस्यो',
+]);
+const _CTX_KHANA_LEFT = new Set([
+  'मिठो', 'मीठो', 'तातो', 'चिसो', 'बिहानको', 'बेलुकाको', 'दिउँसोको', 'नेपाली', 'घरको', 'होटलको', 'रातिको',
+]);
+const _CTX_KHANA_RIGHT = new Set([
+  'खायो', 'खाएँ', 'खान्छु', 'खाँदै', 'खाएर', 'खानुहोस्', 'खानु', 'खान',
+  'पकाउनु', 'पकाएँ', 'पकाउँदै', 'पकायो', 'पकाउने', 'बनाउनु', 'तयार', 'पाक्यो', 'मिठो', 'मीठो',
+]);
+const _CTX_BASNA_LEFT = new Set([
+  'मिठो', 'मीठो', 'राम्रो', 'नमिठो', 'सुगन्धित', 'फूलको', 'अत्तरको', 'चियाको', 'खानाको', 'धूपको', 'कफीको', 'माटोको',
+]);
+const _CTX_BASNA_RIGHT = new Set(['आयो', 'आउँछ', 'आइरहेको', 'आउँदै', 'चल्छ', 'चल्यो', 'फैलियो']);
+const _CTX_SUBJ_1S = new Set(['म', 'मैले']);
+const _CTX_SUBJ_2 = new Set(['तिमी', 'तिमीले']);
+const _CTX_SUBJ_1P = new Set(['हामी', 'हामीले', 'हामीहरू', 'हामीहरूले']);
+const _CTX_SUBJ_3P = new Set(['उनीहरू', 'तिनीहरू', 'तपाईंहरू', 'सबै', 'मानिसहरू', 'विद्यार्थीहरू', 'बच्चाहरू', 'नेताहरू', 'साथीहरू', 'उनी', 'उहाँ']);
+const _CTX_COPULA = new Set(['छ', 'छु', 'छन्', 'छौ', 'छौँ', 'छौं']);
+
+const _CTX_CURATED_TRIGRAMS = new Map([
+  [`${lmSkel('म')}\t${lmSkel('घर')}`, [['जान्छु', 12.0], ['गएँ', 10.0], ['आएँ', 8.0]]],
+  [`${lmSkel('म')}\t${lmSkel('पनि')}`, [['जान्छु', 12.0], ['आउँछु', 10.0], ['गर्छु', 8.0]]],
+  [`${lmSkel('म')}\t${lmSkel('आज')}`, [['घर', 11.0], ['अफिस', 9.0], ['बजार', 8.0]]],
+  [`${lmSkel('म')}\t${lmSkel('भोलि')}`, [['जान्छु', 11.0], ['आउँछु', 9.5], ['बिहान', 8.5]]],
+  [`${lmSkel('मलाई')}\t${lmSkel('चिसो')}`, [['पानी', 13.0], ['लाग्यो', 10.0], ['छ', 7.0]]],
+  [`${lmSkel('मलाई')}\t${lmSkel('तातो')}`, [['पानी', 13.0], ['चिया', 10.5], ['खाना', 8.0]]],
+  [`${lmSkel('तपाईं')}\t${lmSkel('कस्तो')}`, [['हुनुहुन्छ', 14.0], ['छ', 8.0], ['लाग्यो', 6.0]]],
+  [`${lmSkel('तपाईं')}\t${lmSkel('कहाँ')}`, [['हुनुहुन्छ', 13.0], ['जानुहुन्छ', 10.5], ['बस्नुहुन्छ', 8.5]]],
+  [`${lmSkel('तिमी')}\t${lmSkel('कहाँ')}`, [['छौ', 13.0], ['जान्छौ', 10.5], ['गयौ', 8.5]]],
+  [`${lmSkel('तिमी')}\t${lmSkel('कस्तो')}`, [['छौ', 14.0], ['लाग्यो', 8.0], ['छ', 6.0]]],
+  [`${lmSkel('हामी')}\t${lmSkel('भोलि')}`, [['जान्छौँ', 12.0], ['भेटौँला', 10.0], ['बिहान', 8.5]]],
+  [`${lmSkel('हामी')}\t${lmSkel('घर')}`, [['जान्छौँ', 12.0], ['गयौँ', 10.0], ['आउँछौँ', 8.0]]],
+  [`${lmSkel('भोलि')}\t${lmSkel('एयरपोर्ट')}`, [['जान', 13.0], ['पुग्न', 9.5], ['जाने', 8.0]]],
+  [`${lmSkel('एयरपोर्ट')}\t${lmSkel('जान')}`, [['पर्छ', 13.0], ['लागेको', 10.0], ['सक्छ', 8.0]]],
+  [`${lmSkel('घर')}\t${lmSkel('जान')}`, [['पर्छ', 12.5], ['मन', 11.0], ['लाग्यो', 9.0]]],
+  [`${lmSkel('चिसो')}\t${lmSkel('पानी')}`, [['पिउन', 12.0], ['खान', 10.0], ['छ', 8.5]]],
+  [`${lmSkel('तातो')}\t${lmSkel('पानी')}`, [['पिउन', 12.0], ['खान', 10.0], ['छ', 8.5]]],
+  [`${lmSkel('दुई')}\t${lmSkel('जना')}`, [['मान्छे', 12.0], ['साथी', 10.5], ['आए', 9.0]]],
+  [`${lmSkel('एक')}\t${lmSkel('जना')}`, [['मान्छे', 12.0], ['साथी', 10.5], ['व्यक्ति', 9.0]]],
+  [`${lmSkel('सबै')}\t${lmSkel('जना')}`, [['आए', 11.5], ['मिलेर', 10.5], ['खुसी', 8.5]]],
+  [`${lmSkel('खाना')}\t${lmSkel('खान')}`, [['मन', 12.0], ['जान्छु', 10.0], ['पर्छ', 9.0]]],
+  [`${lmSkel('काम')}\t${lmSkel('गर्न')}`, [['पर्छ', 13.0], ['सकिन्छ', 10.5], ['मन', 9.0]]],
+  [`${lmSkel('काम')}\t${lmSkel('पूरा')}`, [['भयो', 13.0], ['गर्न', 10.5], ['गरेँ', 9.0]]],
+  [`${lmSkel('के')}\t${lmSkel('गर्दै')}`, [['हुनुहुन्छ', 13.0], ['छौ', 11.0], ['छ', 9.0]]],
+  [`${lmSkel('के')}\t${lmSkel('खबर')}`, [['छ', 14.0], ['हो', 9.0], ['सुनाउनुहोस्', 7.5]]],
+  [`${lmSkel('कस्तो')}\t${lmSkel('राम्रो')}`, [['छ', 13.0], ['दिन', 10.5], ['लाग्यो', 9.0]]],
+  [`${lmSkel('आज')}\t${lmSkel('पानी')}`, [['पर्छ', 12.5], ['पर्‍यो', 11.0], ['पर्दै', 9.5]]],
+  [`${lmSkel('आकाशमा')}\t${lmSkel('जून')}`, [['उदायो', 12.0], ['तारा', 10.5], ['लाग्यो', 9.0]]],
+  [`${lmSkel('मेरो')}\t${lmSkel('नाम')}`, [['हो', 11.0], ['र', 8.0], ['पनि', 7.0]]],
+  [`${lmSkel('धन्यवाद')}\t${lmSkel('तपाईंलाई')}`, [['धेरै', 11.0], ['पनि', 9.5], ['हजुर', 8.0]]],
+]);
+
+const _CTX_CURATED_BIGRAMS = new Map([
+  [lmSkel('चिसो'), [['पानी', 9.5], ['मौसम', 8.5], ['हावा', 7.5]]],
+  [lmSkel('तातो'), [['पानी', 10.0], ['चिया', 9.0], ['खाना', 8.0]]],
+  [lmSkel('पिउने'), [['पानी', 11.0], ['गिलास', 7.0], ['चिया', 6.5]]],
+  [lmSkel('शुद्ध'), [['पानी', 10.0], ['हावा', 8.0], ['नेपाली', 7.0]]],
+  [lmSkel('दुई'), [['जना', 10.0], ['सय', 8.5], ['हजार', 8.0]]],
+  [lmSkel('एक'), [['जना', 9.5], ['दिन', 9.0], ['पटक', 8.5]]],
+  [lmSkel('तीन'), [['जना', 9.5], ['दिन', 8.5], ['वटा', 8.0]]],
+  [lmSkel('कति'), [['जना', 9.5], ['बजे', 9.0], ['पर्छ', 8.5]]],
+  [lmSkel('जान'), [['पर्छ', 10.0], ['लागेको', 9.0], ['सक्छ', 8.5]]],
+  [lmSkel('गर्न'), [['पर्छ', 10.0], ['सकिन्छ', 9.0], ['सक्छ', 8.5]]],
+  [lmSkel('खान'), [['मन', 9.5], ['पर्छ', 9.0], ['जान्छु', 8.0]]],
+  [lmSkel('बस्न'), [['पर्छ', 9.5], ['सकिन्छ', 9.0], ['मन', 8.5]]],
+  [lmSkel('नमस्ते'), [['कस्तो', 9.5], ['सञ्चै', 9.0], ['हजुर', 8.0]]],
+  [lmSkel('कस्तो'), [['छ', 10.0], ['हुनुहुन्छ', 9.5], ['राम्रो', 8.5]]],
+  [lmSkel('के'), [['छ', 10.0], ['हो', 9.5], ['भयो', 8.5]]],
+  [lmSkel('तपाईं'), [['कस्तो', 9.5], ['पनि', 8.5], ['आफ्नो', 8.0]]],
+  [lmSkel('भोलि'), [['बिहान', 9.5], ['नै', 8.5], ['भेटौँला', 8.0]]],
+  [lmSkel('रातो'), [['फूल', 9.5], ['रङ', 8.0], ['टीका', 7.5]]],
+  [lmSkel('आकाशमा'), [['जून', 9.5], ['तारा', 9.0], ['बादल', 8.5]]],
+]);
+
+function _ctxIsQuantifier(tok) {
+  if (!tok) return false;
+  if (_CTX_QUANTIFIER_WORDS.has(tok)) return true;
+  if (_CTX_HAS_DIGIT_RE.test(tok)) return true;
+  if (tok.length >= 4 && (tok.endsWith('वटा') || tok.endsWith('ओटा') || tok.endsWith('टा'))) return true;
+  return false;
+}
+
+function _ctxIsVerbFrameLeft(prev1, left) {
+  if (!prev1) return false;
+  if (_CTX_JANA_VERB_FRAME_LEFT.has(prev1)) return true;
+  if (prev1.length >= 3 && ['तिर', 'मा', 'बाट', 'सम्म', 'तर्फ', 'अगाडि', 'पछाडि', 'भित्र', 'बाहिर'].some((s) => prev1.endsWith(s))) return true;
+  for (const w of left) if (_CTX_JANA_VERB_FRAME_LEFT.has(w)) return true;
+  return false;
+}
+
+function _ctxResolveRight(rightContext) {
+  if (!rightContext) return '';
+  const s = String(rightContext).trim();
+  if (!s) return '';
+  const tok = s.split(/\s+/)[0];
+  if (/^[\x00-\x7F]+$/.test(tok)) return _CTX_ROMAN_LOOKAHEAD.get(tok.toLowerCase()) || '';
+  return tok;
+}
+
+function _ctxNormLeft(leftContext) {
+  if (!leftContext) return [];
+  const toks = typeof leftContext === 'string'
+    ? leftContext.trim().split(/\s+/).filter(Boolean)
+    : Array.from(leftContext, (t) => String(t).trim()).filter(Boolean);
+  return toks.slice(-4);
+}
+
+function _ctxAcademyNorm(w) { return _CTX_ACADEMY_HALANT.get(w) || w; }
+
+export function isValidNextWord(w) {
+  if (!w) return false;
+  if (_CTX_NEXT_BLOCK_JOIN.has(w)) return false;
+  if (!_CTX_DEV_WORD_RE.test(w)) return false;
+  if (w.length === 1 && !_CTX_VALID_SINGLE_CHAR.has(w)) return false;
+  if (w.endsWith('्') && w.length <= 2) return false;
+  return true;
+}
+
+function _ctxRuleDelta(cand, candSet, prev1, prev2, left, nxt) {
+  let delta = 0.0;
+  const leftHasQuant = _ctxIsQuantifier(prev1);
+  const leftVerbFrame = _ctxIsVerbFrameLeft(prev1, left);
+  const last2 = left.slice(-2);
+  const last3 = left.slice(-3);
+
+  if (cand === 'जान' || cand === 'जना') {
+    if (leftHasQuant) {
+      if (cand === 'जना') delta += 4.5;
+      else delta -= 2.5;
+    } else if (_CTX_JANA_MODAL_NEXT.has(nxt)) {
+      if (cand === 'जान') delta += 4.5;
+      else delta -= 3.0;
+    } else if (leftVerbFrame) {
+      if (cand === 'जान') delta += 3.0;
+      else delta -= 2.0;
+    }
+  }
+  if (cand === 'पानी' || cand === 'पनि') {
+    const waterLeft = _CTX_PANI_LEFT.has(prev1) || last2.some((w) => _CTX_PANI_LEFT.has(w));
+    const waterRight = _CTX_PANI_RIGHT.has(nxt);
+    if (waterLeft || waterRight) {
+      if (cand === 'पानी') delta += 4.5;
+      else delta -= 2.0;
+    } else if (_CTX_PANI_SUBJ.has(prev1)) {
+      if (cand === 'पनि') delta += 1.8;
+      else delta -= 0.5;
+    }
+  }
+  if (cand === 'दिन' || cand === 'दीन') {
+    if (_CTX_DEEN.has(prev1) || _CTX_DEEN.has(nxt) || last2.some((w) => _CTX_DEEN.has(w))) {
+      if (cand === 'दीन') delta += 12.0;
+      else delta -= 2.0;
+    }
+  }
+  if (cand === 'फुल' || cand === 'फूल') {
+    const eggCtx = _CTX_EGG_LEFT.has(prev1) || _CTX_EGG_RIGHT.has(nxt) || last2.some((w) => _CTX_EGG_LEFT.has(w));
+    const flowerCtx = _CTX_FLOWER.has(prev1) || _CTX_FLOWER.has(nxt) || last2.some((w) => _CTX_FLOWER.has(w));
+    if (eggCtx && !flowerCtx) delta += cand === 'फुल' ? 4.0 : -2.0;
+    else if (flowerCtx && !eggCtx) delta += cand === 'फूल' ? 4.0 : -2.0;
+  }
+  if (cand === 'जुन' || cand === 'जून') {
+    if (_CTX_MOON.has(prev1) || _CTX_MOON.has(nxt) || last2.some((w) => _CTX_MOON.has(w))) {
+      delta += cand === 'जून' ? 6.5 : -2.0;
+    }
+  }
+  if (cand === 'पूरा' || cand === 'पुरा') {
+    if (_CTX_PURA_LEFT.has(prev1) || _CTX_PURA_RIGHT.has(nxt) || last2.some((w) => _CTX_PURA_LEFT.has(w))) {
+      delta += cand === 'पूरा' ? 3.5 : -1.5;
+    }
+  }
+  if (cand === 'तिर' || cand === 'तीर') {
+    if (_CTX_ARROW.has(prev1) || _CTX_ARROW.has(nxt) || last3.some((w) => _CTX_ARROW.has(w))) {
+      delta += cand === 'तीर' ? 5.0 : -2.0;
+    }
+  }
+  if (cand === 'कि' || cand === 'की') {
+    if (_CTX_KI_FEM.has(nxt) && prev1 && !_CTX_KI_NON_POSS.has(prev1)) {
+      delta += cand === 'की' ? 4.5 : -2.0;
+    } else if (nxt && !_CTX_KI_FEM.has(nxt) && _CTX_KI_NON_POSS.has(prev1) && cand === 'कि') {
+      delta += 1.5;
+    }
+  }
+  if (cand === 'गर्न' || cand === 'गर्ना') {
+    if (cand === 'गर्न' && (_CTX_JANA_MODAL_NEXT.has(nxt) || prev1)) delta += 2.0;
+    else if (cand === 'गर्ना') delta -= 3.5;
+  }
+  if (cand === 'खान' || cand === 'खाना' || cand === 'खना') {
+    if (cand === 'खना') delta -= 4.5;
+    else if (_CTX_KHAN_INF_NEXT.has(nxt)) delta += cand === 'खान' ? 7.5 : -2.0;
+    else if ((_CTX_KHANA_LEFT.has(prev1) || _CTX_KHANA_RIGHT.has(nxt)) && cand === 'खाना') delta += 3.0;
+  }
+  if (cand === 'बस्न' || cand === 'बास्ना' || cand === 'बासना' || cand === 'वासना') {
+    const aromaCtx = _CTX_BASNA_LEFT.has(prev1) || _CTX_BASNA_RIGHT.has(nxt) || last2.some((w) => _CTX_BASNA_LEFT.has(w));
+    if (aromaCtx) {
+      if (cand === 'बास्ना') delta += 5.0;
+      else if (cand === 'बासना') delta += 3.5;
+      else delta -= 2.0;
+    } else if (_CTX_JANA_MODAL_NEXT.has(nxt)) {
+      delta += cand === 'बस्न' ? 3.0 : -1.5;
+    }
+  }
+  if (_CTX_COPULA.has(cand)) {
+    let copCount = 0;
+    for (const c of _CTX_COPULA) if (candSet.has(c)) copCount++;
+    if (copCount >= 2) {
+      let subj = null;
+      for (let i = left.length - 1; i >= 0; i--) {
+        const w = left[i];
+        if (_CTX_SUBJ_1S.has(w)) { subj = '1s'; break; }
+        if (_CTX_SUBJ_2.has(w)) { subj = '2'; break; }
+        if (_CTX_SUBJ_1P.has(w)) { subj = '1p'; break; }
+        if (_CTX_SUBJ_3P.has(w) || (w.length >= 5 && (w.endsWith('हरू') || w.endsWith('हरु')))) { subj = '3p'; break; }
+      }
+      if (subj === '1s' && cand === 'छु') delta += 1.8;
+      else if (subj === '2' && cand === 'छौ') delta += 1.8;
+      else if (subj === '1p' && (cand === 'छौँ' || cand === 'छौं')) delta += 1.8;
+      else if (subj === '3p' && cand === 'छन्') delta += 1.8;
+    }
+  }
+  return delta;
+}
+
+export function rerankCandidates(cands, leftContext = [], rightContext = null, { roman = null, lm = null, ctxTable = null, lmLeftW = 0.35, lmRightW = 0.30, lmMargin = 4.5 } = {}) {
+  const left = _ctxNormLeft(leftContext);
+  const nxt = _ctxResolveRight(rightContext);
+  if (cands.length < 2 || (!left.length && !nxt)) return cands.map(([w, s]) => [w, s]);
+
+  const prev1 = left.length ? left[left.length - 1] : '';
+  const prev2 = left.length >= 2 ? left[left.length - 2] : '';
+  const romanL = roman ? String(roman).toLowerCase() : '';
+
+  const work = cands.map(([w, s]) => [w, Number(s)]);
+  const candSet = new Set(work.map(([w]) => w));
+  const topSc = work[0][1];
+
+  if ((romanL === 'din' || romanL === 'deen') && candSet.has('दिन') && !candSet.has('दीन')) {
+    if (_CTX_DEEN.has(prev1) || _CTX_DEEN.has(nxt) || left.slice(-2).some((w) => _CTX_DEEN.has(w))) {
+      work.push(['दीन', topSc - 9.5]);
+      candSet.add('दीन');
+    }
+  } else if ((romanL === 'basna' || romanL === 'baasna') && candSet.has('बस्न') && !candSet.has('बास्ना')) {
+    if (_CTX_BASNA_LEFT.has(prev1) || _CTX_BASNA_RIGHT.has(nxt)) {
+      work.push(['बास्ना', topSc - 2.5]);
+      candSet.add('बास्ना');
+    }
+  }
+
+  const triBoost = new Map();
+  if (prev2 && prev1) {
+    const k2 = `${lmSkel(prev2)}\t${lmSkel(prev1)}`;
+    const cur = _CTX_CURATED_TRIGRAMS.get(k2);
+    if (cur) for (const [w] of cur) triBoost.set(w, 0.85);
+    if (ctxTable) {
+      for (const [w, q] of ctxTable.lookupTrigram(prev2, prev1)) {
+        triBoost.set(w, Math.max(triBoost.get(w) || 0, 0.75 * (q / 65535.0)));
+      }
+    }
+  }
+
+  const scored = work.map(([w, sc], idx) => {
+    let adj = sc + _ctxRuleDelta(w, candSet, prev1, prev2, left, nxt);
+    if (triBoost.has(w)) adj += triBoost.get(w);
+    if (lm) {
+      if (prev1 && lmLeftW > 0) adj += lmLeftW * lm.lp(prev1, w, 0.85);
+      if (nxt && lmRightW > 0) adj += lmRightW * lm.lp(w, nxt, 0.85);
+    }
+    return [adj, idx, w];
+  });
+  scored.sort((a, b) => (b[0] - a[0]) || (a[1] - b[1]));
+  return scored.map(([adj, , w]) => [w, adj]);
+}
+
+function _cmpBytes(a, b) {
+  const n = Math.min(a.length, b.length);
+  for (let i = 0; i < n; i++) if (a[i] !== b[i]) return a[i] - b[i];
+  return a.length - b.length;
+}
+
+export function serializeCtx1(unigramNext, trigramNext = null, { maxPerKey = 8 } = {}) {
+  const te = new TextEncoder();
+  const vocabId = new Map();
+  const vocabList = [];
+  const intern = (w) => {
+    let id = vocabId.get(w);
+    if (id === undefined) { id = vocabList.length; vocabId.set(w, id); vocabList.push(w); }
+    return id;
+  };
+  const uniEntries = [];
+  for (const [k, vals] of (unigramNext instanceof Map ? unigramNext.entries() : Object.entries(unigramNext || {}))) {
+    if (!k || !vals || !vals.length) continue;
+    const top = [...vals].sort((a, b) => (b[1] - a[1]) || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)).slice(0, maxPerKey);
+    const mx = Math.max(...top.map((x) => x[1]));
+    const scale = mx > 0 ? 65535.0 / mx : 1.0;
+    const recs = top.map(([w, v]) => [intern(w), Math.max(1, Math.min(65535, Math.round(v * scale)))]);
+    uniEntries.push([te.encode(k), recs]);
+  }
+  uniEntries.sort((a, b) => _cmpBytes(a[0], b[0]));
+
+  const biEntries = [];
+  for (const [k, vals] of (trigramNext instanceof Map ? trigramNext.entries() : Object.entries(trigramNext || {}))) {
+    if (!k || !vals || !vals.length) continue;
+    const top = [...vals].sort((a, b) => (b[1] - a[1]) || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)).slice(0, maxPerKey);
+    const mx = Math.max(...top.map((x) => x[1]));
+    const scale = mx > 0 ? 65535.0 / mx : 1.0;
+    const recs = top.map(([w, v]) => [intern(w), Math.max(1, Math.min(65535, Math.round(v * scale)))]);
+    biEntries.push([te.encode(k), recs]);
+  }
+  biEntries.sort((a, b) => _cmpBytes(a[0], b[0]));
+
+  const poolParts = [];
+  let poolLen = 0;
+  const pushPool = (bytes) => { const off = poolLen; poolParts.push(bytes); poolLen += bytes.length; return [off, bytes.length]; };
+  const vocabSpans = vocabList.map((w) => pushPool(te.encode(w)));
+  const uniKeySpans = uniEntries.map(([kb]) => pushPool(kb));
+  const biKeySpans = biEntries.map(([kb]) => pushPool(kb));
+
+  let recsCount = 0;
+  for (const [, recs] of uniEntries) recsCount += recs.length;
+  for (const [, recs] of biEntries) recsCount += recs.length;
+  const recsBuf = new Uint8Array(recsCount * 6);
+  const recsView = new DataView(recsBuf.buffer);
+  let rPos = 0;
+  const uniRecSpans = uniEntries.map(([, recs]) => {
+    const off = rPos;
+    for (const [wid, q] of recs) { recsView.setUint32(rPos, wid, true); recsView.setUint16(rPos + 4, q, true); rPos += 6; }
+    return [off, recs.length];
+  });
+  const biRecSpans = biEntries.map(([, recs]) => {
+    const off = rPos;
+    for (const [wid, q] of recs) { recsView.setUint32(rPos, wid, true); recsView.setUint16(rPos + 4, q, true); rPos += 6; }
+    return [off, recs.length];
+  });
+
+  const vocabOff = 40;
+  const uniOff = vocabOff + vocabSpans.length * 6;
+  const biOff = uniOff + uniEntries.length * 12;
+  const recsOff = biOff + biEntries.length * 12;
+  const poolOff = recsOff + recsBuf.byteLength;
+  const out = new Uint8Array(poolOff + poolLen);
+  const dv = new DataView(out.buffer);
+  out.set([67, 84, 88, 49], 0); // CTX1
+  dv.setUint16(4, 1, true);
+  dv.setUint16(6, 0, true);
+  dv.setUint32(8, vocabSpans.length, true);
+  dv.setUint32(12, uniEntries.length, true);
+  dv.setUint32(16, biEntries.length, true);
+  dv.setUint32(20, vocabOff, true);
+  dv.setUint32(24, uniOff, true);
+  dv.setUint32(28, biOff, true);
+  dv.setUint32(32, recsOff, true);
+  dv.setUint32(36, poolOff, true);
+
+  let pos = vocabOff;
+  for (const [off, ln] of vocabSpans) { dv.setUint32(pos, off, true); dv.setUint16(pos + 4, ln, true); pos += 6; }
+  pos = uniOff;
+  for (let i = 0; i < uniEntries.length; i++) {
+    dv.setUint32(pos, uniKeySpans[i][0], true); dv.setUint16(pos + 4, uniKeySpans[i][1], true);
+    dv.setUint32(pos + 6, uniRecSpans[i][0], true); dv.setUint8(pos + 10, uniRecSpans[i][1]); dv.setUint8(pos + 11, 0);
+    pos += 12;
+  }
+  pos = biOff;
+  for (let i = 0; i < biEntries.length; i++) {
+    dv.setUint32(pos, biKeySpans[i][0], true); dv.setUint16(pos + 4, biKeySpans[i][1], true);
+    dv.setUint32(pos + 6, biRecSpans[i][0], true); dv.setUint8(pos + 10, biRecSpans[i][1]); dv.setUint8(pos + 11, 0);
+    pos += 12;
+  }
+  out.set(recsBuf, recsOff);
+  let pPos = poolOff;
+  for (const part of poolParts) { out.set(part, pPos); pPos += part.length; }
+  return out;
+}
+
+export class Ctx1Table {
+  constructor(bytes) {
+    const u8 = _toUint8Array(bytes);
+    if (!u8 || u8.byteLength < 40 || u8[0] !== 67 || u8[1] !== 84 || u8[2] !== 88 || u8[3] !== 49) {
+      throw new Error('Invalid CTX1 magic');
+    }
+    const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+    const ver = dv.getUint16(4, true);
+    if (ver !== 1) throw new Error(`Unsupported CTX1 version: ${ver}`);
+    this._u8 = u8;
+    this._dv = dv;
+    this._td = new TextDecoder();
+    this._te = new TextEncoder();
+    this.nVocab = dv.getUint32(8, true);
+    this.nUni = dv.getUint32(12, true);
+    this.nBi = dv.getUint32(16, true);
+    this.vocabOff = dv.getUint32(20, true);
+    this.uniOff = dv.getUint32(24, true);
+    this.biOff = dv.getUint32(28, true);
+    this.recsOff = dv.getUint32(32, true);
+    this.poolOff = dv.getUint32(36, true);
+    if (!(40 <= this.vocabOff && this.vocabOff <= this.uniOff && this.uniOff <= this.biOff && this.biOff <= this.recsOff && this.recsOff <= this.poolOff && this.poolOff <= u8.byteLength)) {
+      throw new Error('Corrupt CTX1 section offsets');
+    }
+  }
+  _vocabWord(wid) {
+    const off = this._dv.getUint32(this.vocabOff + wid * 6, true);
+    const ln = this._dv.getUint16(this.vocabOff + wid * 6 + 4, true);
+    return this._td.decode(this._u8.subarray(this.poolOff + off, this.poolOff + off + ln));
+  }
+  _bsearch(tableOff, count, keyBytes) {
+    let lo = 0, hi = count - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      const base = tableOff + mid * 12;
+      const koff = this._dv.getUint32(base, true);
+      const kln = this._dv.getUint16(base + 4, true);
+      const midSlice = this._u8.subarray(this.poolOff + koff, this.poolOff + koff + kln);
+      const cmp = _cmpBytes(midSlice, keyBytes);
+      if (cmp === 0) {
+        const roff = this._dv.getUint32(base + 6, true);
+        const rcnt = this._dv.getUint8(base + 10);
+        const res = [];
+        for (let i = 0; i < rcnt; i++) {
+          const rb = this.recsOff + roff + i * 6;
+          res.push([this._vocabWord(this._dv.getUint32(rb, true)), this._dv.getUint16(rb + 4, true)]);
+        }
+        return res;
+      }
+      if (cmp < 0) lo = mid + 1;
+      else hi = mid - 1;
+    }
+    return [];
+  }
+  lookupBigram(prev1) {
+    if (!prev1 || this.nUni === 0) return [];
+    return this._bsearch(this.uniOff, this.nUni, this._te.encode(lmSkel(prev1)));
+  }
+  lookupTrigram(prev2, prev1) {
+    if (!prev2 || !prev1 || this.nBi === 0) return [];
+    return this._bsearch(this.biOff, this.nBi, this._te.encode(`${lmSkel(prev2)}\t${lmSkel(prev1)}`));
+  }
+}
+
+export class NextWordPredictor {
+  constructor({ lex = null, lexFreq = null, lm = null, ctxTable = null } = {}) {
+    this.lex = lex;
+    this.lm = lm;
+    this.ctxTable = ctxTable;
+    this._skelSurface = new Map();
+    this._bigramCache = new Map();
+    if (lexFreq instanceof Map) this._buildSurfaceMap(lexFreq);
+  }
+  _resolveSurface(nsk) {
+    const cached = this._skelSurface.get(nsk);
+    if (cached !== undefined) return cached;
+    let bestW = null, bestF = -1;
+    if (this.lex && this.lex.full && typeof this.lex.full.get === 'function') {
+      const cands = this.lex.full.get(dkey(nsk));
+      if (cands && cands.length) {
+        for (const rawW of cands) {
+          const w = _ctxAcademyNorm(rawW);
+          if (!isValidNextWord(w) || lmSkel(w) !== nsk) continue;
+          const f = Number(this.lex.freq ? (this.lex.freq.get(rawW) || 0) : 0) + (w !== rawW ? 1 : 0);
+          if (bestW === null || f > bestF || (f === bestF && w < bestW)) {
+            bestW = w; bestF = f;
+          }
+        }
+      }
+    }
+    if (bestW === null) {
+      const cand = _ctxAcademyNorm(nsk);
+      if (isValidNextWord(cand)) bestW = cand;
+    }
+    if (this._skelSurface.size > 32768) this._skelSurface.clear();
+    this._skelSurface.set(nsk, bestW);
+    return bestW;
+  }
+  _buildSurfaceMap(lexFreq) {
+    const best = new Map();
+    for (const [rawW, freq] of lexFreq.entries()) {
+      const w = _ctxAcademyNorm(rawW);
+      if (!isValidNextWord(w)) continue;
+      const sk = lmSkel(w);
+      const effFreq = Number(freq) + (w !== rawW ? 1 : 0);
+      const cur = best.get(sk);
+      if (!cur || effFreq > cur[1] || (effFreq === cur[1] && w < cur[0])) {
+        best.set(sk, [w, effFreq]);
+      }
+    }
+    for (const [sk, [w]] of best) this._skelSurface.set(sk, w);
+  }
+  _lmBigramsForSkel(prevSk) {
+    const cached = this._bigramCache.get(prevSk);
+    if (cached !== undefined) return cached;
+    const out = [];
+    if (this.lm && typeof this.lm.bigramsFor === 'function') {
+      const items = this.lm.bigramsFor(prevSk);
+      if (items && items.length) {
+        const seen = new Set();
+        for (const [nsk, cnt] of items) {
+          const surf = this._resolveSurface(nsk);
+          if (surf && !seen.has(surf) && isValidNextWord(surf)) {
+            seen.add(surf);
+            out.push([surf, Math.log1p(Number(cnt))]);
+            if (out.length >= 12) break;
+          }
+        }
+      }
+    }
+    if (this._bigramCache.size > 16384) this._bigramCache.clear();
+    this._bigramCache.set(prevSk, out);
+    return out;
+  }
+  predictNext(leftContext = [], limit = 3) {
+    const k = Math.max(1, Math.trunc(limit));
+    const left = _ctxNormLeft(leftContext);
+    if (!left.length) return _CTX_DEFAULT_STARTERS.slice(0, k);
+
+    const prev1 = left[left.length - 1];
+    const prev2 = left.length >= 2 ? left[left.length - 2] : '';
+    const sk1 = lmSkel(prev1);
+    const sk2 = prev2 ? lmSkel(prev2) : '';
+    const scores = new Map();
+    const addCand = (rawW, sc) => {
+      const w = _ctxAcademyNorm(rawW);
+      if (!isValidNextWord(w) || w === prev1) return;
+      scores.set(w, (scores.get(w) || 0) + sc);
+    };
+
+    if (sk2) {
+      const tri = _CTX_CURATED_TRIGRAMS.get(`${sk2}\t${sk1}`);
+      if (tri) for (const [w, sc] of tri) addCand(w, 3.0 * sc);
+      if (this.ctxTable) {
+        for (const [w, q] of this.ctxTable.lookupTrigram(prev2, prev1)) addCand(w, 25.0 * (q / 65535.0));
+      }
+    }
+    const bi = _CTX_CURATED_BIGRAMS.get(sk1);
+    if (bi) for (const [w, sc] of bi) addCand(w, 2.0 * sc);
+
+    if (this.ctxTable) {
+      for (const [w, q] of this.ctxTable.lookupBigram(prev1)) addCand(w, 12.0 * (q / 65535.0));
+    } else if (this.lm) {
+      for (const [w, sc] of this._lmBigramsForSkel(sk1)) addCand(w, sc);
+    }
+
+    const ranked = [...scores.entries()].sort((a, b) => (b[1] - a[1]) || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+    const out = ranked.slice(0, k).map(([w]) => w);
+    if (out.length < k) {
+      for (const fb of _CTX_DEFAULT_FALLBACK_NEXT) {
+        if (fb !== prev1 && !out.includes(fb)) {
+          out.push(fb);
+          if (out.length >= k) break;
+        }
+      }
+    }
+    return out;
   }
 }

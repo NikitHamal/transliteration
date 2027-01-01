@@ -73,6 +73,11 @@ impl Lex {
         (0..self.freq.len()).map(|i| (self.word(i as u32), self.freq[i]))
     }
 
+    /// Alias for [`iter`](Self::iter) yielding `(word, freq)` pairs across the lexicon.
+    pub fn iter_words(&self) -> impl Iterator<Item = (&str, u32)> + '_ {
+        self.iter()
+    }
+
     pub fn word(&self, i: u32) -> &str {
         &self.words[self.offs[i as usize] as usize..self.offs[i as usize + 1] as usize]
     }
