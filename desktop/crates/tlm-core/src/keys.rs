@@ -204,28 +204,85 @@ fn is_nepali_counter_word_suf(suf_lower: &str) -> bool {
     )
 }
 
-/// True when `t` is a Nepali digit-suffix token (`2tai`, `2wota`, `10ta`, `2din`, `5baje`, etc.).
-pub(crate) fn is_nepali_num_suf(t: &str) -> bool {
-    let bs = t.as_bytes();
-    if bs.len() < 3 || !(b'1'..=b'9').contains(&bs[0]) {
-        return false;
-    }
-    let dlen = if bs.get(1).is_some_and(|b| b.is_ascii_digit()) { 2 } else { 1 };
-    let suf = t[dlen..].to_ascii_lowercase();
-    is_nepali_counter_word_suf(&suf) || matches!(suf.as_str(), "din" | "baje")
+fn is_nepali_num_extra_suf(suf_lower: &str) -> bool {
+    matches!(
+        suf_lower,
+        "arba"
+            | "arab"
+            | "kharba"
+            | "kharab"
+            | "karod"
+            | "crore"
+            | "lakh"
+            | "laakh"
+            | "hajar"
+            | "hajaar"
+            | "khoka"
+            | "rupiya"
+            | "paisa"
+            | "din"
+            | "baje"
+            | "ghanta"
+            | "hapta"
+            | "mahina"
+            | "barsa"
+            | "barsha"
+            | "sal"
+            | "saal"
+            | "gate"
+            | "gatey"
+            | "ma"
+            | "mai"
+            | "ko"
+            | "ka"
+            | "ki"
+            | "le"
+            | "lai"
+            | "bata"
+            | "dekhi"
+            | "samma"
+            | "sanga"
+            | "tira"
+    )
 }
 
-/// Splits multi-digit counters (`10ta`, `12jana`, `20wata`) and time/duration counters (`2din`, `5baje`)
-/// into `(digits, lowercase_suffix)` before ranking.
-pub(crate) fn split_nepali_num_suf(t: &str) -> Option<(&str, String)> {
+fn scan_nepali_num_parts(t: &str) -> Option<(&str, &str)> {
     let bs = t.as_bytes();
     if bs.len() < 3 || !(b'1'..=b'9').contains(&bs[0]) {
         return None;
     }
-    let dlen = if bs.get(1).is_some_and(|b| b.is_ascii_digit()) { 2 } else { 1 };
-    let suf = t[dlen..].to_ascii_lowercase();
-    if matches!(suf.as_str(), "din" | "baje") || (dlen == 2 && is_nepali_counter_word_suf(&suf)) {
-        Some((&t[..dlen], suf))
+    let mut dlen = 1;
+    while dlen < bs.len() && bs[dlen].is_ascii_digit() {
+        dlen += 1;
+    }
+    if dlen >= bs.len() {
+        return None;
+    }
+    Some((&t[..dlen], &t[dlen..]))
+}
+
+/// True when `t` is a Nepali digit-suffix token (`2tai`, `2wota`, `100jana`, `7arba`, `2082ma`, etc.).
+pub(crate) fn is_nepali_num_suf(t: &str) -> bool {
+    let Some((_, raw_suf)) = scan_nepali_num_parts(t) else {
+        return false;
+    };
+    let suf = raw_suf.to_ascii_lowercase();
+    if suf == "ma" && raw_suf != "ma" && raw_suf != "MA" {
+        return false;
+    }
+    is_nepali_counter_word_suf(&suf) || is_nepali_num_extra_suf(&suf)
+}
+
+/// Splits multi-digit counters (`10ta`, `100jana`, `20wata`) and scale/time/vibhakti tokens
+/// (`7arba`, `18khoka`, `2din`, `2082ma`) into `(digits, lowercase_suffix)` before ranking.
+pub(crate) fn split_nepali_num_suf(t: &str) -> Option<(&str, String)> {
+    let (digits, raw_suf) = scan_nepali_num_parts(t)?;
+    let suf = raw_suf.to_ascii_lowercase();
+    if suf == "ma" && raw_suf != "ma" && raw_suf != "MA" {
+        return None;
+    }
+    if is_nepali_num_extra_suf(&suf) || (digits.len() >= 2 && is_nepali_counter_word_suf(&suf)) {
+        Some((digits, suf))
     } else {
         None
     }
@@ -243,6 +300,13 @@ pub(crate) fn nepali_num_split_map(suf_lower: &str) -> Option<&'static str> {
         "janai" => Some("जनै"),
         "din" => Some("दिन"),
         "baje" => Some("बजे"),
+        "ma" => Some("मा"),
+        "mai" => Some("मै"),
+        "ko" => Some("को"),
+        "ka" => Some("का"),
+        "ki" => Some("की"),
+        "le" => Some("ले"),
+        "lai" => Some("लाई"),
         _ => None,
     }
 }
@@ -574,10 +638,17 @@ mod tests {
             assert!(!is_nepali_6(tok), "expected is_nepali_6({tok:?}) == false");
         }
 
-        for tok in ["2tai", "2ta", "4jana", "2wata", "2wota", "2watai", "2wotai", "10ta", "12jana", "20wata", "20wota", "2din", "5baje"] {
+        for tok in [
+            "2tai", "2ta", "4jana", "2wata", "2wota", "2watai", "2wotai",
+            "10ta", "12jana", "20wata", "20wota", "2din", "5baje",
+            "100ta", "100jana", "7arba", "18khoka", "5lakh", "50hajar", "3barsa", "2082ma", "2082MA",
+        ] {
             assert!(is_nepali_num_suf(tok), "expected is_nepali_num_suf({tok:?}) == true");
         }
-        for tok in ["0ta", "100ta", "6am", "6pm", "v6", "mp3", "4k", "2026", "50k", "15k", "12months"] {
+        for tok in [
+            "0ta", "0x10", "6am", "6pm", "v6", "mp3", "4k", "2026", "50k", "15k", "300k",
+            "12months", "5g", "100mb", "1st", "2nd", "3rd", "1080p", "500mA", "500Ma",
+        ] {
             assert!(!is_nepali_num_suf(tok), "expected is_nepali_num_suf({tok:?}) == false");
         }
 
@@ -597,15 +668,31 @@ mod tests {
         assert_eq!(alt_roman("5baje"), "5baje");
 
         assert_eq!(split_nepali_num_suf("2wota"), None);
+        assert_eq!(split_nepali_num_suf("500mA"), None);
         assert_eq!(split_nepali_num_suf("10ta"), Some(("10", "ta".to_string())));
+        assert_eq!(split_nepali_num_suf("100ta"), Some(("100", "ta".to_string())));
         assert_eq!(split_nepali_num_suf("12jana"), Some(("12", "jana".to_string())));
+        assert_eq!(split_nepali_num_suf("100jana"), Some(("100", "jana".to_string())));
         assert_eq!(split_nepali_num_suf("20wata"), Some(("20", "wata".to_string())));
         assert_eq!(split_nepali_num_suf("2din"), Some(("2", "din".to_string())));
         assert_eq!(split_nepali_num_suf("5baje"), Some(("5", "baje".to_string())));
+        assert_eq!(split_nepali_num_suf("7arba"), Some(("7", "arba".to_string())));
+        assert_eq!(split_nepali_num_suf("18khoka"), Some(("18", "khoka".to_string())));
+        assert_eq!(split_nepali_num_suf("5lakh"), Some(("5", "lakh".to_string())));
+        assert_eq!(split_nepali_num_suf("50hajar"), Some(("50", "hajar".to_string())));
+        assert_eq!(split_nepali_num_suf("3barsa"), Some(("3", "barsa".to_string())));
+        assert_eq!(split_nepali_num_suf("2082ma"), Some(("2082", "ma".to_string())));
         assert_eq!(nepali_num_split_map("ta"), Some("टा"));
         assert_eq!(nepali_num_split_map("wota"), Some("वटा"));
         assert_eq!(nepali_num_split_map("din"), Some("दिन"));
         assert_eq!(nepali_num_split_map("baje"), Some("बजे"));
+        assert_eq!(nepali_num_split_map("ma"), Some("मा"));
+        assert_eq!(nepali_num_split_map("mai"), Some("मै"));
+        assert_eq!(nepali_num_split_map("ko"), Some("को"));
+        assert_eq!(nepali_num_split_map("ka"), Some("का"));
+        assert_eq!(nepali_num_split_map("ki"), Some("की"));
+        assert_eq!(nepali_num_split_map("le"), Some("ले"));
+        assert_eq!(nepali_num_split_map("lai"), Some("लाई"));
     }
 
     #[test]

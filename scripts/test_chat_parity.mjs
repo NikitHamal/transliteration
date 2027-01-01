@@ -79,8 +79,12 @@ test('Transliterator honors chatKeep: false in constructor and loads cleanly wit
 
 test('Transliterator splits multi-digit and time/duration counters and preserves English alphanumeric tokens', async () => {
   const cfg = { keep: FIXTURE.base_keep, keep_tiers: { chat: FIXTURE.chat_keep_words } };
-  const lex = { ne: new Lexicon('दिन\t10000\nबजे\t5000\n'), hi: new Lexicon('') };
-  const direct = new Map([['din', ['दिन']], ['baje', ['बजे']]]);
+  const lex = { ne: new Lexicon('दिन\t10000\nबजे\t5000\nअर्ब\t662\nखोका\t5\nलाख\t2501\nहजार\t2195\nवर्ष\t7973\n'), hi: new Lexicon('') };
+  const direct = new Map([
+    ['din', ['दिन']], ['baje', ['बजे']],
+    ['arba', ['अर्ब']], ['khoka', ['खोका']],
+    ['lakh', ['लाख']], ['hajar', ['हजार']], ['barsa', ['वर्ष']],
+  ]);
   const T = new Transliterator(null, [], cfg, lex, direct);
   T._encode = async (w) => ({ w });
   T._disposeEnc = () => {};
@@ -94,12 +98,22 @@ test('Transliterator splits multi-digit and time/duration counters and preserves
     ['20wota', '२०वटा', '20वटा'],
     ['2din', '२दिन', '2दिन'],
     ['5baje', '५बजे', '5बजे'],
+    ['7arba', '७अर्ब', '7अर्ब'],
+    ['18khoka', '१८खोका', '18खोका'],
+    ['5lakh', '५लाख', '5लाख'],
+    ['50hajar', '५०हजार', '50हजार'],
+    ['3barsa', '३वर्ष', '3वर्ष'],
+    ['2082ma', '२०८२मा', '2082मा'],
+    ['100jana', '१००जना', '100जना'],
   ]) {
     assert.equal((await T.rankWord(rom, { devanagariDigits: true }))[0][0], dev, `dev rankWord(${rom})`);
     assert.equal((await T.rankWord(rom, { devanagariDigits: false }))[0][0], ascii, `ascii rankWord(${rom})`);
   }
 
-  for (const tok of ['6am', '6AM', '6pm', 'v6', 'ipv6', 'mp3', '4k', '50k', '15k', '12months']) {
+  for (const tok of [
+    '6am', '6AM', '6pm', 'v6', 'ipv6', 'mp3', '4k', '50k', '15k', '300k',
+    '12months', '5g', '100mb', '1st', '2nd', '3rd', '1080p', '0ta', '500mA',
+  ]) {
     assert.equal(T.isWord(tok), false, `expected isWord(${tok}) === false`);
     assert.equal(await T.transliterate(tok), tok, `expected transliterate(${tok}) === ${tok}`);
   }
