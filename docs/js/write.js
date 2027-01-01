@@ -6,7 +6,7 @@ import { h, icon, seg, toast, copyText, download, openMenu, closeMenu, openConte
 import * as X from './tools.js';
 import { preetiToUnicode, unicodeToPreeti } from './preeti.js';
 import { buildDocxFromText, DOCX_MIME } from './docx.js';
-import { spanBefore, isGuardedSpan, isSchemePrefix, isWwwPrefix } from './guard.js';
+import { isGuardedSpan, isSchemePrefix, isWwwPrefix } from './guard.js';
 import { mountVirtualKeyboard } from './keyboard.js';
 import { createVoiceController, voiceLangForTyping, voiceLabelForTyping, UNSUPPORTED_VOICE_MSG } from './voice.js';
 
@@ -18,16 +18,28 @@ const origMap = new Map();
 let ctxMark = null;
 const F = { open: false, q: '', cs: false, ranges: [], cur: 0 };
 
-let cands = [], candsFor = '', rawFirst = '', sel = 0, selMoved = false, seq = 0, pending = Promise.resolve(), last = null, freshT = 0, saveT = 0;
-let mirrorCache = null, paintRaf = 0, paintTok = null;
+let cands = [], candsFor = '', rawFirst = '', sel = 0, selMoved = false, seq = 0, pending = Promise.resolve(), last = null, freshT = 0, saveT = 0, countT = 0;
+let mirrorCache = null, frameRaf = 0, fitDirty = false, fitForceShrink = false, paintDirty = false, paintTok = null;
+let lastFitLen = -1, lastFitHeight = 0, lastCountLabel = '';
 function invalidateMirror() { mirrorCache = null; }
 
 /* ---------- helpers ---------- */
+function isWsCode(c) {
+  return c === 32 || c === 10 || c === 9 || c === 13 || c === 12 || c === 11
+    || c === 0x00A0 || c === 0xFEFF || (c >= 0x2000 && c <= 0x200A)
+    || c === 0x1680 || c === 0x2028 || c === 0x2029 || c === 0x202F || c === 0x205F || c === 0x3000;
+}
+function tailSpanBefore(val, c) {
+  let i = c;
+  while (i > 0 && !isWsCode(val.charCodeAt(i - 1))) i--;
+  return i === c ? '' : val.slice(i, c);
+}
 function getTok() {
   if (S.typing !== 'ne' || ta.selectionStart !== ta.selectionEnd) return null;
-  const c = ta.selectionStart, before = ta.value.slice(0, c);
-  if (isGuardedSpan(spanBefore(before))) return null;
-  const m = /[A-Za-z][A-Za-z0-9']*$/.exec(before);
+  const c = ta.selectionStart;
+  const span = tailSpanBefore(ta.value, c);
+  if (!span || isGuardedSpan(span)) return null;
+  const m = /[A-Za-z][A-Za-z0-9']*$/.exec(span);
   return m ? { tok: m[0], start: c - m[0].length, end: c } : null;
 }
 function replace(start, end, text) {
@@ -35,19 +47,86 @@ function replace(start, end, text) {
   let ok = false; try { ok = document.execCommand('insertText', false, text); } catch { /* fall through */ }
   if (!ok) { ta.setRangeText(text, start, end, 'end'); ta.dispatchEvent(new Event('input', { bubbles: true })); }
 }
-function fit() {
+function scheduleFrame() {
+  if (frameRaf) return;
+  frameRaf = requestAnimationFrame(() => {
+    frameRaf = 0;
+    if (fitDirty) {
+      const force = fitForceShrink;
+      fitDirty = false;
+      fitForceShrink = false;
+      fitNow(force);
+    }
+    if (paintDirty) {
+      paintDirty = false;
+      paintNow(paintTok);
+    }
+  });
+}
+function fitNow(forceShrink = false) {
+  const len = ta.value.length;
+  const mayShrink = forceShrink || len < lastFitLen;
+  lastFitLen = len;
+  if (!mayShrink || lastFitHeight === 0) {
+    const sh = ta.scrollHeight;
+    if (sh > ta.clientHeight && sh !== lastFitHeight) {
+      ta.style.height = sh + 'px';
+      lastFitHeight = sh;
+    }
+    return;
+  }
   const y = scrollY;
   ta.style.height = 'auto';
-  if (ta.scrollHeight > ta.clientHeight) ta.style.height = ta.scrollHeight + 'px';
+  const sh = ta.scrollHeight;
+  if (sh > ta.clientHeight) {
+    ta.style.height = sh + 'px';
+    lastFitHeight = sh;
+  } else {
+    lastFitHeight = 0;
+  }
   if (scrollY !== y) scrollTo(scrollX, y);
 }
+function fit(forceShrink = true) {
+  fitDirty = true;
+  if (forceShrink) fitForceShrink = true;
+  scheduleFrame();
+}
+function countWordsAndChars(s) {
+  let words = 0, chars = 0, inWord = false;
+  const len = s.length;
+  for (let i = 0; i < len; i++) {
+    const code = s.charCodeAt(i);
+    if (code >= 0xD800 && code <= 0xDBFF && i + 1 < len) {
+      const next = s.charCodeAt(i + 1);
+      if (next >= 0xDC00 && next <= 0xDFFF) i++;
+    }
+    chars++;
+    if (isWsCode(code)) {
+      inWord = false;
+    } else if (!inWord) {
+      inWord = true;
+      words++;
+    }
+  }
+  return { words, chars };
+}
 function counts() {
-  const w = ta.value.trim() ? ta.value.trim().split(/\s+/).length : 0, c = [...ta.value].length;
-  $('ime-count').textContent = `${w} ${w === 1 ? 'word' : 'words'}${c ? '  ' + c + ' chars' : ''}`;
+  clearTimeout(countT);
+  countT = 0;
+  const { words: w, chars: c } = countWordsAndChars(ta.value);
+  const label = `${w} ${w === 1 ? 'word' : 'words'}${c ? '  ' + c + ' chars' : ''}`;
+  if (label !== lastCountLabel) {
+    lastCountLabel = label;
+    $('ime-count').textContent = label;
+  }
+}
+function scheduleCounts() {
+  clearTimeout(countT);
+  countT = setTimeout(counts, 150);
 }
 
 /* ---------- candidates ---------- */
-async function ctxCands(t, plain, beforeText = ta.value.slice(0, t.start)) {
+async function ctxCands(t, plain, beforeText = ta.value.slice(Math.max(0, t.start - 1024), t.start)) {
   const T = core.T, lang = S.lang;
   if (!S.ctx || lang !== 'ne') return null;
   const words = contextWordsBefore(beforeText, 6);
@@ -124,32 +203,171 @@ async function refresh() {
 }
 
 /* ---------- rendering ---------- */
+function lineIndexForOffset(lineStarts, offset) {
+  let lo = 0, hi = lineStarts.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (lineStarts[mid] <= offset) lo = mid;
+    else hi = mid - 1;
+  }
+  return lo;
+}
+function setPlainLine(el, text, isLast) {
+  el.textContent = text ? (isLast ? text + '\u200b' : text) : '\u200b';
+}
+function setMarkedLine(el, text, relS, relE, isLast) {
+  const before = text.slice(0, relS);
+  const tok = text.slice(relS, relE);
+  const after = text.slice(relE) + (isLast ? '\u200b' : '');
+  const beforeNode = document.createTextNode(before);
+  const tokNode = document.createTextNode(tok);
+  const mk = h('mark', { class: 'cm' });
+  mk.appendChild(tokNode);
+  const afterNode = document.createTextNode(after);
+  el.replaceChildren(beforeNode, mk, afterNode);
+  return { mk, beforeNode, tokNode, afterNode };
+}
 function paintMirror(t) {
   const v = ta.value;
   const ts = t ? t.start : -1, te = t ? t.end : -1;
   const cs = ctxMark ? ctxMark[0] : -1, ce = ctxMark ? ctxMark[1] : -1;
   const fo = F.open, fc = F.cur, fr = F.ranges, frLen = fr.length;
-  if (mirrorCache
-    && mirrorCache.v === v
-    && mirrorCache.ts === ts && mirrorCache.te === te
-    && mirrorCache.cs === cs && mirrorCache.ce === ce
-    && mirrorCache.fo === fo && mirrorCache.fc === fc
-    && mirrorCache.fr === fr && mirrorCache.frLen === frLen
-    && (!mirrorCache.mk || mirrorCache.mk.isConnected)) {
-    return mirrorCache.mk;
+  const c = mirrorCache;
+  if (c
+    && c.v === v
+    && c.ts === ts && c.te === te
+    && c.cs === cs && c.ce === ce
+    && c.fo === fo && c.fc === fc
+    && c.fr === fr && c.frLen === frLen
+    && (!c.mk || c.mk.isConnected)) {
+    return c.mk;
   }
+  if (!v && !fo && !ctxMark && !t) {
+    if (mirror.childNodes.length) mirror.replaceChildren();
+    mirrorCache = null;
+    return null;
+  }
+  // Incremental single-line fast path: no Find/context highlights active and cache is valid.
+  if (c && !fo && !ctxMark && !c.fo && c.cs === -1 && c.lineEls.length > 0 && c.lineEls[0].isConnected) {
+    const prevV = c.v;
+    const targetOffset = ts >= 0 ? ts : Math.min(ta.selectionStart, prevV.length);
+    const li = lineIndexForOffset(c.lineStarts, Math.min(targetOffset, prevV.length));
+    const oldStart = c.lineStarts[li];
+    const oldEnd = oldStart + c.lines[li].length;
+    const tailLen = prevV.length - oldEnd;
+    const newEnd = v.length - tailLen;
+    if (newEnd >= oldStart) {
+      const nextNl = v.indexOf('\n', oldStart);
+      const noNlInRange = nextNl === -1 || nextNl >= newEnd;
+      if (noNlInRange
+        && (oldStart === 0 || v.slice(0, oldStart) === prevV.slice(0, oldStart))
+        && (tailLen === 0 || v.slice(newEnd) === prevV.slice(oldEnd))) {
+        const lastIdx = c.lines.length - 1;
+        const delta = newEnd - oldEnd;
+        const newLine = v.slice(oldStart, newEnd);
+        if (c.markedLineIdx !== -1 && c.markedLineIdx !== li) {
+          setPlainLine(c.lineEls[c.markedLineIdx], c.lines[c.markedLineIdx], c.markedLineIdx === lastIdx);
+          c.markedLineIdx = -1;
+          c.cmBefore = c.cmTok = c.cmAfter = null;
+          c.mk = null;
+        }
+        c.lines[li] = newLine;
+        if (delta !== 0) {
+          for (let j = li + 1; j < c.lineStarts.length; j++) c.lineStarts[j] += delta;
+        }
+        const isLast = li === lastIdx;
+        if (ts >= oldStart && te <= newEnd) {
+          const relS = ts - oldStart, relE = te - oldStart;
+          if (c.markedLineIdx === li && c.mk && c.mk.isConnected && c.cmBefore && c.cmTok && c.cmAfter) {
+            const before = newLine.slice(0, relS);
+            const tok = newLine.slice(relS, relE);
+            const after = newLine.slice(relE) + (isLast ? '\u200b' : '');
+            if (c.cmBefore.data !== before) c.cmBefore.data = before;
+            if (c.cmTok.data !== tok) c.cmTok.data = tok;
+            if (c.cmAfter.data !== after) c.cmAfter.data = after;
+          } else {
+            const built = setMarkedLine(c.lineEls[li], newLine, relS, relE, isLast);
+            c.mk = built.mk;
+            c.cmBefore = built.beforeNode;
+            c.cmTok = built.tokNode;
+            c.cmAfter = built.afterNode;
+            c.markedLineIdx = li;
+          }
+        } else {
+          setPlainLine(c.lineEls[li], newLine, isLast);
+          c.markedLineIdx = -1;
+          c.cmBefore = c.cmTok = c.cmAfter = null;
+          c.mk = null;
+        }
+        c.v = v; c.ts = ts; c.te = te;
+        return c.mk;
+      }
+    }
+  }
+
+  // Full paragraph-chunked rebuild (boot, invalidateMirror, Find/ctxMark, or multi-line edit).
   const marks = [];
   if (fo) fr.forEach((r, i) => marks.push({ s: r[0], e: r[1], c: i === fc ? 'fc' : 'fm' }));
   if (ctxMark) marks.push({ s: cs, e: ce, c: 'tg' });
   if (t) marks.push({ s: ts, e: te, c: 'cm' });
   marks.sort((a, b) => a.s - b.s);
-  const frag = document.createDocumentFragment(); let pos = 0, mk = null;
-  for (const m of marks) {
-    if (m.s < pos) continue;
-    frag.append(v.slice(pos, m.s)); const el = h('mark', { class: m.c }, v.slice(m.s, m.e)); frag.append(el); pos = m.e; if (m.c === 'cm') mk = el;
+
+  const lines = v.split('\n');
+  const lineStarts = new Array(lines.length);
+  const lineEls = new Array(lines.length);
+  const frag = document.createDocumentFragment();
+  let offset = 0, mi = 0, mk = null, markedLineIdx = -1, cmBefore = null, cmTok = null, cmAfter = null;
+  const lastIdx = lines.length - 1;
+  const simpleSingleCm = !fo && !ctxMark && !!t;
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const lineStart = offset;
+    const lineEnd = offset + line.length;
+    lineStarts[i] = lineStart;
+    const div = document.createElement('div');
+    const isLast = i === lastIdx;
+
+    if (simpleSingleCm && ts >= lineStart && te <= lineEnd) {
+      const built = setMarkedLine(div, line, ts - lineStart, te - lineStart, isLast);
+      mk = built.mk;
+      cmBefore = built.beforeNode;
+      cmTok = built.tokNode;
+      cmAfter = built.afterNode;
+      markedLineIdx = i;
+    } else {
+      while (mi < marks.length && marks[mi].e <= lineStart) mi++;
+      if (mi >= marks.length || marks[mi].s >= lineEnd) {
+        setPlainLine(div, line, isLast);
+      } else {
+        let pos = lineStart;
+        let k = mi;
+        while (k < marks.length && marks[k].s < lineEnd) {
+          const m = marks[k];
+          const ms = m.s < pos ? pos : m.s;
+          const me = m.e > lineEnd ? lineEnd : m.e;
+          if (ms < me) {
+            if (ms > pos) div.append(v.slice(pos, ms));
+            const el = h('mark', { class: m.c }, v.slice(ms, me));
+            div.append(el);
+            if (m.c === 'cm' && !mk) mk = el;
+            pos = me;
+          }
+          if (m.e <= lineEnd) k++;
+          else break;
+        }
+        const tail = v.slice(pos, lineEnd) + (isLast ? '\u200b' : '');
+        if (tail) div.append(tail);
+        mi = k;
+      }
+    }
+    lineEls[i] = div;
+    frag.appendChild(div);
+    offset = lineEnd + 1;
   }
-  frag.append(v.slice(pos) + '\u200b'); mirror.replaceChildren(frag);
-  mirrorCache = { v, ts, te, cs, ce, fo, fc, fr, frLen, mk };
+
+  mirror.replaceChildren(frag);
+  mirrorCache = { v, lines, lineStarts, lineEls, ts, te, cs, ce, fo, fc, fr, frLen, mk, markedLineIdx, cmBefore, cmTok, cmAfter };
   return mk;
 }
 function syncEngineUi() {
@@ -198,14 +416,11 @@ function paintNow(t) {
 }
 function paint(t) {
   paintTok = t;
-  if (paintRaf) return;
-  paintRaf = requestAnimationFrame(() => {
-    paintRaf = 0;
-    paintNow(paintTok);
-  });
+  paintDirty = true;
+  scheduleFrame();
 }
 function updateSel() {
-  if (paintRaf) return;
+  if (paintDirty) return;
   const btns = box.querySelectorAll('.cand');
   if (btns.length !== cands.length) { paint(getTok()); return; }
   btns.forEach((b, i) => b.classList.toggle('sel', i === sel));
@@ -263,7 +478,7 @@ ta.addEventListener('keydown', async (e) => {
   if (e.ctrlKey || e.metaKey || e.altKey) return;
   const t = getTok(), k = e.key;
   if (t && core.T) {
-    const span = spanBefore(ta.value.slice(0, ta.selectionStart));
+    const span = tailSpanBefore(ta.value, ta.selectionStart);
     if ((k === ':' && isSchemePrefix(span)) || (k === '.' && isWwwPrefix(span)) || k === '/') {
       cands = []; candsFor = ''; sel = 0; seq++; paint(null);
       return;
@@ -286,17 +501,17 @@ ta.addEventListener('keydown', async (e) => {
   } else {
     if (k === 'Backspace' && revert()) { e.preventDefault(); return; }
     if (S.typing === 'ne' && S.lang === 'ne') {
-      const span = spanBefore(ta.value.slice(0, ta.selectionStart));
+      const span = tailSpanBefore(ta.value, ta.selectionStart);
       if (S.digits && /^[0-9]$/.test(k) && !isGuardedSpan(span)) { e.preventDefault(); replace(ta.selectionStart, ta.selectionEnd, DIG[+k]); return; }
       if (k === '.' && !isGuardedSpan(span) && DEVA.test(ta.value[ta.selectionStart - 1] || '')) { e.preventDefault(); replace(ta.selectionStart, ta.selectionEnd, '।'); return; }
     }
   }
 });
-ta.addEventListener('input', () => { last = null; sel = 0; selMoved = false; fit(); counts(); refresh(); clearTimeout(saveT); saveT = setTimeout(() => library.setText(ta.value), 300); if (F.open) findRun(false); });
+ta.addEventListener('input', () => { last = null; sel = 0; selMoved = false; fit(false); scheduleCounts(); refresh(); clearTimeout(saveT); saveT = setTimeout(() => library.setText(ta.value), 300); if (F.open) findRun(false); });
 ta.addEventListener('click', refresh);
 ta.addEventListener('keyup', (e) => { if (e.key.startsWith('Arrow') && !(getTok() && cands.length)) refresh(); });
 ta.addEventListener('blur', () => { setTimeout(() => { if (document.activeElement !== ta) { cands = []; paint(null); } }, 120); });
-addEventListener('resize', () => { fit(); const t = getTok(); if (t && cands.length) paint(t); });
+addEventListener('resize', () => { fit(true); const t = getTok(); if (t && cands.length) paint(t); });
 if (window.visualViewport) {
   const kb = () => { const v = visualViewport, d = innerHeight - v.height - v.offsetTop; if (d > 80) document.documentElement.style.setProperty('--kb', d + 'px'); else document.documentElement.style.removeProperty('--kb'); };
   visualViewport.addEventListener('resize', kb); visualViewport.addEventListener('scroll', kb);
@@ -350,7 +565,7 @@ export function clearDoc() {
 export function appendToDoc(text) { const v = ta.value; ta.value = v && !/\s$/.test(v) ? v + '\n' + text : v + text; sync(); }
 function loadDoc(d) {
   stopVoice();
-  library.setText(ta.value); ta.value = d.text; last = null; cands = []; F.ranges = []; invalidateMirror(); sync(); ta.focus({ preventScroll: true });
+  library.setText(ta.value); ta.value = d.text; last = null; cands = []; F.ranges = []; invalidateMirror(); fit(true); sync(); ta.focus({ preventScroll: true });
 }
 function newDoc() { library.setText(ta.value); loadDoc(library.create()); }
 

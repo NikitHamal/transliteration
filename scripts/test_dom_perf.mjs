@@ -642,6 +642,104 @@ test('write.js: caches paintMirror, coalesces paint/place in rAF, and updates on
   assert.equal(mirror.querySelector('.fc'), null, 'find highlight cleared from mirror');
 });
 
+test('write.js: rAF-batched fit(), incremental single-line paintMirror(), and debounced counts()', async () => {
+  const ta = docsEnv.elements.get('ime');
+  const mirror = docsEnv.elements.get('mirror');
+  const countEl = docsEnv.elements.get('ime-count');
+
+  coreMod.setModel({
+    isWord: () => true,
+    candidates: async () => ['नमस्ते', 'नमस्कार'],
+    analyze: async () => null,
+  });
+
+  // Track style.height writes on ta
+  const heightWrites = [];
+  let currentHeight = '';
+  Object.defineProperty(ta.style, 'height', {
+    configurable: true,
+    get() { return currentHeight; },
+    set(v) { currentHeight = v; heightWrites.push(v); },
+  });
+  ta.clientHeight = 350;
+  ta.scrollHeight = 350;
+
+  // Seed a multi-paragraph document
+  ta.value = 'पहिलो अनुच्छेद नेपाल।\n\nदोस्रो अनुच्छेद हिमाल।\n\nतेस्रो अनुच्छेद ';
+  ta.selectionStart = ta.selectionEnd = ta.value.length;
+  ta.dispatchEvent(makeEvent('input'));
+  await new Promise((r) => setTimeout(r, 10));
+  docsEnv.raf.flush();
+
+  // Wait for initial debounced counts to settle
+  await new Promise((r) => setTimeout(r, 180));
+  assert.equal(countEl.textContent, '8 words  63 chars');
+
+  // Establish initial mirror children (5 lines including blank lines)
+  assert.equal(mirror.childNodes.length, 5);
+  const para0Ref = mirror.childNodes[0];
+  const para2Ref = mirror.childNodes[2];
+  const lastLineRef = mirror.childNodes[4];
+
+  // Reset counters before typing characters into the last paragraph
+  docsEnv.stats.mirrorReplaces = 0;
+  heightWrites.length = 0;
+  const countBeforeTyping = countEl.textContent;
+
+  // Type 'n', 'na', 'nam', 'nama' — growing text on the same line
+  ta.scrollHeight = 420; // simulate first line wrap exceeding 350px
+  for (const ch of ['n', 'a', 'm', 'a']) {
+    ta.value += ch;
+    ta.selectionStart = ta.selectionEnd = ta.value.length;
+    ta.dispatchEvent(makeEvent('input'));
+    assert.equal(heightWrites.length, ch === 'n' ? 0 : 1, 'fit() never writes style.height synchronously on input');
+    assert.equal(countEl.textContent, countBeforeTyping, 'counts() is debounced during typing');
+    await new Promise((r) => setTimeout(r, 10));
+    docsEnv.raf.flush();
+    ta.clientHeight = 420; // browser applied 420px height
+  }
+
+  assert.equal(docsEnv.stats.mirrorReplaces, 0, 'incremental single-line typing never calls mirror.replaceChildren');
+  assert.equal(mirror.childNodes[0], para0Ref, 'untouched paragraph 0 DOM node is preserved');
+  assert.equal(mirror.childNodes[2], para2Ref, 'untouched paragraph 2 DOM node is preserved');
+  assert.equal(mirror.childNodes[4], lastLineRef, 'active paragraph DOM node is updated in place');
+  const markEl = mirror.querySelector('.cm');
+  assert.ok(markEl, 'composing mark rendered in active line');
+  assert.equal(markEl.textContent, 'nama');
+  assert.deepEqual(heightWrites, ['420px'], 'fit() wrote new height once without collapsing to auto');
+
+  // Extend token by one more char -> exact same <mark class="cm"> element reused in place
+  ta.value += 's';
+  ta.selectionStart = ta.selectionEnd = ta.value.length;
+  ta.dispatchEvent(makeEvent('input'));
+  await new Promise((r) => setTimeout(r, 10));
+  docsEnv.raf.flush();
+  assert.equal(docsEnv.stats.mirrorReplaces, 0);
+  assert.equal(mirror.querySelector('.cm'), markEl, 'composing <mark> element is reused in place');
+  assert.equal(markEl.textContent, 'namas');
+
+  // Simulate deletion (shrinking) -> fit() measures via 'auto' in rAF and shrinks
+  heightWrites.length = 0;
+  ta.value = ta.value.slice(0, -10) + ' 😀';
+  ta.selectionStart = ta.selectionEnd = ta.value.length;
+  ta.scrollHeight = 350;
+  ta.clientHeight = 350;
+  ta.dispatchEvent(makeEvent('input'));
+  await new Promise((r) => setTimeout(r, 10));
+  docsEnv.raf.flush();
+  assert.deepEqual(heightWrites, ['auto'], 'fit() collapses to auto on shrink and resets height when within min-height');
+
+  // Wait for debounced counts() -> verify emoji surrogate pair counts as 1 code point
+  await new Promise((r) => setTimeout(r, 180));
+  const expectedWords = ta.value.trim().split(/\s+/).length;
+  const expectedChars = [...ta.value].length;
+  assert.equal(countEl.textContent, `${expectedWords} words  ${expectedChars} chars`);
+
+  // Restore plain style.height property
+  delete ta.style.height;
+  ta.style.height = '';
+});
+
 /* ---------- 2. Tests for extension/content.js ---------- */
 function setupExtensionEnv(opts = {}) {
   const raf = createRafController();
