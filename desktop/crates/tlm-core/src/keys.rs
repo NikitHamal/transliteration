@@ -397,6 +397,34 @@ pub fn alt_roman(w: &str) -> String {
             a.replace_range(p..p + 6, "irahe");
         }
         a = a.replace("eo", "yo");
+        let is_cons = |b: u8| b.is_ascii_lowercase() && !matches!(b, b'a' | b'e' | b'i' | b'o' | b'u' | b'y');
+        if a.ends_with("ayera") {
+            let bs = a.as_bytes();
+            if bs.len() >= 6 && is_cons(bs[bs.len() - 6]) {
+                a.truncate(bs.len() - 5);
+                a.push_str("aera");
+            }
+        }
+        if a.ends_with("iyenan") {
+            let bs = a.as_bytes();
+            if bs.len() >= 7 && is_cons(bs[bs.len() - 7]) {
+                a.truncate(bs.len() - 6);
+                a.push_str("ienan");
+            }
+        } else if a.ends_with("iyena") {
+            let bs = a.as_bytes();
+            if bs.len() >= 6 && is_cons(bs[bs.len() - 6]) {
+                a.truncate(bs.len() - 5);
+                a.push_str("iena");
+            }
+        }
+        if a.ends_with("nubhako") || a.ends_with("nubhaka") || a.ends_with("nubhaki") {
+            let last = a.pop().unwrap();
+            let new_len = a.len() - 6;
+            a.truncate(new_len);
+            a.push_str("nubhaek");
+            a.push(last);
+        }
     }
     if a.chars().count() >= 3 {
         let bytes = a.as_bytes();
@@ -659,5 +687,22 @@ mod tests {
         assert_eq!(hdkey("शहर"), "सहर");
         assert_eq!(hdkey("न्त"), "ंत");
         assert_eq!(hdkey("न्न्"), "ंं");
+    }
+
+    #[test]
+    fn alt_roman_verb_suffix_rules() {
+        assert_eq!(alt_roman("lagayera"), "lagaera");
+        assert_eq!(alt_roman("dekhayera"), "dekhaera");
+        assert_eq!(alt_roman("ghatayera"), "ghataera");
+        assert_eq!(alt_roman("ayera"), "ayera");
+        assert_eq!(alt_roman("thiyena"), "thiena");
+        assert_eq!(alt_roman("thiyenan"), "thienan");
+        assert_eq!(alt_roman("garnubhako"), "garnubhaeko");
+        assert_eq!(alt_roman("garnuvako"), "garnubhaeko");
+        assert_eq!(alt_roman("farkinubhako"), "farkinubhaeko");
+        assert_eq!(alt_roman("khatinubhako"), "khatinubhaeko");
+        assert_eq!(alt_roman("bitaunubhako"), "bitaunubhaeko");
+        assert_eq!(alt_roman("garnubhaka"), "garnubhaeka");
+        assert_eq!(alt_roman("garnubhaki"), "garnubhaeki");
     }
 }
