@@ -39,6 +39,8 @@ jobs:
         if: matrix.target != 'x86_64-apple-darwin'
       - run: cargo test -p tlm-core --release
         if: matrix.target != 'x86_64-apple-darwin'
+      - run: cargo test -p tlm-desktop --release
+        if: matrix.target != 'x86_64-apple-darwin'
       - run: cargo test -p tlm-ibus --release
         if: runner.os == 'Linux'
       - run: cargo build --release --target ${{ matrix.target }} -p tlm-cli -p tlm-desktop
@@ -52,6 +54,62 @@ jobs:
           if [ "$RUNNER_OS" = "Linux" ]; then
             mkdir -p target/release && cp target/${{ matrix.target }}/release/{tlm,tlm-desktop,tlm-ibus} target/release/
             ./packaging/deb.sh $VERSION dist
+          fi
+      - name: Verify packages
+        run: |
+          PY=python3
+          command -v python3 >/dev/null 2>&1 || PY=python
+          "$PY" - <<'PY'
+          import glob, os, sys, tarfile, zipfile
+
+          REQUIRED = ("lex_ne.tsv", "direct_ne.tsv", "model.meta", "s2s.tlmw", "freq_ne.bin")
+          checked = 0
+
+          for zpath in sorted(glob.glob("dist/*.zip")):
+              checked += 1
+              with zipfile.ZipFile(zpath) as zf:
+                  infos = {i.filename.replace("\\", "/"): i.file_size for i in zf.infolist()}
+              for req in REQUIRED:
+                  suffix = f"/data/{req}"
+                  size = next((sz for name, sz in infos.items() if name.endswith(suffix)), 0)
+                  if size <= 0:
+                      sys.exit(f"error: {zpath} missing or empty {suffix}")
+              print(f"verified {zpath}")
+
+          for tpath in sorted(glob.glob("dist/*.tar.gz")):
+              checked += 1
+              with tarfile.open(tpath, "r:gz") as tf:
+                  members = {m.name: m.size for m in tf.getmembers() if m.isfile()}
+              for req in REQUIRED:
+                  suffix = f"/data/{req}"
+                  size = next((sz for name, sz in members.items() if name.endswith(suffix)), 0)
+                  if size <= 0:
+                      sys.exit(f"error: {tpath} missing or empty {suffix}")
+              print(f"verified {tpath}")
+
+          if checked == 0:
+              sys.exit("error: no .zip or .tar.gz archives found in dist/")
+          PY
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            shopt -s nullglob
+            debs=(dist/*.deb)
+            if [ "${#debs[@]}" -eq 0 ]; then
+              echo "error: no .deb package found in dist/" >&2
+              exit 1
+            fi
+            for deb in "${debs[@]}"; do
+              tmp="$(mktemp -d)"
+              dpkg-deb -x "$deb" "$tmp"
+              for req in lex_ne.tsv direct_ne.tsv model.meta s2s.tlmw freq_ne.bin; do
+                if [ ! -f "$tmp/usr/share/tlm/$req" ] || [ ! -s "$tmp/usr/share/tlm/$req" ]; then
+                  echo "error: $deb missing or empty /usr/share/tlm/$req" >&2
+                  rm -rf "$tmp"
+                  exit 1
+                fi
+              done
+              rm -rf "$tmp"
+              echo "verified $deb"
+            done
           fi
       - uses: actions/upload-artifact@v4
         with:

@@ -88,10 +88,7 @@ impl Engine {
             .ok()
             .filter(|s| !s.is_empty())
             .map(|s| CompactLM::parse(&s));
-        let ft = std::fs::read(dir.join("freq_ne.bin"))
-            .ok()
-            .filter(|b| !b.is_empty())
-            .and_then(|b| FreqTab::parse(&b).ok());
+        let ft = load_freq_tab(dir);
         let h = Hybrid::with_lex(lex, &text("direct_ne.tsv")?, &text("model.meta")?, weights)?
             .with_lm(lm)
             .with_freq_tab(ft);
@@ -304,6 +301,115 @@ impl Engine {
             }
         }
         post::postprocess(&mut segs, &self.h)
+    }
+}
+
+fn load_freq_tab(dir: &Path) -> Option<FreqTab> {
+    load_freq_tab_with_warn(dir, |msg| eprintln!("{msg}"))
+}
+
+fn load_freq_tab_with_warn<F: FnMut(&str)>(dir: &Path, mut warn: F) -> Option<FreqTab> {
+    let freq_path = dir.join("freq_ne.bin");
+    match std::fs::read(&freq_path) {
+        Ok(bytes) if bytes.is_empty() => {
+            warn(&format!(
+                "tlm-core: warning: {} is empty; falling back to legacy v10 ranking without v11 frequency table",
+                freq_path.display()
+            ));
+            None
+        }
+        Ok(bytes) => match FreqTab::parse(&bytes) {
+            Ok(ft) => Some(ft),
+            Err(err) => {
+                warn(&format!(
+                    "tlm-core: warning: failed to parse {} ({err}); falling back to legacy v10 ranking without v11 frequency table",
+                    freq_path.display()
+                ));
+                None
+            }
+        },
+        Err(err) => {
+            warn(&format!(
+                "tlm-core: warning: could not read {} ({err}); falling back to legacy v10 ranking without v11 frequency table",
+                freq_path.display()
+            ));
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod freq_tab_load_tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn make_temp_dir(tag: &str) -> std::path::PathBuf {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("tlm_core_freq_test_{tag}_{}_{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn minimal_valid_freq_tab_bytes() -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(28 + 12 * 2);
+        bytes.extend_from_slice(&0x3146_4c54u32.to_le_bytes()); // "TLF1"
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // seed
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // word_count
+        bytes.extend_from_slice(&4u32.to_le_bytes()); // seg_len (power of two)
+        bytes.extend_from_slice(&1u32.to_le_bytes()); // segs -> (1 + 2) * 4 = 12 slots
+        bytes.extend_from_slice(&0.0f32.to_le_bytes()); // base
+        bytes.extend_from_slice(&1.0f32.to_le_bytes()); // step
+        bytes.resize(28 + 12 * 2, 0);
+        bytes
+    }
+
+    #[test]
+    fn missing_freq_ne_bin_warns_and_returns_none() {
+        let dir = make_temp_dir("missing");
+        let mut warnings = Vec::new();
+        let ft = load_freq_tab_with_warn(&dir, |msg| warnings.push(msg.to_string()));
+        assert!(ft.is_none());
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("freq_ne.bin"), "got: {}", warnings[0]);
+        assert!(warnings[0].contains("v10"), "got: {}", warnings[0]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn empty_freq_ne_bin_warns_and_returns_none() {
+        let dir = make_temp_dir("empty");
+        std::fs::write(dir.join("freq_ne.bin"), b"").unwrap();
+        let mut warnings = Vec::new();
+        let ft = load_freq_tab_with_warn(&dir, |msg| warnings.push(msg.to_string()));
+        assert!(ft.is_none());
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("empty"), "got: {}", warnings[0]);
+        assert!(warnings[0].contains("v10"), "got: {}", warnings[0]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_freq_ne_bin_warns_and_returns_none() {
+        let dir = make_temp_dir("corrupt");
+        std::fs::write(dir.join("freq_ne.bin"), b"not-a-valid-freq-table-payload-1234567890").unwrap();
+        let mut warnings = Vec::new();
+        let ft = load_freq_tab_with_warn(&dir, |msg| warnings.push(msg.to_string()));
+        assert!(ft.is_none());
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("failed to parse"), "got: {}", warnings[0]);
+        assert!(warnings[0].contains("v10"), "got: {}", warnings[0]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn valid_freq_ne_bin_loads_without_warning() {
+        let dir = make_temp_dir("valid");
+        std::fs::write(dir.join("freq_ne.bin"), minimal_valid_freq_tab_bytes()).unwrap();
+        let mut warnings = Vec::new();
+        let ft = load_freq_tab_with_warn(&dir, |msg| warnings.push(msg.to_string()));
+        assert!(ft.is_some());
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
