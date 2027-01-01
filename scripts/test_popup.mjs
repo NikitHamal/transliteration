@@ -52,10 +52,12 @@ async function runPopupHarness({ tabUrl = 'https://example.com/page', allowFileA
     'enabled', 'danda', 'chatKeep', 'bar', 'siteRow', 'siteStatusRow', 'siteStatusTitle',
     'siteStatusDetail', 'host', 'siteoff', 'mark', 'title', 'tryLabel', 'dandaHint',
     'toggleKey', 'try', 'dot', 'stat', 'diag', 'why', 'retry',
+    'openShortcuts', 'scratchpadPaused', 'resumeTyping',
   ];
   const elements = new Map(ids.map((id) => [id, makeEl(id)]));
   elements.get('siteStatusRow').hidden = true;
   elements.get('undo').hidden = true;
+  elements.get('scratchpadPaused').hidden = true;
 
   const langButtons = [
     Object.assign(makeEl('', 'button'), { dataset: { v: 'ne' } }),
@@ -66,6 +68,7 @@ async function runPopupHarness({ tabUrl = 'https://example.com/page', allowFileA
   const setCalls = [];
   const badgeCalls = [];
   const sentMessages = [];
+  const openedUrls = [];
 
   const document = {
     title: '',
@@ -98,6 +101,7 @@ async function runPopupHarness({ tabUrl = 'https://example.com/page', allowFileA
     },
     tabs: {
       query: async () => (tabUrl === null ? [] : [{ id: 1, url: tabUrl }]),
+      create: (opts) => { openedUrls.push(opts.url); },
     },
     extension: {
       isAllowedFileSchemeAccess: (cb) => cb(allowFileAccess),
@@ -144,6 +148,7 @@ async function runPopupHarness({ tabUrl = 'https://example.com/page', allowFileA
     setCalls,
     badgeCalls,
     sentMessages,
+    openedUrls,
   };
 }
 
@@ -284,6 +289,60 @@ test('popup.html copy, width constraint, and manifest permissions remain complia
   const manifest = JSON.parse(fs.readFileSync(path.join(ROOT, 'extension/manifest.json'), 'utf8'));
   assert.deepEqual(manifest.permissions, ['storage', 'offscreen', 'contextMenus', 'scripting']);
   assert.match(popupHtml, /id="chatKeep"[^>]*role="switch"/);
+  assert.doesNotMatch(popupHtml, /GGUF/i);
+  assert.match(popupHtml, /Roman → देवनागरी · offline on-device/);
+  assert.match(popupHtml, /Use surrounding sentence for smarter ranking/);
+  assert.match(popupHtml, /<button[^>]*id="openShortcuts"/);
+  assert.match(popupHtml, /id="scratchpadPaused"/);
+  assert.match(popupHtml, /<button[^>]*id="resumeTyping"/);
+
+  // Verify above-the-fold ordering: site controls directly after statusChip, before settingsDrawer
+  const statusIdx = popupHtml.indexOf('id="statusChip"');
+  const siteRowIdx = popupHtml.indexOf('id="siteRow"');
+  const siteStatusIdx = popupHtml.indexOf('id="siteStatusRow"');
+  const langIdx = popupHtml.indexOf('id="lang"');
+  const tryIdx = popupHtml.indexOf('id="try"');
+  const drawerStart = popupHtml.indexOf('<details class="guide" id="settingsDrawer">');
+  const drawerEnd = popupHtml.indexOf('</details>', drawerStart);
+  assert.ok(statusIdx > 0 && siteRowIdx > statusIdx && siteStatusIdx > siteRowIdx);
+  assert.ok(langIdx > siteStatusIdx && tryIdx > langIdx && drawerStart > tryIdx);
+  assert.ok(drawerEnd > drawerStart);
+
+  // Verify all 9 secondary settings, .tip, and .keys live inside collapsed #settingsDrawer
+  const drawerHtml = popupHtml.slice(drawerStart, drawerEnd);
+  assert.doesNotMatch(drawerHtml, /^<details[^>]*\bopen\b/);
+  for (const id of ['bar', 'vkb', 'danda', 'chatKeep', 'digits', 'autojoin', 'ctx', 'learn', 'forget', 'undo', 'openShortcuts']) {
+    assert.ok(drawerHtml.includes(`id="${id}"`), `#${id} must be inside #settingsDrawer`);
+  }
+  assert.ok(drawerHtml.includes('class="tip"'), '.tip must be inside #settingsDrawer');
+  assert.ok(drawerHtml.includes('class="keys"'), '.keys must be inside #settingsDrawer');
+});
+
+test('clicking #openShortcuts opens chrome://extensions/shortcuts', async () => {
+  const { elements, openedUrls } = await runPopupHarness();
+  await elements.get('openShortcuts').dispatch('click');
+  assert.deepEqual(openedUrls, ['chrome://extensions/shortcuts']);
+});
+
+test('turning off #enabled shows #scratchpadPaused and Resume typing re-enables keyboard to Ready', async () => {
+  const { elements, store } = await runPopupHarness({ storage: { enabled: true } });
+  assert.equal(elements.get('scratchpadPaused').hidden, true);
+  assert.equal(elements.get('stat').textContent, 'Ready');
+
+  // Turn off master switch
+  elements.get('enabled').checked = false;
+  await elements.get('enabled').dispatch('change');
+  assert.equal(store.enabled, false);
+  assert.equal(elements.get('scratchpadPaused').hidden, false);
+  assert.equal(elements.get('stat').textContent, 'Paused · Keyboard off');
+
+  // Click Resume typing button
+  await elements.get('resumeTyping').dispatch('click');
+  assert.equal(elements.get('enabled').checked, true);
+  assert.equal(store.enabled, true);
+  assert.equal(elements.get('scratchpadPaused').hidden, true);
+  assert.equal(elements.get('dot').className, 'dot ok');
+  assert.equal(elements.get('stat').textContent, 'Ready');
 });
 
 test('popup chatKeep defaults to true, respects stored false, persists changes, and sends tlm:setChatKeep', async () => {

@@ -201,6 +201,9 @@ function renderShortcut(el, shortcut) {
   });
 }
 const WEB_WRITER_URL = 'https://nikithamal.github.io/transliteration/';
+const SHORTCUTS_URL = 'chrome://extensions/shortcuts';
+const CANVAS_BANNER_ACTIVE_BODY = 'Direct typing in the document body isn’t supported. Type in the scratchpad below and copy, or open Web Writer.';
+const CANVAS_BANNER_PAUSED_BODY = 'Direct typing in the document body isn’t supported. Resume typing to use the scratchpad below, or open Web Writer.';
 const SCRATCHPAD_STORAGE_KEY = 'scratchpadDraft';
 const DRAFT_SAVE_DEBOUNCE_MS = 200;
 
@@ -328,6 +331,13 @@ const LANG_COPY = {
   let engineState = 'starting';
   let engineError = '';
   const paintStatus = () => {
+    const paused = !$('enabled').checked;
+    const pausedNotice = $('scratchpadPaused');
+    if (pausedNotice) pausedNotice.hidden = !paused;
+    const bannerBody = $('canvasBannerBody');
+    if (bannerBody && workspaceApp) {
+      bannerBody.textContent = paused ? CANVAS_BANNER_PAUSED_BODY : CANVAS_BANNER_ACTIVE_BODY;
+    }
     if (engineState === 'starting') {
       $('dot').className = 'dot';
       $('stat').textContent = 'Starting model…';
@@ -487,6 +497,20 @@ const LANG_COPY = {
     openBtn.addEventListener('click', () => {
       if (chrome.tabs && typeof chrome.tabs.create === 'function') chrome.tabs.create({ url: WEB_WRITER_URL });
       else window.open(WEB_WRITER_URL, '_blank', 'noopener');
+    });
+  }
+  const openShortcutsBtn = $('openShortcuts');
+  if (openShortcutsBtn) {
+    openShortcutsBtn.addEventListener('click', () => {
+      if (chrome.tabs && typeof chrome.tabs.create === 'function') chrome.tabs.create({ url: SHORTCUTS_URL });
+    });
+  }
+  const resumeBtn = $('resumeTyping');
+  if (resumeBtn) {
+    resumeBtn.addEventListener('click', async () => {
+      $('enabled').checked = true;
+      await save();
+      if (tryEl) tryEl.focus({ preventScroll: true });
     });
   }
 
