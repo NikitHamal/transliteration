@@ -234,7 +234,7 @@ test('extension entry points load engine/guard.js before content.js', () => {
   assert.ok(mContentIdx > mGuardIdx, 'manifest must load engine/guard.js before content.js');
 
   const bg = fs.readFileSync(path.join(ROOT, 'extension/background.js'), 'utf8');
-  assert.match(bg, /CONTENT_SCRIPTS\s*=\s*\[\s*'engine\/guard\.js'\s*,\s*'engine\/keyboard-data\.js'\s*,\s*'engine\/compose-context\.js'\s*,\s*'content\.js'\s*\]/);
+  assert.match(bg, /CONTENT_SCRIPTS\s*=\s*\[\s*'engine\/guard\.js'\s*,\s*'engine\/keyboard-data\.js'\s*,\s*'engine\/compose-context\.js'\s*,\s*'engine\/tools\.js'\s*,\s*'content\.js'\s*\]/);
   assert.doesNotMatch(bg, /files:\s*\[\s*'content\.js'\s*\]/);
 
   const popup = fs.readFileSync(path.join(ROOT, 'extension/popup.html'), 'utf8');
