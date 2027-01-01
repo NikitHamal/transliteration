@@ -239,6 +239,7 @@ const FSM_OK: [(char, &str); 10] = [('^', "CV"), ('C', "CMHNXZV"), ('V', "CNXV")
 /// Devanagari orthotactic check: a beam result must be a well formed word.
 fn fsm_ok(w: &str) -> bool {
     let mut p = '^';
+    let mut prev_u = false;
     for c in w.chars() {
         let k = if "कखगघङचछजझञटठडढणतथदधनपफबभमयरलवशषसहळ".contains(c) {
             'C'
@@ -262,6 +263,14 @@ fn fsm_ok(w: &str) -> bool {
         let ok = FSM_OK.iter().find(|(a, _)| *a == p).is_some_and(|(_, s)| s.contains(k));
         if !ok {
             return false;
+        }
+        if c == 'उ' || c == 'ऊ' {
+            if prev_u {
+                return false;
+            }
+            prev_u = true;
+        } else if k != 'N' {
+            prev_u = false;
         }
         p = k;
     }
@@ -671,88 +680,7 @@ impl Hybrid {
     }
 
     fn canon(&self, n0: &str, kind: Kind, w: &str, lp: f64) -> String {
-        if kind == Kind::KeepComp || kind == Kind::Direct {
-            return n0.to_string();
-        }
-        let mut n = n0.to_string();
-        if n == "गरो" {
-            return "गाह्रो".to_string();
-        }
-        if w.contains("irahechh") || w.contains("irahex") {
-            for s in VERB_CHHU {
-                if let Some(rest) = n.strip_suffix(s) {
-                    if rest.ends_with("िरहे") {
-                        return format!("{rest}को {s}");
-                    }
-                    break;
-                }
-            }
-        }
-        let wl = w.to_lowercase();
-        if wl == "sorry" && n == "सोरी" {
-            return "सरी".to_string();
-        }
-        if n.ends_with("उन्छु") {
-            n = format!("{}उँछु", drop_last(&n, 4));
-        }
-        if let Some(rest) = n.strip_prefix("तपाईँ") {
-            return format!("तपाईं{rest}");
-        }
-        if n.starts_with("तपाई") && !n.starts_with("तपाईं") {
-            return format!("तपाईं{}", &n["तपाई".len()..]);
-        }
-        for s in ["र", "को", "का", "की", "कै", "न", "पछि", "मा", "छ", "थियो", ""] {
-            if let Some(rest) = n.strip_suffix(s) {
-                if let Some(head) = rest.strip_suffix("ये") {
-                    if head.chars().last().is_some_and(|c| "ािीुूगभआ".contains(c)) {
-                        let alt = format!("{head}ए{s}");
-                        if self.freq0(&alt) >= self.freq0(&n) {
-                            n = alt;
-                        }
-                        break;
-                    }
-                }
-            }
-        }
-        if n.ends_with("द्") {
-            let stem = drop_last(&n, 1);
-            if self.freq0(stem) >= 2.0 * self.freq0(&n) && self.freq0(stem) >= 200.0 {
-                n = stem.to_string();
-            }
-        }
-        if ["hru", "hrule", "hrulai", "hruko", "hruma", "hrubata"].iter().any(|x| wl.ends_with(x)) && n.chars().count() >= 5 && n.contains("हरु") {
-            const SUF: [&str; 12] = ["लाई", "मा", "को", "का", "की", "ले", "बाट", "सँग", "सित", "देखि", "सम्म", "प्रति"];
-            let mut from = 0;
-            while let Some(pos) = n[from..].find("हरु") {
-                let at = from + pos;
-                let rest = &n[at + "हरु".len()..];
-                if rest.is_empty() || SUF.contains(&rest) {
-                    n = format!("{}हरू{}", &n[..at], rest);
-                    break;
-                }
-                from = at + "हरु".len();
-            }
-        }
-        let has_nasal_cluster = {
-            let b: Vec<char> = wl.chars().collect();
-            b.windows(2).any(|p| p[0] == 'm' && "kgcjtdnpbsh".contains(p[1]))
-        };
-        if (["ii", "ee", "oo", "uu", "ng"].iter().any(|x| wl.contains(x)) || has_nasal_cluster) && lp > -1.8 {
-            return n;
-        }
-        if wl.contains("sh") && (n.contains('श') || n.contains('ष')) && lp > -1.2 {
-            return n;
-        }
-        if let Some(alt) = self.lex.snap(&hdkey(&n)) {
-            if alt != n {
-                if let Some(fa) = self.lex.freq(alt) {
-                    if fa as f64 >= self.p.snap_min && self.freq0(&n) < self.p.snap_ratio * fa as f64 {
-                        return alt.to_string();
-                    }
-                }
-            }
-        }
-        n
+        canon_with(&self.lex, &self.p, n0, kind, w, lp)
     }
 
     fn base(&self, f: f64) -> f64 {
@@ -1349,6 +1277,36 @@ mod tests {
     }
 
     #[test]
+    fn fsm_rejects_duplicate_independent_u_vowels() {
+        for bad in ["आउउँछु", "आउउँछौ", "गाउउँछु", "पाउउँछु", "आउउछु", "आउऊँछु", "आउँउछु", "आउंउछु"] {
+            assert!(!fsm_ok(bad), "fsm_ok should reject duplicate उ/ऊ in {bad}");
+        }
+        for good in ["आउँछु", "आउँछौ", "आउँछ", "आउछु", "गाउँछु", "पाउँछु", "आउ", "आए", "आआफ्नो", "खाइए", "उनी"] {
+            assert!(fsm_ok(good), "fsm_ok should accept valid {good}");
+        }
+    }
+
+    #[test]
+    fn canon_unchhu_does_not_duplicate_u() {
+        let lex = Lex::parse("आउँछु\t400\nपाउँछु\t400\nखाउँछु\t100\nलाउँछु\t100\nगाउँछु\t100\n");
+        let p = Params::from(&HashMap::new());
+        for (bad, want) in [
+            ("आउन्छु", "आउँछु"),
+            ("पाउन्छु", "पाउँछु"),
+            ("खाउन्छु", "खाउँछु"),
+            ("लाउन्छु", "लाउँछु"),
+            ("गाउन्छु", "गाउँछु"),
+            ("उन्छु", "उँछु"),
+        ] {
+            assert_eq!(
+                canon_with(&lex, &p, bad, Kind::Beam, "auxu", -99.0),
+                want,
+                "canon_with({bad:?})"
+            );
+        }
+    }
+
+    #[test]
     fn shared_chat_parity_fixture() {
         let fixture = include_str!("../../../../tests/chat_parity_cases.json");
         let base_keep = parse_str_array(fixture, "base_keep");
@@ -1902,6 +1860,92 @@ fn keeps_latin_with(
         return k.chars().count() <= 4 || !k.bytes().any(|b| matches!(b, b'a' | b'e' | b'i' | b'o' | b'u'));
     }
     false
+}
+
+fn canon_with(lex: &Lex, p: &Params, n0: &str, kind: Kind, w: &str, lp: f64) -> String {
+    if kind == Kind::KeepComp || kind == Kind::Direct {
+        return n0.to_string();
+    }
+    let freq0 = |s: &str| lex.freq(s).unwrap_or(0) as f64;
+    let mut n = n0.to_string();
+    if n == "गरो" {
+        return "गाह्रो".to_string();
+    }
+    if w.contains("irahechh") || w.contains("irahex") {
+        for s in VERB_CHHU {
+            if let Some(rest) = n.strip_suffix(s) {
+                if rest.ends_with("िरहे") {
+                    return format!("{rest}को {s}");
+                }
+                break;
+            }
+        }
+    }
+    let wl = w.to_lowercase();
+    if wl == "sorry" && n == "सोरी" {
+        return "सरी".to_string();
+    }
+    if let Some(stem) = n.strip_suffix("उन्छु") {
+        n = format!("{stem}उँछु");
+    }
+    if let Some(rest) = n.strip_prefix("तपाईँ") {
+        return format!("तपाईं{rest}");
+    }
+    if n.starts_with("तपाई") && !n.starts_with("तपाईं") {
+        return format!("तपाईं{}", &n["तपाई".len()..]);
+    }
+    for s in ["र", "को", "का", "की", "कै", "न", "पछि", "मा", "छ", "थियो", ""] {
+        if let Some(rest) = n.strip_suffix(s) {
+            if let Some(head) = rest.strip_suffix("ये") {
+                if head.chars().last().is_some_and(|c| "ािीुूगभआ".contains(c)) {
+                    let alt = format!("{head}ए{s}");
+                    if freq0(&alt) >= freq0(&n) {
+                        n = alt;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    if n.ends_with("द्") {
+        let stem = drop_last(&n, 1);
+        if freq0(stem) >= 2.0 * freq0(&n) && freq0(stem) >= 200.0 {
+            n = stem.to_string();
+        }
+    }
+    if ["hru", "hrule", "hrulai", "hruko", "hruma", "hrubata"].iter().any(|x| wl.ends_with(x)) && n.chars().count() >= 5 && n.contains("हरु") {
+        const SUF: [&str; 12] = ["लाई", "मा", "को", "का", "की", "ले", "बाट", "सँग", "सित", "देखि", "सम्म", "प्रति"];
+        let mut from = 0;
+        while let Some(pos) = n[from..].find("हरु") {
+            let at = from + pos;
+            let rest = &n[at + "हरु".len()..];
+            if rest.is_empty() || SUF.contains(&rest) {
+                n = format!("{}हरू{}", &n[..at], rest);
+                break;
+            }
+            from = at + "हरु".len();
+        }
+    }
+    let has_nasal_cluster = {
+        let b: Vec<char> = wl.chars().collect();
+        b.windows(2).any(|pair| pair[0] == 'm' && "kgcjtdnpbsh".contains(pair[1]))
+    };
+    if (["ii", "ee", "oo", "uu", "ng"].iter().any(|x| wl.contains(x)) || has_nasal_cluster) && lp > -1.8 {
+        return n;
+    }
+    if wl.contains("sh") && (n.contains('श') || n.contains('ष')) && lp > -1.2 {
+        return n;
+    }
+    if let Some(alt) = lex.snap(&hdkey(&n)) {
+        if alt != n {
+            if let Some(fa) = lex.freq(alt) {
+                if fa as f64 >= p.snap_min && freq0(&n) < p.snap_ratio * fa as f64 {
+                    return alt.to_string();
+                }
+            }
+        }
+    }
+    n
 }
 
 fn is_english_contraction(norm: &str) -> bool {
