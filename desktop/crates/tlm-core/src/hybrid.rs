@@ -507,6 +507,26 @@ impl Hybrid {
                 .collect();
             keys.extend(extra);
         }
+        if rl.len() >= 4 && rl.ends_with("am") {
+            let ka = rkey(&format!("{}aun", &rl[..rl.len() - 2]));
+            if !ka.is_empty() && !keys.contains(&ka) {
+                keys.push(ka.clone());
+            }
+            if ka.ends_with('n') && ka.len() > 1 {
+                let kn = ka[..ka.len() - 1].to_string();
+                if !keys.contains(&kn) {
+                    keys.push(kn);
+                }
+            }
+        }
+        if rl.len() >= 4 && rl.ends_with("em") {
+            for suf in ["yaun", "en"] {
+                let alt_k = rkey(&format!("{}{}", &rl[..rl.len() - 2], suf));
+                if !alt_k.is_empty() && !keys.contains(&alt_k) {
+                    keys.push(alt_k);
+                }
+            }
+        }
         for kk in &keys {
             for (w, freq) in self.lex.full_with_freq(kk).take(p.n_full) {
                 if seen.insert(w.to_string()) {
@@ -516,6 +536,26 @@ impl Hybrid {
             for (w, freq) in self.lex.nn_with_freq(&nokey(kk)).take(p.n_nn) {
                 if seen.insert(w.to_string()) {
                     out.push((w.to_string(), Kind::LexNn, freq as f64));
+                }
+            }
+        }
+        if rl.len() >= 5 && rl.ends_with("nus") {
+            let nk = rkey(&format!("{}nuhos", &rl[..rl.len() - 3]));
+            if !nk.is_empty() {
+                let mut nh_hits: Vec<(&str, u32)> = self.lex.full_with_freq(&nk).take(p.n_full).collect();
+                for (w, f) in self.lex.nn_with_freq(&nokey(&nk)).take(p.n_nn) {
+                    if !nh_hits.iter().any(|(hw, _)| *hw == w) {
+                        nh_hits.push((w, f));
+                    }
+                }
+                for (w, sf) in nh_hits {
+                    if let Some(stem) = w.strip_suffix("नुहोस्") {
+                        let cw = format!("{stem}नुस्");
+                        if seen.insert(cw.clone()) {
+                            let cf = self.lex.freq(&cw).unwrap_or(0).max(sf);
+                            out.push((cw, Kind::Lex, cf as f64));
+                        }
+                    }
                 }
             }
         }

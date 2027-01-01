@@ -10,6 +10,9 @@ export const JOIN_DEFAULT = ['ले', 'लाई', 'मा', 'बाट', 'द�
 export const normRoman = (w) => w.replace(/([a-zA-Z])\1{2,}/g, '$1');
 const ALT_EY_RE = /([bcdfghjklmnpqrstvwxz])ey(?=$|[bcdfghjklmnpqrstvwxz])/g;
 const ALT_AY_AE_RE = /([bcdfghjklmnpqrstvwxz])(?:ay|ae)$/;
+const ALT_AYERA_RE = /([bcdfghjklmnpqrstvwxz])ayera$/;
+const ALT_IYENA_RE = /([bcdfghjklmnpqrstvwxz])iyena(n?)$/;
+const ALT_NUBHAKO_RE = /nubhak([oai])$/;
 const ALT_CONS_W_RE = /([bcdfghjklmnpqrstvxz])w$/;
 const NEPALI_6_RE = /^(?:[A-Za-z]*6[aeiouAEIOUnN][A-Za-z']*|[A-Za-z]{2,}6)$/;
 const NEPALI_6_EXCL = new Set(['6am', 'ipv6']);
@@ -45,6 +48,7 @@ export function altRoman(w) {
   }
   if (a.length >= 4) {
     a = a.replace(/^ye(?=[a-z]{2})/, 'ya').replace(/^te(?=[sht])/, 'tya').replace(/vh?/g, 'bh').replace(/irakhe/, 'irahe').replaceAll('eo', 'yo');
+    a = a.replace(ALT_AYERA_RE, '$1aera').replace(ALT_IYENA_RE, '$1iena$2').replace(ALT_NUBHAKO_RE, 'nubhaek$1');
   }
   if (a.length >= 3) {
     a = a.replace(ALT_EY_RE, '$1e');
@@ -1085,9 +1089,35 @@ export class Transliterator {
     if (rl.endsWith('oo') && !rl.endsWith('ooo') && k.endsWith('u')) {
       for (const x of [...keys]) if (x.endsWith('u')) keys.push(x.slice(0, -1) + 'o');
     }
+    if (rl.length >= 4 && rl.endsWith('am')) {
+      const ka = rkey(rl.slice(0, -2) + 'aun');
+      if (ka && !keys.includes(ka)) keys.push(ka);
+      if (ka && ka.endsWith('n') && ka.length > 1 && !keys.includes(ka.slice(0, -1))) keys.push(ka.slice(0, -1));
+    }
+    if (rl.length >= 4 && rl.endsWith('em')) {
+      for (const altK of [rkey(rl.slice(0, -2) + 'yaun'), rkey(rl.slice(0, -2) + 'en')]) {
+        if (altK && !keys.includes(altK)) keys.push(altK);
+      }
+    }
     for (const kk of keys) {
       for (const w of (L.full.get(kk) || []).slice(0, P.n_full)) if (!out.has(w)) out.set(w, ['lex', L.freq.get(w)]);
       for (const w of (L.nn.get(nokey(kk)) || []).slice(0, P.n_nn)) if (!out.has(w)) out.set(w, ['lex_nn', L.freq.get(w)]);
+    }
+    if (rl.length >= 5 && rl.endsWith('nus')) {
+      const nk = rkey(rl.slice(0, -3) + 'nuhos');
+      if (nk) {
+        const nhHits = (L.full.get(nk) || []).slice(0, P.n_full);
+        for (const w of (L.nn.get(nokey(nk)) || []).slice(0, P.n_nn)) if (!nhHits.includes(w)) nhHits.push(w);
+        for (const w of nhHits) {
+          if (w.endsWith('नुहोस्')) {
+            const cw = w.slice(0, -'नुहोस्'.length) + 'नुस्';
+            if (!out.has(cw)) {
+              const sf = L.freq.get(w);
+              out.set(cw, ['lex', Math.max(L.freq.get(cw) || 0, sf)]);
+            }
+          }
+        }
+      }
     }
     for (const [sr, sd] of this.suf) {
       if (rl.endsWith(sr) && rl.length - sr.length >= 2) {
