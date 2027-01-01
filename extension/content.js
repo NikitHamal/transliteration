@@ -11,6 +11,8 @@
     alive: aliveNow,
     dispose: () => {
       offs.forEach((f) => f());
+      cancelSoft();
+      if (renderRaf) { cancelAnimationFrame(renderRaf); renderRaf = 0; }
       if (scrollRaf) { cancelAnimationFrame(scrollRaf); scrollRaf = 0; }
       endVkbDrag();
       try { host && host.remove(); toastHost && toastHost.remove(); vkbHost && vkbHost.remove(); mirrorDiv && mirrorDiv.remove(); } catch { /* gone */ }
@@ -315,7 +317,8 @@
   const MIRROR_PROPS = ['fontFamily', 'fontSize', 'fontWeight', 'fontStyle', 'letterSpacing', 'textTransform', 'wordSpacing', 'textIndent', 'paddingTop', 'paddingRight', 'paddingBottom', 'paddingLeft', 'borderTopWidth', 'borderRightWidth', 'borderBottomWidth', 'borderLeftWidth', 'boxSizing', 'lineHeight', 'tabSize'];
   let mirrorDiv = null, mirrorText = null, mirrorSpan = null;
   let mirrorEl = null, mirrorWidth = -1, mirrorLineHeight = 20, mirrorStyleDirty = true;
-  let scrollRaf = 0;
+  let scrollRaf = 0, renderRaf = 0, softT = 0;
+  const cancelSoft = () => { if (softT) { clearTimeout(softT); softT = 0; } };
   function ensureMirror() {
     if (!mirrorDiv) {
       mirrorDiv = document.createElement('div');
@@ -385,25 +388,28 @@
     const x = er.left + mirrorSpan.offsetLeft - el.scrollLeft, y = er.top + mirrorSpan.offsetTop - el.scrollTop, h = mirrorSpan.offsetHeight || mirrorLineHeight;
     return { left: x, top: y, bottom: y + h, right: x, width: 0, height: h };
   }
-  function positionBar() {
+  function positionBar(rect) {
     if (!st.el || !st.word || !barOpen()) return;
-    const r = caretRect(st.el), bw = barEl.offsetWidth, bh = barEl.offsetHeight;
+    const r = rect || caretRect(st.el), bw = barEl.offsetWidth, bh = barEl.offsetHeight;
     let x = Math.max(4, Math.min(r.left, innerWidth - bw - 4)), y = r.bottom + 6;
     if (y + bh > innerHeight - 4) y = Math.max(4, r.top - bh - 6);
     barEl.style.left = x + 'px'; barEl.style.top = y + 'px';
   }
   function schedulePosition() {
-    if (scrollRaf || !st.word || !barOpen()) return;
+    if (scrollRaf || renderRaf || !st.word || !barOpen()) return;
     scrollRaf = requestAnimationFrame(() => {
       scrollRaf = 0;
       positionBar();
     });
   }
-  function render() {
-    if (!S.bar || !st.el || !st.word) return hideBar();
+  function renderNow() {
+    if (!S.bar || !st.el || !st.word || (!st.cands.length && !st.loading)) return hideBar();
+    if (scrollRaf) { cancelAnimationFrame(scrollRaf); scrollRaf = 0; }
+    const rect = caretRect(st.el);
     ensureBar();
-    if (!st.cands.length) { barEl.innerHTML = `<div class="hint">${st.loading ? 'loading model…' : ''}</div>`; if (!st.loading) return hideBar(); }
-    else {
+    if (!st.cands.length) {
+      barEl.innerHTML = `<div class="hint">${st.loading ? 'loading model…' : ''}</div>`;
+    } else {
       st.sel = Math.min(st.sel, st.cands.length);
       const esc = (t) => t.replace(/&/g, '&amp;').replace(/</g, '&lt;');
       const n = st.cands.length;
@@ -411,10 +417,33 @@
         + `<span class="dv"></span><div class="c en${st.sel === n ? ' s' : ''}" data-i="${n}" title="Keep exactly as typed (English)"><span>${esc(st.word)}</span><i>Esc</i></div>`;
     }
     barEl.style.display = 'flex';
-    positionBar();
+    positionBar(rect);
   }
-  function hideBar() { if (scrollRaf) { cancelAnimationFrame(scrollRaf); scrollRaf = 0; } if (barEl) barEl.style.display = 'none'; }
-  const barOpen = () => !!(barEl && barEl.style.display === 'flex');
+  function scheduleRender() {
+    if (!S.bar || !st.el || !st.word || (!st.cands.length && !st.loading)) return hideBar();
+    if (renderRaf) return;
+    let ran = false;
+    const id = requestAnimationFrame(() => {
+      ran = true;
+      renderRaf = 0;
+      renderNow();
+    });
+    if (!ran) renderRaf = id;
+  }
+  function updateSelection() {
+    if (!S.bar || !st.el || !st.word) return hideBar();
+    if (renderRaf) return;
+    if (!barEl || typeof barEl.querySelectorAll !== 'function') { scheduleRender(); return; }
+    const chips = barEl.querySelectorAll('.c');
+    if (chips.length !== st.cands.length + 1) { scheduleRender(); return; }
+    for (let i = 0; i < chips.length; i++) chips[i].classList.toggle('s', i === st.sel);
+  }
+  function hideBar() {
+    if (renderRaf) { cancelAnimationFrame(renderRaf); renderRaf = 0; }
+    if (scrollRaf) { cancelAnimationFrame(scrollRaf); scrollRaf = 0; }
+    if (barEl) barEl.style.display = 'none';
+  }
+  const barOpen = () => !!((barEl && barEl.style.display === 'flex') || (renderRaf && S.bar && st.el && st.word));
 
   // ---------------------------------------------------------------- floating virtual keyboard (closed shadow root)
   let vkbHost = null, vkbRoot = null, vkbPanel = null, vkbPill = null, lastEditable = null;
@@ -780,7 +809,7 @@
   let busy = false; const kq = [];                  // keys typed while an async commit is in flight are replayed in order
   let barClick = false, barClickT = 0;
   const race = (p, ms) => Promise.race([p, new Promise((r) => setTimeout(() => r(null), ms))]);
-  function clear() { st.word = ''; st.cands = []; st.sel = 0; st.selMoved = false; st.seq++; hideBar(); }
+  function clear() { cancelSoft(); st.word = ''; st.cands = []; st.sel = 0; st.selMoved = false; st.seq++; hideBar(); }
   function active() { return S.enabled && !siteOff(); }
 
   async function refresh(el) {
@@ -804,21 +833,21 @@
       const next = rank(word, ctxHit);
       const englishSelected = st.cands.length > 0 && st.sel >= st.cands.length;
       st.cands = next; st.sel = englishSelected ? next.length : Math.min(st.sel, next.length); st.loading = false;
-      render();
+      scheduleRender();
       return;
     }
     let plain = hit || null;
     if (hit) {
       st.cands = rank(word, hit); st.sel = Math.min(st.sel, st.cands.length); st.loading = false;
-      render();
+      scheduleRender();
     } else {
-      if (S.bar) render();
+      if (S.bar) scheduleRender();
       const pend = candidatesFor(word); st.pending = pend;
       const c = await pend;
       if (seq !== st.seq || lang !== S.lang) return;                 // a newer keystroke superseded this request
       st.loading = false;
       if (c) { plain = c; st.cands = rank(word, c); st.sel = Math.min(st.sel, st.cands.length); } else { st.cands = []; }
-      render();
+      scheduleRender();
     }
     if (!plain || !plain.length || !ctxKey) return;
     const better = await contextCandidatesFor(word, ctxKey, plain);
@@ -829,7 +858,7 @@
     const englishSelected = st.cands.length > 0 && st.sel >= st.cands.length;
     st.cands = next;
     st.sel = englishSelected ? next.length : Math.min(st.sel, next.length);
-    render();
+    scheduleRender();
   }
 
   function canJoinBefore(el, beforeWord, w, c) {
@@ -993,7 +1022,7 @@
       st.sel = (st.sel + (next ? 1 : st.cands.length)) % (st.cands.length + 1);
       st.selMoved = true;
       if (st.sel === st.cands.length) st.converted = false;
-      render(); return;
+      updateSelection(); return;
     }
     if (ready && k === '0' && barOpen()) { e.preventDefault(); e.stopImmediatePropagation(); pick(st.cands.length); return; }
     if (k === 'Escape') {            // keep what was typed (English). Swallowed so chat apps (WhatsApp Web: Esc = close chat) never see it.
@@ -1019,6 +1048,7 @@
   on('input', (e) => {
     const el = editableOf(composedTarget(e));
     if (el && !e.isComposing && !busy) {
+      cancelSoft();
       const before = textBeforeCaret(el);
       if (st.last && (st.last.el !== el || !matchOut(el, before, st.last.out))) st.last = null;
       lastInputEl = el;
@@ -1027,8 +1057,7 @@
     }
   }, true);
   let escHeld = false;
-  let softT = 0;
-  const soft = (el) => { clearTimeout(softT); softT = setTimeout(() => { if (!busy && el.isConnected) refresh(el); }, 16); };
+  const soft = (el) => { cancelSoft(); softT = setTimeout(() => { softT = 0; if (!busy && el.isConnected) refresh(el); }, 16); };
   on('beforeinput', (e) => { if (e.isComposing || busy) return; const el = editableOf(composedTarget(e)); if (el && !isVal(el)) soft(el); }, true);
   on('compositionend', (e) => { const el = editableOf(composedTarget(e)); if (el && !busy) soft(el); }, true);
   on('keyup', (e) => { if (e.key === 'Escape' && escHeld) { escHeld = false; e.preventDefault(); e.stopImmediatePropagation(); } }, true);

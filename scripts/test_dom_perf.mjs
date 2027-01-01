@@ -192,7 +192,10 @@ class MockElement extends MockNode {
     this._hooks.onOffsetWidth?.(this);
     return this._offsetWidth;
   }
-  get offsetHeight() { return this._offsetHeight; }
+  get offsetHeight() {
+    this._hooks.onOffsetHeight?.(this);
+    return this._offsetHeight;
+  }
   get offsetLeft() { return this._offsetLeft; }
   get offsetTop() { return this._offsetTop; }
   setAttribute(k, v) {
@@ -640,7 +643,7 @@ test('write.js: caches paintMirror, coalesces paint/place in rAF, and updates on
 });
 
 /* ---------- 2. Tests for extension/content.js ---------- */
-function setupExtensionEnv() {
+function setupExtensionEnv(opts = {}) {
   const raf = createRafController();
   const winListeners = new Map();
   const docListeners = new Map();
@@ -649,14 +652,43 @@ function setupExtensionEnv() {
     createdDivs: 0,
     computedStyleCalls: 0,
     sendMessageCalls: 0,
+    candsRequests: 0,
     barInnerHTMLWrites: 0,
+    barOffsetWidthReads: 0,
+    barOffsetHeightReads: 0,
+    rectReads: 0,
     mirrorRemovals: 0,
   };
 
   let barElRef = null;
   const hooks = {
-    onInnerHTML(el) {
-      if (el === barElRef) metrics.barInnerHTMLWrites++;
+    onInnerHTML(el, v) {
+      if (el === barElRef || el.classList.contains('bar')) {
+        metrics.barInnerHTMLWrites++;
+        const html = String(v || '');
+        const chips = [];
+        const re = /<div class="([^"]+)" data-i="(\d+)"[^>]*>/g;
+        let m;
+        while ((m = re.exec(html))) {
+          const chip = new MockElement('div', hooks);
+          chip.className = m[1];
+          chip.dataset.i = m[2];
+          chips.push(chip);
+        }
+        el.replaceChildren(...chips);
+      }
+    },
+    onOffsetWidth(el) {
+      if (el === barElRef || el.classList.contains('bar')) metrics.barOffsetWidthReads++;
+    },
+    onOffsetHeight(el) {
+      if (el === barElRef || el.classList.contains('bar')) metrics.barOffsetHeightReads++;
+    },
+    onGetBoundingClientRect() {
+      metrics.rectReads++;
+    },
+    onGetClientRects() {
+      metrics.rectReads++;
     },
   };
 
@@ -836,6 +868,8 @@ function setupExtensionEnv() {
         lastError: null,
         sendMessage(msg, cb) {
           metrics.sendMessageCalls++;
+          if (msg.t === 'tlm:cands') metrics.candsRequests++;
+          if (opts.onMessage) { opts.onMessage(msg, cb); return; }
           if (msg.t === 'tlm:cands') cb({ cands: ['नमस्ते', 'नमस्कार'] });
           else if (msg.t === 'tlm:convert') cb({ out: `DEV(${msg.text})` });
           else if (msg.t === 'tlm:texttool') cb({ out: `TOOL[${msg.tool}](${msg.text})` });
@@ -892,6 +926,7 @@ test('extension/content.js: caches caret mirror, recopies styles lazily, and dis
   input1.value = 'n'; input1.selectionStart = input1.selectionEnd = 1;
   env.dispatchWin('input', makeEvent('input', { target: input1 }));
   await new Promise((r) => setTimeout(r, 10));
+  env.raf.flush();
 
   const divsAfterFirst = env.metrics.createdDivs;
   const stylesAfterFirst = env.metrics.computedStyleCalls;
@@ -900,10 +935,12 @@ test('extension/content.js: caches caret mirror, recopies styles lazily, and dis
   input1.value = 'na'; input1.selectionStart = input1.selectionEnd = 2;
   env.dispatchWin('input', makeEvent('input', { target: input1 }));
   await new Promise((r) => setTimeout(r, 10));
+  env.raf.flush();
 
   input1.value = 'nam'; input1.selectionStart = input1.selectionEnd = 3;
   env.dispatchWin('input', makeEvent('input', { target: input1 }));
   await new Promise((r) => setTimeout(r, 10));
+  env.raf.flush();
 
   assert.equal(env.metrics.createdDivs, divsAfterFirst, 'mirror div is reused across renders');
   assert.equal(env.metrics.computedStyleCalls, stylesAfterFirst, 'computed styles are not recopied for same element/width');
@@ -913,12 +950,14 @@ test('extension/content.js: caches caret mirror, recopies styles lazily, and dis
   input1.value = 'nama'; input1.selectionStart = input1.selectionEnd = 4;
   env.dispatchWin('input', makeEvent('input', { target: input1 }));
   await new Promise((r) => setTimeout(r, 10));
+  env.raf.flush();
   assert.equal(env.metrics.computedStyleCalls, stylesAfterFirst + 1, 'styles recopied when element width changes');
 
   // Switch focus to input2 -> styles recopied once
   input2.value = 'nepal'; input2.selectionStart = input2.selectionEnd = 5;
   env.dispatchWin('input', makeEvent('input', { target: input2 }));
   await new Promise((r) => setTimeout(r, 10));
+  env.raf.flush();
   assert.equal(env.metrics.computedStyleCalls, stylesAfterFirst + 2, 'styles recopied when focused element changes');
 
   // Window resize invalidates mirror styles
@@ -933,6 +972,7 @@ test('extension/content.js: caches caret mirror, recopies styles lazily, and dis
   input2.value = 'nepa'; input2.selectionStart = input2.selectionEnd = 4;
   env.dispatchWin('input', makeEvent('input', { target: input2 }));
   await new Promise((r) => setTimeout(r, 10));
+  env.raf.flush();
   assert.equal(env.metrics.computedStyleCalls, stylesBeforeBlur + 1, 'blur invalidates mirror styles');
 
   // Dispose removes cached mirror div
@@ -953,6 +993,7 @@ test('extension/content.js: deduplicates keyup after input, allows nav keys and 
   input.value = 'hello'; input.selectionStart = input.selectionEnd = 5;
   env.dispatchWin('input', makeEvent('input', { target: input }));
   await new Promise((r) => setTimeout(r, 10));
+  env.raf.flush();
   const barEl = env.captureBarEl();
   assert.ok(barEl, 'candidate bar created');
 
@@ -961,6 +1002,7 @@ test('extension/content.js: deduplicates keyup after input, allows nav keys and 
 
   env.dispatchWin('keyup', makeEvent('keyup', { target: input, key: 'o' }));
   await new Promise((r) => setTimeout(r, 10));
+  env.raf.flush();
   assert.equal(env.metrics.sendMessageCalls, sendsAfterInput, 'keyup after input with same prefix skipped refresh');
   assert.equal(env.metrics.barInnerHTMLWrites, innerHTMLWritesAfterInput, 'keyup after input did not re-render bar');
 
@@ -968,6 +1010,7 @@ test('extension/content.js: deduplicates keyup after input, allows nav keys and 
   input.value = 'world'; input.selectionStart = input.selectionEnd = 5;
   env.dispatchWin('keyup', makeEvent('keyup', { target: input, key: 'd' }));
   await new Promise((r) => setTimeout(r, 10));
+  env.raf.flush();
   assert.equal(env.metrics.sendMessageCalls, sendsAfterInput + 1, 'keyup without prior input runs refresh');
 
   // 3. Navigation key (Home / Backspace) ALWAYS runs refresh even if prefix matches
@@ -975,10 +1018,12 @@ test('extension/content.js: deduplicates keyup after input, allows nav keys and 
   input.value = 'worl'; input.selectionStart = input.selectionEnd = 4;
   env.dispatchWin('input', makeEvent('input', { target: input }));
   await new Promise((r) => setTimeout(r, 10));
+  env.raf.flush();
   const writesAfterBackInput = env.metrics.barInnerHTMLWrites;
   assert.ok(writesAfterBackInput > writesBeforeNav);
   env.dispatchWin('keyup', makeEvent('keyup', { target: input, key: 'Backspace' }));
   await new Promise((r) => setTimeout(r, 10));
+  env.raf.flush();
   assert.ok(env.metrics.barInnerHTMLWrites > writesAfterBackInput, 'Backspace keyup is allowed to run refresh');
 
   // 4. Scroll events are throttled via one rAF and do NOT rewrite barEl.innerHTML
@@ -1020,6 +1065,7 @@ test('extension/content.js: single open Shadow DOM input, textarea, and contente
     composedPath: () => [input, shadow, host, env.body, env.docRoot],
   }));
   await new Promise((r) => setTimeout(r, 10));
+  env.raf.flush();
 
   const barEl = env.captureBarEl();
   assert.ok(barEl, 'candidate bar created for shadow input');
@@ -1083,6 +1129,7 @@ test('extension/content.js: single open Shadow DOM input, textarea, and contente
     composedPath: () => [txt, ce, shadow, host, env.body, env.docRoot],
   }));
   await new Promise((r) => setTimeout(r, 10));
+  env.raf.flush();
   assert.equal(barEl.style.display, 'flex', 'candidate bar visible for shadow contenteditable');
   assert.equal(barEl.style.top, '228px', 'caretRect uses shadowRoot.getSelection() range rect (222 + 6)');
 
@@ -1143,12 +1190,14 @@ test('extension/content.js: nested open Shadow DOM (2 levels) resolves inner edi
   input.selectionStart = input.selectionEnd = 5;
   env.dispatchWin('keyup', makeEvent('keyup', { key: 'l', target: outerHost, composedPath: () => nestedPath(input) }));
   await new Promise((r) => setTimeout(r, 10));
+  env.raf.flush();
   const barEl = env.captureBarEl();
   assert.equal(barEl.style.display, 'flex', 'keyup resolves nested shadow input');
 
   // 2. click inside nested shadow input keeps bar open / refreshes
   env.dispatchWin('click', makeEvent('click', { target: outerHost, composedPath: () => nestedPath(input) }));
   await new Promise((r) => setTimeout(r, 10));
+  env.raf.flush();
   assert.equal(barEl.style.display, 'flex', 'click inside nested shadow input preserves candidate bar');
 
   // 3. compositionend resolves nested shadow input
@@ -1156,6 +1205,7 @@ test('extension/content.js: nested open Shadow DOM (2 levels) resolves inner edi
   input.selectionStart = input.selectionEnd = 9;
   env.dispatchWin('compositionend', makeEvent('compositionend', { target: outerHost, composedPath: () => nestedPath(input) }));
   await new Promise((r) => setTimeout(r, 30));
+  env.raf.flush();
   assert.equal(barEl.style.display, 'flex', 'compositionend resolves nested shadow input');
 
   // 4. Commit then focusin on a different nested element clears st.last so Backspace does not revert
@@ -1172,6 +1222,7 @@ test('extension/content.js: nested open Shadow DOM (2 levels) resolves inner edi
   innerShadow._selection = env.createMockSelection(ceText, 5, 5, { left: 40, top: 80, right: 40, bottom: 100, width: 0, height: 20 });
   env.dispatchWin('beforeinput', makeEvent('beforeinput', { target: outerHost, composedPath: () => [ceText, ...nestedPath(ce)] }));
   await new Promise((r) => setTimeout(r, 30));
+  env.raf.flush();
   assert.equal(barEl.style.display, 'flex', 'beforeinput resolves nested shadow contenteditable');
 
   // 6. Context menu: content:convertSelection in nested shadow contenteditable (uses deepActiveElement + selectionFor)
@@ -1217,6 +1268,170 @@ test('extension/content.js: nested open Shadow DOM (2 levels) resolves inner edi
   env.dispatchMessage({ t: 'content:convertSelection' });
   await new Promise((r) => setTimeout(r, 10));
   assert.equal(env.metrics.sendMessageCalls, sendsBeforeGuard, 'closed shadow root is ignored safely');
+
+  env.sandbox.window.__tlmKeyboard.dispose();
+});
+
+test('extension/content.js: cancels pending beforeinput timer on input/clear/dispose while keeping beforeinput-only fallback', async () => {
+  const pendingCbs = [];
+  const env = setupExtensionEnv({
+    onMessage(msg, cb) {
+      if (msg.t === 'tlm:cands') {
+        pendingCbs.push(() => cb({ cands: ['नमस्ते', 'नमस्कार'] }));
+        setTimeout(() => {
+          const fn = pendingCbs.shift();
+          if (fn) fn();
+        }, 25);
+        return;
+      }
+      cb({});
+    },
+  });
+  await new Promise((r) => setTimeout(r, 10));
+
+  const ce = new env.MockElement('div');
+  ce.isContentEditable = true;
+  const txt = new env.MockText('namaste');
+  ce.appendChild(txt);
+  env.body.appendChild(ce);
+  env.sandbox.document.activeElement = ce;
+  env.sandbox.getSelection = () => env.createMockSelection(txt, txt.data.length, txt.data.length, { left: 50, top: 100, right: 50, bottom: 120, width: 0, height: 20 });
+
+  // 1. Standard contenteditable keystroke: beforeinput followed by input -> softT canceled, only ONE refresh/lookup runs
+  env.dispatchWin('beforeinput', makeEvent('beforeinput', { target: ce }));
+  env.dispatchWin('input', makeEvent('input', { target: ce }));
+  await new Promise((r) => setTimeout(r, 45)); // past 16ms softT and 25ms async lookup
+  assert.equal(env.metrics.candsRequests, 1, 'beforeinput + input runs refresh() once without firing stale softT');
+  assert.equal(env.raf.pending, 1, 'single rAF scheduled for loading + candidate resolution');
+  env.raf.flush();
+  const barEl = env.captureBarEl();
+  assert.equal(barEl.style.display, 'flex');
+  assert.equal(env.metrics.barInnerHTMLWrites, 1, 'loading + candidate response coalesced into one bar write');
+
+  // 2. Custom contenteditable editor emitting beforeinput WITHOUT input -> 16ms fallback still fires
+  txt.data = 'nepal';
+  env.dispatchWin('beforeinput', makeEvent('beforeinput', { target: ce }));
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(env.metrics.candsRequests, 2, 'beforeinput without input still triggers 16ms soft() fallback');
+  env.raf.flush();
+  assert.equal(barEl.style.display, 'flex');
+
+  // 3. blur / clear() cancels pending beforeinput softT timer
+  txt.data = 'pokhara';
+  env.dispatchWin('beforeinput', makeEvent('beforeinput', { target: ce }));
+  env.dispatchWin('blur', makeEvent('blur', { target: ce }));
+  await new Promise((r) => setTimeout(r, 35));
+  assert.equal(env.metrics.candsRequests, 2, 'blur/clear() cancels pending softT timer');
+  assert.equal(barEl.style.display, 'none');
+
+  // 4. dispose() cancels pending beforeinput softT timer
+  txt.data = 'lalitpur';
+  env.dispatchWin('beforeinput', makeEvent('beforeinput', { target: ce }));
+  env.sandbox.window.__tlmKeyboard.dispose();
+  await new Promise((r) => setTimeout(r, 35));
+  assert.equal(env.metrics.candsRequests, 2, 'dispose() cancels pending softT timer');
+});
+
+test('extension/content.js: coalesces rapid renders into one rAF, cancels on hideBar, and toggles arrow selection in place', async () => {
+  const env = setupExtensionEnv();
+  await new Promise((r) => setTimeout(r, 10));
+
+  const input = new env.MockInput('input');
+  env.body.appendChild(input);
+  env.sandbox.document.activeElement = input;
+
+  // 1. Rapid candidate updates in the same frame coalesce to 1 barEl.innerHTML write and 1 layout pass
+  input.value = 'n'; input.selectionStart = input.selectionEnd = 1;
+  env.dispatchWin('input', makeEvent('input', { target: input }));
+  input.value = 'na'; input.selectionStart = input.selectionEnd = 2;
+  env.dispatchWin('input', makeEvent('input', { target: input }));
+  input.value = 'nam'; input.selectionStart = input.selectionEnd = 3;
+  env.dispatchWin('input', makeEvent('input', { target: input }));
+  await new Promise((r) => setTimeout(r, 10));
+
+  assert.equal(env.raf.pending, 1, 'rapid updates coalesce into one pending render rAF');
+  assert.equal(env.metrics.barInnerHTMLWrites, 0, 'no barEl.innerHTML writes before rAF flush');
+  assert.equal(env.metrics.barOffsetWidthReads, 0, 'no bar layout reads before rAF flush');
+
+  // 2. Fast ArrowRight before rAF flushes updates st.sel via barOpen() without scheduling extra rAF
+  const fastArrow = makeEvent('keydown', { key: 'ArrowRight', target: input });
+  env.dispatchWin('keydown', fastArrow);
+  assert.equal(fastArrow.defaultPrevented, true, 'ArrowRight intercepted while renderRaf is pending');
+  assert.equal(env.raf.pending, 1, 'still only one pending render rAF');
+  assert.equal(env.metrics.barInnerHTMLWrites, 0, 'no innerHTML write before flush');
+
+  env.raf.flush();
+  const barEl = env.captureBarEl();
+  assert.ok(barEl, 'bar created on rAF flush');
+  assert.equal(barEl.style.display, 'flex');
+  assert.equal(env.metrics.barInnerHTMLWrites, 1, 'all updates in frame coalesced into 1 barEl.innerHTML write');
+  assert.equal(env.metrics.barOffsetWidthReads, 1, 'bar offsetWidth read once on flush');
+  assert.equal(env.metrics.barOffsetHeightReads, 1, 'bar offsetHeight read once on flush');
+
+  const chips = barEl.querySelectorAll('.c');
+  assert.equal(chips.length, 3, '2 Devanagari candidates + 1 English Esc chip');
+  assert.equal(chips[0].classList.contains('s'), false);
+  assert.equal(chips[1].classList.contains('s'), true, 'fast ArrowRight selection reflected on first flush');
+  assert.equal(chips[2].classList.contains('s'), false);
+
+  // 3. Arrow-key navigation toggles .s in place with ZERO DOM rebuilds and ZERO layout reads
+  const writesBeforeArrow = env.metrics.barInnerHTMLWrites;
+  const owBeforeArrow = env.metrics.barOffsetWidthReads;
+  const ohBeforeArrow = env.metrics.barOffsetHeightReads;
+  const rectsBeforeArrow = env.metrics.rectReads;
+  const rafsBeforeArrow = env.raf.scheduled;
+  const chipRefs = chips.slice();
+
+  env.dispatchWin('keydown', makeEvent('keydown', { key: 'ArrowDown', target: input }));
+  assert.equal(chips[1].classList.contains('s'), false);
+  assert.equal(chips[2].classList.contains('s'), true, 'ArrowDown moved selection to English chip');
+
+  env.dispatchWin('keydown', makeEvent('keydown', { key: 'ArrowRight', target: input }));
+  assert.equal(chips[2].classList.contains('s'), false);
+  assert.equal(chips[0].classList.contains('s'), true, 'ArrowRight wrapped selection to first candidate');
+
+  env.dispatchWin('keydown', makeEvent('keydown', { key: 'ArrowUp', target: input }));
+  assert.equal(chips[0].classList.contains('s'), false);
+  assert.equal(chips[2].classList.contains('s'), true, 'ArrowUp wrapped selection back to English chip');
+
+  env.dispatchWin('keydown', makeEvent('keydown', { key: 'ArrowLeft', target: input }));
+  assert.equal(chips[2].classList.contains('s'), false);
+  assert.equal(chips[1].classList.contains('s'), true, 'ArrowLeft moved selection to second candidate');
+
+  assert.equal(env.metrics.barInnerHTMLWrites, writesBeforeArrow, 'arrow keys cause 0 barEl.innerHTML writes');
+  assert.equal(env.metrics.barOffsetWidthReads, owBeforeArrow, 'arrow keys cause 0 bar offsetWidth reads');
+  assert.equal(env.metrics.barOffsetHeightReads, ohBeforeArrow, 'arrow keys cause 0 bar offsetHeight reads');
+  assert.equal(env.metrics.rectReads, rectsBeforeArrow, 'arrow keys cause 0 caret/bounding rect reads');
+  assert.equal(env.raf.scheduled, rafsBeforeArrow, 'arrow keys schedule 0 rAFs');
+  assert.deepEqual(barEl.querySelectorAll('.c'), chipRefs, 'existing .c chip elements are reused in place');
+
+  // 4. hideBar() before rAF flushes cancels pending renderRaf so stale bar never paints
+  env.dispatchWin('keydown', makeEvent('keydown', { key: 'Escape', target: input }));
+  assert.equal(barEl.style.display, 'none');
+
+  const writesBeforeCancel = env.metrics.barInnerHTMLWrites;
+  input.value = 'nepal'; input.selectionStart = input.selectionEnd = 5;
+  env.dispatchWin('input', makeEvent('input', { target: input }));
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(env.raf.pending, 1, 'renderRaf pending before Escape');
+
+  env.dispatchWin('keydown', makeEvent('keydown', { key: 'Escape', target: input }));
+  assert.equal(env.raf.pending, 0, 'Escape -> hideBar() canceled pending renderRaf');
+  env.raf.flush();
+  assert.equal(env.metrics.barInnerHTMLWrites, writesBeforeCancel, 'canceled renderRaf never painted');
+  assert.equal(barEl.style.display, 'none', 'bar remains hidden');
+
+  // 5. Fast digit shortcut ('1') before rAF flushes still commits via barOpen() and cancels renderRaf
+  input.value = 'ghar'; input.selectionStart = input.selectionEnd = 4;
+  env.dispatchWin('input', makeEvent('input', { target: input }));
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(env.raf.pending, 1);
+
+  const pickEv = makeEvent('keydown', { key: '1', target: input });
+  env.dispatchWin('keydown', pickEv);
+  assert.equal(pickEv.defaultPrevented, true, 'digit 1 works while renderRaf is pending');
+  assert.equal(input.value, 'नमस्ते', 'digit 1 committed candidate 0');
+  assert.equal(env.raf.pending, 0, 'commit canceled pending renderRaf');
 
   env.sandbox.window.__tlmKeyboard.dispose();
 });
