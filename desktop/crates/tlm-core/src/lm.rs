@@ -1,6 +1,9 @@
 //! Compact skeleton-keyed Kneser-Ney stem-bigram LM (`subword_lm.tsv`).
 //! Mirrors `CompactLM` and `lmSkel` in `docs/tlm.js` for optional previous-word context scoring.
 
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
 const NASAL_FOLLOW: &str = "कखगघचछजझटठडढतथदधपफबभ";
 const BOS_ID: u32 = u32::MAX;
 const EMPTY_SLOT: u32 = 0;
@@ -319,6 +322,8 @@ pub struct CompactLM {
     unigrams: Vec<(f64, f64, f64)>,
     /// Pre-sized power-of-2 open-addressing `(pack_bigram(prev_id, curr_id), count)` table (`EMPTY_BIGRAM` sentinel).
     bigrams: Vec<(u64, f64)>,
+    /// Lazily-built inverted index `prev_id -> sorted Vec<(curr_id, count)>` for fast `bigrams_for` lookups.
+    by_prev: OnceLock<HashMap<u32, Vec<(u32, f64)>>>,
 }
 
 impl CompactLM {
@@ -438,7 +443,7 @@ impl CompactLM {
             }
         }
         suf.sort_by_key(|a| std::cmp::Reverse(a.1));
-        Self { n_total, n_bi, discount, suf, words, offs, index, unigrams, bigrams }
+        Self { n_total, n_bi, discount, suf, words, offs, index, unigrams, bigrams, by_prev: OnceLock::new() }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -543,6 +548,41 @@ impl CompactLM {
             }
         }
         l
+    }
+
+    /// Returns `(next_skel, count)` pairs following `prev_sk`, sorted by descending count then key.
+    pub fn bigrams_for(&self, prev_sk: &str) -> Vec<(&str, f64)> {
+        if self.is_empty() || prev_sk.is_empty() {
+            return Vec::new();
+        }
+        let Some(prev_id) = self.str_id(prev_sk) else {
+            return Vec::new();
+        };
+        let map = self.by_prev.get_or_init(|| {
+            let mut m: HashMap<u32, Vec<(u32, f64)>> = HashMap::new();
+            for &(k, v) in &self.bigrams {
+                if k == EMPTY_BIGRAM {
+                    continue;
+                }
+                let pid = (k >> 32) as u32;
+                let cid = ((k & 0xFFFF_FFFF) - 1) as u32;
+                m.entry(pid).or_default().push((cid, v));
+            }
+            m
+        });
+        let Some(entries) = map.get(&prev_id) else {
+            return Vec::new();
+        };
+        let mut items: Vec<(&str, f64)> = entries
+            .iter()
+            .map(|&(cid, v)| (arena_word(&self.words, &self.offs, cid), v))
+            .collect();
+        items.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.cmp(b.0))
+        });
+        items
     }
 }
 

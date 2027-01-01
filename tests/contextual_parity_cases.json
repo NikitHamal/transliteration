@@ -1,0 +1,136 @@
+{
+  "description": "Deterministic cross-runtime parity test vectors for JS (docs/tlm.js) and Rust (tlm-core).",
+  "rerank_cases": [
+    {
+      "name": "jana_right_modal",
+      "cands": [["जना", -2.0], ["जान", -3.8]],
+      "left": ["भोलि", "एयरपोर्ट"],
+      "right": "पर्छ",
+      "roman": "jana",
+      "expected_top1": "जान"
+    },
+    {
+      "name": "jana_left_quantifier",
+      "cands": [["जान", -2.0], ["जना", -3.2]],
+      "left": ["दुई"],
+      "right": null,
+      "roman": "jana",
+      "expected_top1": "जना"
+    },
+    {
+      "name": "pani_water_cold",
+      "cands": [["पनि", -1.5], ["पानी", -3.5]],
+      "left": ["चिसो"],
+      "right": null,
+      "roman": "pani",
+      "expected_top1": "पानी"
+    },
+    {
+      "name": "pani_also_pronoun",
+      "cands": [["पानी", -1.8], ["पनि", -3.0]],
+      "left": ["म"],
+      "right": null,
+      "roman": "pani",
+      "expected_top1": "पनि"
+    },
+    {
+      "name": "ful_flower_red",
+      "cands": [["फुल", -2.0], ["फूल", -3.5]],
+      "left": ["रातो"],
+      "right": null,
+      "roman": "ful",
+      "expected_top1": "फूल"
+    },
+    {
+      "name": "ful_egg_chicken",
+      "cands": [["फूल", -2.0], ["फुल", -3.5]],
+      "left": ["कुखुरा", "को"],
+      "right": null,
+      "roman": "ful",
+      "expected_top1": "फुल"
+    },
+    {
+      "name": "jun_moon_sky",
+      "cands": [["जुन", -1.8], ["जून", -3.5]],
+      "left": ["आकाशमा"],
+      "right": null,
+      "roman": "jun",
+      "expected_top1": "जून"
+    },
+    {
+      "name": "pura_complete_work",
+      "cands": [["पुरा", -2.0], ["पूरा", -3.2]],
+      "left": ["काम"],
+      "right": "भयो",
+      "roman": "pura",
+      "expected_top1": "पूरा"
+    },
+    {
+      "name": "tir_arrow_bow",
+      "cands": [["तिर", -1.8], ["तीर", -3.5]],
+      "left": ["धनुष", "र"],
+      "right": null,
+      "roman": "tir",
+      "expected_top1": "तीर"
+    },
+    {
+      "name": "ki_possessive_mother",
+      "cands": [["कि", -1.5], ["की", -3.5]],
+      "left": ["सीता"],
+      "right": "आमा",
+      "roman": "ki",
+      "expected_top1": "की"
+    },
+    {
+      "name": "khana_eat_modal",
+      "cands": [["खाना", -1.8], ["खान", -3.2]],
+      "left": ["खाना"],
+      "right": "पर्छ",
+      "roman": "khana",
+      "expected_top1": "खान"
+    },
+    {
+      "name": "basna_aroma_sweet",
+      "cands": [["बस्न", -1.5], ["बास्ना", -3.5]],
+      "left": ["मीठो"],
+      "right": "आयो",
+      "roman": "basna",
+      "expected_top1": "बास्ना"
+    },
+    {
+      "name": "empty_context_noop",
+      "cands": [["जना", -2.0], ["जान", -3.0]],
+      "left": [],
+      "right": null,
+      "roman": "jana",
+      "expected_top1": "जना"
+    }
+  ],
+  "ime_cases": [
+    {"input": "bholi airport jana parxa", "expected": "भोलि एयरपोर्ट जान पर्छ"},
+    {"input": "dui jana", "expected": "दुई जना"},
+    {"input": "tin jana", "expected": "तीन जना"},
+    {"input": "chiso pani", "expected": "चिसो पानी"},
+    {"input": "ma pani janxu", "expected": "म पनि जान्छु"},
+    {"input": "khana khana man lagyo", "expected": "खाना खान मन लाग्यो"},
+    {"input": "din dukhi", "expected": "दीन दुखी"},
+    {"input": "kukhura ko ful", "expected": "कुखुरा को फुल"},
+    {"input": "rato ful", "expected": "रातो फूल"},
+    {"input": "aakashma jun", "expected": "आकाशमा जून"},
+    {"input": "dhanush ra tir", "expected": "धनुष र तीर"},
+    {"input": "sita ki aama", "expected": "सित की आमा"},
+    {"input": "mitho basna aayo", "expected": "मीठो बास्ना आयो"},
+    {"input": "bro gmail pdf wifi", "expected": "bro gmail pdf wifi"},
+    {"input": "bidyarthiharuko tapaile", "expected": "विद्यार्थीहरूको तपाईंले"}
+  ],
+  "predict_next_cases": [
+    {"left": [], "expected": ["म", "यो", "आज"]},
+    {"left": ["नमस्ते"], "expected": ["कस्तो", "सञ्चै", "हजुर"]},
+    {"left": ["तपाईं"], "expected": ["कस्तो", "पनि", "आफ्नो"]},
+    {"left": ["चिसो"], "expected": ["पानी", "मौसम", "हावा"]},
+    {"left": ["दुई"], "expected": ["जना", "सय", "हजार"]},
+    {"left": ["जान"], "expected": ["पर्छ", "लागेको", "सक्छ"]},
+    {"left": ["रातो"], "expected": ["फूल", "रङ", "टीका"]},
+    {"left": ["आकाशमा"], "expected": ["जून", "तारा", "बादल"]}
+  ]
+}

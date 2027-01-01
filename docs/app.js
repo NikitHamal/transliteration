@@ -202,6 +202,9 @@ function makeWorkerProxy(profile) {
   return {
     profile,
     candidates: (word, opts = {}) => callWorker({ op: 'candidates', word, opts, channel: opts._ch || 'ime' }).then((r) => r || []),
+    suggestWithContext: (word, opts = {}) => callWorker({ op: 'suggestWithContext', word, opts, channel: opts._ch || 'ime-ctx' }).then((r) => r || []),
+    imeTransliterate: (text, opts = {}) => callWorker({ op: 'imeTransliterate', text, opts }).then((r) => r || ''),
+    predictNext: (leftContext, opts = {}) => callWorker({ op: 'predictNext', leftContext, opts, channel: opts._ch || 'ime-next' }).then((r) => r || []),
     analyze: (text, opts = {}) => callWorker({ op: 'analyze', text, opts, channel: opts._ch }).then((r) => r || []),
     transliterate: (text, opts = {}) => callWorker({ op: 'transliterate', text, opts }).then((r) => r || ''),
     setChatKeep: (enabled) => callWorker({ op: 'setChatKeep', enabled: Boolean(enabled) }),

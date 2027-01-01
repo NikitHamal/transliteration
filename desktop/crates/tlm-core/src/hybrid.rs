@@ -409,6 +409,10 @@ impl Hybrid {
         self.lm.is_some()
     }
 
+    pub(crate) fn lm(&self) -> Option<&CompactLM> {
+        self.lm.as_ref()
+    }
+
     pub fn has_freq_tab(&self) -> bool {
         self.freq_tab.is_some()
     }
