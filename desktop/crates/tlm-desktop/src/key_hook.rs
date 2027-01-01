@@ -148,7 +148,7 @@ impl Default for GrabController {
 pub fn is_accessibility_trusted() -> bool {
     #[cfg(target_os = "macos")]
     {
-        macos_tap::is_accessibility_trusted()
+        macos_grab::is_accessibility_trusted()
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -160,7 +160,7 @@ pub fn is_accessibility_trusted() -> bool {
 #[cfg(target_os = "macos")]
 #[allow(dead_code)]
 pub fn prompt_accessibility_trust() -> bool {
-    macos_tap::prompt_accessibility_trust()
+    macos_grab::prompt_accessibility_trust()
 }
 
 /// Runs the platform active key grabber loop on the current thread until shutdown or fatal error.
