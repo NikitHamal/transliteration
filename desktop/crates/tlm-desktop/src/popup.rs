@@ -4,7 +4,10 @@
 //! highlighting, using native platform text shaping (GDI on Windows, CoreText/AppKit on macOS,
 //! Pango/GTK3 on Linux) so Devanagari conjuncts and matras render accurately.
 
-use crate::caret::{caret_anchor, clamp_to_work_area, monitor_metrics_for, CaretAnchor, MonitorMetrics, WorkArea};
+use crate::caret::{
+    clamp_to_work_area, fast_fallback_anchor, monitor_metrics_for, CaretAnchor, MonitorMetrics,
+    RawCaretAnchor, SharedCaretState, WorkArea,
+};
 use std::sync::{Arc, Mutex};
 #[cfg(target_os = "linux")]
 use tao::dpi::{LogicalPosition, LogicalSize};
@@ -236,11 +239,115 @@ fn reconcile_linux_bounds(
     (final_pos, needs_reposition, bounds)
 }
 
+const DEFAULT_ANCHOR: CaretAnchor = CaretAnchor { x: 240, y: 240, line_height: 22 };
+const DEFAULT_METRICS: MonitorMetrics = MonitorMetrics {
+    work_area: WorkArea { left: 0, top: 0, right: 1920, bottom: 1080 },
+    scale_factor: 1.0,
+};
+
+/// Caches the resolved caret anchor and monitor metrics for the duration of an active
+/// preedit session so subsequent keystrokes and arrow/Tab/Page presses perform zero IPC.
+pub(crate) struct PopupAnchorCache {
+    caret: SharedCaretState,
+    session_anchor: Option<CaretAnchor>,
+    session_metrics: Option<MonitorMetrics>,
+    awaiting_fresh: bool,
+}
+
+impl PopupAnchorCache {
+    pub(crate) fn new(caret: SharedCaretState) -> Self {
+        Self {
+            caret,
+            session_anchor: None,
+            session_metrics: None,
+            awaiting_fresh: false,
+        }
+    }
+
+    /// Resolves `(CaretAnchor, MonitorMetrics)` for `CandidatePopup::show` without ever blocking
+    /// on remote accessibility/X11 IPC.
+    ///
+    /// - When `visible` is true and a session anchor is already cached, returns it immediately
+    ///   (zero caret IPC, zero monitor query).
+    /// - When starting a new popup display (`visible == false`), reads the in-memory
+    ///   `SharedCaretState` snapshot. If not yet fresh, schedules an async background refresh and
+    ///   uses the provisional cached anchor (same window) or fast local `fallback_fn`.
+    pub(crate) fn resolve_for_show(
+        &mut self,
+        visible: bool,
+        fallback_fn: impl FnOnce() -> Option<CaretAnchor>,
+        metrics_fn: impl FnOnce(CaretAnchor) -> Option<MonitorMetrics>,
+    ) -> (CaretAnchor, MonitorMetrics) {
+        if visible {
+            if let (Some(anchor), Some(metrics)) = (self.session_anchor, self.session_metrics) {
+                return (anchor, metrics);
+            }
+        }
+        let snap = self.caret.snapshot();
+        let anchor = if snap.fresh {
+            self.awaiting_fresh = false;
+            snap.raw
+                .map(RawCaretAnchor::resolve)
+                .or_else(fallback_fn)
+                .unwrap_or(DEFAULT_ANCHOR)
+        } else {
+            self.caret.ensure_refresh_in_flight();
+            self.awaiting_fresh = true;
+            snap.raw
+                .map(RawCaretAnchor::resolve)
+                .or_else(fallback_fn)
+                .unwrap_or(DEFAULT_ANCHOR)
+        };
+        let metrics = metrics_fn(anchor).unwrap_or(DEFAULT_METRICS);
+        self.session_anchor = Some(anchor);
+        self.session_metrics = Some(metrics);
+        (anchor, metrics)
+    }
+
+    /// Applies an asynchronous caret update if the popup is currently visible and awaiting a
+    /// fresh position for this preedit session. Returns `Some((anchor, metrics))` only when the
+    /// popup should be repositioned.
+    pub(crate) fn resolve_async_update(
+        &mut self,
+        visible: bool,
+        metrics_fn: impl FnOnce(CaretAnchor) -> Option<MonitorMetrics>,
+    ) -> Option<(CaretAnchor, MonitorMetrics)> {
+        if !visible || !self.awaiting_fresh {
+            return None;
+        }
+        let snap = self.caret.snapshot();
+        if !snap.fresh {
+            return None;
+        }
+        self.awaiting_fresh = false;
+        let new_anchor = snap.raw.map(RawCaretAnchor::resolve)?;
+        if self.session_anchor == Some(new_anchor) {
+            return None;
+        }
+        let metrics = metrics_fn(new_anchor).unwrap_or(DEFAULT_METRICS);
+        self.session_anchor = Some(new_anchor);
+        self.session_metrics = Some(metrics);
+        Some((new_anchor, metrics))
+    }
+
+    /// Clears the active session anchor when the popup hides and marks the shared caret snapshot
+    /// stale so the next preedit session will refresh asynchronously while retaining a provisional
+    /// fallback for the same window.
+    pub(crate) fn on_hide(&mut self) {
+        self.session_anchor = None;
+        self.session_metrics = None;
+        self.awaiting_fresh = false;
+        self.caret.mark_stale();
+    }
+}
+
 pub struct CandidatePopup {
     #[cfg(not(target_os = "macos"))]
     window: Window,
     visible: bool,
     bounds: SharedPopupBounds,
+    anchor_cache: PopupAnchorCache,
+    last_model: Option<PopupModel>,
     #[cfg(target_os = "linux")]
     ui: linux_ui::LinuxUi,
     #[cfg(target_os = "windows")]
@@ -253,6 +360,7 @@ impl CandidatePopup {
     pub fn new<T>(
         target: &EventLoopWindowTarget<T>,
         bounds: SharedPopupBounds,
+        caret: SharedCaretState,
         on_click: ClickCallback,
     ) -> Result<Self, String> {
         #[cfg(not(target_os = "macos"))]
@@ -284,6 +392,8 @@ impl CandidatePopup {
             window,
             visible: false,
             bounds,
+            anchor_cache: PopupAnchorCache::new(caret),
+            last_model: None,
             #[cfg(target_os = "linux")]
             ui,
             #[cfg(target_os = "windows")]
@@ -298,12 +408,29 @@ impl CandidatePopup {
             self.hide();
             return;
         }
-        let anchor = caret_anchor().unwrap_or(CaretAnchor { x: 240, y: 240, line_height: 22 });
-        let metrics = monitor_metrics_for(anchor).unwrap_or(MonitorMetrics {
-            work_area: WorkArea { left: 0, top: 0, right: 1920, bottom: 1080 },
-            scale_factor: 1.0,
-        });
+        let (anchor, metrics) = self.anchor_cache.resolve_for_show(
+            self.visible,
+            fast_fallback_anchor,
+            monitor_metrics_for,
+        );
+        self.last_model = Some(model.clone());
+        self.show_at(model, anchor, metrics);
+    }
 
+    /// Repositions the visible popup when the background caret watcher finishes resolving a fresh
+    /// anchor for the current preedit session.
+    pub fn on_caret_updated(&mut self) {
+        if let Some((anchor, metrics)) = self
+            .anchor_cache
+            .resolve_async_update(self.visible, monitor_metrics_for)
+        {
+            if let Some(model) = self.last_model.clone() {
+                self.show_at(&model, anchor, metrics);
+            }
+        }
+    }
+
+    fn show_at(&mut self, model: &PopupModel, anchor: CaretAnchor, metrics: MonitorMetrics) {
         #[cfg(target_os = "windows")]
         {
             let (phys_w, phys_h) = model.scaled_dimensions(metrics.scale_factor);
@@ -382,6 +509,8 @@ impl CandidatePopup {
         if let Ok(mut b) = self.bounds.lock() {
             *b = None;
         }
+        self.last_model = None;
+        self.anchor_cache.on_hide();
         if !self.visible {
             return;
         }
@@ -1536,5 +1665,151 @@ mod tests {
         assert_eq!(bounds2.y, 390);
         assert_eq!(bounds2.width, 456);
         assert_eq!(bounds2.height, 225);
+    }
+
+    #[test]
+    fn popup_anchor_cache_reuses_session_anchor_with_zero_ipc_on_keystrokes_and_arrows() {
+        use std::cell::Cell;
+
+        let (shared, rx) = SharedCaretState::new();
+        let initial_anchor = CaretAnchor { x: 420, y: 310, line_height: 22 };
+        shared.request_refresh();
+        let _ = rx.try_recv();
+        let snap_before = shared.snapshot();
+        assert!(!snap_before.fresh);
+        // Simulate background watcher completing before first show()
+        assert!(shared.publish(1, 0, Some(RawCaretAnchor::Logical(initial_anchor))));
+
+        let mut cache = PopupAnchorCache::new(shared.clone());
+        let fallback_calls = Cell::new(0usize);
+        let metrics_calls = Cell::new(0usize);
+        let custom_metrics = MonitorMetrics {
+            work_area: WorkArea { left: 0, top: 0, right: 2560, bottom: 1440 },
+            scale_factor: 1.5,
+        };
+
+        // First show (visible = false -> true): resolves fresh anchor + monitor metrics once.
+        let (anchor, metrics) = cache.resolve_for_show(
+            false,
+            || {
+                fallback_calls.set(fallback_calls.get() + 1);
+                None
+            },
+            |_| {
+                metrics_calls.set(metrics_calls.get() + 1);
+                Some(custom_metrics)
+            },
+        );
+        assert_eq!(anchor, initial_anchor);
+        assert_eq!(metrics, custom_metrics);
+        assert_eq!(fallback_calls.get(), 0);
+        assert_eq!(metrics_calls.get(), 1);
+        assert!(rx.try_recv().is_err(), "fresh snapshot should not trigger extra IPC");
+
+        // 15 subsequent keystrokes + arrow/Tab/Page presses while visible = true: ZERO IPC, ZERO monitor queries.
+        for _ in 0..15 {
+            let (a, m) = cache.resolve_for_show(
+                true,
+                || {
+                    fallback_calls.set(fallback_calls.get() + 1);
+                    None
+                },
+                |_| {
+                    metrics_calls.set(metrics_calls.get() + 1);
+                    Some(custom_metrics)
+                },
+            );
+            assert_eq!(a, initial_anchor);
+            assert_eq!(m, custom_metrics);
+        }
+        assert_eq!(fallback_calls.get(), 0);
+        assert_eq!(metrics_calls.get(), 1);
+        assert!(rx.try_recv().is_err());
+
+        // Hiding clears the session lock and marks the shared snapshot stale (retaining provisional anchor).
+        cache.on_hide();
+        let after_hide = shared.snapshot();
+        assert!(!after_hide.fresh);
+        assert_eq!(after_hide.raw, Some(RawCaretAnchor::Logical(initial_anchor)));
+    }
+
+    #[test]
+    fn popup_anchor_cache_uses_provisional_fallback_then_repositions_on_async_update() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        let (shared, rx) = SharedCaretState::new();
+        let quitting = Arc::new(AtomicBool::new(false));
+        let real_anchor = CaretAnchor { x: 640, y: 480, line_height: 24 };
+        let fallback_anchor = CaretAnchor { x: 100, y: 120, line_height: 22 };
+
+        let w_shared = shared.clone();
+        let w_quit = quitting.clone();
+        let watcher = std::thread::spawn(move || {
+            crate::caret::run_caret_watcher_loop(
+                w_shared,
+                rx,
+                &w_quit,
+                move || {
+                    // Simulate 25 ms slow AT-SPI2 / macOS AX IPC.
+                    std::thread::sleep(Duration::from_millis(25));
+                    Some(RawCaretAnchor::Logical(real_anchor))
+                },
+                || {},
+            );
+        });
+
+        let mut cache = PopupAnchorCache::new(shared.clone());
+
+        // First show while slow IPC has not yet finished must be instant (< 2 ms) using fast fallback.
+        let t0 = Instant::now();
+        let (a0, _) = cache.resolve_for_show(false, || Some(fallback_anchor), |_| None);
+        let first_show_elapsed = t0.elapsed();
+        assert_eq!(a0, fallback_anchor);
+        assert!(
+            first_show_elapsed < Duration::from_millis(2),
+            "first show must not block on 25 ms IPC; took {first_show_elapsed:?}"
+        );
+
+        // Simulate 10 keystrokes + 5 arrow presses while visible: all instant.
+        let t_updates = Instant::now();
+        for _ in 0..15 {
+            let (a, _) = cache.resolve_for_show(true, || Some(fallback_anchor), |_| None);
+            assert_eq!(a, fallback_anchor);
+        }
+        let updates_elapsed = t_updates.elapsed();
+        assert!(
+            updates_elapsed < Duration::from_millis(2),
+            "15 in-session popup updates must be sub-millisecond; took {updates_elapsed:?}"
+        );
+
+        // Wait for background watcher to complete, then verify async reposition snaps to real_anchor.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !shared.snapshot().fresh && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let reposition = cache.resolve_async_update(true, |_| None);
+        assert_eq!(reposition.map(|(a, _)| a), Some(real_anchor));
+
+        // Second async notification without new change is a no-op.
+        assert!(cache.resolve_async_update(true, |_| None).is_none());
+
+        // Subsequent in-session arrow press uses the updated real_anchor.
+        let (a_after, _) = cache.resolve_for_show(true, || Some(fallback_anchor), |_| None);
+        assert_eq!(a_after, real_anchor);
+
+        // Hard invalidation (focus/click) clears cached anchor so next session won't reuse old window.
+        cache.on_hide();
+        shared.invalidate();
+        assert_eq!(shared.snapshot().raw, None);
+
+        eprintln!(
+            "PopupAnchorCache with 25ms slow IPC: first_show={:?}, 15x_in_session_updates={:?}",
+            first_show_elapsed, updates_elapsed
+        );
+
+        quitting.store(true, Ordering::SeqCst);
+        shared.request_refresh();
+        watcher.join().unwrap();
     }
 }

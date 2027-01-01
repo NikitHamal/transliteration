@@ -1,11 +1,281 @@
 //! Queries active text caret screen coordinates and target monitor work-area bounds
 //! across Windows, macOS, and Linux, with active-window and pointer fallbacks.
+//!
+//! Slow remote-app IPC (Linux AT-SPI2 / X11, macOS Accessibility AX, Win32 foreground caret)
+//! runs on a dedicated background watcher thread (`tlm-caret-watch`) using persistent platform
+//! handles (`PlatformCaretBackend`) and publishes snapshots into `SharedCaretState`, so
+//! `CandidatePopup::show` never blocks the UI thread on remote IPC.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CaretAnchor {
     pub x: i32,
     pub y: i32,
     pub line_height: i32,
+}
+
+/// Raw caret geometry produced by the background caret watcher thread.
+///
+/// On Linux, AT-SPI2 and X11 return physical screen pixels; converting them to logical
+/// GTK/GDK coordinates is deferred to `RawCaretAnchor::resolve` on the UI thread so the
+/// background thread never touches non-thread-safe GTK/GDK APIs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RawCaretAnchor {
+    /// Already in the platform's popup coordinate space (Windows physical px, macOS logical pt).
+    #[cfg_attr(all(target_os = "linux", not(test)), allow(dead_code))]
+    Logical(CaretAnchor),
+    /// Linux AT-SPI2 text character extents in physical screen pixels.
+    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+    PhysicalCaret { x: i32, y: i32, height: i32 },
+    /// Linux AT-SPI2 focused component bounding box in physical screen pixels.
+    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+    PhysicalComponent { x: i32, y: i32, height: i32 },
+    /// Linux X11 `_NET_ACTIVE_WINDOW` screen geometry in physical screen pixels.
+    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+    PhysicalWindow { x: i32, y: i32, height: i32 },
+}
+
+impl RawCaretAnchor {
+    /// Resolves raw coordinates into a logical/platform-native `CaretAnchor`.
+    /// Must be called on the UI thread on Linux (where it queries GDK monitor scale).
+    pub fn resolve(self) -> CaretAnchor {
+        match self {
+            RawCaretAnchor::Logical(anchor) => anchor,
+            RawCaretAnchor::PhysicalCaret { x, y, height } => {
+                let sf = platform_scale_for_physical_point(x, y);
+                Self::resolve_caret_with_scale(x, y, height, sf)
+            }
+            RawCaretAnchor::PhysicalComponent { x, y, height } => {
+                let sf = platform_scale_for_physical_point(x, y);
+                Self::resolve_component_with_scale(x, y, height, sf)
+            }
+            RawCaretAnchor::PhysicalWindow { x, y, height } => {
+                let sf = platform_scale_for_physical_point(x, y);
+                Self::resolve_window_with_scale(x, y, height, sf)
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn resolve_with_scale(self, sf: i32) -> CaretAnchor {
+        let sf = sf.max(1);
+        match self {
+            RawCaretAnchor::Logical(anchor) => anchor,
+            RawCaretAnchor::PhysicalCaret { x, y, height } => {
+                Self::resolve_caret_with_scale(x, y, height, sf)
+            }
+            RawCaretAnchor::PhysicalComponent { x, y, height } => {
+                Self::resolve_component_with_scale(x, y, height, sf)
+            }
+            RawCaretAnchor::PhysicalWindow { x, y, height } => {
+                Self::resolve_window_with_scale(x, y, height, sf)
+            }
+        }
+    }
+
+    fn resolve_caret_with_scale(x: i32, y: i32, height: i32, sf: i32) -> CaretAnchor {
+        let sf = sf.max(1);
+        let lh = (height / sf).max(18);
+        CaretAnchor {
+            x: x / sf,
+            y: (y + height) / sf + 4,
+            line_height: lh,
+        }
+    }
+
+    fn resolve_component_with_scale(x: i32, y: i32, height: i32, sf: i32) -> CaretAnchor {
+        let sf = sf.max(1);
+        CaretAnchor {
+            x: x / sf + 8,
+            y: y / sf + (height / sf).min(40) + 4,
+            line_height: 22,
+        }
+    }
+
+    fn resolve_window_with_scale(x: i32, y: i32, height: i32, sf: i32) -> CaretAnchor {
+        let sf = sf.max(1);
+        let win_x = x / sf;
+        let win_y = y / sf;
+        let win_h = height / sf;
+        CaretAnchor {
+            x: win_x + 32,
+            y: (win_y + win_h - 96).max(win_y + 48),
+            line_height: 22,
+        }
+    }
+}
+
+fn platform_scale_for_physical_point(phys_x: i32, phys_y: i32) -> i32 {
+    #[cfg(target_os = "linux")]
+    {
+        linux_impl::gdk_scale_for_physical_point(phys_x, phys_y)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (phys_x, phys_y);
+        1
+    }
+}
+
+/// Snapshot of the cached caret position read from memory without blocking on OS IPC.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CaretSnapshot {
+    /// Last known raw anchor from the background watcher (`None` if invalidated or never queried).
+    pub raw: Option<RawCaretAnchor>,
+    /// True when the latest requested refresh has already completed (no newer invalidation or
+    /// preedit-start refresh is still in flight).
+    pub fresh: bool,
+    /// Monotonic counter bumped whenever the background watcher publishes a result.
+    pub revision: u64,
+}
+
+#[derive(Default)]
+struct CaretInner {
+    raw: Option<RawCaretAnchor>,
+    requested_gen: u64,
+    completed_gen: u64,
+    hard_epoch: u64,
+    revision: u64,
+}
+
+/// Thread-safe shared caret anchor cache paired with a bounded coalescing refresh channel
+/// (`capacity = 1`) so keystroke hooks and `CandidatePopup::show` never block on OS IPC.
+#[derive(Clone)]
+pub struct SharedCaretState {
+    inner: Arc<RwLock<CaretInner>>,
+    refresh_tx: SyncSender<()>,
+}
+
+impl SharedCaretState {
+    pub fn new() -> (Self, Receiver<()>) {
+        let (refresh_tx, refresh_rx) = mpsc::sync_channel(1);
+        (
+            Self {
+                inner: Arc::new(RwLock::new(CaretInner::default())),
+                refresh_tx,
+            },
+            refresh_rx,
+        )
+    }
+
+    /// Reads the latest cached caret snapshot from memory without performing any OS IPC.
+    pub fn snapshot(&self) -> CaretSnapshot {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        CaretSnapshot {
+            raw: guard.raw,
+            fresh: guard.completed_gen == guard.requested_gen && guard.revision > 0,
+            revision: guard.revision,
+        }
+    }
+
+    /// Soft-invalidates freshness while keeping the last anchor as a provisional fallback for the
+    /// same window, and wakes the background caret watcher to fetch a fresh position.
+    ///
+    /// Never blocks: repeated calls coalesce into the single bounded channel slot.
+    pub fn request_refresh(&self) {
+        {
+            let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+            guard.requested_gen = guard.requested_gen.wrapping_add(1);
+        }
+        let _ = self.refresh_tx.try_send(());
+    }
+
+    /// Ensures a background refresh is queued if the current snapshot is not already fresh.
+    /// Never blocks and avoids bumping `requested_gen` redundantly if a refresh is already pending.
+    pub fn ensure_refresh_in_flight(&self) {
+        let need_wake = {
+            let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+            if guard.completed_gen == guard.requested_gen {
+                if guard.revision == 0 || guard.raw.is_none() {
+                    guard.requested_gen = guard.requested_gen.wrapping_add(1);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                true
+            }
+        };
+        if need_wake {
+            let _ = self.refresh_tx.try_send(());
+        }
+    }
+
+    /// Marks the cached anchor stale without waking the background watcher (used when a preedit
+    /// session ends so the next session will refresh while retaining a provisional fallback).
+    pub fn mark_stale(&self) {
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        if guard.completed_gen == guard.requested_gen {
+            guard.requested_gen = guard.requested_gen.wrapping_add(1);
+        }
+    }
+
+    /// Hard invalidation on focus/window change or outside mouse click: clears the cached anchor
+    /// completely and advances `hard_epoch` so any in-flight IPC from the previous window is
+    /// discarded when it finishes.
+    pub fn invalidate(&self) {
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        guard.raw = None;
+        guard.hard_epoch = guard.hard_epoch.wrapping_add(1);
+        guard.requested_gen = guard.requested_gen.wrapping_add(1);
+    }
+
+    /// Captures `(requested_gen, hard_epoch)` before starting a background OS caret query.
+    fn begin_query(&self) -> (u64, u64) {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        (guard.requested_gen, guard.hard_epoch)
+    }
+
+    /// Publishes a completed background query result if no hard invalidation occurred in the
+    /// meantime. Returns `true` if the snapshot was updated.
+    pub(crate) fn publish(&self, query_gen: u64, query_epoch: u64, raw: Option<RawCaretAnchor>) -> bool {
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        if guard.hard_epoch != query_epoch {
+            // Focus changed or user clicked elsewhere while IPC was in flight; discard stale result.
+            return false;
+        }
+        guard.raw = raw;
+        guard.completed_gen = query_gen;
+        guard.revision = guard.revision.wrapping_add(1);
+        true
+    }
+}
+
+/// Runs the background caret watcher loop, coalescing refresh signals and executing all slow
+/// platform caret IPC off the UI thread.
+pub fn run_caret_watcher_loop<F>(
+    shared_caret: SharedCaretState,
+    refresh_rx: Receiver<()>,
+    quitting: &AtomicBool,
+    mut query_fn: F,
+    mut on_updated: impl FnMut(),
+) where
+    F: FnMut() -> Option<RawCaretAnchor>,
+{
+    let poll_timeout = Duration::from_millis(250);
+    while !quitting.load(Ordering::SeqCst) {
+        match refresh_rx.recv_timeout(poll_timeout) {
+            Ok(()) => {
+                if quitting.load(Ordering::SeqCst) {
+                    break;
+                }
+                let (query_gen, query_epoch) = shared_caret.begin_query();
+                let raw = query_fn();
+                if quitting.load(Ordering::SeqCst) {
+                    break;
+                }
+                if shared_caret.publish(query_gen, query_epoch, raw) {
+                    on_updated();
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
 }
 
 /// Usable monitor work-area rectangle `(left, top, right, bottom)` in the platform's
@@ -74,20 +344,20 @@ pub fn monitor_metrics_for(anchor: CaretAnchor) -> Option<MonitorMetrics> {
     }
 }
 
-/// Returns the best available screen anchor for the active caret, falling back to
-/// the active window or pointer position when the app does not expose caret coordinates.
-pub fn caret_anchor() -> Option<CaretAnchor> {
+/// Fast, local, non-blocking fallback anchor (pointer position) safe to call on the UI thread
+/// when no cached OS caret anchor is available yet. Never performs remote-app accessibility IPC.
+pub fn fast_fallback_anchor() -> Option<CaretAnchor> {
     #[cfg(target_os = "windows")]
     {
-        windows_impl::caret_anchor()
+        windows_impl::fast_fallback_anchor()
     }
     #[cfg(target_os = "macos")]
     {
-        macos_impl::caret_anchor()
+        macos_impl::fast_fallback_anchor()
     }
     #[cfg(target_os = "linux")]
     {
-        linux_impl::caret_anchor()
+        linux_impl::fast_fallback_anchor()
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     {
@@ -95,9 +365,40 @@ pub fn caret_anchor() -> Option<CaretAnchor> {
     }
 }
 
+/// Persistent per-thread platform caret query backend owned by `tlm-caret-watch`.
+#[cfg(target_os = "windows")]
+pub type PlatformCaretBackend = windows_impl::PlatformCaretBackend;
+#[cfg(target_os = "macos")]
+pub type PlatformCaretBackend = macos_impl::PlatformCaretBackend;
+#[cfg(target_os = "linux")]
+pub type PlatformCaretBackend = linux_impl::PlatformCaretBackend;
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+#[derive(Default)]
+pub struct PlatformCaretBackend;
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+impl PlatformCaretBackend {
+    pub fn query_raw(&mut self) -> Option<RawCaretAnchor> {
+        None
+    }
+}
+
+/// Returns the best available screen anchor for the active caret, falling back to
+/// the active window or pointer position when the app does not expose caret coordinates.
+///
+/// Note: Prefer `SharedCaretState` + `run_caret_watcher_loop` on UI paths so remote IPC
+/// never blocks the event loop.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn caret_anchor() -> Option<CaretAnchor> {
+    let mut backend = PlatformCaretBackend::default();
+    backend
+        .query_raw()
+        .map(RawCaretAnchor::resolve)
+        .or_else(fast_fallback_anchor)
+}
+
 #[cfg(target_os = "windows")]
 mod windows_impl {
-    use super::{CaretAnchor, MonitorMetrics, WorkArea};
+    use super::{CaretAnchor, MonitorMetrics, RawCaretAnchor, WorkArea};
     use crate::platform_ffi::windows::{HWND, RECT};
     use std::ffi::c_void;
 
@@ -229,6 +530,33 @@ mod windows_impl {
         }
     }
 
+    #[derive(Default)]
+    pub struct PlatformCaretBackend;
+
+    impl PlatformCaretBackend {
+        pub fn query_raw(&mut self) -> Option<RawCaretAnchor> {
+            caret_anchor().map(RawCaretAnchor::Logical)
+        }
+    }
+
+    pub fn fast_fallback_anchor() -> Option<CaretAnchor> {
+        // SAFETY: `POINT` is POD and `GetCursorPos` writes into it.
+        unsafe {
+            let mut cur = POINT::default();
+            if GetCursorPos(&mut cur) != 0 {
+                let scale = scale_at_point(cur.x, cur.y);
+                let dx = (12.0 * scale).round() as i32;
+                let dy = (22.0 * scale).round() as i32;
+                return Some(CaretAnchor {
+                    x: cur.x + dx,
+                    y: cur.y + dy,
+                    line_height: dy,
+                });
+            }
+        }
+        None
+    }
+
     pub fn caret_anchor() -> Option<CaretAnchor> {
         // SAFETY: All Win32 structs are properly initialized and sized.
         // All coordinates returned by ClientToScreen, GetWindowRect, and GetCursorPos are
@@ -318,7 +646,7 @@ mod windows_impl {
 
 #[cfg(target_os = "macos")]
 mod macos_impl {
-    use super::{CaretAnchor, MonitorMetrics, WorkArea};
+    use super::{CaretAnchor, MonitorMetrics, RawCaretAnchor, WorkArea};
     use std::ffi::c_void;
 
     type CFTypeRef = *const c_void;
@@ -438,34 +766,92 @@ mod macos_impl {
         }
     }
 
-    pub fn caret_anchor() -> Option<CaretAnchor> {
-        // SAFETY: All CF/AX objects are checked for null and released before returning.
-        unsafe {
-            let sys = AXUIElementCreateSystemWide();
-            if !sys.is_null() {
-                let k_focused = cf_str("AXFocusedUIElement");
-                let mut focused: CFTypeRef = std::ptr::null();
-                let err = AXUIElementCopyAttributeValue(sys, k_focused, &mut focused);
-                CFRelease(k_focused);
-                CFRelease(sys);
+    /// Persistent macOS Accessibility query backend owned by the background caret thread.
+    /// Reuses `AXUIElementCreateSystemWide()` and interned `CFStringRef` attribute keys
+    /// across queries instead of allocating/releasing them on every lookup.
+    pub struct PlatformCaretBackend {
+        sys: AXUIElementRef,
+        k_focused: CFStringRef,
+        k_range: CFStringRef,
+        k_bounds: CFStringRef,
+        k_pos: CFStringRef,
+        k_size: CFStringRef,
+        initialized: bool,
+    }
 
+    impl Default for PlatformCaretBackend {
+        fn default() -> Self {
+            Self {
+                sys: std::ptr::null(),
+                k_focused: std::ptr::null(),
+                k_range: std::ptr::null(),
+                k_bounds: std::ptr::null(),
+                k_pos: std::ptr::null(),
+                k_size: std::ptr::null(),
+                initialized: false,
+            }
+        }
+    }
+
+    impl Drop for PlatformCaretBackend {
+        fn drop(&mut self) {
+            // SAFETY: Each non-null CF/AX ref was created by this backend and is released once.
+            unsafe {
+                for ptr in [
+                    self.sys,
+                    self.k_focused,
+                    self.k_range,
+                    self.k_bounds,
+                    self.k_pos,
+                    self.k_size,
+                ] {
+                    if !ptr.is_null() {
+                        CFRelease(ptr);
+                    }
+                }
+            }
+        }
+    }
+
+    impl PlatformCaretBackend {
+        unsafe fn ensure_init(&mut self) -> bool {
+            if !self.initialized {
+                self.sys = AXUIElementCreateSystemWide();
+                self.k_focused = cf_str("AXFocusedUIElement");
+                self.k_range = cf_str("AXSelectedTextRange");
+                self.k_bounds = cf_str("AXBoundsForRange");
+                self.k_pos = cf_str("AXPosition");
+                self.k_size = cf_str("AXSize");
+                self.initialized = true;
+            }
+            !self.sys.is_null()
+                && !self.k_focused.is_null()
+                && !self.k_range.is_null()
+                && !self.k_bounds.is_null()
+                && !self.k_pos.is_null()
+                && !self.k_size.is_null()
+        }
+
+        pub fn query_raw(&mut self) -> Option<RawCaretAnchor> {
+            // SAFETY: All CF/AX objects are checked for null and released before returning.
+            unsafe {
+                if !self.ensure_init() {
+                    return None;
+                }
+                let mut focused: CFTypeRef = std::ptr::null();
+                let err = AXUIElementCopyAttributeValue(self.sys, self.k_focused, &mut focused);
                 if err == K_AX_ERROR_SUCCESS && !focused.is_null() {
                     // 1. Try exact caret bounds via AXSelectedTextRange + AXBoundsForRange
-                    let k_range = cf_str("AXSelectedTextRange");
                     let mut range: CFTypeRef = std::ptr::null();
-                    let r_err = AXUIElementCopyAttributeValue(focused, k_range, &mut range);
-                    CFRelease(k_range);
-
+                    let r_err = AXUIElementCopyAttributeValue(focused, self.k_range, &mut range);
                     if r_err == K_AX_ERROR_SUCCESS && !range.is_null() {
-                        let k_bounds = cf_str("AXBoundsForRange");
                         let mut bounds: CFTypeRef = std::ptr::null();
                         let b_err = AXUIElementCopyParameterizedAttributeValue(
                             focused,
-                            k_bounds,
+                            self.k_bounds,
                             range,
                             &mut bounds,
                         );
-                        CFRelease(k_bounds);
                         CFRelease(range);
 
                         if b_err == K_AX_ERROR_SUCCESS && !bounds.is_null() {
@@ -476,52 +862,67 @@ mod macos_impl {
                                 &mut rect as *mut CGRect as *mut c_void,
                             );
                             CFRelease(bounds);
-                            if ok != 0 && (rect.size.height > 0.0 || rect.origin.x != 0.0 || rect.origin.y != 0.0) {
+                            if ok != 0
+                                && (rect.size.height > 0.0
+                                    || rect.origin.x != 0.0
+                                    || rect.origin.y != 0.0)
+                            {
                                 CFRelease(focused);
                                 let lh = (rect.size.height as i32).max(18);
-                                return Some(CaretAnchor {
+                                return Some(RawCaretAnchor::Logical(CaretAnchor {
                                     x: rect.origin.x as i32,
                                     y: (rect.origin.y + rect.size.height) as i32 + 4,
                                     line_height: lh,
-                                });
+                                }));
                             }
                         }
                     }
 
                     // 2. Fallback: focused UI element frame (AXPosition + AXSize)
-                    let k_pos = cf_str("AXPosition");
-                    let k_size = cf_str("AXSize");
                     let mut pos_val: CFTypeRef = std::ptr::null();
                     let mut size_val: CFTypeRef = std::ptr::null();
-                    let p_ok = AXUIElementCopyAttributeValue(focused, k_pos, &mut pos_val) == K_AX_ERROR_SUCCESS;
-                    let s_ok = AXUIElementCopyAttributeValue(focused, k_size, &mut size_val) == K_AX_ERROR_SUCCESS;
-                    CFRelease(k_pos);
-                    CFRelease(k_size);
+                    let p_ok = AXUIElementCopyAttributeValue(focused, self.k_pos, &mut pos_val)
+                        == K_AX_ERROR_SUCCESS;
+                    let s_ok = AXUIElementCopyAttributeValue(focused, self.k_size, &mut size_val)
+                        == K_AX_ERROR_SUCCESS;
                     CFRelease(focused);
 
                     if p_ok && !pos_val.is_null() {
                         let mut pt = CGPoint::default();
                         let mut sz = CGSize::default();
-                        let got_p = AXValueGetValue(pos_val, K_AX_VALUE_CGPOINT_TYPE, &mut pt as *mut CGPoint as *mut c_void) != 0;
+                        let got_p = AXValueGetValue(
+                            pos_val,
+                            K_AX_VALUE_CGPOINT_TYPE,
+                            &mut pt as *mut CGPoint as *mut c_void,
+                        ) != 0;
                         CFRelease(pos_val);
                         if s_ok && !size_val.is_null() {
-                            let _ = AXValueGetValue(size_val, K_AX_VALUE_CGSIZE_TYPE, &mut sz as *mut CGSize as *mut c_void);
+                            let _ = AXValueGetValue(
+                                size_val,
+                                K_AX_VALUE_CGSIZE_TYPE,
+                                &mut sz as *mut CGSize as *mut c_void,
+                            );
                             CFRelease(size_val);
                         }
                         if got_p {
-                            return Some(CaretAnchor {
+                            return Some(RawCaretAnchor::Logical(CaretAnchor {
                                 x: pt.x as i32 + 8,
                                 y: (pt.y + sz.height.min(40.0)) as i32 + 4,
                                 line_height: 22,
-                            });
+                            }));
                         }
                     } else if s_ok && !size_val.is_null() {
                         CFRelease(size_val);
                     }
                 }
             }
+            None
+        }
+    }
 
-            // 3. Fallback: mouse pointer coordinates via CoreGraphics
+    pub fn fast_fallback_anchor() -> Option<CaretAnchor> {
+        // SAFETY: CoreGraphics mouse location query is local and does not perform remote AX IPC.
+        unsafe {
             let ev = CGEventCreate(std::ptr::null());
             if !ev.is_null() {
                 let pt = CGEventGetLocation(ev);
@@ -539,7 +940,7 @@ mod macos_impl {
 
 #[cfg(target_os = "linux")]
 mod linux_impl {
-    use super::{CaretAnchor, MonitorMetrics, WorkArea};
+    use super::{CaretAnchor, MonitorMetrics, RawCaretAnchor, WorkArea};
     use gtk::gdk::prelude::*;
     use std::ffi::{c_char, c_int, c_void};
     use std::sync::OnceLock;
@@ -566,7 +967,7 @@ mod linux_impl {
         })
     }
 
-    fn gdk_scale_for_physical_point(phys_x: i32, phys_y: i32) -> i32 {
+    pub(super) fn gdk_scale_for_physical_point(phys_x: i32, phys_y: i32) -> i32 {
         if !gtk::is_initialized() {
             return 1;
         }
@@ -596,8 +997,9 @@ mod linux_impl {
 
     /// Tier 1: Query focused AT-SPI2 caret or text-object extents via dynamically loaded `libatspi.so.0`.
     /// Fails open silently if AT-SPI2 is unavailable or traversal exceeds its time/node budget.
+    /// Returns physical screen pixels without touching GTK/GDK so it is safe to run off the UI thread.
     mod atspi {
-        use super::{c_char, c_int, c_void, gdk_scale_for_physical_point, CaretAnchor, Duration, Instant, OnceLock};
+        use super::{c_char, c_int, c_void, Duration, Instant, OnceLock, RawCaretAnchor};
 
         const RTLD_LAZY: c_int = 1;
         const ATSPI_COORD_TYPE_SCREEN: c_int = 0;
@@ -700,7 +1102,7 @@ mod linux_impl {
             has
         }
 
-        unsafe fn rect_from_focused(api: &AtspiApi, acc: *mut c_void) -> Option<CaretAnchor> {
+        unsafe fn rect_from_focused(api: &AtspiApi, acc: *mut c_void) -> Option<RawCaretAnchor> {
             // 1. Try exact caret character extents via AtspiText.
             let text = (api.get_text_iface)(acc);
             if !text.is_null() {
@@ -721,12 +1123,10 @@ mod linux_impl {
                             (api.g_free)(rect_ptr.cast());
                             if r.height > 0 && (r.x != 0 || r.y != 0) {
                                 (api.g_object_unref)(text);
-                                let sf = gdk_scale_for_physical_point(r.x, r.y);
-                                let lh = (r.height / sf).max(18);
-                                return Some(CaretAnchor {
-                                    x: r.x / sf,
-                                    y: (r.y + r.height) / sf + 4,
-                                    line_height: lh,
+                                return Some(RawCaretAnchor::PhysicalCaret {
+                                    x: r.x,
+                                    y: r.y,
+                                    height: r.height,
                                 });
                             }
                         }
@@ -749,11 +1149,10 @@ mod linux_impl {
                     let r = *rect_ptr;
                     (api.g_free)(rect_ptr.cast());
                     if r.width > 0 && r.height > 0 && (r.x != 0 || r.y != 0) {
-                        let sf = gdk_scale_for_physical_point(r.x, r.y);
-                        return Some(CaretAnchor {
-                            x: r.x / sf + 8,
-                            y: r.y / sf + (r.height / sf).min(40) + 4,
-                            line_height: 22,
+                        return Some(RawCaretAnchor::PhysicalComponent {
+                            x: r.x,
+                            y: r.y,
+                            height: r.height,
                         });
                     }
                 }
@@ -767,7 +1166,7 @@ mod linux_impl {
             depth: usize,
             visited: &mut usize,
             deadline: Instant,
-        ) -> Option<CaretAnchor> {
+        ) -> Option<RawCaretAnchor> {
             if depth > 14 || *visited >= 200 || Instant::now() >= deadline {
                 return None;
             }
@@ -810,7 +1209,7 @@ mod linux_impl {
             None
         }
 
-        pub fn focused_caret_anchor() -> Option<CaretAnchor> {
+        pub fn focused_caret_anchor_raw() -> Option<RawCaretAnchor> {
             let api = load_api()?;
             let deadline = Instant::now() + Duration::from_millis(20);
             let mut visited = 0usize;
@@ -865,58 +1264,131 @@ mod linux_impl {
         }
     }
 
-    /// Tier 2: Query the focused X11 `_NET_ACTIVE_WINDOW` screen geometry via `x11rb`.
-    pub(super) fn x11_active_window_anchor() -> Option<CaretAnchor> {
-        use x11rb::connection::Connection;
-        use x11rb::protocol::xproto::{AtomEnum, ConnectionExt};
-
-        std::env::var_os("DISPLAY")?;
-        let (conn, screen_num) = x11rb::rust_connection::RustConnection::connect(None).ok()?;
-        let root = conn.setup().roots.get(screen_num)?.root;
-        let active_atom = conn
-            .intern_atom(false, b"_NET_ACTIVE_WINDOW")
-            .ok()?
-            .reply()
-            .ok()?
-            .atom;
-        let reply = conn
-            .get_property(false, root, active_atom, AtomEnum::WINDOW, 0, 1)
-            .ok()?
-            .reply()
-            .ok()?;
-        if reply.value.len() < 4 {
-            return None;
-        }
-        let active_win =
-            u32::from_ne_bytes([reply.value[0], reply.value[1], reply.value[2], reply.value[3]]);
-        if active_win == 0 {
-            return None;
-        }
-        let geom = conn.get_geometry(active_win).ok()?.reply().ok()?;
-        if geom.width == 0 || geom.height == 0 {
-            return None;
-        }
-        let translated = conn
-            .translate_coordinates(active_win, root, 0, 0)
-            .ok()?
-            .reply()
-            .ok()?;
-        let phys_x = translated.dst_x as i32;
-        let phys_y = translated.dst_y as i32;
-        let sf = gdk_scale_for_physical_point(phys_x, phys_y);
-        let win_x = phys_x / sf;
-        let win_y = phys_y / sf;
-        let win_h = (geom.height as i32) / sf;
-
-        Some(CaretAnchor {
-            x: win_x + 32,
-            y: (win_y + win_h - 96).max(win_y + 48),
-            line_height: 22,
-        })
+    struct X11CaretConn {
+        conn: x11rb::rust_connection::RustConnection,
+        root: u32,
+        atom_active_window: u32,
     }
 
-    /// Tier 3: Pointer fallback via GDK seat.
-    fn pointer_anchor() -> Option<CaretAnchor> {
+    impl X11CaretConn {
+        /// Queries `_NET_ACTIVE_WINDOW` physical screen geometry over the persistent connection.
+        /// Returns `Err(())` only on transport/connection failure (signaling the caller to drop
+        /// and reconnect), and `Ok(None)` when no active window is available.
+        fn query_active_window(&self) -> Result<Option<RawCaretAnchor>, ()> {
+            use x11rb::errors::ReplyError;
+            use x11rb::protocol::xproto::{AtomEnum, ConnectionExt};
+
+            let reply = match self
+                .conn
+                .get_property(false, self.root, self.atom_active_window, AtomEnum::WINDOW, 0, 1)
+                .map_err(|_| ())?
+                .reply()
+            {
+                Ok(r) => r,
+                Err(ReplyError::ConnectionError(_)) => return Err(()),
+                Err(ReplyError::X11Error(_)) => return Ok(None),
+            };
+            if reply.value.len() < 4 {
+                return Ok(None);
+            }
+            let active_win = u32::from_ne_bytes([
+                reply.value[0],
+                reply.value[1],
+                reply.value[2],
+                reply.value[3],
+            ]);
+            if active_win == 0 {
+                return Ok(None);
+            }
+            let geom = match self
+                .conn
+                .get_geometry(active_win)
+                .map_err(|_| ())?
+                .reply()
+            {
+                Ok(g) => g,
+                Err(ReplyError::ConnectionError(_)) => return Err(()),
+                Err(ReplyError::X11Error(_)) => return Ok(None),
+            };
+            if geom.width == 0 || geom.height == 0 {
+                return Ok(None);
+            }
+            let translated = match self
+                .conn
+                .translate_coordinates(active_win, self.root, 0, 0)
+                .map_err(|_| ())?
+                .reply()
+            {
+                Ok(t) => t,
+                Err(ReplyError::ConnectionError(_)) => return Err(()),
+                Err(ReplyError::X11Error(_)) => return Ok(None),
+            };
+            Ok(Some(RawCaretAnchor::PhysicalWindow {
+                x: translated.dst_x as i32,
+                y: translated.dst_y as i32,
+                height: geom.height as i32,
+            }))
+        }
+    }
+
+    /// Persistent Linux caret query backend owned by the background caret thread.
+    /// Reuses a single X11 socket and `_NET_ACTIVE_WINDOW` atom across queries, and
+    /// reconnects automatically if the X11 connection drops.
+    #[derive(Default)]
+    pub struct PlatformCaretBackend {
+        x11: Option<X11CaretConn>,
+    }
+
+    impl PlatformCaretBackend {
+        fn connect_x11(&mut self) -> Option<&X11CaretConn> {
+            use x11rb::connection::Connection;
+            use x11rb::protocol::xproto::ConnectionExt;
+
+            if self.x11.is_some() {
+                return self.x11.as_ref();
+            }
+            std::env::var_os("DISPLAY")?;
+            let (conn, screen_num) = x11rb::rust_connection::RustConnection::connect(None).ok()?;
+            let root = conn.setup().roots.get(screen_num)?.root;
+            let active_atom = conn
+                .intern_atom(false, b"_NET_ACTIVE_WINDOW")
+                .ok()?
+                .reply()
+                .ok()?
+                .atom;
+            self.x11 = Some(X11CaretConn {
+                conn,
+                root,
+                atom_active_window: active_atom,
+            });
+            self.x11.as_ref()
+        }
+
+        /// Tier 2: Query the focused X11 `_NET_ACTIVE_WINDOW` physical screen geometry
+        /// over the persistent `x11rb` connection without touching GTK/GDK.
+        pub(super) fn x11_active_window_raw(&mut self) -> Option<RawCaretAnchor> {
+            let res = self.connect_x11()?.query_active_window();
+            match res {
+                Ok(anchor) => anchor,
+                Err(()) => {
+                    self.x11 = None;
+                    None
+                }
+            }
+        }
+
+        pub fn query_raw(&mut self) -> Option<RawCaretAnchor> {
+            atspi::focused_caret_anchor_raw().or_else(|| self.x11_active_window_raw())
+        }
+
+        #[cfg(test)]
+        pub(super) fn has_x11_connection(&self) -> bool {
+            self.x11.is_some()
+        }
+    }
+
+    /// Tier 3: Fast local pointer fallback via GDK seat (must be called on the UI thread).
+    pub fn fast_fallback_anchor() -> Option<CaretAnchor> {
         if !gtk::is_initialized() {
             return None;
         }
@@ -925,12 +1397,6 @@ mod linux_impl {
         let pointer = seat.pointer()?;
         let (_, x, y) = pointer.position();
         Some(CaretAnchor { x: x + 12, y: y + 22, line_height: 22 })
-    }
-
-    pub fn caret_anchor() -> Option<CaretAnchor> {
-        atspi::focused_caret_anchor()
-            .or_else(x11_active_window_anchor)
-            .or_else(pointer_anchor)
     }
 }
 
@@ -1051,5 +1517,215 @@ mod tests {
             right_monitor,
         );
         assert_eq!((x, y), (2400, 820 - 24 - 120 - 8));
+    }
+
+    #[test]
+    fn raw_caret_anchor_resolves_physical_coordinates_with_hidpi_scale() {
+        let logical = CaretAnchor { x: 300, y: 400, line_height: 20 };
+        assert_eq!(RawCaretAnchor::Logical(logical).resolve_with_scale(2), logical);
+
+        // AT-SPI2 physical caret extents at 1x and 2x HiDPI
+        assert_eq!(
+            RawCaretAnchor::PhysicalCaret { x: 600, y: 400, height: 44 }.resolve_with_scale(1),
+            CaretAnchor { x: 600, y: 448, line_height: 44 }
+        );
+        assert_eq!(
+            RawCaretAnchor::PhysicalCaret { x: 600, y: 400, height: 44 }.resolve_with_scale(2),
+            CaretAnchor { x: 300, y: 226, line_height: 22 }
+        );
+        // Line height clamps to minimum 18
+        assert_eq!(
+            RawCaretAnchor::PhysicalCaret { x: 200, y: 100, height: 10 }.resolve_with_scale(2),
+            CaretAnchor { x: 100, y: 59, line_height: 18 }
+        );
+
+        // AT-SPI2 component bounding box at 2x
+        assert_eq!(
+            RawCaretAnchor::PhysicalComponent { x: 400, y: 200, height: 120 }.resolve_with_scale(2),
+            CaretAnchor { x: 208, y: 144, line_height: 22 }
+        );
+
+        // X11 active window geometry at 2x
+        assert_eq!(
+            RawCaretAnchor::PhysicalWindow { x: 600, y: 400, height: 800 }.resolve_with_scale(2),
+            CaretAnchor { x: 332, y: 504, line_height: 22 }
+        );
+    }
+
+    #[test]
+    fn shared_caret_state_coalesces_refreshes_and_discards_stale_epoch_on_invalidation() {
+        let (shared, rx) = SharedCaretState::new();
+        let initial = shared.snapshot();
+        assert_eq!(initial.raw, None);
+        assert!(!initial.fresh);
+
+        // Rapid refresh requests never block and coalesce into 1 channel token.
+        for _ in 0..16 {
+            shared.request_refresh();
+        }
+        assert_eq!(rx.try_recv(), Ok(()));
+        assert!(rx.try_recv().is_err());
+
+        // Publish result for the current epoch.
+        let (q_gen, q_epoch) = shared.begin_query();
+        let anchor_a = RawCaretAnchor::Logical(CaretAnchor { x: 120, y: 220, line_height: 20 });
+        assert!(shared.publish(q_gen, q_epoch, Some(anchor_a)));
+        let snap = shared.snapshot();
+        assert_eq!(snap.raw, Some(anchor_a));
+        assert!(snap.fresh);
+
+        // Soft invalidation (mark_stale) retains provisional anchor while clearing freshness.
+        shared.mark_stale();
+        let stale = shared.snapshot();
+        assert_eq!(stale.raw, Some(anchor_a));
+        assert!(!stale.fresh);
+
+        // Start a query before a hard invalidation (focus switch / outside click).
+        let (stale_gen, stale_epoch) = shared.begin_query();
+        shared.invalidate();
+        let after_inv = shared.snapshot();
+        assert_eq!(after_inv.raw, None);
+        assert!(!after_inv.fresh);
+
+        // Late completion from the pre-invalidation epoch must be discarded.
+        let late_anchor = RawCaretAnchor::Logical(CaretAnchor { x: 999, y: 999, line_height: 20 });
+        assert!(!shared.publish(stale_gen, stale_epoch, Some(late_anchor)));
+        assert_eq!(shared.snapshot().raw, None);
+    }
+
+    #[test]
+    fn caret_watcher_loop_runs_slow_ipc_off_ui_thread_and_coalesces_bursts() {
+        use std::sync::atomic::AtomicUsize;
+        use std::time::Instant;
+
+        let (shared, rx) = SharedCaretState::new();
+        let quitting = Arc::new(AtomicBool::new(false));
+        let query_calls = Arc::new(AtomicUsize::new(0));
+        let updates = Arc::new(AtomicUsize::new(0));
+
+        let w_shared = shared.clone();
+        let w_quit = quitting.clone();
+        let w_calls = query_calls.clone();
+        let w_updates = updates.clone();
+        let handle = std::thread::spawn(move || {
+            run_caret_watcher_loop(
+                w_shared,
+                rx,
+                &w_quit,
+                move || {
+                    w_calls.fetch_add(1, Ordering::SeqCst);
+                    // Simulate slow 25 ms AT-SPI2 / macOS AX IPC.
+                    std::thread::sleep(Duration::from_millis(25));
+                    Some(RawCaretAnchor::Logical(CaretAnchor { x: 512, y: 384, line_height: 22 }))
+                },
+                move || {
+                    w_updates.fetch_add(1, Ordering::SeqCst);
+                },
+            );
+        });
+
+        // Fire a burst of 10 rapid refresh requests from the caller thread.
+        let t0 = Instant::now();
+        for _ in 0..10 {
+            shared.request_refresh();
+        }
+        let enqueue_elapsed = t0.elapsed();
+        assert!(
+            enqueue_elapsed < Duration::from_millis(2),
+            "request_refresh must never block on slow IPC; took {enqueue_elapsed:?}"
+        );
+
+        // Wait for watcher to finish publishing.
+        let wait_start = Instant::now();
+        while !shared.snapshot().fresh && wait_start.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(shared.snapshot().fresh);
+        assert_eq!(
+            shared.snapshot().raw,
+            Some(RawCaretAnchor::Logical(CaretAnchor { x: 512, y: 384, line_height: 22 }))
+        );
+        let total_queries = query_calls.load(Ordering::SeqCst);
+        assert!(
+            (1..=2).contains(&total_queries),
+            "expected 10 rapid refreshes to coalesce into 1..=2 IPC queries, got {total_queries}"
+        );
+        assert!(updates.load(Ordering::SeqCst) >= 1);
+
+        quitting.store(true, Ordering::SeqCst);
+        shared.request_refresh();
+        handle.join().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_persistent_x11_backend_reuses_socket_across_queries() {
+        use std::time::Instant;
+        use x11rb::connection::Connection;
+        use x11rb::protocol::xproto::{
+            AtomEnum, ConnectionExt, CreateWindowAux, PropMode, WindowClass,
+        };
+
+        if std::env::var_os("DISPLAY").is_none() {
+            return;
+        }
+        let Ok((conn, screen_num)) = x11rb::rust_connection::RustConnection::connect(None) else {
+            return;
+        };
+        let root = conn.setup().roots[screen_num].root;
+        let win = conn.generate_id().unwrap();
+        let aux = CreateWindowAux::new();
+        conn.create_window(0, win, root, 220, 160, 480, 320, 0, WindowClass::INPUT_OUTPUT, 0, &aux)
+            .unwrap();
+        conn.map_window(win).unwrap();
+        let active_atom = conn
+            .intern_atom(false, b"_NET_ACTIVE_WINDOW")
+            .unwrap()
+            .reply()
+            .unwrap()
+            .atom;
+        conn.change_property(
+            PropMode::REPLACE,
+            root,
+            active_atom,
+            AtomEnum::WINDOW,
+            32,
+            1,
+            &win.to_ne_bytes(),
+        )
+        .unwrap();
+        conn.flush().unwrap();
+
+        let mut backend = PlatformCaretBackend::default();
+        assert!(!backend.has_x11_connection());
+
+        let t_persistent = Instant::now();
+        for _ in 0..20 {
+            let raw = backend
+                .x11_active_window_raw()
+                .expect("expected active X11 window geometry");
+            assert!(backend.has_x11_connection());
+            let resolved = raw.resolve_with_scale(1);
+            assert!(
+                resolved.x >= 220 && resolved.x <= 700 && resolved.y >= 160 && resolved.y <= 480,
+                "unexpected X11 window anchor {resolved:?}"
+            );
+        }
+        let persistent_elapsed = t_persistent.elapsed();
+
+        let t_fresh = Instant::now();
+        for _ in 0..20 {
+            let mut one_shot = PlatformCaretBackend::default();
+            assert!(one_shot.x11_active_window_raw().is_some());
+        }
+        let fresh_elapsed = t_fresh.elapsed();
+
+        eprintln!(
+            "X11 20x caret queries: fresh-socket={:?}, persistent-socket={:?}",
+            fresh_elapsed, persistent_elapsed
+        );
+
+        let _ = conn.destroy_window(win);
+        let _ = conn.flush();
     }
 }
