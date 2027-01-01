@@ -1,3 +1,11 @@
+import {
+  DICT_VERSION, MAX_PREFS, MAX_EN_WORDS, MAX_IMPORT_BYTES, ROMAN_KEY_RE,
+  validateMapping, validateEnWord,
+  serializeDictionaryJson, serializeDictionaryTsv,
+  parseDictionaryJson, parseDictionaryTsv, parseDictionaryText,
+  mergeDictionary, trimObjectToCap, formatImportSummary,
+} from './dictionary.js';
+
 // Persistent settings, learned word choices ("dictionary") and autosaved documents. All local.
 const K = 'tlm.v2.';
 const load = (k, d) => { try { const v = localStorage.getItem(K + k); return v == null ? d : JSON.parse(v); } catch { return d; } };
@@ -19,14 +27,93 @@ export function set(patch) {
 export const onChange = (f) => { subs.add(f); return () => subs.delete(f); };
 
 let learned = load('prefs', {});
-const pk = (lang, tok) => `${lang}:${tok.toLowerCase()}`;
+let keptEn = load('enWords', {});
+if (Array.isArray(keptEn)) keptEn = Object.fromEntries(keptEn.map((w) => [String(w).toLowerCase(), 1]));
+if (!keptEn || typeof keptEn !== 'object') keptEn = {};
+const pk = (lang, tok) => `${lang}:${String(tok || '').toLowerCase()}`;
+const ek = (tok) => String(tok || '').trim().toLowerCase();
+
 export const prefs = {
   get: (lang, tok) => (S.learn ? learned[pk(lang, tok)] : undefined),
-  put(lang, tok, word) { learned[pk(lang, tok)] = word; save('prefs', learned); },
+  put(lang, tok, word) {
+    const key = pk(lang, tok);
+    delete learned[key];
+    learned[key] = word;
+    trimObjectToCap(learned, MAX_PREFS);
+    save('prefs', learned);
+    const eKey = ek(tok);
+    if (eKey in keptEn) {
+      delete keptEn[eKey];
+      save('enWords', keptEn);
+    }
+  },
   remove(lang, tok) { if (pk(lang, tok) in learned) { delete learned[pk(lang, tok)]; save('prefs', learned); } },
-  removeKey(key) { delete learned[key]; save('prefs', learned); },
+  removeKey(key) { if (key in learned) { delete learned[key]; save('prefs', learned); } },
   entries: () => Object.entries(learned).map(([k, w]) => ({ key: k, lang: k.slice(0, k.indexOf(':')), roman: k.slice(k.indexOf(':') + 1), word: w })),
   clear() { learned = {}; save('prefs', learned); },
+};
+
+export const enWords = {
+  has: (tok) => (S.learn ? !!keptEn[ek(tok)] : false),
+  put(tok, lang = S.lang) {
+    const key = ek(tok);
+    if (!key) return;
+    delete keptEn[key];
+    keptEn[key] = 1;
+    trimObjectToCap(keptEn, MAX_EN_WORDS);
+    save('enWords', keptEn);
+    const pKey = pk(lang, key);
+    if (pKey in learned) {
+      delete learned[pKey];
+      save('prefs', learned);
+    }
+  },
+  remove(tok) {
+    const key = ek(tok);
+    if (key in keptEn) {
+      delete keptEn[key];
+      save('enWords', keptEn);
+    }
+  },
+  entries: () => Object.keys(keptEn),
+  clear() { keptEn = {}; save('enWords', keptEn); },
+};
+
+export function exportDictionary(format = 'json') {
+  const data = { pref: learned, enWords: keptEn };
+  return format === 'tsv' ? serializeDictionaryTsv(data) : serializeDictionaryJson(data);
+}
+
+export function importDictionary(text, { format, defaultLang = S.lang } = {}) {
+  const parsed = parseDictionaryText(text, { format, defaultLang });
+  if (!parsed.ok) return parsed;
+  const merged = mergeDictionary({
+    currentPref: learned,
+    currentEn: keptEn,
+    importedPref: parsed.pref,
+    importedEn: parsed.enWords,
+    defaultLang,
+    keySep: ':',
+    lowercasePrefKeys: true,
+    maxPrefs: MAX_PREFS,
+    maxEnWords: MAX_EN_WORDS,
+  });
+  learned = merged.pref;
+  keptEn = merged.enWords;
+  save('prefs', learned);
+  save('enWords', keptEn);
+  return {
+    ok: true,
+    summary: { ...merged.summary, skipped: parsed.skipped },
+  };
+}
+
+export {
+  DICT_VERSION, MAX_PREFS, MAX_EN_WORDS, MAX_IMPORT_BYTES, ROMAN_KEY_RE,
+  validateMapping, validateEnWord,
+  serializeDictionaryJson, serializeDictionaryTsv,
+  parseDictionaryJson, parseDictionaryTsv, parseDictionaryText,
+  mergeDictionary, formatImportSummary,
 };
 
 export const doc = { get: (name, d = '') => load('doc.' + name, d), set: (name, v) => save('doc.' + name, v) };

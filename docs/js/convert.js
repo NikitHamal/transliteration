@@ -289,7 +289,16 @@ function applyPrefs() {
   for (const s of segs) {
     if (!s.word || s.src.includes(' ')) continue;
     const p = prefs.get(S.lang, s.src);
-    if (p && s.alts?.includes(p)) s.out = p;
+    if (p) {
+      s.out = p;
+      if (Array.isArray(s.alts)) {
+        const i = s.alts.indexOf(p);
+        if (i > 0) { s.alts.splice(i, 1); s.alts.unshift(p); }
+        else if (i === -1) s.alts.unshift(p);
+      } else {
+        s.alts = [p];
+      }
+    }
   }
 }
 

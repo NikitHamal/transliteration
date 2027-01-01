@@ -103,6 +103,8 @@
   .seg button:focus-visible{outline:2px solid var(--primary);outline-offset:-2px;z-index:1}
   .btn.tonal{margin:0;background:var(--secondary-container);color:var(--on-secondary-container)}
   .btn.tonal:not(:disabled):hover{filter:brightness(.96)}
+  .item-actions{display:flex;align-items:center;gap:6px;flex:none}
+  .item-actions .btn{height:30px;padding:0 11px;font-size:12px}
   /* shortcuts */
   .keys{display:grid;grid-template-columns:auto 1fr;gap:6px 10px;align-items:center;padding:4px 4px 2px;font-size:12px;line-height:16px;letter-spacing:.4px;color:var(--on-surface-variant)}
   .keys div:nth-child(odd){text-align:right}
@@ -198,7 +200,7 @@
         <div class="item"><div class="t"><span id="autojoin-label">Auto-join words</span><small id="autojoin-desc">Merge common compound forms</small></div><label class="sw sm"><input type="checkbox" id="autojoin" role="switch" aria-labelledby="autojoin-label" aria-describedby="autojoin-desc"><span class="trk" aria-hidden="true"></span><span class="thm" aria-hidden="true"></span></label></div>
         <div class="item"><div class="t"><span id="ctx-label">Context suggestions</span><small id="ctx-desc">Use surrounding sentence for smarter ranking</small></div><label class="sw sm"><input type="checkbox" id="ctx" role="switch" aria-labelledby="ctx-label" aria-describedby="ctx-desc"><span class="trk" aria-hidden="true"></span><span class="thm" aria-hidden="true"></span></label></div>
         <div class="item"><div class="t"><span id="learn-label">Learn my choices</span><small id="learn-desc">Adapt ranking locally</small></div><label class="sw sm"><input type="checkbox" id="learn" role="switch" aria-labelledby="learn-label" aria-describedby="learn-desc"><span class="trk" aria-hidden="true"></span><span class="thm" aria-hidden="true"></span></label></div>
-        <div class="item"><div class="t">Learned on this device<small id="learned">0 choices · 0 English words</small></div><button type="button" class="btn tonal" id="forget" disabled>Forget</button><button type="button" class="btn tonal" id="undo" hidden>Undo</button></div>
+        <div class="item"><div class="t">Learned on this device<small id="learned">0 choices · 0 English words</small></div><div class="item-actions"><button type="button" class="btn outline" id="manage">Manage</button><button type="button" class="btn tonal" id="forget" disabled>Forget</button><button type="button" class="btn tonal" id="undo" hidden>Undo</button></div></div>
       </div>
 
       <div class="tip"><div class="ic" aria-hidden="true">Esc</div><p><b>Need an English word?</b> Press <kbd>Esc</kbd> (or <kbd>0</kbd>, or tap the typed-word <kbd>Esc</kbd> chip) while typing it, the text stays exactly as typed.</p></div>

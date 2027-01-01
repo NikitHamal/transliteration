@@ -1,8 +1,12 @@
 // Boot: model loading, navigation, theme, language, command palette, settings, dictionary and shortcuts sheets.
 import { Transliterator } from './tlm.js';
 import { core, setLoading, setModel, setError, setEngineActions, registerCommand, $, MOD } from './js/core.js';
-import { S, set, prefs, onChange } from './js/store.js';
-import { h, icon, select, seg, tabs, switchRow, openDialog, closeDialog, closeMenu, toast } from './js/ui.js';
+import {
+  S, set, prefs, enWords, onChange,
+  exportDictionary, importDictionary,
+  validateMapping, validateEnWord, formatImportSummary, MAX_IMPORT_BYTES,
+} from './js/store.js';
+import { h, icon, select, seg, tabs, switchRow, openDialog, closeDialog, closeMenu, toast, download } from './js/ui.js';
 import { DEFAULT_ENGINE, QUALITY_PRESETS, getModel, resolveEngine, supportsContext, getEngineStatusTip, getEngineToastLabel } from './js/models.js';
 import { morphLoader } from './js/shapes.js';
 import { renderCheatsheet } from './js/cheatsheet.js';
@@ -425,15 +429,335 @@ function openSettings() {
   openDialog({ title: 'Settings', body });
 }
 function openDict() {
-  const body = h('div', { class: 'sheet-b' });
-  const draw = () => {
-    const es = prefs.entries(); body.replaceChildren();
-    if (!es.length) { body.append(h('div', { class: 'empty' }, icon('book'), 'Empty')); return; }
-    es.forEach((e) => body.append(h('div', { class: 'dict-row' }, h('span', { class: 'r' }, e.roman), icon('send', 'ic'), h('span', { class: 'd' }, e.word),
-      h('button', { class: 'icon-btn', type: 'button', 'aria-label': 'Remove', onclick: () => { prefs.removeKey(e.key); draw(); } }, icon('x')))));
-    body.append(h('div', { class: 'row-end' }, h('button', { class: 'btn text', type: 'button', onclick: () => { prefs.clear(); draw(); } }, 'Clear all')));
+  const st = {
+    tab: 'pref',
+    langFilter: 'all',
+    query: '',
+    editingKey: null,
+    confirmClear: false,
+    bannerText: '',
+    bannerWarn: '',
+    bannerKind: 'ok',
+    formError: '',
   };
-  draw(); openDialog({ title: 'Dictionary', body });
+
+  const stamp = () => {
+    const d = new Date();
+    const p = (n) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}`;
+  };
+
+  const countsEl = h('div', { class: 'dict-counts' });
+  const fileInput = h('input', {
+    type: 'file',
+    accept: '.json,.tsv,.txt,application/json,text/tab-separated-values,text/plain',
+    hidden: true,
+    onchange: async (e) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      if (file.size > MAX_IMPORT_BYTES) {
+        st.bannerText = `File exceeds ${(MAX_IMPORT_BYTES / (1024 * 1024)).toFixed(1)} MB limit`;
+        st.bannerWarn = '';
+        st.bannerKind = 'err';
+        draw();
+        return;
+      }
+      const text = await file.text();
+      const format = /\.json$/i.test(file.name) ? 'json' : (/\.tsv$/i.test(file.name) ? 'tsv' : undefined);
+      const res = importDictionary(text, { format, defaultLang: S.lang });
+      if (!res.ok) {
+        st.bannerText = res.error || 'Import failed';
+        st.bannerWarn = '';
+        st.bannerKind = 'err';
+      } else {
+        const msg = formatImportSummary(res.summary);
+        st.bannerText = msg.text;
+        st.bannerWarn = msg.warning;
+        st.bannerKind = (msg.warning || res.summary.skipped) ? 'warn' : 'ok';
+        toast(msg.warning ? `${msg.text} — ${msg.warning}` : msg.text, { ms: msg.warning ? 5000 : 3200 });
+      }
+      draw();
+    },
+  });
+
+  const ioRow = h('div', { class: 'dict-io' },
+    countsEl,
+    h('div', { class: 'dict-io-btns' },
+      fileInput,
+      h('button', { class: 'btn tonal sm', type: 'button', onclick: () => { fileInput.value = ''; fileInput.click(); } }, 'Import'),
+      h('button', { class: 'btn sm', type: 'button', onclick: () => { download(`tlm-dictionary-${stamp()}.json`, exportDictionary('json'), 'application/json;charset=utf-8'); toast('Exported JSON'); } }, 'Export JSON'),
+      h('button', { class: 'btn sm', type: 'button', onclick: () => { download(`tlm-dictionary-${stamp()}.tsv`, exportDictionary('tsv'), 'text/tab-separated-values;charset=utf-8'); toast('Exported TSV'); } }, 'Export TSV'),
+    ));
+
+  const bannerEl = h('div', { class: 'dict-banner', role: 'status', 'aria-live': 'polite', hidden: true });
+  const tabHost = h('div', { class: 'seg' });
+  const panel = h('div', { class: 'dict-panel' });
+
+  const searchIn = h('input', {
+    type: 'search',
+    class: 'field-input dict-search',
+    placeholder: 'Search Roman keys or Devanagari…',
+    'aria-label': 'Search dictionary',
+    autocomplete: 'off',
+    spellcheck: 'false',
+    oninput: (e) => { st.query = e.target.value || ''; drawList(); },
+  });
+
+  const langFilterSel = h('select', {
+    class: 'field-input dict-select',
+    'aria-label': 'Filter by language',
+    onchange: (e) => {
+      st.langFilter = e.target.value;
+      if (st.langFilter === 'ne' || st.langFilter === 'hi') addLangSel.value = st.langFilter;
+      st.confirmClear = false;
+      draw();
+    },
+  },
+  h('option', { value: 'all' }, 'All languages'),
+  h('option', { value: 'ne' }, 'Nepali (ne)'),
+  h('option', { value: 'hi' }, 'Hinglish (hi)'));
+
+  const clearBtn = h('button', {
+    class: 'btn sm dict-danger',
+    type: 'button',
+    onclick: () => { st.confirmClear = true; draw(); },
+  }, 'Clear all');
+
+  const toolbar = h('div', { class: 'dict-toolbar' }, searchIn, langFilterSel, clearBtn);
+
+  const confirmBar = h('div', { class: 'dict-confirm', role: 'alert', hidden: true });
+
+  const addRomanIn = h('input', { type: 'text', class: 'field-input mono', placeholder: 'Roman (e.g. kathmandu)', 'aria-label': 'Roman trigger', autocomplete: 'off', spellcheck: 'false' });
+  const addLangSel = h('select', { class: 'field-input dict-select sm', 'aria-label': 'Language' },
+    h('option', { value: 'ne' }, 'ne'),
+    h('option', { value: 'hi' }, 'hi'));
+  addLangSel.value = S.lang === 'hi' ? 'hi' : 'ne';
+  const addWordIn = h('input', { type: 'text', class: 'field-input dev', placeholder: 'Devanagari (e.g. काठमाडौँ)', 'aria-label': 'Devanagari value', autocomplete: 'off', spellcheck: 'false' });
+  const addPrefForm = h('form', {
+    class: 'dict-form',
+    onsubmit: (e) => {
+      e.preventDefault();
+      const res = validateMapping(addLangSel.value, addRomanIn.value, addWordIn.value);
+      if (!res.ok) { st.formError = res.error; drawError(); return; }
+      st.formError = '';
+      prefs.put(res.lang, res.roman, res.word);
+      addRomanIn.value = '';
+      addWordIn.value = '';
+      addRomanIn.focus();
+      draw();
+    },
+  }, addRomanIn, addLangSel, addWordIn, h('button', { class: 'btn filled sm', type: 'submit' }, 'Add'));
+
+  const addEnIn = h('input', { type: 'text', class: 'field-input mono', placeholder: 'English word to keep as typed (e.g. google)', 'aria-label': 'English word', autocomplete: 'off', spellcheck: 'false' });
+  const addEnForm = h('form', {
+    class: 'dict-form en-mode',
+    hidden: true,
+    onsubmit: (e) => {
+      e.preventDefault();
+      const res = validateEnWord(addEnIn.value);
+      if (!res.ok) { st.formError = res.error; drawError(); return; }
+      st.formError = '';
+      const targetLang = st.langFilter !== 'all' ? st.langFilter : S.lang;
+      enWords.put(res.word, targetLang);
+      addEnIn.value = '';
+      addEnIn.focus();
+      draw();
+    },
+  }, addEnIn, h('button', { class: 'btn filled sm', type: 'submit' }, 'Add'));
+
+  const formErrEl = h('div', { class: 'dict-err', role: 'alert', hidden: true });
+  const listEl = h('div', { class: 'dict-list' });
+  panel.append(listEl);
+
+  const drawError = () => {
+    formErrEl.textContent = st.formError;
+    formErrEl.hidden = !st.formError;
+  };
+
+  const filteredPrefs = () => {
+    const q = st.query.trim().toLowerCase();
+    return prefs.entries().filter((e) => {
+      if (st.langFilter !== 'all' && e.lang !== st.langFilter) return false;
+      if (q && !e.roman.toLowerCase().includes(q) && !String(e.word).toLowerCase().includes(q)) return false;
+      return true;
+    }).reverse();
+  };
+
+  const filteredEn = () => {
+    const q = st.query.trim().toLowerCase();
+    return enWords.entries().filter((w) => !q || w.toLowerCase().includes(q)).reverse();
+  };
+
+  const drawList = () => {
+    listEl.replaceChildren();
+    if (st.tab === 'pref') {
+      const es = filteredPrefs();
+      if (!es.length) {
+        listEl.append(h('div', { class: 'empty' }, icon('book'), st.query ? 'No matching mappings' : 'No custom mappings yet'));
+        return;
+      }
+      es.forEach((e) => {
+        if (st.editingKey === e.key) {
+          const rIn = h('input', { type: 'text', class: 'field-input mono', value: e.roman, 'aria-label': 'Edit Roman trigger' });
+          const lSel = h('select', { class: 'field-input dict-select sm', 'aria-label': 'Edit language' },
+            h('option', { value: 'ne', selected: e.lang === 'ne' }, 'ne'),
+            h('option', { value: 'hi', selected: e.lang === 'hi' }, 'hi'));
+          const wIn = h('input', { type: 'text', class: 'field-input dev', value: e.word, 'aria-label': 'Edit Devanagari value' });
+          const saveEdit = () => {
+            const res = validateMapping(lSel.value, rIn.value, wIn.value);
+            if (!res.ok) { st.formError = res.error; drawError(); return; }
+            st.formError = '';
+            prefs.removeKey(e.key);
+            prefs.put(res.lang, res.roman, res.word);
+            st.editingKey = null;
+            draw();
+          };
+          const cancelEdit = () => { st.editingKey = null; st.formError = ''; draw(); };
+          const onKey = (ev) => {
+            if (ev.key === 'Enter') { ev.preventDefault(); saveEdit(); }
+            else if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); cancelEdit(); }
+          };
+          rIn.addEventListener('keydown', onKey);
+          wIn.addEventListener('keydown', onKey);
+          listEl.append(h('div', { class: 'dict-row editing' },
+            rIn, lSel, wIn,
+            h('div', { class: 'dict-row-acts' },
+              h('button', { class: 'btn filled sm', type: 'button', onclick: saveEdit }, 'Save'),
+              h('button', { class: 'btn sm', type: 'button', onclick: cancelEdit }, 'Cancel'))));
+        } else {
+          listEl.append(h('div', { class: 'dict-row' },
+            h('span', { class: 'r' }, e.roman),
+            h('span', { class: 'dict-lang' }, e.lang),
+            icon('send', 'ic'),
+            h('span', { class: 'd' }, e.word),
+            h('div', { class: 'dict-row-acts' },
+              h('button', { class: 'btn text sm', type: 'button', onclick: () => { st.editingKey = e.key; st.formError = ''; drawList(); } }, 'Edit'),
+              h('button', { class: 'icon-btn', type: 'button', 'aria-label': `Remove ${e.roman}`, onclick: () => { prefs.removeKey(e.key); draw(); } }, icon('x')))));
+        }
+      });
+    } else {
+      const ws = filteredEn();
+      if (!ws.length) {
+        listEl.append(h('div', { class: 'empty' }, icon('book'), st.query ? 'No matching English words' : 'No English-kept words yet'));
+        return;
+      }
+      ws.forEach((w) => {
+        if (st.editingKey === w) {
+          const wIn = h('input', { type: 'text', class: 'field-input mono', value: w, 'aria-label': 'Edit English word' });
+          const saveEdit = () => {
+            const res = validateEnWord(wIn.value);
+            if (!res.ok) { st.formError = res.error; drawError(); return; }
+            st.formError = '';
+            enWords.remove(w);
+            enWords.put(res.word, st.langFilter !== 'all' ? st.langFilter : S.lang);
+            st.editingKey = null;
+            draw();
+          };
+          const cancelEdit = () => { st.editingKey = null; st.formError = ''; draw(); };
+          wIn.addEventListener('keydown', (ev) => {
+            if (ev.key === 'Enter') { ev.preventDefault(); saveEdit(); }
+            else if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); cancelEdit(); }
+          });
+          listEl.append(h('div', { class: 'dict-row en-row editing' },
+            wIn,
+            h('div', { class: 'dict-row-acts' },
+              h('button', { class: 'btn filled sm', type: 'button', onclick: saveEdit }, 'Save'),
+              h('button', { class: 'btn sm', type: 'button', onclick: cancelEdit }, 'Cancel'))));
+        } else {
+          listEl.append(h('div', { class: 'dict-row en-row' },
+            h('span', { class: 'r' }, w),
+            h('div', { class: 'dict-row-acts' },
+              h('button', { class: 'btn text sm', type: 'button', onclick: () => { st.editingKey = w; st.formError = ''; drawList(); } }, 'Edit'),
+              h('button', { class: 'icon-btn', type: 'button', 'aria-label': `Remove ${w}`, onclick: () => { enWords.remove(w); draw(); } }, icon('x')))));
+        }
+      });
+    }
+  };
+
+  const draw = () => {
+    const pCount = prefs.entries().length;
+    const eCount = enWords.entries().length;
+    countsEl.textContent = `${pCount} mapping${pCount === 1 ? '' : 's'} · ${eCount} English word${eCount === 1 ? '' : 's'}`;
+
+    const isPref = st.tab === 'pref';
+    langFilterSel.hidden = !isPref;
+    addPrefForm.hidden = !isPref;
+    addEnForm.hidden = isPref;
+    searchIn.placeholder = isPref ? 'Search Roman keys or Devanagari…' : 'Search English words…';
+
+    const canClear = isPref
+      ? (st.langFilter === 'all' ? pCount > 0 : prefs.entries().some((e) => e.lang === st.langFilter))
+      : eCount > 0;
+    clearBtn.disabled = !canClear;
+
+    if (st.bannerText) {
+      bannerEl.className = `dict-banner ${st.bannerKind}`;
+      bannerEl.hidden = false;
+      bannerEl.replaceChildren(
+        h('div', { class: 'dict-banner-copy' }, h('span', {}, st.bannerText), st.bannerWarn ? h('small', {}, st.bannerWarn) : null),
+        h('button', { class: 'btn text sm', type: 'button', onclick: () => { st.bannerText = ''; st.bannerWarn = ''; draw(); } }, 'Dismiss'),
+      );
+    } else {
+      bannerEl.hidden = true;
+    }
+
+    if (st.confirmClear) {
+      confirmBar.hidden = false;
+      const msg = isPref
+        ? (st.langFilter === 'all' ? 'Clear all custom mappings?' : `Clear all ${st.langFilter === 'hi' ? 'Hinglish' : 'Nepali'} mappings?`)
+        : 'Clear all English-kept words?';
+      confirmBar.replaceChildren(
+        h('span', {}, msg),
+        h('div', { class: 'dict-confirm-acts' },
+          h('button', { class: 'btn sm', type: 'button', onclick: () => { st.confirmClear = false; draw(); } }, 'Cancel'),
+          h('button', {
+            class: 'btn filled sm',
+            type: 'button',
+            onclick: () => {
+              if (isPref) {
+                if (st.langFilter === 'all') prefs.clear();
+                else prefs.entries().filter((e) => e.lang === st.langFilter).forEach((e) => prefs.removeKey(e.key));
+              } else {
+                enWords.clear();
+              }
+              st.confirmClear = false;
+              st.editingKey = null;
+              draw();
+              toast('Cleared');
+            },
+          }, 'Confirm clear')));
+    } else {
+      confirmBar.hidden = true;
+    }
+
+    drawError();
+    drawList();
+  };
+
+  tabs(tabHost, panel, [
+    { value: 'pref', label: 'Custom mappings' },
+    { value: 'en', label: 'English words' },
+  ], 'pref', (v) => {
+    st.tab = v;
+    st.editingKey = null;
+    st.confirmClear = false;
+    st.formError = '';
+    draw();
+  }, { idPrefix: 'dict-tab', label: 'Dictionary sections' });
+
+  const body = h('div', { class: 'sheet-b dict-body stack' },
+    ioRow,
+    bannerEl,
+    h('div', { class: 'cs-tabs' }, tabHost),
+    toolbar,
+    confirmBar,
+    addPrefForm,
+    addEnForm,
+    formErrEl,
+    panel);
+
+  draw();
+  openDialog({ title: 'Dictionary', cls: 'dict-sheet', body, focus: '.dict-search' });
 }
 function openKeys(initialTab = 'shortcuts') {
   const start = typeof initialTab === 'string' ? initialTab : 'shortcuts';

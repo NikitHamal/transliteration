@@ -1,7 +1,7 @@
 // Write view: caret-anchored IME. Context-aware candidates, learned choices, backspace-to-roman, autosave.
 import { JOIN_DEFAULT, DEVA_RE, contextWordsBefore, analyzedCandidates, mergeContextCandidates, shouldAutoJoin } from './compose-context.js';
 import { core, whenReady, onStatus, registerCommand, $, MOD } from './core.js';
-import { S, set, prefs, library, onChange } from './store.js';
+import { S, set, prefs, enWords, library, onChange } from './store.js';
 import { h, icon, seg, toast, copyText, download, openMenu, closeMenu, openContext, openDialog, closeDialog, mountRecoveryBanner } from './ui.js';
 import * as X from './tools.js';
 import { preetiToUnicode, unicodeToPreeti } from './preeti.js';
@@ -18,7 +18,7 @@ const origMap = new Map();
 let ctxMark = null;
 const F = { open: false, q: '', cs: false, ranges: [], cur: 0 };
 
-let cands = [], candsFor = '', rawFirst = '', sel = 0, seq = 0, pending = Promise.resolve(), last = null, freshT = 0, saveT = 0;
+let cands = [], candsFor = '', rawFirst = '', sel = 0, selMoved = false, seq = 0, pending = Promise.resolve(), last = null, freshT = 0, saveT = 0;
 let mirrorCache = null, paintRaf = 0, paintTok = null;
 function invalidateMirror() { mirrorCache = null; }
 
@@ -64,14 +64,20 @@ async function ctxCands(t, plain, beforeText = ta.value.slice(0, t.start)) {
 const withPrefs = (list, t) => {
   list = list.slice(); rawFirst = list[0] || '';
   const p = prefs.get(S.lang, t.tok);
-  if (p) { const i = list.indexOf(p); if (i > 0) { list.splice(i, 1); list.unshift(p); } }
+  if (p) {
+    const i = list.indexOf(p);
+    if (i > 0) { list.splice(i, 1); list.unshift(p); }
+    else if (i === -1) { if (list.length >= 5) list.pop(); list.unshift(p); }
+  }
   if (!list.includes(t.tok)) list.push(t.tok);
   return list;
 };
 
 async function refresh() {
   const my = ++seq, t = getTok();
-  if (!t || !core.T) { cands = []; candsFor = ''; sel = 0; paint(null); return; }
+  if (!t || !core.T) { cands = []; candsFor = ''; sel = 0; selMoved = false; paint(null); return; }
+  const isNewTok = candsFor !== t.tok;
+  if (isNewTok) selMoved = false;
   const run = (async () => {
     const t0 = performance.now(); let plain = [];
     try {
@@ -88,14 +94,31 @@ async function refresh() {
       return;
     }
     if (my !== seq) return;
-    cands = plain.length ? withPrefs(plain, t) : []; candsFor = plain.length ? t.tok : ''; if (sel >= cands.length) sel = 0;
+    const hasCustom = !!prefs.get(S.lang, t.tok);
+    cands = (plain.length || hasCustom) ? withPrefs(plain, t) : [];
+    candsFor = cands.length ? t.tok : '';
+    if (cands.length && enWords.has(t.tok) && !selMoved) {
+      const enIdx = cands.lastIndexOf(t.tok);
+      sel = enIdx >= 0 ? enIdx : 0;
+    } else if (sel >= cands.length) {
+      sel = 0;
+    }
     paint(t);
     $('ime-stat').textContent = `${(performance.now() - t0).toFixed(1)} ms`;
     if (!plain.length) return;
     const better = await ctxCands(t, plain);
     if (my !== seq || !better) return;
     const next = withPrefs(better, t);
-    if (next.join('|') !== cands.join('|')) { cands = next; sel = Math.min(sel, cands.length - 1); paint(t); }
+    if (next.join('|') !== cands.join('|')) {
+      const wasRoman = cands.length > 0 && cands[sel] === t.tok;
+      cands = next;
+      if ((wasRoman || (enWords.has(t.tok) && !selMoved)) && next.lastIndexOf(t.tok) >= 0) {
+        sel = next.lastIndexOf(t.tok);
+      } else {
+        sel = Math.min(sel, cands.length - 1);
+      }
+      paint(t);
+    }
   })();
   pending = run; await run;
 }
@@ -201,7 +224,12 @@ function place(mk) {
 
 /* ---------- commit ---------- */
 function learn(tok, word, i) {
-  if (!S.learn || word === tok) return;
+  if (!S.learn) return;
+  if (word === tok) {
+    if (tok.length >= 2) enWords.put(tok, S.lang);
+    return;
+  }
+  enWords.remove(tok);
   if (word !== rawFirst) prefs.put(S.lang, tok, word); else prefs.remove(S.lang, tok);
 }
 function commit(i, suffix) {
@@ -248,8 +276,8 @@ ta.addEventListener('keydown', async (e) => {
       if (!commit(sel, dotSfx)) replace(ta.selectionStart, ta.selectionEnd, k === '.' ? '.' : (sfx || ''));
       refresh(); return;
     }
-    if (k === 'ArrowRight' || k === 'ArrowDown') { if (cands.length) { e.preventDefault(); sel = (sel + 1) % cands.length; updateSel(); } return; }
-    if (k === 'ArrowLeft' || k === 'ArrowUp') { if (cands.length) { e.preventDefault(); sel = (sel - 1 + cands.length) % cands.length; updateSel(); } return; }
+    if (k === 'ArrowRight' || k === 'ArrowDown') { if (cands.length) { e.preventDefault(); sel = (sel + 1) % cands.length; selMoved = true; updateSel(); } return; }
+    if (k === 'ArrowLeft' || k === 'ArrowUp') { if (cands.length) { e.preventDefault(); sel = (sel - 1 + cands.length) % cands.length; selMoved = true; updateSel(); } return; }
     if (k === 'Escape') { e.preventDefault(); cands = []; paint(null); return; }
     if (/^[0-9]$/.test(k)) {
       const idx = k === '0' ? cands.length - 1 : +k - 1;
@@ -264,7 +292,7 @@ ta.addEventListener('keydown', async (e) => {
     }
   }
 });
-ta.addEventListener('input', () => { last = null; sel = 0; fit(); counts(); refresh(); clearTimeout(saveT); saveT = setTimeout(() => library.setText(ta.value), 300); if (F.open) findRun(false); });
+ta.addEventListener('input', () => { last = null; sel = 0; selMoved = false; fit(); counts(); refresh(); clearTimeout(saveT); saveT = setTimeout(() => library.setText(ta.value), 300); if (F.open) findRun(false); });
 ta.addEventListener('click', refresh);
 ta.addEventListener('keyup', (e) => { if (e.key.startsWith('Arrow') && !(getTok() && cands.length)) refresh(); });
 ta.addEventListener('blur', () => { setTimeout(() => { if (document.activeElement !== ta) { cands = []; paint(null); } }, 120); });
