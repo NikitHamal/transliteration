@@ -474,10 +474,11 @@ impl Hybrid {
         for (sr, sd) in &self.suffixes {
             if rl.ends_with(sr.as_str()) && rl.len() - sr.len() >= 3 {
                 let stem_r = &rl[..rl.len() - sr.len()];
-                if self.is_active_keep(stem_r) && !self.direct.contains_key(stem_r) {
-                    if best.map_or(true, |(bsr, _, _)| sr.len() > bsr.len()) {
-                        best = Some((sr.as_str(), stem_r, sd.as_str()));
-                    }
+                if self.is_active_keep(stem_r)
+                    && !self.direct.contains_key(stem_r)
+                    && best.is_none_or(|(bsr, _, _)| sr.len() > bsr.len())
+                {
+                    best = Some((sr.as_str(), stem_r, sd.as_str()));
                 }
             }
         }

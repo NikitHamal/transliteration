@@ -18,7 +18,7 @@ impl OutputFormat {
         }
     }
 
-    pub fn from_str(s: &str) -> Self {
+    pub fn parse(s: &str) -> Self {
         if s.eq_ignore_ascii_case("preeti") {
             Self::Preeti
         } else {
@@ -231,7 +231,7 @@ mod tests {
     #[test]
     fn parse_bool_matches_truthy_literals_only() {
         assert_eq!(KEY_NEPALI_DIGITS, "nepali_digits");
-        assert!(!DEFAULT_NEPALI_DIGITS);
+        const { assert!(!DEFAULT_NEPALI_DIGITS); }
         for truthy in ["1", "true", "on", "yes"] {
             assert!(parse_bool(truthy), "expected {truthy} to be true");
         }
@@ -332,10 +332,10 @@ mod tests {
         assert!(OutputFormat::Preeti.is_preeti());
 
         for s in ["preeti", "PREETI", "Preeti", "pReEtI"] {
-            assert_eq!(OutputFormat::from_str(s), OutputFormat::Preeti);
+            assert_eq!(OutputFormat::parse(s), OutputFormat::Preeti);
         }
         for s in ["unicode", "UNICODE", "", "unknown", "preeti "] {
-            assert_eq!(OutputFormat::from_str(s), OutputFormat::Unicode);
+            assert_eq!(OutputFormat::parse(s), OutputFormat::Unicode);
         }
     }
 
