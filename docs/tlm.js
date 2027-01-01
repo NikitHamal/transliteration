@@ -604,11 +604,12 @@ export class Transliterator {
   }
   /** v11: score from the frequency table, or null when it does not apply */
   _ftScore(n, kind, f, lp, lang, mx) {
-    if (!this.ft || lang !== 'ne' || kind === 'direct') return null;
+    if (!this.ft || lang !== 'ne' || kind === 'direct' || kind === 'keep_comp') return null;
     const lf = this.ft.logf(n), unseen = kind === 'comp' && f >= this.P.ft_cmin ? this.P.ft_cmp : this.P.ft_unk;
     return lp + this.P.ft_off + (lf !== null ? this.P.ft_lam * lf : unseen) + (this.lex.ne.freq.has(n) ? this.P.ft_lex : 0) - (mx != null ? this.P.ft_gate * Math.max(0, mx - lp - this.P.ft_gap) : 0);
   }
   _hand(n, kind, f, lp, lang, mx, bk, rkW = null, hasStrongLex = false, sent = false) {
+    if (kind === 'keep_comp') return lp + this.P.direct;
     const ft = this._ftScore(n, kind, f, lp, lang, mx); if (ft !== null) return ft;
     const P = this.P; let pr = this._prior(n, kind, f, lang, lp, rkW, hasStrongLex);
     if (sent && kind === 'direct' && P.direct_sent != null) pr += P.direct_sent - P.direct;   // inside a sentence a curated entry leaves room for the context scorer

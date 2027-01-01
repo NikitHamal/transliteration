@@ -1,4 +1,4 @@
-// tlm-nepali — Romanized Nepali -> Devanagari, fully on-device (ONNX int8 + lexicon).
+// tlm-nepali — Romanized Nepali -> Devanagari, fully on-device (GGUF WASM SIMD128 / ONNX int8 + lexicon).
 // Works in Node >= 18, browsers, extension pages, web workers.
 //
 //   import { createTransliterator } from 'tlm-nepali';
@@ -7,12 +7,12 @@
 //   await t.candidates('namaste', { n: 5 });            // -> ["नमस्ते", ...]
 //
 // profile:
-//   'pro' (default) - v6 Pro seq2seq + context scorer + lexicon  (best accuracy, ~16 MB)
-//   'lite' - v6 Pro seq2seq + lexicon only                        (smallest/fastest, ~12 MB)
-//   'full' - base + 2 ensemble members + context scorer + subword LM  (best accuracy, ~21 MB)
-//   'balanced' - base + context scorer + subword LM (no ensemble)      (~14 MB)
-//   'legacy' - the previous base seq2seq + lexicon                     (~7 MB)
-// Bring your own runtime with { ort }, your own file loader with { loader }.
+//   'pro' (default) - v11 seq2seq + context scorer + freq table + lexicon  (best accuracy, ~17 MB)
+//   'lite' - v11_tiny seq2seq + freq table + lexicon only                  (smallest/fastest, ~10 MB)
+//   'full' - base + 2 ensemble members + context scorer + subword LM       (~21 MB)
+//   'balanced' - base + context scorer + subword LM (no ensemble)          (~14 MB)
+//   'legacy' - the previous base seq2seq + lexicon                         (~7 MB)
+// Bring your own runtime with { ort } or { gguf }, your own file loader with { loader }.
 //
 // Writing tools for Devanagari text (no neural model needed, only the lexicon):
 //   const tools = await createTextTools();               // or createTextTools({ transliterator: t }) to share its lexicon
