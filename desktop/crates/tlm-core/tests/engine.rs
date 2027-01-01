@@ -294,3 +294,35 @@ fn auxu_and_au_verb_forms_no_duplicate_u() {
     assert_eq!(e.convert_text("timi geet gauxau"), "तिमी गीत गाउँछौ");
 }
 
+#[test]
+fn no_duplicate_vowels_or_doubled_compound_suffixes() {
+    let e = Engine::bundled();
+    for rom in ["aayeko", "lyaayeko", "aaiiraheko", "khaiirahexu"] {
+        let cands = e.suggest(rom, 5);
+        for c in &cands {
+            assert!(
+                !c.contains("एए")
+                    && !c.contains("इइ")
+                    && !c.contains("इई")
+                    && !c.contains("उउ")
+                    && !c.contains("उऊ"),
+                "{rom}: candidate {c} contains duplicate independent vowel"
+            );
+        }
+    }
+    for rom in ["herirako", "lagirako", "basirako", "sochirako"] {
+        let cands = e.suggest(rom, 5);
+        for c in &cands {
+            assert!(
+                !c.ends_with("कोको"),
+                "{rom}: candidate {c} has doubled कोको suffix"
+            );
+        }
+    }
+    assert_eq!(top(&e, "herirako"), "हेरिरहेको");
+    assert_eq!(top(&e, "taukoko"), "टाउकोको");
+    assert_eq!(top(&e, "amerikaka"), "अमेरिकाका");
+    assert_eq!(top(&e, "simama"), "सीमामा");
+    assert_eq!(top(&e, "gaunlele"), "गाउँलेले");
+}
+

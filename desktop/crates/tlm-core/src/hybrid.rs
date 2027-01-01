@@ -239,7 +239,7 @@ const FSM_OK: [(char, &str); 10] = [('^', "CV"), ('C', "CMHNXZV"), ('V', "CNXV")
 /// Devanagari orthotactic check: a beam result must be a well formed word.
 fn fsm_ok(w: &str) -> bool {
     let mut p = '^';
-    let mut prev_u = false;
+    let mut prev_vf: u8 = 0;
     for c in w.chars() {
         let k = if "कखगघङचछजझञटठडढणतथदधनपफबभमयरलवशषसहळ".contains(c) {
             'C'
@@ -264,17 +264,40 @@ fn fsm_ok(w: &str) -> bool {
         if !ok {
             return false;
         }
-        if c == 'उ' || c == 'ऊ' {
-            if prev_u {
+        let vf: u8 = match c {
+            'अ' => 1,
+            'इ' | 'ई' => 2,
+            'उ' | 'ऊ' => 3,
+            'ऋ' => 4,
+            'ए' | 'ऐ' => 5,
+            'ओ' | 'औ' | 'ऑ' => 6,
+            _ => 0,
+        };
+        if vf != 0 {
+            if vf == prev_vf {
                 return false;
             }
-            prev_u = true;
-        } else if k != 'N' {
-            prev_u = false;
+            prev_vf = vf;
+        } else if c == 'आ' {
+            if prev_vf == 7 {
+                return false;
+            }
+            prev_vf = if prev_vf == 8 { 7 } else { 8 };
+        } else if k == 'N' {
+            if prev_vf == 8 {
+                prev_vf = 7;
+            }
+        } else {
+            prev_vf = 0;
         }
         p = k;
     }
     p != '^'
+}
+
+fn should_skip_doubled_suffix(st: &str, sd: &str, sk: &str, srk: &str) -> bool {
+    (sd.starts_with("हरू") && (st.ends_with("हरू") || st.ends_with("हरु")))
+        || (st.ends_with(sd) && (srk.is_empty() || !sk.ends_with(srk)))
 }
 
 fn drop_last(s: &str, n: usize) -> &str {
@@ -603,8 +626,12 @@ impl Hybrid {
                     && stem_r.len() >= 3
                     && !self.direct.contains_key(&rl)
                     && top_lex_freq < 100;
+                let srk = rkey(sr);
                 for (st, st_freq, dir_idx) in stems {
                     if self.join.contains(st) {
+                        continue;
+                    }
+                    if should_skip_doubled_suffix(st, sd.as_str(), sk.as_str(), srk.as_str()) {
                         continue;
                     }
                     let w = format!("{st}{sd}");
@@ -643,34 +670,7 @@ impl Hybrid {
     }
 
     fn comp2_cands(&self, roman: &str) -> Vec<(String, f64)> {
-        const EN_COMP2_SUFFIXES: &[&str] = &[
-            "tion", "sion", "ment", "ness", "able", "ible", "ical", "ious", "eous",
-            "tial", "cial", "ual", "ist", "ism", "ity", "ive", "ize", "ise", "ing",
-            "ous", "ful", "less", "ship", "ward",
-        ];
-        const COMP2_MIN_FREQ: u32 = 50;
-        let rl: String = roman.to_lowercase().chars().filter(|c| c.is_ascii_lowercase()).collect();
-        let mut out: Vec<(String, f64)> = Vec::new();
-        if rl.len() < 9 || EN_COMP2_SUFFIXES.iter().any(|s| rl.ends_with(s)) {
-            return out;
-        }
-        for i in 3..rl.len() - 2 {
-            let left: Vec<(&str, u32)> = self.lex.full_with_freq(&rkey(&rl[..i])).take(2).collect();
-            if left.is_empty() {
-                continue;
-            }
-            let right: Vec<(&str, u32)> = self.lex.full_with_freq(&rkey(&rl[i..])).take(2).collect();
-            for &(x, fx) in &left {
-                for &(y, fy) in &right {
-                    let mf = fx.min(fy);
-                    let w = format!("{x}{y}");
-                    if mf >= COMP2_MIN_FREQ && x.chars().count() >= 2 && y.chars().count() >= 2 && !out.iter().any(|o| o.0 == w) {
-                        out.push((w, mf as f64));
-                    }
-                }
-            }
-        }
-        out
+        comp2_cands_with(&self.lex, roman)
     }
 
     // ------------------------------------------------------------ orthography
@@ -1277,26 +1277,52 @@ mod tests {
     }
 
     #[test]
-    fn fsm_rejects_duplicate_independent_u_vowels() {
-        for bad in ["आउउँछु", "आउउँछौ", "गाउउँछु", "पाउउँछु", "आउउछु", "आउऊँछु", "आउँउछु", "आउंउछु"] {
-            assert!(!fsm_ok(bad), "fsm_ok should reject duplicate उ/ऊ in {bad}");
+    fn fsm_rejects_duplicate_independent_vowels() {
+        for bad in [
+            "आउउँछु", "आउउँछौ", "गाउउँछु", "पाउउँछु", "आउउछु", "आउऊँछु", "आउँउछु", "आउंउछु",
+            "आइइरहेको", "आइइरहेछ", "खाइइरहेछु", "इइ", "इई", "ईइ", "ईई", "इँइ", "इंई",
+            "आएएको", "ल्याएएको", "एए", "एऐ", "ऐए", "ऐऐ", "एँए",
+            "अअ", "अंअ", "ऋऋ", "ओओ", "ओऔ", "औओ", "औऔ", "ओंओ",
+            "आँआ", "आंआ", "आआआ",
+        ] {
+            assert!(!fsm_ok(bad), "fsm_ok should reject duplicate vowel in {bad}");
         }
-        for good in ["आउँछु", "आउँछौ", "आउँछ", "आउछु", "गाउँछु", "पाउँछु", "आउ", "आए", "आआफ्नो", "खाइए", "उनी"] {
+        for good in [
+            "आउँछु", "आउँछौ", "आउँछ", "आउछु", "गाउँछु", "पाउँछु", "आउ", "आए",
+            "आआफ्नो", "आआफ्ना", "आआफ्नै", "आइरहेको", "आएको", "ल्याएको",
+            "खाइए", "बनाइएका", "एउटा", "ओइरो", "ठाउँअनुसार", "गर्\u{200d}यो", "उनी",
+        ] {
             assert!(fsm_ok(good), "fsm_ok should accept valid {good}");
         }
     }
 
     #[test]
     fn canon_unchhu_does_not_duplicate_u() {
-        let lex = Lex::parse("आउँछु\t400\nपाउँछु\t400\nखाउँछु\t100\nलाउँछु\t100\nगाउँछु\t100\n");
+        let lex = Lex::parse(
+            "आउँछु\t400\nआउँछ\t2115\nआउँछौ\t200\nआउँछन्\t725\nआउँछिन्\t100\n\
+             आउँछस्\t50\nआउँछौं\t100\nआउँछौँ\t100\n\
+             पाउँछु\t400\nपाउँछ\t403\nखाउँछु\t100\nलाउँछु\t100\nगाउँछु\t100\n\
+             बनाउँछ\t1613\nधुन्छु\t50\nहुन्छ\t5000\n",
+        );
         let p = Params::from(&HashMap::new());
         for (bad, want) in [
             ("आउन्छु", "आउँछु"),
+            ("आउन्छ", "आउँछ"),
+            ("आउन्छौ", "आउँछौ"),
+            ("आउन्छन्", "आउँछन्"),
+            ("आउन्छिन्", "आउँछिन्"),
+            ("आउन्छस्", "आउँछस्"),
+            ("आउन्छौं", "आउँछौं"),
+            ("आउन्छौँ", "आउँछौँ"),
             ("पाउन्छु", "पाउँछु"),
+            ("पाउन्छ", "पाउँछ"),
             ("खाउन्छु", "खाउँछु"),
             ("लाउन्छु", "लाउँछु"),
             ("गाउन्छु", "गाउँछु"),
+            ("बनाउन्छ", "बनाउँछ"),
             ("उन्छु", "उँछु"),
+            ("धुन्छु", "धुन्छु"),
+            ("हुन्छ", "हुन्छ"),
         ] {
             assert_eq!(
                 canon_with(&lex, &p, bad, Kind::Beam, "auxu", -99.0),
@@ -1304,6 +1330,58 @@ mod tests {
                 "canon_with({bad:?})"
             );
         }
+    }
+
+    #[test]
+    fn doubled_suffix_guard_blocks_clipped_stems_and_preserves_repeated_syllables() {
+        // Clipped direct stems that already end in को must not get को appended again
+        for (rom_stem, dev_stem, sr, sd) in [
+            ("herira", "हेरिरहेको", "ko", "को"),
+            ("lagira", "लागिरहेको", "ko", "को"),
+            ("basira", "बसिरहेको", "ko", "को"),
+            ("sochira", "सोचिरहेको", "ko", "को"),
+            ("tinaru", "तिनीहरू", "haru", "हरू"),
+            ("unaru", "उनीहरू", "haru", "हरू"),
+            ("uniharu", "उनीहरू", "haru", "हरू"),
+            ("uniharu", "उनीहरु", "haru", "हरू"),
+            ("uniharu", "उनीहरू", "harulai", "हरूलाई"),
+        ] {
+            let sk = rkey(rom_stem);
+            let srk = rkey(sr);
+            assert!(
+                should_skip_doubled_suffix(dev_stem, sd, &sk, &srk),
+                "should skip {dev_stem} + {sd} for {rom_stem}{sr}"
+            );
+        }
+        // Genuine noun stems ending in the same syllable where Roman also has it must be preserved
+        for (rom_stem, dev_stem, sr, sd) in [
+            ("tauko", "टाउको", "ko", "को"),
+            ("amerika", "अमेरिका", "ka", "का"),
+            ("sima", "सीमा", "ma", "मा"),
+            ("gaunle", "गाउँले", "le", "ले"),
+        ] {
+            let sk = rkey(rom_stem);
+            let srk = rkey(sr);
+            assert!(
+                !should_skip_doubled_suffix(dev_stem, sd, &sk, &srk),
+                "should preserve {dev_stem} + {sd} for {rom_stem}{sr}"
+            );
+        }
+    }
+
+    #[test]
+    fn comp2_cands_filters_invalid_orthotactic_concatenations() {
+        let lex = Lex::parse("आइ\t200\nइरहेको\t200\nराम्रो\t500\nमान्छे\t500\n");
+        let bad = comp2_cands_with(&lex, "aaiiraheko");
+        assert!(
+            !bad.iter().any(|(w, _)| w == "आइइरहेको"),
+            "comp2_cands should reject आइइरहेको, got {bad:?}"
+        );
+        let good = comp2_cands_with(&lex, "ramromanchhe");
+        assert!(
+            good.iter().any(|(w, _)| w == "राम्रोमान्छे"),
+            "comp2_cands should accept राम्रों/राम्रोमान्छे, got {good:?}"
+        );
     }
 
     #[test]
@@ -1862,6 +1940,37 @@ fn keeps_latin_with(
     false
 }
 
+fn comp2_cands_with(lex: &Lex, roman: &str) -> Vec<(String, f64)> {
+    const EN_COMP2_SUFFIXES: &[&str] = &[
+        "tion", "sion", "ment", "ness", "able", "ible", "ical", "ious", "eous",
+        "tial", "cial", "ual", "ist", "ism", "ity", "ive", "ize", "ise", "ing",
+        "ous", "ful", "less", "ship", "ward",
+    ];
+    const COMP2_MIN_FREQ: u32 = 50;
+    let rl: String = roman.to_lowercase().chars().filter(|c| c.is_ascii_lowercase()).collect();
+    let mut out: Vec<(String, f64)> = Vec::new();
+    if rl.len() < 9 || EN_COMP2_SUFFIXES.iter().any(|s| rl.ends_with(s)) {
+        return out;
+    }
+    for i in 3..rl.len() - 2 {
+        let left: Vec<(&str, u32)> = lex.full_with_freq(&rkey(&rl[..i])).take(2).collect();
+        if left.is_empty() {
+            continue;
+        }
+        let right: Vec<(&str, u32)> = lex.full_with_freq(&rkey(&rl[i..])).take(2).collect();
+        for &(x, fx) in &left {
+            for &(y, fy) in &right {
+                let mf = fx.min(fy);
+                let w = format!("{x}{y}");
+                if mf >= COMP2_MIN_FREQ && x.chars().count() >= 2 && y.chars().count() >= 2 && fsm_ok(&w) && !out.iter().any(|o| o.0 == w) {
+                    out.push((w, mf as f64));
+                }
+            }
+        }
+    }
+    out
+}
+
 fn canon_with(lex: &Lex, p: &Params, n0: &str, kind: Kind, w: &str, lp: f64) -> String {
     if kind == Kind::KeepComp || kind == Kind::Direct {
         return n0.to_string();
@@ -1885,8 +1994,15 @@ fn canon_with(lex: &Lex, p: &Params, n0: &str, kind: Kind, w: &str, lp: f64) -> 
     if wl == "sorry" && n == "सोरी" {
         return "सरी".to_string();
     }
-    if let Some(stem) = n.strip_suffix("उन्छु") {
-        n = format!("{stem}उँछु");
+    if n.contains("उन्छ") {
+        for s in ["िन्", "ौं", "ौँ", "न्", "स्", "ु", "ौ", ""] {
+            if let Some(rest) = n.strip_suffix(s) {
+                if let Some(stem) = rest.strip_suffix("उन्छ") {
+                    n = format!("{stem}उँछ{s}");
+                    break;
+                }
+            }
+        }
     }
     if let Some(rest) = n.strip_prefix("तपाईँ") {
         return format!("तपाईं{rest}");
