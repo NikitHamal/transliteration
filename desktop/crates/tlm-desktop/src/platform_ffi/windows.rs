@@ -24,6 +24,16 @@ pub(crate) struct RECT {
     pub(crate) bottom: i32,
 }
 
+#[repr(C)]
+pub(crate) struct PAINTSTRUCT {
+    pub(crate) hdc: HDC,
+    pub(crate) f_erase: i32,
+    pub(crate) rc_paint: RECT,
+    pub(crate) f_restore: i32,
+    pub(crate) f_inc_update: i32,
+    pub(crate) rgb_reserved: [u8; 32],
+}
+
 #[link(name = "user32")]
 extern "system" {
     pub(crate) fn GetDC(hwnd: HWND) -> HDC;
@@ -36,6 +46,9 @@ extern "system" {
         rect: *mut RECT,
         format: u32,
     ) -> i32;
+    pub(crate) fn BeginPaint(hwnd: HWND, lp_paint: *mut PAINTSTRUCT) -> HDC;
+    pub(crate) fn EndPaint(hwnd: HWND, lp_paint: *const PAINTSTRUCT) -> i32;
+    pub(crate) fn InvalidateRect(hwnd: HWND, lp_rect: *const RECT, b_erase: i32) -> i32;
 }
 
 #[link(name = "gdi32")]

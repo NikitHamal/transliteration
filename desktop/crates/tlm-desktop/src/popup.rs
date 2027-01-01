@@ -575,9 +575,9 @@ mod linux_ui {
 mod windows_ui {
     use super::{ClickCallback, PopupModel};
     use crate::platform_ffi::windows::{
-        wide, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, FillRect, SelectObject,
-        SetBkMode, SetTextColor, DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DT_VCENTER, HBRUSH, HDC,
-        HWND, RECT, TRANSPARENT,
+        wide, BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint,
+        FillRect, InvalidateRect, SelectObject, SetBkMode, SetTextColor, DT_END_ELLIPSIS, DT_LEFT,
+        DT_SINGLELINE, DT_VCENTER, HBRUSH, HDC, HWND, PAINTSTRUCT, RECT, TRANSPARENT,
     };
     use std::ffi::c_void;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -622,16 +622,6 @@ mod windows_ui {
         on_click: ClickCallback,
     }
 
-    #[repr(C)]
-    struct PAINTSTRUCT {
-        hdc: HDC,
-        f_erase: i32,
-        rc_paint: RECT,
-        f_restore: i32,
-        f_inc_update: i32,
-        rgb_reserved: [u8; 32],
-    }
-
     #[link(name = "user32")]
     extern "system" {
         fn GetWindowLongPtrW(hwnd: HWND, index: i32) -> isize;
@@ -645,10 +635,7 @@ mod windows_ui {
         ) -> isize;
         fn SetWindowPos(hwnd: HWND, after: HWND, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
         fn ShowWindow(hwnd: HWND, cmd: i32) -> i32;
-        fn InvalidateRect(hwnd: HWND, lp_rect: *const RECT, b_erase: i32) -> i32;
         fn UpdateWindow(hwnd: HWND) -> i32;
-        fn BeginPaint(hwnd: HWND, lp_paint: *mut PAINTSTRUCT) -> HDC;
-        fn EndPaint(hwnd: HWND, lp_paint: *const PAINTSTRUCT) -> i32;
         fn FrameRect(hdc: HDC, lprc: *const RECT, hbr: HBRUSH) -> i32;
     }
 
@@ -906,11 +893,12 @@ mod windows_ui {
 mod macos_ui {
     use super::{ClickCallback, PopupModel, HEADER_HEIGHT, MAX_CANDIDATES, ROW_HEIGHT};
     use crate::platform_ffi::macos::{
-        cls, msg_convert_point, msg_id, msg_id_f64, msg_id_rect, msg_id_rgba, msg_point, msg_void,
-        msg_void_bool, msg_void_f64, msg_void_id, msg_void_isize, msg_void_rect, msg_void_usize,
-        ns_string, objc_msgSend, sel, Id, NSPoint, NSRect, NSSize, Sel,
+        cg_color, class_addMethod, cls, msg_convert_point, msg_id, msg_id_f64, msg_id_rect,
+        msg_point, msg_void, msg_void_bool, msg_void_f64, msg_void_id, msg_void_isize,
+        msg_void_rect, msg_void_usize, ns_color, ns_string, objc_allocateClassPair, objc_msgSend,
+        objc_registerClassPair, sel, view_is_flipped, Id, NSPoint, NSRect, NSSize, Sel,
     };
-    use std::ffi::{c_char, c_void, CString};
+    use std::ffi::{c_void, CString};
     use std::sync::{Mutex, Once};
 
     type CGDirectDisplayID = u32;
@@ -952,13 +940,6 @@ mod macos_ui {
         fn CGDisplayBounds(display: CGDirectDisplayID) -> NSRect;
     }
 
-    #[link(name = "objc")]
-    extern "C" {
-        fn objc_allocateClassPair(superclass: Id, name: *const c_char, extra_bytes: usize) -> Id;
-        fn objc_registerClassPair(cls: Id);
-        fn class_addMethod(cls: Id, name: Sel, imp: *const c_void, types: *const c_char) -> i8;
-    }
-
     unsafe fn msg_id_init_panel(
         obj: Id,
         s: Sel,
@@ -976,25 +957,6 @@ mod macos_ui {
         let f: unsafe extern "C" fn(Id, Sel, NSRect, i8) =
             std::mem::transmute(objc_msgSend as *const ());
         f(obj, s, r, if v { 1 } else { 0 });
-    }
-
-    unsafe fn ns_color(r: u8, g: u8, b: u8, a: f64) -> Id {
-        msg_id_rgba(
-            cls("NSColor"),
-            sel("colorWithSRGBRed:green:blue:alpha:"),
-            f64::from(r) / 255.0,
-            f64::from(g) / 255.0,
-            f64::from(b) / 255.0,
-            a,
-        )
-    }
-
-    unsafe fn cg_color(r: u8, g: u8, b: u8, a: f64) -> Id {
-        msg_id(ns_color(r, g, b, a), sel("CGColor"))
-    }
-
-    extern "C" fn view_is_flipped(_self: Id, _cmd: Sel) -> i8 {
-        1
     }
 
     extern "C" fn view_accepts_first_mouse(_self: Id, _cmd: Sel, _event: Id) -> i8 {

@@ -33,6 +33,18 @@ extern "C" {
     pub(crate) fn objc_msgSend();
     pub(crate) fn objc_autoreleasePoolPush() -> *mut c_void;
     pub(crate) fn objc_autoreleasePoolPop(pool: *mut c_void);
+    pub(crate) fn objc_allocateClassPair(
+        superclass: Id,
+        name: *const c_char,
+        extra_bytes: usize,
+    ) -> Id;
+    pub(crate) fn objc_registerClassPair(cls: Id);
+    pub(crate) fn class_addMethod(
+        cls: Id,
+        name: Sel,
+        imp: *const c_void,
+        types: *const c_char,
+    ) -> i8;
 }
 
 /// Registers an Objective-C selector by name.
@@ -202,4 +214,33 @@ pub(crate) unsafe fn ns_string(s: &str) -> Id {
     let f: unsafe extern "C" fn(Id, Sel, *const c_char) -> Id =
         std::mem::transmute(objc_msgSend as *const ());
     f(cls("NSString"), sel("stringWithUTF8String:"), c.as_ptr())
+}
+
+/// Creates an autoreleased sRGB `NSColor` from 8-bit RGB channels and an alpha value.
+///
+/// # Safety
+/// Must be called on a thread with an active Objective-C autorelease pool and AppKit loaded.
+pub(crate) unsafe fn ns_color(r: u8, g: u8, b: u8, a: f64) -> Id {
+    msg_id_rgba(
+        cls("NSColor"),
+        sel("colorWithSRGBRed:green:blue:alpha:"),
+        f64::from(r) / 255.0,
+        f64::from(g) / 255.0,
+        f64::from(b) / 255.0,
+        a,
+    )
+}
+
+/// Creates a `CGColor` from 8-bit sRGB channels and an alpha value via `-[NSColor CGColor]`.
+///
+/// # Safety
+/// Must be called on a thread with an active Objective-C autorelease pool and AppKit loaded;
+/// the returned `CGColor` pointer is owned by the autoreleased `NSColor` instance.
+pub(crate) unsafe fn cg_color(r: u8, g: u8, b: u8, a: f64) -> Id {
+    msg_id(ns_color(r, g, b, a), sel("CGColor"))
+}
+
+/// Objective-C `-[NSView isFlipped]` implementation returning `YES` (`1`) for top-left coordinates.
+pub(crate) extern "C" fn view_is_flipped(_self: Id, _cmd: Sel) -> i8 {
+    1
 }
