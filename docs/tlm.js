@@ -4,6 +4,8 @@
 //  L3: sentence post-processing: Padayog/Padabiyog joining, hraswa/dirgha snapping, English keep tokens
 // Usage: const T = await Transliterator.create({ort, base:'./model'});  await T.transliterate('ma ghar jaanchhu')
 const MA_NEXT = new Set(['लाई', 'ले', 'को', 'का', 'बाट', 'भन्दा', 'सँग', 'सित', 'देखि', 'सम्म', 'प्रति']);   // s12: मा never takes another postposition -> म
+const MA_JOIN_EXEMPT = new Set(['हरू', 'हरु', 'सम्म']);
+const MA_CASE_SUFFIX = ['लाई', 'बाट', 'देखि'];
 export const JOIN_DEFAULT = ['ले', 'लाई', 'मा', 'बाट', 'देखि', 'सम्म', 'सँग', 'सँगै', 'भन्दा', 'हरू', 'हरु', 'का', 'की', 'को', 'हरूलाई', 'हरूमा', 'हरूको', 'हरूले', 'हरूका', 'हरूबाट', 'हरूसँग', 'प्रति', 'तिर', 'मै'];
 // s14: informal-typing views. normRoman collapses 3+ repeated ASCII letter runs to one char (paraaaa -> para, merooo -> mero); altRoman rewrites chat conventions
 // (ye->ya, te->tya, v->bh) so the model can score words typed the way people really text.
@@ -163,7 +165,19 @@ const MA_PUNCT = new Set(['।', '?', '!', ',', ';', '"', "'", '“', '‘', '('
 const POSS = new Set(['मेरो', 'तिम्रो', 'हाम्रो', 'उसको', 'यसको', 'उनको', 'तपाईंको', 'तिनको', 'उहाँको']);
 const SAK_RE = /^सक(ेको|ेका|्यो|ियो|ेँ|्यौं|ेछ|्छ|्छु|ेन)/;
 const NOT_SUBJ_NEXT = new Set(['लाई', 'को', 'का', 'की', 'सँग', 'बाट', 'देखि', 'भन्दा', 'सित', 'प्रति']);
-const KI_SUBJ = new Set(['तिमी', 'म', 'हामी', 'ऊ', 'उनी', 'तपाईं', 'उहाँ', 'तिमीले', 'हामीले', 'मैले', 'उनीहरू', 'तिनीहरू']);
+const CLAUSE_BREAK_PUNCT = new Set(['।', '?', '!', ',', ';', '"', "'", '“', '”', '‘', '’', '(', ')', ':', '-', '—']);
+const KI_FEM_NEXT = new Set([
+  'आमा', 'दिदी', 'बहिनी', 'छोरी', 'श्रीमती', 'पत्नी', 'बुहारी', 'भाउजू', 'भाउजु', 'काकी', 'माइजू', 'माइजु',
+  'फुपू', 'फुपु', 'सानीमा', 'ठूलीआमा', 'ठुलीआमा', 'हजुरआमा', 'बजै', 'नातिनी', 'भतिजी', 'भान्जी', 'साली',
+  'सासू', 'सासु', 'नन्द', 'आमाजू', 'आमाजु', 'प्रेमिका', 'केटी', 'महिला', 'नारी', 'स्त्री', 'युवती', 'बालिका',
+  'रानी', 'राजकुमारी', 'देवी', 'अभिनेत्री', 'गायिका', 'लेखिका', 'शिक्षिका', 'नेत्री', 'नायिका', 'छात्रा',
+  'राम्री', 'नराम्री', 'सुन्दरी', 'प्यारी', 'सानी', 'ठूली', 'ठुली', 'काली', 'गोरी', 'अग्ली', 'होची', 'मोटी',
+  'पातली', 'बुढी', 'बूढी', 'दुलही', 'बेहुली', 'कुमारी', 'गर्भवती', 'जेठी', 'माइली', 'माहिली', 'साइली', 'साहिली',
+  'काइली', 'काहिली', 'कान्छी', 'एक्ली', 'बाठी', 'लाटी',
+  'थिइन्', 'थिई', 'थिईन्', 'छिन्', 'हुन्', 'रहिछन्', 'रहिछिन्', 'भइन्', 'भई', 'भईन्', 'भएकी', 'गएकी', 'आएकी',
+  'बसेकी', 'पढेकी', 'लेखेकी', 'देखेकी', 'सुनेकी', 'गरेकी', 'लिएकी', 'दिएकी', 'बनेकी', 'जन्मेकी', 'जन्मिएकी',
+  'हुर्केकी', 'हुर्किएकी', 'परेकी', 'सकेकी', 'पाएकी', 'रहेकी',
+]);
 const KI_VERB = ['यो', 'छ', 'छन्', 'हो', 'भो', 'थियो', 'छु', 'छौ', 'छौं', 'छौँ', 'एँ', 'ला', 'हुन्छ', 'यौ', 'यौं', 'यौँ', 'छिन्', 'ेँ', 'ने'];
 const PAR = new Set(['पर्छ', 'पर्दैन', 'पर्‍यो', 'पर्यो', 'पर्ने', 'पर्नेछ']);
 const HON = new Set(['हुन्छ', 'भयो', 'भएको', 'हुनुभयो', 'हुनुहोस्', 'हुनुहुन्छ', 'भएन', 'हुनेछ', 'हुँदैन', 'हुनुहुन्न', 'पर्छ', 'पर्दैन', 'पर्‍यो', 'पर्ने', 'पर्नेछ']);
@@ -1912,7 +1926,7 @@ export class Transliterator {
       if (g.word && g.src.toLowerCase() === 'ma' && (t === 'म' || t === 'मा')) {
         const prev = this._prev(segs, i);
         let nx = ''; for (let j = i + 1; j < segs.length; j++) if (!/^\s+$/.test(segs[j].out)) { nx = segs[j].out; break; }
-        g.out = (!(prev.endsWith('एको') && ['धन्यवाद', 'आभारी'].includes(nx)) && (MA_NEXT.has(nx) || nx === 'र' || prev === '' || MA_PUNCT.has(prev) || PARTICLES.has(prev) || this.JOIN.has(prev) || VERBISH.some((v) => prev.endsWith(v)))) ? 'म' : 'मा';   // s14: nx==र (म र ...), 'एकोमा धन्यवाद'
+        g.out = (!(prev.endsWith('एको') && ['धन्यवाद', 'आभारी'].includes(nx)) && (MA_NEXT.has(nx) || nx === 'र' || prev === '' || MA_PUNCT.has(prev) || PARTICLES.has(prev) || (this.JOIN.has(prev) && !MA_JOIN_EXEMPT.has(prev)) || MA_CASE_SUFFIX.some((s) => prev.endsWith(s)) || VERBISH.some((v) => prev.endsWith(v)))) ? 'म' : 'मा';   // s14: nx==र (म र ...), 'एकोमा धन्यवाद'
         if (g.out !== t) g.alts = [g.out, ...g.alts.filter((a) => a !== g.out)]; t = g.out;
       }
       if (g.word && /^paraa?$/.test(normRoman(g.src.toLowerCase())) && ['पर', 'परा', 'पार', 'पारा'].includes(t)) {   // s14: "heroic para ma" (manner, पारा) vs "alik para" (far, पर)
@@ -1945,7 +1959,9 @@ export class Transliterator {
       if (t === 'की' || t === 'कि') {
         const prev = this._prev(segs, i);
         let nx = ''; for (let j = i + 1; j < segs.length; j++) if (!/^\s+$/.test(segs[j].out)) { nx = segs[j].out; break; }
-        g.out = (KI_VERB.some((v) => prev.endsWith(v)) || (['', '।', '?', '!', ',', ';'].includes(prev) && (!nx || KI_SUBJ.has(nx)))) ? 'कि' : 'की';
+        const srcL = g.src.toLowerCase();
+        const validPrev = prev !== '' && !CLAUSE_BREAK_PUNCT.has(prev) && !PARTICLES.has(prev) && !this.JOIN.has(prev) && !KI_VERB.some((v) => prev.endsWith(v));
+        g.out = (validPrev && (KI_FEM_NEXT.has(nx) || srcL === 'kii' || srcL === 'kee')) ? 'की' : 'कि';
       }
       if (g.out !== t) g.alts = [g.out, ...g.alts.filter((a) => a !== g.out)];
     });
