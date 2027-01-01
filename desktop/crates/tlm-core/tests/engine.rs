@@ -211,3 +211,29 @@ fn danda_devl_and_nepali_abbreviation_guards() {
     assert_eq!(e.convert_text("ghar ."), "घर ।");
     assert_eq!(e.convert_text("ghar\n."), "घर\n.");
 }
+
+#[test]
+fn curated_direct_floor_beats_freqtab_competitors() {
+    let e = Engine::bundled();
+    let cases = [
+        ("timle", "तिमीले"),
+        ("tymley", "तिमीले"),
+        ("tmle", "तिमीले"),
+        ("sanchai", "सन्चै"),
+        ("kta", "केटा"),
+        ("kti", "केटी"),
+        ("aauta", "एउटा"),
+        ("ghato", "घट्यो"),
+        ("deko", "दिएको"),
+        ("esto", "यस्तो"),
+        ("garni", "गर्ने"),
+    ];
+    for (roman, want) in cases {
+        assert_eq!(top(&e, roman), want, "single-word {roman}");
+        let sent = e.convert_text(&format!("yo {roman} ho"));
+        assert!(
+            sent.contains(want),
+            "sentence-mode {roman}: expected {want} in {sent:?}"
+        );
+    }
+}

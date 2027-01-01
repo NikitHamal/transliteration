@@ -950,7 +950,7 @@ export class Transliterator {
     this.lex = lex; this.direct = direct;
     this.P = Object.assign({ lam: 0.5, mu: 2.0, direct: 8.0, direct_step: 3.0, snap_ratio: 0.1, comp2_pen: 2.5, comp_pen: 3.0, nn_pen: 1.0, n_full: 16, n_nn: 6, n_stem: 4, K: 5, snap_min: 30, beam_thr: -1.5, ctx_beta: 1.0, ctx_margin: 8.0, ctx_unk: 2.0, lm_mu: 0.3, lm_skel: 0.0, lm_margin: 4.0, lm_lam: 0.85, oov: 0.0, oov_conf: 0.0, conf_lp: -0.3, fmin: 0, gate_k: 0, gate_d: 1.0, gate_hm: 1.0, gen_max: 0, gen_pen: 0, ft_lam: 0.6, ft_unk: -1.5, ft_cmp: -1.5, ft_cmin: 500, ft_lex: 0.0, ft_off: 0.0, ft_gate: 0.0, ft_gap: 1.5 }, cfg.hybrid || {});
     if (this.P.alt_pen === undefined) this.P.alt_pen = 1.5;
-    if (this.P.dfloor === undefined) this.P.dfloor = -4.0;
+    if (this.P.dfloor === undefined) this.P.dfloor = -1.5;
     this.rr = null; this.cx = null; this.lm = null; this.ft = null;
     this.suf = Array.isArray(cfg.suffixes) ? cfg.suffixes : Object.entries(cfg.suffixes || SUF_DEFAULT); this.JOIN = new Set(cfg.join || JOIN_DEFAULT);
     this.definitive = new Set(); this.cache = new Map(); this.fastCache = new Map(); this.sentenceCache = new Map(); this._cacheVersion = 0; this.stats = { beam: 0, words: 0 };

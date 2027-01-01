@@ -107,7 +107,7 @@ impl Params {
             gen_max: g("gen_max", 0.0),
             gen_pen: g("gen_pen", 0.0),
             alt_pen: g("alt_pen", 1.5),
-            dfloor: g("dfloor", -4.0),
+            dfloor: g("dfloor", -1.5),
             sh_tau: g("sh_tau", 1.5),
             sh_att: g("sh_att", 0.0),
             sh_beam: g("sh_beam", -0.3),
