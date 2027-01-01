@@ -30,6 +30,7 @@ mod os_context;
 mod platform_ffi;
 mod popup;
 mod span;
+mod welcome_dialog;
 
 use enigo::{Direction, Enigo, Key as EKey, Keyboard, Settings};
 use hotkey_editor::{EditorCommand, EditorOutcome, ShortcutEditorState, ShortcutEditorWindow};
@@ -46,7 +47,7 @@ use rdev::Key;
 use std::collections::HashMap;
 use std::net::TcpListener;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -54,6 +55,7 @@ use tao::event::{ElementState, Event, MouseButton, StartCause, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
 use tlm_core::{Engine, Lex, TextTools};
 use tray_icon::{TrayIcon, TrayIconBuilder};
+use welcome_dialog::{WelcomeCommand, WelcomeState, WelcomeWindow};
 
 static INJECTING: AtomicBool = AtomicBool::new(false);
 /// Any modifier (Shift, Ctrl, Alt, or Meta) still physically down
@@ -138,6 +140,24 @@ impl ActiveErrors {
         self.summary_for(cfg!(target_os = "macos"))
     }
 
+    fn permission_summary_for(&self, is_macos: bool) -> Option<&'static str> {
+        if self.injector {
+            Some(if is_macos {
+                "Accessibility permission needed"
+            } else {
+                "Cannot type Nepali text"
+            })
+        } else if self.listener {
+            Some(if is_macos {
+                "Keyboard permission needed"
+            } else {
+                "Cannot listen for shortcuts"
+            })
+        } else {
+            None
+        }
+    }
+
     fn summary_for(&self, is_macos: bool) -> Option<&'static str> {
         if self.missing_data {
             Some("Language data missing")
@@ -175,11 +195,14 @@ enum AppEvent {
     ErrorState(ErrorKind),
     ClearError(ErrorKind),
     ClearDataError,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    PermissionsGranted,
     LearnedWordsChanged(Vec<(String, String)>),
     ShowPopup(PopupModel),
     HidePopup,
     PopupClicked(usize),
     EditorCommand(EditorCommand),
+    WelcomeCommand(WelcomeCommand),
     RecorderKeyCaptured {
         mods: HotkeyModifiers,
         key: Key,
@@ -1626,6 +1649,7 @@ struct TrayMenuHandles {
     preset_items: Vec<(HotkeyPreset, CheckMenuItem)>,
     reset_hotkeys_item: MenuItem,
     customize_hotkeys_item: MenuItem,
+    welcome_item: MenuItem,
     quit_id: MenuId,
 }
 
@@ -1815,6 +1839,7 @@ fn build_tray_menu(
         &customize_hotkeys_item,
     ]);
 
+    let welcome_item = MenuItem::new("Welcome Guide...", true, None);
     let quit_item = MenuItem::new("Quit", true, None);
     let quit_id = quit_item.id().clone();
 
@@ -1839,6 +1864,7 @@ fn build_tray_menu(
         &PredefinedMenuItem::separator(),
         &text_tools_submenu,
         &shortcuts_submenu,
+        &welcome_item,
         &PredefinedMenuItem::separator(),
         &quit_item,
     ]);
@@ -1873,6 +1899,7 @@ fn build_tray_menu(
         preset_items,
         reset_hotkeys_item,
         customize_hotkeys_item,
+        welcome_item,
         quit_id,
     };
     handles.rebuild_paused_apps_submenu(paused_entries);
@@ -2087,15 +2114,25 @@ struct ListenerState {
     mod_tracker: ModifierTracker,
     guard: InputGuard,
     shared_focus: os_context::SharedFocusState,
+    welcome_focused: Arc<AtomicBool>,
     suppressed_keys: Vec<Key>,
 }
 
 impl ListenerState {
+    #[cfg_attr(not(test), allow(dead_code))]
     fn new(shared_focus: os_context::SharedFocusState) -> Self {
+        Self::new_with_welcome(shared_focus, Arc::new(AtomicBool::new(false)))
+    }
+
+    fn new_with_welcome(
+        shared_focus: os_context::SharedFocusState,
+        welcome_focused: Arc<AtomicBool>,
+    ) -> Self {
         Self {
             mod_tracker: ModifierTracker::default(),
             guard: InputGuard::default(),
             shared_focus,
+            welcome_focused,
             suppressed_keys: Vec::with_capacity(4),
         }
     }
@@ -2167,19 +2204,22 @@ impl ListenerState {
                 live.lock().unwrap().clear();
                 grab.release_all();
                 send_ui(AppEvent::HidePopup);
-                let focus = self.shared_focus.snapshot();
-                let (paused_reason, focus_changed) = {
-                    let list = excluded_apps.read().unwrap_or_else(|e| e.into_inner());
-                    self.guard.update_focus(&focus, &list)
-                };
-                let restored_enabled =
-                    sync_enabled_for_focus(per_app, focus.app_id.as_deref(), enabled);
-                if focus_changed || restored_enabled.is_some() {
-                    send_ui(AppEvent::FocusChanged {
-                        app_id: focus.app_id.clone(),
-                        display_name: focus.app_display_name(),
-                        paused_reason,
-                    });
+                let in_welcome = self.welcome_focused.load(Ordering::Acquire);
+                if !in_welcome {
+                    let focus = self.shared_focus.snapshot();
+                    let (paused_reason, focus_changed) = {
+                        let list = excluded_apps.read().unwrap_or_else(|e| e.into_inner());
+                        self.guard.update_focus(&focus, &list)
+                    };
+                    let restored_enabled =
+                        sync_enabled_for_focus(per_app, focus.app_id.as_deref(), enabled);
+                    if focus_changed || restored_enabled.is_some() {
+                        send_ui(AppEvent::FocusChanged {
+                            app_id: focus.app_id.clone(),
+                            display_name: focus.app_display_name(),
+                            paused_reason,
+                        });
+                    }
                 }
                 KeyDecision::Pass
             }
@@ -2211,30 +2251,37 @@ impl ListenerState {
                     return KeyDecision::Suppress;
                 }
 
-                if ctrl || alt || meta || matches!(k, Key::Tab | Key::Return | Key::KpReturn) {
-                    self.shared_focus.request_refresh();
-                }
-                let focus = self.shared_focus.snapshot();
-                let (paused_reason, focus_changed) = {
-                    let list = excluded_apps.read().unwrap_or_else(|e| e.into_inner());
-                    self.guard.update_focus(&focus, &list)
+                let in_welcome = self.welcome_focused.load(Ordering::Acquire);
+                let paused_reason = if in_welcome {
+                    None
+                } else {
+                    if ctrl || alt || meta || matches!(k, Key::Tab | Key::Return | Key::KpReturn) {
+                        self.shared_focus.request_refresh();
+                    }
+                    let focus = self.shared_focus.snapshot();
+                    let (paused_reason, focus_changed) = {
+                        let list = excluded_apps.read().unwrap_or_else(|e| e.into_inner());
+                        self.guard.update_focus(&focus, &list)
+                    };
+                    let restored_enabled =
+                        sync_enabled_for_focus(per_app, focus.app_id.as_deref(), enabled);
+                    if focus_changed || restored_enabled.is_some() {
+                        live.lock().unwrap().clear();
+                        grab.release_all();
+                        send_ui(AppEvent::HidePopup);
+                        send_ui(AppEvent::FocusChanged {
+                            app_id: focus.app_id.clone(),
+                            display_name: focus.app_display_name(),
+                            paused_reason: paused_reason.clone(),
+                        });
+                    }
+                    paused_reason
                 };
-                let restored_enabled =
-                    sync_enabled_for_focus(per_app, focus.app_id.as_deref(), enabled);
-                if focus_changed || restored_enabled.is_some() {
-                    live.lock().unwrap().clear();
-                    grab.release_all();
-                    send_ui(AppEvent::HidePopup);
-                    send_ui(AppEvent::FocusChanged {
-                        app_id: focus.app_id.clone(),
-                        display_name: focus.app_display_name(),
-                        paused_reason: paused_reason.clone(),
-                    });
-                }
+                let effective_paused_reason = paused_reason;
                 if let Some(t) = &self.guard.pending {
                     let mut t = t.lock().unwrap();
                     if !t.started {
-                        if paused_reason.is_some() || ctrl || alt || meta {
+                        if effective_paused_reason.is_some() || ctrl || alt || meta {
                             t.abort = true;
                         } else if let Some(c) = letter(k, shift) {
                             t.extra.push(c);
@@ -2259,7 +2306,7 @@ impl ListenerState {
                             mods,
                             k,
                             is_enabled,
-                            paused_reason.is_some(),
+                            effective_paused_reason.is_some(),
                             self.guard.fresh,
                         );
                         (action, dispatch)
@@ -2269,10 +2316,15 @@ impl ListenerState {
                             HotkeyDispatch::Toggle => {
                                 let next = !enabled.load(Ordering::SeqCst);
                                 enabled.store(next, Ordering::SeqCst);
+                                let app_for_toggle = if in_welcome {
+                                    None
+                                } else {
+                                    self.guard.last_app_id.as_deref()
+                                };
                                 let per_app_recorded = per_app
                                     .write()
                                     .unwrap_or_else(|e| e.into_inner())
-                                    .record_toggle(self.guard.last_app_id.as_deref(), next);
+                                    .record_toggle(app_for_toggle, next);
                                 self.guard.reset_buffers();
                                 live.lock().unwrap().clear();
                                 grab.release_all();
@@ -2301,7 +2353,7 @@ impl ListenerState {
                         return KeyDecision::Pass;
                     }
                 }
-                if !enabled.load(Ordering::SeqCst) || paused_reason.is_some() {
+                if !enabled.load(Ordering::SeqCst) || effective_paused_reason.is_some() {
                     return KeyDecision::Pass;
                 }
                 if !ctrl
@@ -2497,6 +2549,174 @@ impl ListenerState {
     }
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const PERMISSION_POLL_INTERVAL: Duration = Duration::from_secs(1);
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+const MAX_AUTO_PERMISSION_RETRIES: u32 = 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+enum PermissionPollOutcome {
+    AlreadyRunning,
+    RetryLimitReached,
+    Granted,
+    Cancelled,
+    Quitting,
+}
+
+/// Coordinates the macOS background Accessibility trust poller so at most one poll runs at a
+/// time, manual retries cancel any in-flight poll, and repeated failures (e.g. missing Input
+/// Monitoring after Accessibility is granted) back off and stop after a bounded cap.
+#[derive(Clone)]
+struct PermissionPollController {
+    active: Arc<AtomicBool>,
+    cancel: Arc<AtomicBool>,
+    auto_retries: Arc<AtomicU32>,
+}
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+struct PermissionPollLease {
+    active: Arc<AtomicBool>,
+}
+
+impl Drop for PermissionPollLease {
+    fn drop(&mut self) {
+        self.active.store(false, Ordering::SeqCst);
+    }
+}
+
+impl PermissionPollController {
+    fn new() -> Self {
+        Self {
+            active: Arc::new(AtomicBool::new(false)),
+            cancel: Arc::new(AtomicBool::new(false)),
+            auto_retries: Arc::new(AtomicU32::new(0)),
+        }
+    }
+
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    fn try_begin_poll(&self) -> Result<PermissionPollLease, PermissionPollOutcome> {
+        if self.auto_retries.load(Ordering::SeqCst) >= MAX_AUTO_PERMISSION_RETRIES {
+            return Err(PermissionPollOutcome::RetryLimitReached);
+        }
+        if self.active.swap(true, Ordering::SeqCst) {
+            return Err(PermissionPollOutcome::AlreadyRunning);
+        }
+        self.cancel.store(false, Ordering::SeqCst);
+        Ok(PermissionPollLease {
+            active: self.active.clone(),
+        })
+    }
+
+    fn cancel_active_poll(&self) {
+        self.cancel.store(true, Ordering::SeqCst);
+    }
+
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::SeqCst)
+    }
+
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    fn is_active(&self) -> bool {
+        self.active.load(Ordering::SeqCst)
+    }
+
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    fn record_auto_retry(&self) -> u32 {
+        self.auto_retries.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    fn reset_auto_retries(&self) {
+        self.auto_retries.store(0, Ordering::SeqCst);
+    }
+
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    fn poll_interval_for_current_attempt(&self, base: Duration) -> Duration {
+        let shift = self.auto_retries.load(Ordering::SeqCst).min(2);
+        base.saturating_mul(1u32 << shift)
+    }
+}
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn run_permission_poll_loop<F, S, G>(
+    controller: &PermissionPollController,
+    quitting: &AtomicBool,
+    base_interval: Duration,
+    mut is_trusted: F,
+    mut sleep_step: S,
+    mut on_granted: G,
+) -> PermissionPollOutcome
+where
+    F: FnMut() -> bool,
+    S: FnMut(Duration),
+    G: FnMut(),
+{
+    let _lease = match controller.try_begin_poll() {
+        Ok(lease) => lease,
+        Err(outcome) => return outcome,
+    };
+    let interval = controller.poll_interval_for_current_attempt(base_interval);
+    loop {
+        if quitting.load(Ordering::SeqCst) {
+            return PermissionPollOutcome::Quitting;
+        }
+        if controller.is_cancelled() {
+            return PermissionPollOutcome::Cancelled;
+        }
+        if is_trusted() {
+            if quitting.load(Ordering::SeqCst) {
+                return PermissionPollOutcome::Quitting;
+            }
+            if controller.is_cancelled() {
+                return PermissionPollOutcome::Cancelled;
+            }
+            controller.record_auto_retry();
+            on_granted();
+            return PermissionPollOutcome::Granted;
+        }
+        sleep_step(interval);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn spawn_macos_permission_poll(
+    controller: PermissionPollController,
+    proxy: EventLoopProxy<AppEvent>,
+) {
+    if controller.is_active()
+        || controller.auto_retries.load(Ordering::SeqCst) >= MAX_AUTO_PERMISSION_RETRIES
+    {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("tlm-perm-poll".into())
+        .spawn(move || {
+            let cancel_check = controller.clone();
+            let _ = run_permission_poll_loop(
+                &controller,
+                &QUITTING,
+                PERMISSION_POLL_INTERVAL,
+                key_hook::is_accessibility_trusted,
+                move |total| {
+                    let slice = Duration::from_millis(100);
+                    let mut remaining = total;
+                    while !remaining.is_zero() {
+                        if QUITTING.load(Ordering::SeqCst) || cancel_check.is_cancelled() {
+                            break;
+                        }
+                        let step = remaining.min(slice);
+                        std::thread::sleep(step);
+                        remaining = remaining.saturating_sub(step);
+                    }
+                },
+                || {
+                    let _ = proxy.send_event(AppEvent::PermissionsGranted);
+                },
+            );
+        });
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_listener(
     tx: Sender<Job>,
@@ -2510,6 +2730,7 @@ fn spawn_listener(
     shared_focus: os_context::SharedFocusState,
     hotkeys: Arc<RwLock<Hotkeys>>,
     recording_hotkeys: Arc<AtomicBool>,
+    welcome_focused: Arc<AtomicBool>,
     live: Arc<Mutex<LiveState>>,
     popup_bounds: SharedPopupBounds,
     grab: GrabController,
@@ -2521,7 +2742,7 @@ fn spawn_listener(
         return;
     }
     let _ = std::thread::Builder::new().name("tlm-listener".into()).spawn(move || {
-        let mut listener_state = ListenerState::new(shared_focus);
+        let mut listener_state = ListenerState::new_with_welcome(shared_focus, welcome_focused);
         let cb_proxy = proxy.clone();
         let cb_grab = grab.clone();
         let result = key_hook::run_grabber(move |event| {
@@ -2723,7 +2944,9 @@ fn main() {
     )));
     let hotkeys_shared = Arc::new(RwLock::new(cfg.hotkeys.clone()));
     let recording_hotkeys = Arc::new(AtomicBool::new(false));
+    let welcome_focused = Arc::new(AtomicBool::new(false));
     let listener_running = Arc::new(AtomicBool::new(false));
+    let permission_poll = PermissionPollController::new();
     let live_state = Arc::new(Mutex::new(LiveState::default()));
     let popup_bounds: SharedPopupBounds = Arc::new(Mutex::new(None));
     let grab_controller = GrabController::new();
@@ -2764,6 +2987,7 @@ fn main() {
         shared_focus.clone(),
         hotkeys_shared.clone(),
         recording_hotkeys.clone(),
+        welcome_focused.clone(),
         live_state.clone(),
         popup_bounds.clone(),
         grab_controller.clone(),
@@ -2783,10 +3007,16 @@ fn main() {
     let mut handles: Option<TrayMenuHandles> = None;
     let mut candidate_popup: Option<CandidatePopup> = None;
     let mut shortcut_editor: Option<ShortcutEditorWindow> = None;
+    let mut welcome_window: Option<WelcomeWindow> = None;
     let mut editor_state = ShortcutEditorState::new(
         cfg.hotkeys.clone(),
         cfg.hotkey_preset,
         cfg!(target_os = "macos"),
+    );
+    let mut welcome_state = WelcomeState::from_hotkeys(
+        &cfg.hotkeys,
+        cfg!(target_os = "macos"),
+        initial_errors.permission_summary_for(cfg!(target_os = "macos")),
     );
     let mut active_errors = initial_errors;
     let mut current_app_id: Option<String> = None;
@@ -2873,12 +3103,31 @@ fn main() {
                     Ok(ed) => shortcut_editor = Some(ed),
                     Err(e) => eprintln!("tlm-desktop: cannot create shortcut editor: {e}"),
                 }
+                let welcome_proxy = proxy.clone();
+                match WelcomeWindow::new(target, welcome_focused.clone(), move |cmd| {
+                    let _ = welcome_proxy.send_event(AppEvent::WelcomeCommand(cmd));
+                }) {
+                    Ok(mut w) => {
+                        if !cfg.onboarding_completed {
+                            welcome_state.sync(
+                                &cfg.hotkeys,
+                                active_errors.permission_summary_for(cfg!(target_os = "macos")),
+                            );
+                            w.show(&welcome_state);
+                        }
+                        welcome_window = Some(w);
+                    }
+                    Err(e) => eprintln!("tlm-desktop: cannot create welcome window: {e}"),
+                }
                 handles = Some(built);
             }
             Event::WindowEvent { window_id, event: win_event, .. } => {
                 let is_editor = shortcut_editor
                     .as_ref()
                     .is_some_and(|ed| ed.window_id() == window_id);
+                let is_welcome = welcome_window
+                    .as_ref()
+                    .is_some_and(|w| w.window_id() == window_id);
                 if is_editor {
                     match win_event {
                         WindowEvent::CloseRequested => {
@@ -2913,12 +3162,57 @@ fn main() {
                         }
                         _ => {}
                     }
+                } else if is_welcome {
+                    match win_event {
+                        WindowEvent::Focused(focused) => {
+                            welcome_focused.store(focused, Ordering::Release);
+                        }
+                        WindowEvent::CloseRequested => {
+                            welcome_focused.store(false, Ordering::Release);
+                            if let Some(ref mut w) = welcome_window {
+                                w.hide();
+                            }
+                            if !cfg.onboarding_completed {
+                                cfg.onboarding_completed = true;
+                                let _ = config::save(&cfg);
+                            }
+                        }
+                        WindowEvent::CursorMoved { position, .. } => {
+                            if let Some(ref mut w) = welcome_window {
+                                w.on_cursor_moved(position.x, position.y);
+                            }
+                        }
+                        WindowEvent::MouseInput {
+                            state: ElementState::Released,
+                            button: MouseButton::Left,
+                            ..
+                        } => {
+                            if let Some(cmd) =
+                                welcome_window.as_ref().and_then(|w| w.on_mouse_click())
+                            {
+                                let _ = proxy.send_event(AppEvent::WelcomeCommand(cmd));
+                            }
+                        }
+                        WindowEvent::ScaleFactorChanged { .. } => {
+                            if let Some(ref mut w) = welcome_window {
+                                if w.is_visible() {
+                                    w.refresh(&welcome_state);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
                 }
             }
             Event::RedrawRequested(window_id) => {
                 if let Some(ref mut ed) = shortcut_editor {
                     if ed.window_id() == window_id && ed.is_visible() {
                         ed.on_redraw(&editor_state);
+                    }
+                }
+                if let Some(ref mut w) = welcome_window {
+                    if w.window_id() == window_id && w.is_visible() {
+                        w.on_redraw(&welcome_state);
                     }
                 }
             }
@@ -3015,10 +3309,39 @@ fn main() {
                             ed.refresh(&editor_state);
                         }
                     }
+                    if changed {
+                        welcome_state.sync(
+                            &cfg.hotkeys,
+                            active_errors.permission_summary_for(cfg!(target_os = "macos")),
+                        );
+                        if let Some(ref mut w) = welcome_window {
+                            if w.is_visible() {
+                                w.refresh(&welcome_state);
+                            }
+                        }
+                    }
                 }
+                AppEvent::WelcomeCommand(cmd) => match cmd {
+                    WelcomeCommand::OpenAccessibilitySettings => {
+                        #[cfg(target_os = "macos")]
+                        open_accessibility_settings();
+                    }
+                    WelcomeCommand::Done => {
+                        welcome_focused.store(false, Ordering::Release);
+                        if let Some(ref mut w) = welcome_window {
+                            w.hide();
+                        }
+                        if !cfg.onboarding_completed {
+                            cfg.onboarding_completed = true;
+                            let _ = config::save(&cfg);
+                        }
+                    }
+                },
                 AppEvent::RecorderKeyCaptured { mods, key } => {
+                    let mut hotkeys_updated = false;
                     match editor_state.handle_captured_key(mods, key) {
                         EditorOutcome::Updated => {
+                            hotkeys_updated = true;
                             recording_hotkeys.store(false, Ordering::Release);
                             cfg.hotkeys = editor_state.hotkeys.clone();
                             cfg.hotkey_preset = editor_state.preset;
@@ -3050,6 +3373,17 @@ fn main() {
                     if let Some(ref mut ed) = shortcut_editor {
                         if ed.is_visible() {
                             ed.refresh(&editor_state);
+                        }
+                    }
+                    if hotkeys_updated {
+                        welcome_state.sync(
+                            &cfg.hotkeys,
+                            active_errors.permission_summary_for(cfg!(target_os = "macos")),
+                        );
+                        if let Some(ref mut w) = welcome_window {
+                            if w.is_visible() {
+                                w.refresh(&welcome_state);
+                            }
                         }
                     }
                 }
@@ -3147,9 +3481,25 @@ fn main() {
                         &cfg.hotkeys,
                         cfg.hotkey_preset,
                     );
+                    welcome_state.sync(
+                        &cfg.hotkeys,
+                        active_errors.permission_summary_for(cfg!(target_os = "macos")),
+                    );
+                    if let Some(ref mut w) = welcome_window {
+                        if w.is_visible() {
+                            w.refresh(&welcome_state);
+                        }
+                    }
+                    #[cfg(target_os = "macos")]
+                    if kind == ErrorKind::Listener {
+                        spawn_macos_permission_poll(permission_poll.clone(), proxy.clone());
+                    }
                 }
                 AppEvent::ClearError(kind) => {
                     active_errors.clear(kind);
+                    if kind == ErrorKind::Listener {
+                        permission_poll.reset_auto_retries();
+                    }
                     update_tray_ui(
                         tray_icon.as_ref(),
                         handles.as_ref(),
@@ -3160,6 +3510,71 @@ fn main() {
                         &cfg.hotkeys,
                         cfg.hotkey_preset,
                     );
+                    welcome_state.sync(
+                        &cfg.hotkeys,
+                        active_errors.permission_summary_for(cfg!(target_os = "macos")),
+                    );
+                    if let Some(ref mut w) = welcome_window {
+                        if w.is_visible() {
+                            w.refresh(&welcome_state);
+                        }
+                    }
+                }
+                AppEvent::PermissionsGranted => {
+                    if active_errors.injector {
+                        errors.clear_injector();
+                        active_errors.clear(ErrorKind::Injector);
+                    }
+                    if active_errors.listener {
+                        errors.clear_listener();
+                    }
+                    if !listener_running.load(Ordering::SeqCst) {
+                        active_errors.clear(ErrorKind::Listener);
+                        if let Some(ref tx) = job_tx {
+                            spawn_listener(
+                                tx.clone(),
+                                enabled_flag.clone(),
+                                preeti_flag.clone(),
+                                nepali_digits_flag.clone(),
+                                reset_buf.clone(),
+                                commit_picked.clone(),
+                                excluded_apps.clone(),
+                                per_app_state.clone(),
+                                shared_focus.clone(),
+                                hotkeys_shared.clone(),
+                                recording_hotkeys.clone(),
+                                welcome_focused.clone(),
+                                live_state.clone(),
+                                popup_bounds.clone(),
+                                grab_controller.clone(),
+                                errors.clone(),
+                                proxy.clone(),
+                                listener_running.clone(),
+                            );
+                        }
+                    }
+                    update_tray_ui(
+                        tray_icon.as_ref(),
+                        handles.as_ref(),
+                        enabled_flag.load(Ordering::SeqCst),
+                        preeti_flag.load(Ordering::SeqCst),
+                        paused_reason.as_deref(),
+                        &active_errors,
+                        &cfg.hotkeys,
+                        cfg.hotkey_preset,
+                    );
+                    welcome_state.sync(
+                        &cfg.hotkeys,
+                        active_errors.permission_summary_for(cfg!(target_os = "macos")),
+                    );
+                    if let Some(ref mut w) = welcome_window {
+                        if w.is_visible() {
+                            w.refresh(&welcome_state);
+                        }
+                    }
+                    if let Some(ref tx) = job_tx {
+                        let _ = tx.send(Job::RetrySetup);
+                    }
                 }
                 AppEvent::ClearDataError => {
                     active_errors.clear_data();
@@ -3185,6 +3600,8 @@ fn main() {
                 AppEvent::Menu(ev) => {
                     let Some(ref mut h) = handles else { return };
                     if ev.id == *h.retry_item.id() {
+                        permission_poll.cancel_active_poll();
+                        permission_poll.reset_auto_retries();
                         if active_errors.missing_data {
                             errors.clear_missing_model();
                         }
@@ -3193,6 +3610,7 @@ fn main() {
                         }
                         if active_errors.injector {
                             errors.clear_injector();
+                            active_errors.clear(ErrorKind::Injector);
                         }
                         if active_errors.listener {
                             errors.clear_listener();
@@ -3222,6 +3640,7 @@ fn main() {
                                     shared_focus.clone(),
                                     hotkeys_shared.clone(),
                                     recording_hotkeys.clone(),
+                                    welcome_focused.clone(),
                                     live_state.clone(),
                                     popup_bounds.clone(),
                                     grab_controller.clone(),
@@ -3229,6 +3648,15 @@ fn main() {
                                     proxy.clone(),
                                     listener_running.clone(),
                                 );
+                            }
+                        }
+                        welcome_state.sync(
+                            &cfg.hotkeys,
+                            active_errors.permission_summary_for(cfg!(target_os = "macos")),
+                        );
+                        if let Some(ref mut w) = welcome_window {
+                            if w.is_visible() {
+                                w.refresh(&welcome_state);
                             }
                         }
                         if let Some(ref tx) = job_tx {
@@ -3512,6 +3940,14 @@ fn main() {
                         if let Some(ref tx) = job_tx {
                             let _ = tx.send(Job::Tool(tool));
                         }
+                    } else if ev.id == *h.welcome_item.id() {
+                        welcome_state.sync(
+                            &cfg.hotkeys,
+                            active_errors.permission_summary_for(cfg!(target_os = "macos")),
+                        );
+                        if let Some(ref mut w) = welcome_window {
+                            w.show(&welcome_state);
+                        }
                     } else if ev.id == *h.customize_hotkeys_item.id() {
                         editor_state.sync(cfg.hotkeys.clone(), cfg.hotkey_preset);
                         recording_hotkeys.store(false, Ordering::Release);
@@ -3531,6 +3967,15 @@ fn main() {
                         if let Some(ref mut ed) = shortcut_editor {
                             if ed.is_visible() {
                                 ed.refresh(&editor_state);
+                            }
+                        }
+                        welcome_state.sync(
+                            &cfg.hotkeys,
+                            active_errors.permission_summary_for(cfg!(target_os = "macos")),
+                        );
+                        if let Some(ref mut w) = welcome_window {
+                            if w.is_visible() {
+                                w.refresh(&welcome_state);
                             }
                         }
                         update_tray_ui(
@@ -3559,6 +4004,15 @@ fn main() {
                                 ed.refresh(&editor_state);
                             }
                         }
+                        welcome_state.sync(
+                            &cfg.hotkeys,
+                            active_errors.permission_summary_for(cfg!(target_os = "macos")),
+                        );
+                        if let Some(ref mut w) = welcome_window {
+                            if w.is_visible() {
+                                w.refresh(&welcome_state);
+                            }
+                        }
                         update_tray_ui(
                             tray_icon.as_ref(),
                             handles.as_ref(),
@@ -3571,8 +4025,10 @@ fn main() {
                         );
                     } else if ev.id == h.quit_id {
                         QUITTING.store(true, Ordering::SeqCst);
+                        permission_poll.cancel_active_poll();
                         shared_focus.request_refresh();
                         recording_hotkeys.store(false, Ordering::Release);
+                        welcome_focused.store(false, Ordering::Release);
                         grab_controller.release_all();
                         if let Some(tx) = job_tx.take() {
                             let _ = tx.send(Job::Quit);
@@ -3581,6 +4037,7 @@ fn main() {
                             let _ = wh.join();
                         }
                         tcp_lock.take();
+                        welcome_window.take();
                         shortcut_editor.take();
                         candidate_popup.take();
                         tray_icon.take();
@@ -5882,5 +6339,155 @@ mod tests {
         assert!(listener.guard.buf.is_empty());
         assert_eq!(listener.guard.cursor, 0);
         assert!(ui_events.iter().any(|e| matches!(e, AppEvent::HidePopup)));
+    }
+
+    #[test]
+    fn permission_poll_guards_single_runner_exits_on_quit_and_respects_retry_cap() {
+        let controller = PermissionPollController::new();
+        let quitting = AtomicBool::new(false);
+
+        // 1. Only one recovery poll can run at a time.
+        let lease = controller.try_begin_poll().expect("first poll should acquire lease");
+        assert!(controller.is_active());
+        assert_eq!(
+            controller.try_begin_poll().err(),
+            Some(PermissionPollOutcome::AlreadyRunning),
+            "second concurrent poll must be rejected while first is active"
+        );
+        drop(lease);
+        assert!(!controller.is_active(), "dropping lease must clear active flag");
+
+        // 2. Exits cleanly when quitting is set before trust is granted.
+        quitting.store(true, Ordering::SeqCst);
+        let mut granted_calls = 0usize;
+        let outcome = run_permission_poll_loop(
+            &controller,
+            &quitting,
+            Duration::from_millis(1),
+            || false,
+            |_| {},
+            || granted_calls += 1,
+        );
+        assert_eq!(outcome, PermissionPollOutcome::Quitting);
+        assert_eq!(granted_calls, 0);
+        assert!(!controller.is_active());
+
+        // 3. Exits cleanly if manual Retry Setup cancels the active poll.
+        quitting.store(false, Ordering::SeqCst);
+        let cancel_ctrl = controller.clone();
+        let outcome = run_permission_poll_loop(
+            &controller,
+            &quitting,
+            Duration::from_millis(1),
+            || false,
+            move |_| cancel_ctrl.cancel_active_poll(),
+            || granted_calls += 1,
+        );
+        assert_eq!(outcome, PermissionPollOutcome::Cancelled);
+        assert_eq!(granted_calls, 0);
+        assert!(!controller.is_active());
+
+        // 4. Polls until trusted, emits granted, backs off, and caps consecutive auto-retries.
+        let mut observed_intervals = Vec::new();
+        for expected_attempt in 1..=MAX_AUTO_PERMISSION_RETRIES {
+            let mut ticks = 0u32;
+            let outcome = run_permission_poll_loop(
+                &controller,
+                &quitting,
+                Duration::from_secs(1),
+                || {
+                    ticks += 1;
+                    ticks >= 2
+                },
+                |d| observed_intervals.push(d),
+                || granted_calls += 1,
+            );
+            assert_eq!(outcome, PermissionPollOutcome::Granted);
+            assert_eq!(granted_calls, expected_attempt as usize);
+        }
+        assert_eq!(
+            observed_intervals,
+            vec![Duration::from_secs(1), Duration::from_secs(2), Duration::from_secs(4)]
+        );
+        // Once retry cap is reached (e.g. Input Monitoring still blocking), poll stops auto-retrying.
+        let capped = run_permission_poll_loop(
+            &controller,
+            &quitting,
+            Duration::from_secs(1),
+            || true,
+            |_| {},
+            || granted_calls += 1,
+        );
+        assert_eq!(capped, PermissionPollOutcome::RetryLimitReached);
+        assert_eq!(granted_calls, MAX_AUTO_PERMISSION_RETRIES as usize);
+
+        // Manual retry resets the retry counter so automatic recovery can run again if needed.
+        controller.reset_auto_retries();
+        let after_reset = run_permission_poll_loop(
+            &controller,
+            &quitting,
+            Duration::from_secs(1),
+            || true,
+            |_| {},
+            || granted_calls += 1,
+        );
+        assert_eq!(after_reset, PermissionPollOutcome::Granted);
+        assert_eq!(granted_calls, MAX_AUTO_PERMISSION_RETRIES as usize + 1);
+    }
+
+    #[test]
+    fn welcome_focused_allows_live_transliteration_even_when_excluded_app_is_in_focus_cache() {
+        let (shared_focus, _rx) = os_context::SharedFocusState::with_initial(os_context::FocusContext {
+            app_id: Some("com.apple.terminal".into()),
+            display_name: Some("Terminal".into()),
+            is_password_field: false,
+        });
+        let welcome_focused = Arc::new(AtomicBool::new(true));
+        let mut listener = ListenerState::new_with_welcome(shared_focus.clone(), welcome_focused.clone());
+        let (tx, rx) = channel::<Job>();
+        let enabled = Arc::new(AtomicBool::new(true));
+        let preeti = Arc::new(AtomicBool::new(false));
+        let nepali_digits = Arc::new(AtomicBool::new(false));
+        let reset_buf = Arc::new(AtomicBool::new(false));
+        let commit_picked = Arc::new(AtomicBool::new(false));
+        let excluded_apps = Arc::new(RwLock::new(vec!["com.apple.terminal".into()]));
+        let per_app = Arc::new(RwLock::new(PerAppInputState::new(true, true)));
+        let hotkeys = Arc::new(RwLock::new(Hotkeys::from_preset(HotkeyPreset::CtrlAlt)));
+        let recording = Arc::new(AtomicBool::new(false));
+        let live = Arc::new(Mutex::new(LiveState::default()));
+        let popup_bounds: SharedPopupBounds = Arc::new(Mutex::new(None));
+        let grab = GrabController::new();
+
+        for key in [Key::KeyN, Key::KeyA, Key::KeyM, Key::KeyA, Key::KeyS, Key::KeyT, Key::KeyE, Key::Space] {
+            listener.handle_event(
+                InputEvent::KeyPress(key),
+                &tx,
+                &enabled,
+                &preeti,
+                &nepali_digits,
+                &reset_buf,
+                &commit_picked,
+                &excluded_apps,
+                &per_app,
+                &hotkeys,
+                &recording,
+                &live,
+                &popup_bounds,
+                &grab,
+                &mut |_| {},
+            );
+        }
+
+        let jobs: Vec<Job> = rx.try_iter().collect();
+        assert!(
+            jobs.iter().any(|j| matches!(j, Job::Convert { roman, .. } if roman == "namaste")),
+            "expected live conversion job while welcome dialog is focused despite excluded background app (received {} jobs)",
+            jobs.len()
+        );
+        assert_eq!(
+            shared_focus.snapshot().app_id.as_deref(),
+            Some("com.apple.terminal"),
+            "welcome dialog focus must not overwrite shared external focus snapshot"
+        );
     }
 }
