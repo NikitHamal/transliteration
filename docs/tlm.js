@@ -1495,7 +1495,12 @@ export class Transliterator {
     if (k.includes('-')) {
       if (this._inKeepNorm(k.replaceAll('-', ''))) return true;
     }
-    return (k.includes("'") && EN_CONTRACTION_RE.test(k)) || (t.length >= 2 && t === t.toUpperCase());
+    if (k.includes("'") && EN_CONTRACTION_RE.test(k)) return true;
+    if (t.length >= 2 && t === t.toUpperCase() && /[A-Z]/.test(t)) {
+      if (this.direct && this.direct.has(k)) return false;
+      return k.length <= 4 || !/[aeiou]/.test(k);
+    }
+    return false;
   }
 
   _expandTokens(toks) {
