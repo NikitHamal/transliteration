@@ -20,7 +20,7 @@ fi
 
 HF_REPO="${HF_REPO:-NikitHamal/transliteration-lm}"
 HF_REV="${HF_REV:-main}"
-MODEL_VARIANT="${MODEL_VARIANT:-v11_tiny}"
+MODEL_VARIANT="${MODEL_VARIANT:-lite}"
 BASE_URL="https://huggingface.co/${HF_REPO}/resolve/${HF_REV}"
 
 TMP="$(mktemp -d)"
@@ -37,4 +37,4 @@ done
 PY=python3
 command -v python3 >/dev/null 2>&1 || PY=python
 "$PY" "$ROOT/tools/pack_model.py" "$TMP/$MODEL_VARIANT" "$OUT"
-echo "v11 data ($MODEL_VARIANT) ready in $OUT"
+echo "desktop data ($MODEL_VARIANT) ready in $OUT"

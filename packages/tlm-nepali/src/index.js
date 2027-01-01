@@ -7,18 +7,13 @@
 //   await t.candidates('namaste', { n: 5 });            // -> ["नमस्ते", ...]
 //
 // profile:
-//   'pro' (default) - v11 seq2seq + context scorer + freq table + lexicon  (best accuracy, ~17 MB)
-//   'lite' - v11_tiny seq2seq + freq table + lexicon only                  (smallest/fastest, ~10 MB)
-//   'full' - base + 2 ensemble members + context scorer + subword LM       (~21 MB)
-//   'balanced' - base + context scorer + subword LM (no ensemble)          (~14 MB)
-//   'legacy' - the previous base seq2seq + lexicon                         (~7 MB)
+//   'standard' / 'pro' (default) - Standard seq2seq + context scorer + freq table + lexicon  (best accuracy, ~17 MB)
+//   'lite' - Lite seq2seq + freq table + lexicon only                                         (smallest/fastest, ~10 MB)
 // Bring your own runtime with { ort } or { gguf }, your own file loader with { loader }.
 //
 // Writing tools for Devanagari text (no neural model needed, only the lexicon):
 //   const tools = await createTextTools();               // or createTextTools({ transliterator: t }) to share its lexicon
 //   tools.fix('नेपाल को राजधानी काठमाडौं हो |');      // -> "नेपालको राजधानी काठमाडौं हो।"
-//   tools.formal('तिमी कहाँ जान्छौ?');                   // -> "तपाईं कहाँ जानुहुन्छ?"
-//   tools.summary(longParagraph);                       // -> the sentences that carry the main words
 import { Transliterator, UniTLM } from './tlm.js';
 import { TextTools, createTextToolsFrom } from './texttools.js';
 
@@ -32,30 +27,20 @@ const LITE_FILES_GGUF = ['model.q8_0.gguf', 'vocab.json', 'config.json', 'lex_ne
 const PRO_FILES = ['encoder.int8.onnx', 'decoder.int8.onnx', 'model.q8_0.gguf', 'vocab.json', 'config.json'];
 
 export const PROFILES = {
-  pro: { useCtx: true, strip: false, sub: 'v11' },
-  lite: { useCtx: false, strip: true, sub: 'v11_tiny' },
-  full: { useCtx: true, strip: false },
-  balanced: { useCtx: true, strip: 'ensemble' },   // base model + context scorer + subword LM, no ensemble members
-  legacy: { useCtx: false, strip: true },
+  standard: { useCtx: true, strip: false, sub: 'standard' },
+  pro: { useCtx: true, strip: false, sub: 'standard' },
+  lite: { useCtx: false, strip: true, sub: 'lite' },
 };
 
 /** Files a profile needs (for pre-caching / service-worker precache lists). */
-export function profileFiles(profile = 'pro', cfg = null, { backend = 'auto' } = {}) {
+export function profileFiles(profile = 'standard', _cfg = null, { backend = 'auto' } = {}) {
   const useGguf = backend !== 'onnx';
   const baseLite = useGguf ? LITE_FILES_GGUF : LITE_FILES;
   const ctxModel = useGguf ? 'ctx.q8_0.gguf' : 'ctx.int8.onnx';
-  const sub = PROFILES[profile]?.sub;
-  if (sub) {
-    const f = baseLite.map((n) => (PRO_FILES.includes(n) ? `${sub}/${n}` : n));
-    f.push('freq_ne.bin');
-    return PROFILES[profile].useCtx ? f.concat([ctxModel, 'ctx_vocab.txt']) : f;
-  }
-  if (profile === 'legacy') return baseLite.slice();
-  const f = baseLite.concat([ctxModel, 'ctx_vocab.txt', 'subword_lm.tsv']);
-  if (profile === 'balanced') return f;
-  const ensFiles = useGguf ? ['model.q8_0.gguf', 'vocab.json', 'config.json'] : ['encoder.int8.onnx', 'decoder.int8.onnx', 'vocab.json', 'config.json'];
-  for (const m of (cfg && cfg.ensemble) || ['m2', 'a4kd']) for (const n of ensFiles) f.push(`${m}/${n}`);
-  return f;
+  const P = PROFILES[profile] || PROFILES.standard;
+  const f = baseLite.map((n) => (PRO_FILES.includes(n) ? `${P.sub}/${n}` : n));
+  f.push('freq_ne.bin');
+  return P.useCtx ? f.concat([ctxModel, 'ctx_vocab.txt']) : f;
 }
 
 async function defaultOrt() {

@@ -4,14 +4,14 @@ Native Rust apps for Linux, macOS and Windows. Type Roman Nepali in any app and 
 
 | crate | what it is |
 |---|---|
-| `tlm-core` | the engine: lexicon, phonetic keys, int8 v11 transformer, frequency table (`freq_ne.bin`), compact bigram LM, and spelling rules. No runtime dependencies. |
+| `tlm-core` | the engine: lexicon, phonetic keys, int8 transformer, frequency table (`freq_ne.bin`), compact bigram LM, and spelling rules. No runtime dependencies. |
 | `tlm-cli` | `tlm convert`, `tlm suggest`, `tlm eval` for quick checks and benchmarks; `tlm fix` for the spelling & spacing tool |
 | `tlm-desktop` | system-wide typing with a non-focus-stealing floating candidate popup (Windows, macOS, and X11 Linux) |
 | `tlm-ibus` | native Linux IBus engine for pure Wayland and X11 sessions |
 
 ## The engine
 
-It uses the v11 pipeline (`v11_tiny` / `v11`): a 147k word lexicon and morphology propose candidates, the int8 transformer scores them, the binary frequency table (`freq_ne.bin`) ranks Nepali spelling frequencies, a beam search handles unseen words, orthography rules choose between spellings, and an optional compact stem-bigram LM (`subword_lm.tsv`) provides previous-word context scoring.
+It uses the hybrid pipeline (`lite` / `standard`): a 147k word lexicon and morphology propose candidates, the int8 transformer scores them, the binary frequency table (`freq_ne.bin`) ranks Nepali spelling frequencies, a beam search handles unseen words, orthography rules choose between spellings, and an optional compact stem-bigram LM (`subword_lm.tsv`) provides previous-word context scoring.
 
 The model is stored as int8 and used as int8, with hand written AVX2 and NEON dot products and a portable fallback, so there is no ONNX Runtime and no other dependency.
 
@@ -75,7 +75,7 @@ Linux needs `libx11-dev libxtst-dev libxi-dev libxdo-dev pkg-config libgtk-3-dev
 `tools/pack_model.py` converts an ONNX model into the packed `s2s.tlmw` and `model.meta`:
 
 ```sh
-python3 tools/pack_model.py ../docs/model/v11_tiny data
+python3 tools/pack_model.py ../docs/model/lite data
 ```
 
 Check a change against a word list:

@@ -169,9 +169,8 @@ async function benchProfile(label, subDir, ort) {
 
 async function main() {
   const ort = await loadOrt();
-  await benchProfile('v11 (Default)', 'v11', ort);
-  await benchProfile('v11_tiny (Fast & light)', 'v11_tiny', ort);
-  await benchProfile('v6_pro (Legacy)', 'v6_pro', ort);
+  await benchProfile('Standard (Default)', 'standard', ort);
+  await benchProfile('Lite (Fast & light)', 'lite', ort);
   console.log('\nALL GGUF WASM SIMD128 PARITY & SPEED TESTS PASSED!');
 }
 

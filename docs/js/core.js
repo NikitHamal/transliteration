@@ -4,7 +4,7 @@ export const core = {
   ready: false,
   status: 'loading',
   restarting: false,
-  engine: 'v11',
+  engine: 'standard',
   error: null,
   loadMs: 0,
   commands: [],

@@ -149,10 +149,10 @@ test('fetchModelAsset treats .clm1 as binary Uint8Array and loadModelProfile pre
     const vocab = { src: ['<pad>', '<ne>', 'a'], tgt: ['<pad>', '<bos>', '<eos>', 'अ'] };
     const map = new Map([
       ['config.json', JSON.stringify(baseCfg)],
-      ['v11/config.json', JSON.stringify(subCfg)],
-      ['v11/vocab.json', JSON.stringify(vocab)],
-      ['v11/encoder.int8.onnx', new Uint8Array([1, 2, 3, 4])],
-      ['v11/decoder.int8.onnx', new Uint8Array([1, 2, 3, 4])],
+      ['standard/config.json', JSON.stringify(subCfg)],
+      ['standard/vocab.json', JSON.stringify(vocab)],
+      ['standard/encoder.int8.onnx', new Uint8Array([1, 2, 3, 4])],
+      ['standard/decoder.int8.onnx', new Uint8Array([1, 2, 3, 4])],
       ['lex_ne.tsv', 'नमस्ते\t1000\n'],
       ['lex_hi.tsv', 'नमस्ते\t1000\n'],
       ['direct_ne.tsv', 'namaste\tनमस्ते\n'],
@@ -167,8 +167,8 @@ test('fetchModelAsset treats .clm1 as binary Uint8Array and loadModelProfile pre
     const assets = makeProfileAssets({ includeClm1: true });
     const fetched = [];
     const T = await loadModelProfile({
-      profile: 'v11',
-      singleSub: 'v11',
+      profile: 'standard',
+      singleSub: 'standard',
       baseUrl: 'https://example.test/model/',
       useGguf: false,
       getOrtFn: async () => dummyOrt,
@@ -194,8 +194,8 @@ test('fetchModelAsset treats .clm1 as binary Uint8Array and loadModelProfile pre
     const assets = makeProfileAssets({ includeClm1: false });
     const fetched = [];
     const T = await loadModelProfile({
-      profile: 'v11',
-      singleSub: 'v11',
+      profile: 'standard',
+      singleSub: 'standard',
       baseUrl: 'https://example.test/model/',
       useGguf: false,
       getOrtFn: async () => dummyOrt,

@@ -24,7 +24,7 @@ async function loadProfile(baseUrl, profile, gen, chatKeep = true) {
   });
 }
 
-// Writing tools (Fix, Formal, Summary) share the engine's Nepali lexicon; built on first use.
+// Writing tools share the engine's Nepali lexicon; built on first use.
 async function getTools() {
   if (tools && toolsFor === engine) return tools;
   const r = await fetch(new URL('texttools.json', baseUrlLoaded).href);

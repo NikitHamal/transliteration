@@ -1,21 +1,20 @@
 # tlm-nepali
 
-On-device Romanized Nepali to Devanagari. The v11 int8 GGUF/ONNX seq2seq model, spelling frequency table, and 147k word lexicon. No server, no network at inference.
+On-device Romanized Nepali to Devanagari. Compact int8 GGUF/ONNX seq2seq models, spelling frequency table, and 147k word lexicon. No server, no network at inference.
 
 ```js
 import { createTransliterator } from 'tlm-nepali';   // Node 18+, browsers and workers (GGUF WASM SIMD128 by default, optional ONNX fallback)
-const t = await createTransliterator();               // profile 'pro' (v11)
+const t = await createTransliterator();               // profile 'standard' (alias 'pro')
 await t.transliterate('ma ghar jaanchhu');            // "म घर जान्छु"
 await t.candidates('namaste', { n: 5 });              // ["नमस्ते", ...]
 ```
 
 | profile | what | download |
 |---|---|---|
-| `pro` (default) | v11 seq2seq, lexicon, frequency table and context scorer for sentences | about 17 MB |
-| `lite` | v11 Tiny seq2seq, lexicon and frequency table (fastest & lightest) | about 10 MB |
-| `legacy` | the previous, smaller base model | about 7 MB |
+| `standard` (default, alias `pro`) | Standard seq2seq, lexicon, frequency table and context scorer for sentences | about 17 MB |
+| `lite` | Lite seq2seq, lexicon and frequency table (fastest & lightest) | about 10 MB |
 
-On held-out evaluation `pro` (`v11`) gets 70.45% top-1 / 89.95% top-5 (87.6% on human Nepali, 6.6% long-sentence WER).
+On held-out evaluation `standard` gets 70.45% top-1 / 89.95% top-5 (87.6% on human Nepali, 6.6% long-sentence WER).
 
 ## Writing tools
 

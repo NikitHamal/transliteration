@@ -17,9 +17,9 @@ Live site: https://nikithamal.github.io/transliteration/
 
 ## How it works
 
-Each word goes through a small pipeline: a lexicon lookup, phonetic skeletons for unseen words, a spelling frequency table (`freq_ne.bin`), and a tiny int8 seq2seq model that re-scores the candidates. The default model is **v11** (6.5 MB, with a faster **v11 Tiny** 3.2 MB preset). It runs in a Web Worker through a zero-dependency GGUF WASM SIMD128 runtime (falling back to ONNX Runtime Web if needed), so typing never blocks the page.
+Each word goes through a small pipeline: a lexicon lookup, phonetic skeletons for unseen words, a spelling frequency table (`freq_ne.bin`), and a tiny int8 seq2seq model that re-scores the candidates. Two presets are available: **Standard** (6.5 MB, best accuracy) and **Lite** (3.2 MB, fast & light). Everything runs in a Web Worker through a zero-dependency GGUF WASM SIMD128 runtime (falling back to ONNX Runtime Web if needed), so typing never blocks the page.
 
-Models are not stored in git. They live in the [models release](https://github.com/NikitHamal/transliteration/releases/tag/models-v11), and the deploy workflow pulls them in when the site is built. The browser downloads each file once and keeps it in Cache Storage.
+Models are not stored in git. They are hosted on [Hugging Face](https://huggingface.co/NikitHamal/transliteration-lm), and the web app downloads each file directly from Hugging Face once and keeps it in Cache Storage.
 
 ## Desktop
 
@@ -35,16 +35,15 @@ Models are not stored in git. They live in the [models release](https://github.c
 
 ## Downloads
 
-Desktop archives, the extension zip and the npm tarball are attached to each [release](https://github.com/NikitHamal/transliteration/releases). Model files live in the `models-v11` release (and packed desktop data in `desktop-data-v11`).
+Desktop archives, the extension zip and the npm tarball are attached to each [release](https://github.com/NikitHamal/transliteration/releases). Model weights and lexicons live on [Hugging Face (`NikitHamal/transliteration-lm`)](https://huggingface.co/NikitHamal/transliteration-lm).
 
 ## Run it locally
 
 ```sh
-./scripts/fetch-models.sh
 python3 -m http.server -d docs 8080
 ```
 
-Open http://localhost:8080. Any static file server works, the site has no build step.
+Open http://localhost:8080. Models are fetched directly from Hugging Face and cached in your browser. To download models locally for building the extension or npm package, run `./scripts/fetch-models.sh`.
 
 ## Layout
 

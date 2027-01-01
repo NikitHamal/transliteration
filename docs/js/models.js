@@ -1,13 +1,13 @@
 // Shared model catalog: active quality presets and diagnostics benchmark metadata.
-export const DEFAULT_ENGINE = 'v11';
+export const DEFAULT_ENGINE = 'standard';
 
 export const MODEL_CATALOG = [
   {
-    id: 'v11',
-    name: 'TransliterationLM v11 (5×3)',
-    shortLabel: 'v11',
+    id: 'standard',
+    name: 'Standard',
+    shortLabel: 'Standard',
     presetLabel: 'Best accuracy',
-    label: 'v11 · 6.5 MB',
+    label: 'Standard · 6.5 MB',
     icon: 'spark',
     tier: 'Best accuracy',
     selectable: true,
@@ -20,11 +20,11 @@ export const MODEL_CATALOG = [
     longSent: '6.6% WER',
   },
   {
-    id: 'v11_tiny',
-    name: 'TransliterationLM v11 Tiny (5×2)',
-    shortLabel: 'v11 Tiny',
+    id: 'lite',
+    name: 'Lite',
+    shortLabel: 'Lite',
     presetLabel: 'Fast & light',
-    label: 'v11 Tiny · 3.2 MB',
+    label: 'Lite · 3.2 MB',
     icon: 'zap',
     tier: 'Fast & light',
     selectable: true,
@@ -39,15 +39,20 @@ export const MODEL_CATALOG = [
 ];
 
 const BY_ID = new Map(MODEL_CATALOG.map((m) => [m.id, m]));
+const LEGACY_ALIASES = {
+  v11: 'standard',
+  v11_tiny: 'lite',
+};
 
 export const QUALITY_PRESETS = MODEL_CATALOG.filter((m) => m.selectable);
 
 export function getModel(id) {
-  return BY_ID.get(id) || null;
+  return BY_ID.get(LEGACY_ALIASES[id] || id) || null;
 }
 
 export function resolveEngine(id) {
-  const m = BY_ID.get(id);
+  const mapped = LEGACY_ALIASES[id] || id;
+  const m = BY_ID.get(mapped);
   return m && m.selectable ? m.id : DEFAULT_ENGINE;
 }
 

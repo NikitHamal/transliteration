@@ -119,10 +119,10 @@ test('fetchModelAsset streams chunks, clones before reading for cache.put, and s
   const seenLengths = [];
   const seenChunks = [];
 
-  const data = await fetchModelAsset('v11/encoder.int8.onnx', {
+  const data = await fetchModelAsset('standard/encoder.int8.onnx', {
     cacheStorage: storage,
     fetchImpl: async (url) => {
-      assert.equal(url, `${MODEL_BASE_URL}v11/encoder.int8.onnx`);
+      assert.equal(url, `${MODEL_BASE_URL}standard/encoder.int8.onnx`);
       return createChunkedResponse([chunkA, chunkB], {
         headers: { 'content-length': String(totalBytes) },
       });
@@ -146,7 +146,7 @@ test('fetchModelAsset falls back to arrayBuffer/text when body.getReader is unav
   const payload = new Uint8Array([10, 20, 30, 40]);
   const seenChunks = [];
 
-  const binData = await fetchModelAsset('v11/decoder.int8.onnx', {
+  const binData = await fetchModelAsset('standard/decoder.int8.onnx', {
     cacheStorage: storage,
     fetchImpl: async () => ({
       ok: true,
@@ -162,7 +162,7 @@ test('fetchModelAsset falls back to arrayBuffer/text when body.getReader is unav
   assert.deepEqual([...binData], [10, 20, 30, 40]);
   assert.deepEqual(seenChunks, [4]);
 
-  const textData = await fetchModelAsset('v11/vocab.json', {
+  const textData = await fetchModelAsset('standard/vocab.json', {
     cacheStorage: storage,
     fetchImpl: async () => ({
       ok: true,
@@ -186,10 +186,10 @@ test('loadModelProfile streams throttled byte progress and resets per-load state
     ['lex_ne.tsv', { chunks: [new TextEncoder().encode('namaste\tनमस्ते\n')], binary: false }],
     ['lex_hi.tsv', { chunks: [new TextEncoder().encode('namaste\tनमस्ते\n')], binary: false }],
     ['direct_ne.tsv', { chunks: [new TextEncoder().encode('nepal\tनेपाल\n')], binary: false }],
-    ['v11/config.json', { chunks: [new TextEncoder().encode(JSON.stringify({ arch: 'seq2seq' }))], binary: false }],
-    ['v11/vocab.json', { chunks: [new TextEncoder().encode('{"a":1}')], binary: false }],
-    ['v11/encoder.int8.onnx', { chunks: [encoderChunk, encoderChunk, encoderChunk], binary: true }],
-    ['v11/decoder.int8.onnx', { chunks: [decoderChunk, decoderChunk], binary: true }],
+    ['standard/config.json', { chunks: [new TextEncoder().encode(JSON.stringify({ arch: 'seq2seq' }))], binary: false }],
+    ['standard/vocab.json', { chunks: [new TextEncoder().encode('{"a":1}')], binary: false }],
+    ['standard/encoder.int8.onnx', { chunks: [encoderChunk, encoderChunk, encoderChunk], binary: true }],
+    ['standard/decoder.int8.onnx', { chunks: [decoderChunk, decoderChunk], binary: true }],
   ]);
 
   let networkFetches = 0;
@@ -224,7 +224,7 @@ test('loadModelProfile streams throttled byte progress and resets per-load state
   // 1. Cold-start load from network
   const coldEvents = [];
   const t1 = await loadModelProfile({
-    profile: 'v11',
+    profile: 'standard',
     preferGguf: false,
     Transliterator: fakeTransliterator,
     getOrtFn: async () => ({ env: { wasm: {} } }),
@@ -253,7 +253,7 @@ test('loadModelProfile streams throttled byte progress and resets per-load state
   const fetchesBeforeCached = networkFetches;
   const cachedEvents = [];
   const t2 = await loadModelProfile({
-    profile: 'v11',
+    profile: 'standard',
     preferGguf: false,
     Transliterator: fakeTransliterator,
     getOrtFn: async () => ({ env: { wasm: {} } }),
@@ -286,15 +286,15 @@ test('loadModelProfile reports bytesTotal: 0 when Content-Length is omitted on a
     ['lex_ne.tsv', new TextEncoder().encode('a\tअ\n')],
     ['lex_hi.tsv', new TextEncoder().encode('a\tअ\n')],
     ['direct_ne.tsv', new TextEncoder().encode('a\tअ\n')],
-    ['v11_tiny/config.json', new TextEncoder().encode(JSON.stringify({ arch: 'seq2seq' }))],
-    ['v11_tiny/vocab.json', new TextEncoder().encode('{}')],
-    ['v11_tiny/encoder.int8.onnx', payload],
-    ['v11_tiny/decoder.int8.onnx', payload],
+    ['lite/config.json', new TextEncoder().encode(JSON.stringify({ arch: 'seq2seq' }))],
+    ['lite/vocab.json', new TextEncoder().encode('{}')],
+    ['lite/encoder.int8.onnx', payload],
+    ['lite/decoder.int8.onnx', payload],
   ]);
 
   const events = [];
   await loadModelProfile({
-    profile: 'v11_tiny',
+    profile: 'lite',
     preferGguf: false,
     Transliterator: { create: async () => ({ ok: true }) },
     getOrtFn: async () => ({ env: { wasm: {} } }),
@@ -322,15 +322,15 @@ test('loadModelProfile preserves byte progress when ONNX files have Content-Leng
     ['lex_ne.tsv', [new TextEncoder().encode('a\tअ\n')]],
     ['lex_hi.tsv', [new TextEncoder().encode('a\tअ\n')]],
     ['direct_ne.tsv', [new TextEncoder().encode('a\tअ\n')]],
-    ['v11_tiny/config.json', [new TextEncoder().encode(JSON.stringify({ arch: 'seq2seq' }))]],
-    ['v11_tiny/vocab.json', [new TextEncoder().encode('{}')]],
-    ['v11_tiny/encoder.int8.onnx', [onnxChunk, onnxChunk]],
-    ['v11_tiny/decoder.int8.onnx', [onnxChunk]],
+    ['lite/config.json', [new TextEncoder().encode(JSON.stringify({ arch: 'seq2seq' }))]],
+    ['lite/vocab.json', [new TextEncoder().encode('{}')]],
+    ['lite/encoder.int8.onnx', [onnxChunk, onnxChunk]],
+    ['lite/decoder.int8.onnx', [onnxChunk]],
   ]);
 
   const events = [];
   await loadModelProfile({
-    profile: 'v11_tiny',
+    profile: 'lite',
     preferGguf: false,
     Transliterator: { create: async () => ({ ok: true }) },
     getOrtFn: async () => ({ env: { wasm: {} } }),
@@ -387,7 +387,7 @@ test('loadModelProfile preserves root keep and keep_tiers.chat over stale sub-mo
     ['lex_hi.tsv', new TextEncoder().encode('a\tअ\n')],
     ['direct_ne.tsv', new TextEncoder().encode('a\tअ\n')],
     [
-      'v11/config.json',
+      'standard/config.json',
       new TextEncoder().encode(JSON.stringify({
         arch: 'seq2seq',
         keep: staleSubKeep,
@@ -395,14 +395,14 @@ test('loadModelProfile preserves root keep and keep_tiers.chat over stale sub-mo
         hybrid: { snap_min: 15 },
       })),
     ],
-    ['v11/vocab.json', new TextEncoder().encode('{}')],
-    ['v11/encoder.int8.onnx', payload],
-    ['v11/decoder.int8.onnx', payload],
+    ['standard/vocab.json', new TextEncoder().encode('{}')],
+    ['standard/encoder.int8.onnx', payload],
+    ['standard/decoder.int8.onnx', payload],
   ]);
 
   let mergedCfg = null;
   await loadModelProfile({
-    profile: 'v11',
+    profile: 'standard',
     preferGguf: false,
     Transliterator: {
       async create({ loader }) {
@@ -447,21 +447,21 @@ test('loadModelProfile falls back to sub-model keep and keep_tiers when root con
     ['lex_hi.tsv', new TextEncoder().encode('a\tअ\n')],
     ['direct_ne.tsv', new TextEncoder().encode('a\tअ\n')],
     [
-      'v11_tiny/config.json',
+      'lite/config.json',
       new TextEncoder().encode(JSON.stringify({
         arch: 'seq2seq',
         keep: subKeep,
         keep_tiers: { chat: subChat },
       })),
     ],
-    ['v11_tiny/vocab.json', new TextEncoder().encode('{}')],
-    ['v11_tiny/encoder.int8.onnx', payload],
-    ['v11_tiny/decoder.int8.onnx', payload],
+    ['lite/vocab.json', new TextEncoder().encode('{}')],
+    ['lite/encoder.int8.onnx', payload],
+    ['lite/decoder.int8.onnx', payload],
   ]);
 
   let mergedCfg = null;
   await loadModelProfile({
-    profile: 'v11_tiny',
+    profile: 'lite',
     preferGguf: false,
     Transliterator: {
       async create({ loader }) {
@@ -488,14 +488,14 @@ test('fetchModelAsset attaches asset and HTTP status metadata on network and HTT
   const storage = createMockCacheStorage([]);
 
   await assert.rejects(
-    () => fetchModelAsset('v11/model.q8_0.gguf', {
+    () => fetchModelAsset('standard/model.q8_0.gguf', {
       cacheStorage: storage,
       fetchImpl: async () => new Response('Not Found', { status: 404 }),
     }),
     (err) => {
       assert.equal(err.code, 'http');
       assert.equal(err.status, 404);
-      assert.equal(err.asset, 'v11/model.q8_0.gguf');
+      assert.equal(err.asset, 'standard/model.q8_0.gguf');
       return true;
     },
   );
@@ -524,9 +524,9 @@ test('offline, network, and transient 5xx GGUF errors rethrow without blacklisti
     ['lex_ne.tsv', new TextEncoder().encode('a\tअ\n')],
     ['lex_hi.tsv', new TextEncoder().encode('a\tअ\n')],
     ['direct_ne.tsv', new TextEncoder().encode('a\tअ\n')],
-    ['v11/config.json', new TextEncoder().encode(JSON.stringify({ arch: 'seq2seq' }))],
-    ['v11/vocab.json', new TextEncoder().encode('{}')],
-    ['v11/model.q8_0.gguf', ggufPayload],
+    ['standard/config.json', new TextEncoder().encode(JSON.stringify({ arch: 'seq2seq' }))],
+    ['standard/vocab.json', new TextEncoder().encode('{}')],
+    ['standard/model.q8_0.gguf', ggufPayload],
   ]);
 
   let ortCalls = 0;
@@ -535,7 +535,7 @@ test('offline, network, and transient 5xx GGUF errors rethrow without blacklisti
 
   const fetchImpl = async (url) => {
     const name = url.slice(baseUrl.length);
-    if (name === 'v11/model.q8_0.gguf') {
+    if (name === 'standard/model.q8_0.gguf') {
       if (failureMode === 'network') throw new TypeError('Failed to fetch');
       if (failureMode === '503') return new Response('Service Unavailable', { status: 503 });
       if (failureMode === '502') return new Response('Bad Gateway', { status: 502 });
@@ -546,7 +546,7 @@ test('offline, network, and transient 5xx GGUF errors rethrow without blacklisti
   };
 
   const runLoad = () => loadModelProfile({
-    profile: 'v11',
+    profile: 'standard',
     baseUrl,
     cacheStorage: createMockCacheStorage([]),
     getGgufFn: async () => { ggufCalls++; return { runtime: 'gguf' }; },
@@ -556,17 +556,17 @@ test('offline, network, and transient 5xx GGUF errors rethrow without blacklisti
   });
 
   // 1. Network error during GGUF fetch
-  await assert.rejects(runLoad, (err) => err.asset === 'v11/model.q8_0.gguf' && err.networkError === true);
+  await assert.rejects(runLoad, (err) => err.asset === 'standard/model.q8_0.gguf' && err.networkError === true);
   assert.equal(ortCalls, 0, 'network error must not call getOrtFn');
 
   // 2. Transient HTTP 503 during GGUF fetch
   failureMode = '503';
-  await assert.rejects(runLoad, (err) => err.status === 503 && err.asset === 'v11/model.q8_0.gguf');
+  await assert.rejects(runLoad, (err) => err.status === 503 && err.asset === 'standard/model.q8_0.gguf');
   assert.equal(ortCalls, 0, 'HTTP 503 must not call getOrtFn');
 
   // 3. Transient HTTP 502 during GGUF fetch
   failureMode = '502';
-  await assert.rejects(runLoad, (err) => err.status === 502 && err.asset === 'v11/model.q8_0.gguf');
+  await assert.rejects(runLoad, (err) => err.status === 502 && err.asset === 'standard/model.q8_0.gguf');
   assert.equal(ortCalls, 0, 'HTTP 502 must not call getOrtFn');
 
   // 4. Reconnect and retry: must still use GGUF and never call getOrtFn
@@ -591,10 +591,10 @@ test('HTTP 404 and 410 on .gguf assets fall back to ONNX, reset progress byte co
       ['lex_ne.tsv', lexBytes],
       ['lex_hi.tsv', new TextEncoder().encode('a\tअ\n')],
       ['direct_ne.tsv', new TextEncoder().encode('a\tअ\n')],
-      ['v11/config.json', new TextEncoder().encode(JSON.stringify({ arch: 'seq2seq' }))],
-      ['v11/vocab.json', new TextEncoder().encode('{}')],
-      ['v11/encoder.int8.onnx', encBytes],
-      ['v11/decoder.int8.onnx', decBytes],
+      ['standard/config.json', new TextEncoder().encode(JSON.stringify({ arch: 'seq2seq' }))],
+      ['standard/vocab.json', new TextEncoder().encode('{}')],
+      ['standard/encoder.int8.onnx', encBytes],
+      ['standard/decoder.int8.onnx', decBytes],
     ]);
 
     let ortCalls = 0;
@@ -619,7 +619,7 @@ test('HTTP 404 and 410 on .gguf assets fall back to ONNX, reset progress byte co
     };
 
     const res1 = await loadModelProfile({
-      profile: 'v11',
+      profile: 'standard',
       baseUrl,
       cacheStorage: storage,
       throttleMs: 0,
@@ -656,7 +656,7 @@ test('HTTP 404 and 410 on .gguf assets fall back to ONNX, reset progress byte co
     // Without resetGgufUnavailable(), session blacklist skips GGUF even if GGUF becomes available
     ggufAvailable = true;
     const res2 = await loadModelProfile({
-      profile: 'v11',
+      profile: 'standard',
       baseUrl,
       cacheStorage: createMockCacheStorage([]),
       getGgufFn: async () => { ggufCalls++; return { runtime: 'gguf' }; },
@@ -670,7 +670,7 @@ test('HTTP 404 and 410 on .gguf assets fall back to ONNX, reset progress byte co
     // After resetGgufUnavailable() (e.g. clicking Retry), GGUF is attempted again and succeeds
     resetGgufUnavailable();
     const res3 = await loadModelProfile({
-      profile: 'v11',
+      profile: 'standard',
       baseUrl,
       cacheStorage: createMockCacheStorage([]),
       getGgufFn: async () => { ggufCalls++; return { runtime: 'gguf' }; },
@@ -691,10 +691,10 @@ test('getGgufFn runtime incompatibility falls back to ONNX while network errors 
     ['lex_ne.tsv', new TextEncoder().encode('a\tअ\n')],
     ['lex_hi.tsv', new TextEncoder().encode('a\tअ\n')],
     ['direct_ne.tsv', new TextEncoder().encode('a\tअ\n')],
-    ['v11/config.json', new TextEncoder().encode(JSON.stringify({ arch: 'seq2seq' }))],
-    ['v11/vocab.json', new TextEncoder().encode('{}')],
-    ['v11/encoder.int8.onnx', new Uint8Array([1, 2, 3])],
-    ['v11/decoder.int8.onnx', new Uint8Array([4, 5, 6])],
+    ['standard/config.json', new TextEncoder().encode(JSON.stringify({ arch: 'seq2seq' }))],
+    ['standard/vocab.json', new TextEncoder().encode('{}')],
+    ['standard/encoder.int8.onnx', new Uint8Array([1, 2, 3])],
+    ['standard/decoder.int8.onnx', new Uint8Array([4, 5, 6])],
   ]);
 
   const fetchImpl = async (url) => {
@@ -709,7 +709,7 @@ test('getGgufFn runtime incompatibility falls back to ONNX while network errors 
   // 1. Network error inside getGgufFn must rethrow without calling getOrtFn
   await assert.rejects(
     () => loadModelProfile({
-      profile: 'v11',
+      profile: 'standard',
       baseUrl,
       cacheStorage: createMockCacheStorage([]),
       getGgufFn: async () => { throw new TypeError('Failed to fetch dynamically imported module'); },
@@ -723,7 +723,7 @@ test('getGgufFn runtime incompatibility falls back to ONNX while network errors 
 
   // 2. Runtime incompatibility (WebAssembly.CompileError) falls back to ONNX
   const res = await loadModelProfile({
-    profile: 'v11',
+    profile: 'standard',
     baseUrl,
     cacheStorage: createMockCacheStorage([]),
     getGgufFn: async () => { throw new WebAssembly.CompileError('SIMD128 invalid opcode 0xfd'); },
@@ -787,11 +787,11 @@ test('Transliterator.create GGUF OOM or parse failure evicts cached .gguf assets
       ['ctx_vocab.txt', new TextEncoder().encode('म\nनेपाल\n')],
       ['ctx.q8_0.gguf', ggufCtxBytes],
       ['ctx.int8.onnx', ctxOnnxBytes],
-      ['v11/config.json', new TextEncoder().encode(JSON.stringify({ arch: 'seq2seq' }))],
-      ['v11/vocab.json', new TextEncoder().encode('{}')],
-      ['v11/model.q8_0.gguf', ggufModelBytes],
-      ['v11/encoder.int8.onnx', encBytes],
-      ['v11/decoder.int8.onnx', decBytes],
+      ['standard/config.json', new TextEncoder().encode(JSON.stringify({ arch: 'seq2seq' }))],
+      ['standard/vocab.json', new TextEncoder().encode('{}')],
+      ['standard/model.q8_0.gguf', ggufModelBytes],
+      ['standard/encoder.int8.onnx', encBytes],
+      ['standard/decoder.int8.onnx', decBytes],
     ]);
 
     let ggufCalls = 0;
@@ -824,7 +824,7 @@ test('Transliterator.create GGUF OOM or parse failure evicts cached .gguf assets
     };
 
     const res = await loadModelProfile({
-      profile: 'v11',
+      profile: 'standard',
       baseUrl,
       cacheStorage: storage,
       getGgufFn: async () => { ggufCalls++; return { runtime: 'gguf' }; },
@@ -843,14 +843,14 @@ test('Transliterator.create GGUF OOM or parse failure evicts cached .gguf assets
 
     // Both cached .gguf entries must be evicted from MODEL_CACHE while non-GGUF assets remain cached
     const modelCacheMap = storage.stores.get(MODEL_CACHE);
-    assert.equal(modelCacheMap.has(`${baseUrl}v11/model.q8_0.gguf`), false, 'model.q8_0.gguf must be evicted from cache');
+    assert.equal(modelCacheMap.has(`${baseUrl}standard/model.q8_0.gguf`), false, 'model.q8_0.gguf must be evicted from cache');
     assert.equal(modelCacheMap.has(`${baseUrl}ctx.q8_0.gguf`), false, 'ctx.q8_0.gguf must be evicted from cache');
-    assert.equal(modelCacheMap.has(`${baseUrl}v11/encoder.int8.onnx`), true, 'ONNX encoder should be cached');
+    assert.equal(modelCacheMap.has(`${baseUrl}standard/encoder.int8.onnx`), true, 'ONNX encoder should be cached');
     assert.equal(modelCacheMap.has(`${baseUrl}lex_ne.tsv`), true, 'lexicon should remain cached');
 
     // Subsequent load skips GGUF because ggufUnavailable was marked
     const res2 = await loadModelProfile({
-      profile: 'v11',
+      profile: 'standard',
       baseUrl,
       cacheStorage: storage,
       getGgufFn: async () => { ggufCalls++; return { runtime: 'gguf' }; },
@@ -873,16 +873,16 @@ test('Transliterator.create throws tagged wasm error when both GGUF and ONNX fal
     ['lex_ne.tsv', new TextEncoder().encode('a\tअ\n')],
     ['lex_hi.tsv', new TextEncoder().encode('a\tअ\n')],
     ['direct_ne.tsv', new TextEncoder().encode('a\tअ\n')],
-    ['v11/config.json', new TextEncoder().encode(JSON.stringify({ arch: 'seq2seq' }))],
-    ['v11/vocab.json', new TextEncoder().encode('{}')],
-    ['v11/model.q8_0.gguf', new Uint8Array([1, 2, 3])],
-    ['v11/encoder.int8.onnx', new Uint8Array([4, 5, 6])],
-    ['v11/decoder.int8.onnx', new Uint8Array([7, 8, 9])],
+    ['standard/config.json', new TextEncoder().encode(JSON.stringify({ arch: 'seq2seq' }))],
+    ['standard/vocab.json', new TextEncoder().encode('{}')],
+    ['standard/model.q8_0.gguf', new Uint8Array([1, 2, 3])],
+    ['standard/encoder.int8.onnx', new Uint8Array([4, 5, 6])],
+    ['standard/decoder.int8.onnx', new Uint8Array([7, 8, 9])],
   ]);
 
   await assert.rejects(
     () => loadModelProfile({
-      profile: 'v11',
+      profile: 'standard',
       baseUrl,
       cacheStorage: storage,
       getGgufFn: async () => ({ runtime: 'gguf' }),
@@ -900,4 +900,17 @@ test('Transliterator.create throws tagged wasm error when both GGUF and ONNX fal
     (err) => err.code === 'wasm' && /ONNX session init failed/.test(err.message),
   );
   resetGgufUnavailable();
+});
+
+test('MODEL_BASE_URL points to Hugging Face and models.js resolves standard/lite and legacy aliases', async () => {
+  assert.equal(MODEL_BASE_URL, 'https://huggingface.co/NikitHamal/transliteration-lm/resolve/main/');
+  const { DEFAULT_ENGINE, getModel, resolveEngine } = await import('../docs/js/models.js');
+  assert.equal(DEFAULT_ENGINE, 'standard');
+  assert.equal(getModel('standard').id, 'standard');
+  assert.equal(getModel('lite').id, 'lite');
+  assert.equal(getModel('v11').id, 'standard');
+  assert.equal(getModel('v11_tiny').id, 'lite');
+  assert.equal(resolveEngine('v11'), 'standard');
+  assert.equal(resolveEngine('v11_tiny'), 'lite');
+  assert.equal(resolveEngine('unknown'), 'standard');
 });
