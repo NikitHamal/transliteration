@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Personal dictionary — Nepali keyboard</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+  @font-face{font-family:Roboto;font-weight:400;src:url(fonts/Roboto-400.woff2) format('woff2')}
+  @font-face{font-family:Roboto;font-weight:500;src:url(fonts/Roboto-500.woff2) format('woff2')}
+  @font-face{font-family:'Noto Sans Devanagari';font-weight:400;src:url(fonts/NotoSansDevanagari-400.woff2) format('woff2')}
+  @font-face{font-family:'Noto Sans Devanagari';font-weight:500;src:url(fonts/NotoSansDevanagari-500.woff2) format('woff2')}
+  :root{color-scheme:light dark;
+    --primary:#185bbb;--on-primary:#fff;--primary-container:#d8e2ff;--on-primary-container:#001a42;
+    --secondary-container:#dbe2f9;--on-secondary-container:#141b2c;
+    --error:#ba1a1a;--error-container:#ffdad6;--on-error-container:#410002;
+    --ok:#1b6c3a;--ok-container:#d8f5e1;--on-ok-container:#09381c;
+    --warn:#b45309;--warn-container:#fef3c7;--on-warn-container:#451a03;
+    --surface:#fefbff;--on-surface:#1b1b1f;--on-surface-variant:#44474f;--outline:#75777f;--outline-variant:#c4c6d0;
+    --sc-low:#f5f3f7;--sc:#efedf1;--sc-high:#e9e7ec;
+    font:400 14px/20px Roboto,'Noto Sans Devanagari',system-ui,sans-serif;letter-spacing:.2px}
+  @media (prefers-color-scheme:dark){:root{
+    --primary:#aec6ff;--on-primary:#002e6a;--primary-container:#004395;--on-primary-container:#d8e2ff;
+    --secondary-container:#3f4759;--on-secondary-container:#dbe2f9;
+    --error:#ffb4ab;--error-container:#93000a;--on-error-container:#ffdad6;
+    --ok:#7bd88f;--ok-container:#143a22;--on-ok-container:#c4f5d2;
+    --warn:#fbbf24;--warn-container:#451a03;--on-warn-container:#fde68a;
+    --surface:#1b1b1f;--on-surface:#e3e2e6;--on-surface-variant:#c4c6d0;--outline:#8e9099;--outline-variant:#44474f;
+    --sc-low:#1b1b1f;--sc:#1f1f23;--sc-high:#292a2d}}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--surface);color:var(--on-surface);min-height:100vh}
+  [hidden]{display:none!important}
+  .page{max-width:860px;margin:0 auto;padding:24px 20px 48px;display:grid;gap:16px}
+  .header{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px}
+  .brand{display:flex;align-items:center;gap:12px}
+  .mark{width:40px;height:40px;border-radius:50%;background:var(--primary-container);color:var(--on-primary-container);display:grid;place-items:center;font:500 20px/1 'Noto Sans Devanagari',Roboto,sans-serif;flex:none}
+  .brand h1{margin:0;font:500 20px/26px Roboto,sans-serif;letter-spacing:0}
+  .brand p{margin:2px 0 0;font-size:12.5px;color:var(--on-surface-variant)}
+  .io-actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+  .btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;height:36px;padding:0 16px;border:0;border-radius:18px;font:500 13px/16px Roboto,sans-serif;letter-spacing:.1px;cursor:pointer;transition:opacity .12s,background .12s,filter .12s}
+  .btn.filled{background:var(--primary);color:var(--on-primary)}
+  .btn.tonal{background:var(--secondary-container);color:var(--on-secondary-container)}
+  .btn.outline{background:transparent;color:var(--on-surface);border:1px solid var(--outline-variant)}
+  .btn.danger{background:var(--error-container);color:var(--on-error-container)}
+  .btn.text{background:transparent;color:var(--primary);padding:0 10px}
+  .btn.sm{height:30px;padding:0 12px;border-radius:15px;font-size:12px}
+  .btn:not(:disabled):hover{filter:brightness(.95)}
+  .btn.outline:not(:disabled):hover{background:var(--sc)}
+  .btn:focus-visible,input:focus-visible,select:focus-visible,.tabs button:focus-visible{outline:2px solid var(--primary);outline-offset:2px}
+  .btn:disabled{opacity:.45;cursor:not-allowed}
+  .card{background:var(--sc);border-radius:16px;padding:16px;display:grid;gap:14px}
+  .tabs{display:inline-grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:4px;padding:4px;border-radius:14px;background:var(--sc-high);width:100%;max-width:420px}
+  .tabs button{border:0;background:transparent;color:var(--on-surface-variant);font:500 13px/18px Roboto,sans-serif;padding:8px 14px;border-radius:10px;cursor:pointer;transition:background .15s,color .15s}
+  .tabs button[aria-selected="true"]{background:var(--secondary-container);color:var(--on-secondary-container)}
+  .toolbar{display:flex;flex-wrap:wrap;align-items:center;gap:10px}
+  .search-wrap{flex:1;min-width:200px}
+  .input,.select{height:38px;padding:0 12px;border:1px solid var(--outline-variant);border-radius:10px;background:var(--surface);color:var(--on-surface);font:400 14px/20px Roboto,'Noto Sans Devanagari',sans-serif;width:100%}
+  .input.dev{font-family:'Noto Sans Devanagari',Roboto,sans-serif;font-size:15px}
+  .select{width:auto;min-width:128px;cursor:pointer}
+  .add-form{display:grid;grid-template-columns:minmax(140px,1fr) auto minmax(160px,1.2fr) auto;gap:8px;align-items:center;padding:12px;border-radius:12px;background:var(--surface);border:1px solid var(--outline-variant)}
+  .add-form.en-mode{grid-template-columns:1fr auto}
+  .form-error{color:var(--error);font-size:12px;margin:-6px 4px 0}
+  .banner{padding:10px 14px;border-radius:12px;font-size:13px;line-height:19px;display:flex;align-items:center;justify-content:space-between;gap:12px}
+  .banner.ok{background:var(--ok-container);color:var(--on-ok-container)}
+  .banner.warn{background:var(--warn-container);color:var(--on-warn-container)}
+  .banner.err{background:var(--error-container);color:var(--on-error-container)}
+  .banner-copy{display:grid;gap:2px}
+  .confirm-bar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;padding:10px 14px;border-radius:12px;background:var(--error-container);color:var(--on-error-container);font-size:13px}
+  .confirm-actions{display:flex;gap:8px}
+  .list-head{display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:12px;color:var(--on-surface-variant);padding:0 4px}
+  .entries{display:grid;gap:6px}
+  .row{display:grid;grid-template-columns:minmax(110px,1fr) auto minmax(140px,1.4fr) auto;align-items:center;gap:10px;padding:10px 12px;border-radius:12px;background:var(--surface);border:1px solid var(--outline-variant)}
+  .row.en-row{grid-template-columns:1fr auto}
+  .row.editing{grid-template-columns:minmax(110px,1fr) auto minmax(140px,1.4fr) auto;border-color:var(--primary)}
+  .row.en-row.editing{grid-template-columns:1fr auto}
+  .roman{font:500 13px/18px ui-monospace,SFMono-Regular,Menlo,Roboto,monospace;color:var(--on-surface);word-break:break-word}
+  .lang-pill{display:inline-flex;align-items:center;justify-content:center;height:22px;padding:0 8px;border-radius:11px;background:var(--sc-high);color:var(--on-surface-variant);font:500 11px/1 Roboto,sans-serif;text-transform:uppercase;letter-spacing:.4px}
+  .dev-word{font:500 16px/22px 'Noto Sans Devanagari',Roboto,sans-serif;color:var(--on-surface);word-break:break-word}
+  .row-actions{display:flex;align-items:center;gap:6px;flex:none}
+  .empty{padding:32px 16px;text-align:center;color:var(--on-surface-variant);font-size:13.5px;border-radius:12px;background:var(--surface);border:1px dashed var(--outline-variant)}
+  .foot-note{font-size:12px;color:var(--on-surface-variant);text-align:center}
+  @media (max-width:640px){
+    .add-form{grid-template-columns:1fr}
+    .row,.row.editing{grid-template-columns:1fr auto}
+    .row .dev-word{grid-column:1 / -1}
+  }
+</style></head><body>
+<main class="page">
+  <header class="header">
+    <div class="brand">
+      <div class="mark" aria-hidden="true">न</div>
+      <div>
+        <h1>Personal dictionary</h1>
+        <p id="counts">0 mappings · 0 English words</p>
+      </div>
+    </div>
+    <div class="io-actions">
+      <input type="file" id="importFile" accept=".json,.tsv,.txt,application/json,text/tab-separated-values,text/plain" hidden>
+      <button type="button" class="btn tonal" id="importBtn">Import</button>
+      <button type="button" class="btn outline" id="exportJsonBtn">Export JSON</button>
+      <button type="button" class="btn outline" id="exportTsvBtn">Export TSV</button>
+    </div>
+  </header>
+
+  <div class="banner ok" id="statusBanner" role="status" aria-live="polite" hidden>
+    <div class="banner-copy">
+      <span id="statusText"></span>
+      <small id="statusWarning" hidden></small>
+    </div>
+    <button type="button" class="btn text sm" id="dismissBanner" aria-label="Dismiss">Dismiss</button>
+  </div>
+
+  <section class="card">
+    <div class="tabs" id="dictTabs" role="tablist" aria-label="Dictionary sections">
+      <button type="button" role="tab" id="tab-pref" data-tab="pref" aria-selected="true" aria-controls="panel-dict" tabindex="0">Custom mappings</button>
+      <button type="button" role="tab" id="tab-en" data-tab="en" aria-selected="false" aria-controls="panel-dict" tabindex="-1">English words</button>
+    </div>
+
+    <div class="toolbar">
+      <div class="search-wrap">
+        <input type="search" class="input" id="searchInput" placeholder="Search Roman keys or Devanagari…" aria-label="Search dictionary" autocomplete="off" spellcheck="false">
+      </div>
+      <select class="select" id="langFilter" aria-label="Filter by language">
+        <option value="all">All languages</option>
+        <option value="ne">Nepali (ne)</option>
+        <option value="hi">Hinglish (hi)</option>
+      </select>
+      <button type="button" class="btn danger" id="clearAllBtn" disabled>Clear all</button>
+    </div>
+
+    <div class="confirm-bar" id="confirmClearBar" role="alert" hidden>
+      <span id="confirmClearText">Clear all entries?</span>
+      <div class="confirm-actions">
+        <button type="button" class="btn outline sm" id="cancelClearBtn">Cancel</button>
+        <button type="button" class="btn filled sm" id="confirmClearBtn">Confirm clear</button>
+      </div>
+    </div>
+
+    <form class="add-form" id="addPrefForm" novalidate>
+      <input type="text" class="input" id="addRoman" placeholder="Roman trigger (e.g. kathmandu)" aria-label="Roman trigger" autocomplete="off" spellcheck="false">
+      <select class="select" id="addLang" aria-label="Language">
+        <option value="ne">Nepali (ne)</option>
+        <option value="hi">Hinglish (hi)</option>
+      </select>
+      <input type="text" class="input dev" id="addWord" placeholder="Devanagari (e.g. काठमाडौँ)" aria-label="Devanagari value" autocomplete="off" spellcheck="false">
+      <button type="submit" class="btn filled" id="addPrefBtn">Add</button>
+    </form>
+
+    <form class="add-form en-mode" id="addEnForm" novalidate hidden>
+      <input type="text" class="input" id="addEnWord" placeholder="English word to keep as typed (e.g. google)" aria-label="English word" autocomplete="off" spellcheck="false">
+      <button type="submit" class="btn filled" id="addEnBtn">Add</button>
+    </form>
+
+    <div class="form-error" id="formError" role="alert" hidden></div>
+
+    <div class="list-head">
+      <span id="visibleCount">0 entries</span>
+      <span id="capHint">Stored locally · up to 5,000 mappings &amp; 3,000 English words</span>
+    </div>
+
+    <div class="entries" id="panel-dict" role="tabpanel" aria-labelledby="tab-pref"></div>
+  </section>
+
+  <div class="foot-note">100% on-device in Chrome local storage · Changes apply immediately to open tabs</div>
+</main>
+<script type="module" src="options.js"></script>
+</body></html>

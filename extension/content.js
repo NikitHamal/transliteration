@@ -411,7 +411,10 @@
   const trim = (o, max) => { const k = Object.keys(o); for (let i = 0; i < k.length - max; i++) delete o[k[i]]; };
   function learnEn(w) {                      // the user keeps this word in English -> it stays English next time (Latin chip pre-selected)
     if (!S.learn || !w || w.length < 2 || S.en[lw(w)]) return;
-    S.en[lw(w)] = 1; delete S.pref[S.lang + '|' + w]; trim(S.en, 3000); persist();
+    S.en[lw(w)] = 1;
+    delete S.pref[S.lang + '|' + w];
+    delete S.pref[S.lang + '|' + lw(w)];
+    trim(S.en, 3000); persist();
   }
   function learnPick(w, c, sel) {            // an explicit non-default choice is remembered and ranked first from now on
     if (!S.learn || !w || !c) return; let ch = false;
@@ -421,10 +424,18 @@
     if (ch) persist();
   }
   function rank(w, c) {
-    if (!S.learn) return c;
-    const p = S.pref[S.lang + '|' + w]; if (!p) return c;
-    const i = c.indexOf(p); if (i === 0) return c;
-    const r = c.slice(); if (i > 0) r.splice(i, 1); else r.pop(); r.unshift(p); return r;
+    const list = Array.isArray(c) ? c : [];
+    if (!S.learn) return list;
+    const p = S.pref[S.lang + '|' + w] || S.pref[S.lang + '|' + lw(w)];
+    if (!p) return list;
+    if (!list.length) return [p];
+    const i = list.indexOf(p);
+    if (i === 0) return list;
+    const r = list.slice();
+    if (i > 0) r.splice(i, 1);
+    else if (r.length >= 5) r.pop();
+    r.unshift(p);
+    return r;
   }
 
   // ---------------------------------------------------------------- candidate bar (closed shadow root)
@@ -1057,7 +1068,9 @@
       const c = await pend;
       if (seq !== st.seq || lang !== S.lang) return;                 // a newer keystroke superseded this request
       st.loading = false;
-      if (c) { plain = c; st.cands = rank(word, c); st.sel = Math.min(st.sel, st.cands.length); } else { st.cands = []; }
+      plain = c || [];
+      st.cands = rank(word, plain);
+      st.sel = Math.min(st.sel, st.cands.length);
       scheduleRender();
     }
     if (!plain || !plain.length || !ctxKey) return;

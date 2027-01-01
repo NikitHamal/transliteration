@@ -241,6 +241,30 @@ const LANG_COPY = {
     $('forget').disabled = prefCount + enCount === 0;
   };
   paintLearned(v.pref, v.enWords);
+  const manageBtn = $('manage');
+  if (manageBtn) {
+    manageBtn.addEventListener('click', () => {
+      if (chrome.runtime && typeof chrome.runtime.openOptionsPage === 'function') {
+        chrome.runtime.openOptionsPage();
+      } else if (chrome.tabs && typeof chrome.tabs.create === 'function' && chrome.runtime && typeof chrome.runtime.getURL === 'function') {
+        chrome.tabs.create({ url: chrome.runtime.getURL('options.html') });
+      }
+    });
+  }
+  if (chrome.storage && chrome.storage.onChanged && typeof chrome.storage.onChanged.addListener === 'function') {
+    chrome.storage.onChanged.addListener((changes, area) => {
+      if (area && area !== 'local') return;
+      if (changes && ('pref' in changes || 'enWords' in changes)) {
+        chrome.storage.local.get(['pref', 'enWords']).then((cur) => {
+          paintLearned(cur.pref, cur.enWords);
+          if ($('undo') && !$('undo').hidden) {
+            $('undo').hidden = true;
+            $('forget').hidden = false;
+          }
+        }).catch(() => {});
+      }
+    });
+  }
   let undoSnap = null;
   $('forget').addEventListener('click', async () => {
     const cur = await chrome.storage.local.get(['pref', 'enWords']);

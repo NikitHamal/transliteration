@@ -46,6 +46,7 @@ const toolsSrc = fs.readFileSync(path.join(root, 'docs/js/tools.js'), 'utf8').re
 const toolsClassic = `// Generated from docs/js/tools.js by scripts/build_package.mjs — do not edit directly.\n(() => {\n${toolsSrc.trimEnd()}\nglobalThis.__tlmTools = { WORD_RE, DEVA, romanizeWord, romanize };\n})();\n`;
 fs.writeFileSync(path.join(ext, 'engine/tools.js'), toolsClassic);
 cp(path.join(root, 'docs/js/cheatsheet-data.js'), path.join(ext, 'engine/cheatsheet-data.js'));
+cp(path.join(root, 'docs/js/dictionary.js'), path.join(ext, 'engine/dictionary.js'));
 cp(path.join(root, 'docs/texttools.json'), path.join(ext, 'model/texttools.json'));
 const keepLite = process.argv.includes('--lite-ext');
 const hasGguf = fs.existsSync(path.join(mdir, 'v11/model.q8_0.gguf')) && fs.existsSync(path.join(mdir, 'ctx.q8_0.gguf'));
