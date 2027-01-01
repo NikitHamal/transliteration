@@ -1155,42 +1155,8 @@ impl Hybrid {
         }
     }
 
-    fn is_active_keep_norm(&self, k: &str) -> bool {
-        if k.is_empty() {
-            return false;
-        }
-        if self.is_active_keep(k) {
-            return true;
-        }
-        let n1 = norm_roman(k);
-        if n1 != k {
-            if self.is_active_keep(&n1) {
-                return true;
-            }
-            let n2 = norm_roman2(k);
-            if n2 != n1 && self.is_active_keep(&n2) {
-                return true;
-            }
-        }
-        false
-    }
-
     pub fn keeps_latin(&self, t: &str) -> bool {
-        let lower = t.replace('\u{2019}', "'").to_lowercase();
-        let k = lower.trim_end_matches('\'');
-        if self.is_active_keep_norm(k) {
-            return true;
-        }
-        if k.contains('-') {
-            let stripped = k.replace('-', "");
-            if self.is_active_keep_norm(&stripped) {
-                return true;
-            }
-        }
-        if is_english_contraction(k) {
-            return true;
-        }
-        t.chars().count() >= 2 && t == t.to_uppercase()
+        keeps_latin_with(&self.keep, &self.chat_keep_words, self.chat_keep(), &self.direct, t)
     }
 
     /// Words that should be converted: letters (or Nepali numeric `6`/digit-suffix words), not an acronym and not a known English/chat-keep word.
@@ -1254,7 +1220,11 @@ mod tests {
         lines.join("\n")
     }
 
-    fn is_word_with_meta(m: &Meta, chat_keep_enabled: bool, t: &str) -> bool {
+    fn keeps_latin_with_meta(m: &Meta, direct: &HashMap<String, Vec<String>>, chat_keep_enabled: bool, t: &str) -> bool {
+        keeps_latin_with(&m.keep, &m.chat_keep, chat_keep_enabled, direct, t)
+    }
+
+    fn is_word_with_meta(m: &Meta, direct: &HashMap<String, Vec<String>>, chat_keep_enabled: bool, t: &str) -> bool {
         let bs = t.as_bytes();
         let starts_ok = match bs.first() {
             Some(&c) if c.is_ascii_alphabetic() => true,
@@ -1270,15 +1240,13 @@ mod tests {
         if !starts_ok || !t.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '\'' || c == '\u{2019}') {
             return false;
         }
+        if keeps_latin_with_meta(m, direct, chat_keep_enabled, t) {
+            return false;
+        }
         if t.chars().any(|c| c.is_ascii_digit()) && !(is_nepali_6(t) || is_nepali_num_suf(t)) {
             return false;
         }
-        let lower = t.replace('\u{2019}', "'").to_lowercase();
-        let k = lower.trim_end_matches('\'');
-        if m.keep.contains(k) || (chat_keep_enabled && m.chat_keep.contains(k)) || is_english_contraction(k) {
-            return false;
-        }
-        !(t.chars().count() >= 2 && t == t.to_uppercase())
+        true
     }
 
     fn parse_str_array(raw: &str, key: &str) -> Vec<String> {
@@ -1399,18 +1367,24 @@ mod tests {
         let meta = parse_meta(&make_stub_meta(true, &bk_refs, &ck_refs)).expect("valid meta with kc");
         assert_eq!(meta.chat_keep.len(), 25);
 
+        let direct_words = parse_str_array(fixture, "direct_words");
+        let direct: HashMap<String, Vec<String>> = direct_words
+            .into_iter()
+            .map(|w| (w, vec!["ने".to_string()]))
+            .collect();
+
         for (tok, exp) in parse_str_bool_pairs(fixture, "is_word_chat_on") {
-            assert_eq!(is_word_with_meta(&meta, true, &tok), exp, "chat_on is_word({tok:?})");
+            assert_eq!(is_word_with_meta(&meta, &direct, true, &tok), exp, "chat_on is_word({tok:?})");
         }
         for (tok, exp) in parse_str_bool_pairs(fixture, "is_word_chat_off") {
-            assert_eq!(is_word_with_meta(&meta, false, &tok), exp, "chat_off is_word({tok:?})");
+            assert_eq!(is_word_with_meta(&meta, &direct, false, &tok), exp, "chat_off is_word({tok:?})");
         }
 
         // Backward compatibility: older model.meta without kc lines still loads cleanly
         let legacy = parse_meta(&make_stub_meta(false, &bk_refs, &ck_refs)).expect("valid legacy meta");
         assert!(legacy.chat_keep.is_empty());
-        assert!(!is_word_with_meta(&legacy, true, "preeti"));
-        assert!(is_word_with_meta(&legacy, true, "bro"));
+        assert!(!is_word_with_meta(&legacy, &direct, true, "preeti"));
+        assert!(is_word_with_meta(&legacy, &direct, true, "bro"));
 
         // Tokenizer parity for numeric 6 and pure numbers
         let toks: Vec<String> = Engine::tokenize_text("6a garey bro lol 6 60 2080 6am")
@@ -1441,22 +1415,8 @@ mod tests {
         let base = ["gen-z", "wi-fi", "wifi", "t-shirt", "pre-payment", "check-in", "e-commerce", "x-ray"];
         let chat = ["e-sewa", "esewa"];
         let meta = parse_meta(&make_stub_meta(true, &base, &chat)).expect("valid meta");
-
-        let keeps = |m: &Meta, chat_on: bool, t: &str| -> bool {
-            let lower = t.replace('\u{2019}', "'").to_lowercase();
-            let k = lower.trim_end_matches('\'');
-            let in_active = |s: &str| m.keep.contains(s) || (chat_on && m.chat_keep.contains(s));
-            if in_active(k) {
-                return true;
-            }
-            if k.contains('-') {
-                let stripped = k.replace('-', "");
-                if !stripped.is_empty() && in_active(&stripped) {
-                    return true;
-                }
-            }
-            is_english_contraction(k) || (t.chars().count() >= 2 && t == t.to_uppercase())
-        };
+        let empty_direct: HashMap<String, Vec<String>> = HashMap::new();
+        let keeps = |m: &Meta, chat_on: bool, t: &str| keeps_latin_with_meta(m, &empty_direct, chat_on, t);
 
         // Single internal hyphens stay intact in tokenize_text; leading, trailing, and double hyphens split
         let toks = |s: &str| -> Vec<String> { Engine::tokenize_text(s).into_iter().map(|(t, _)| t).collect() };
@@ -1695,6 +1655,59 @@ mod tests {
             assert!(!is_en_clause_veto(w), "Overlap between EN_CLAUSE_FUNC and EN_CLAUSE_VETO: {w}");
         }
     }
+
+    #[test]
+    fn uppercase_latin_guard_acronyms_vs_nepali_words() {
+        let base = [
+            "pm", "qr", "npl", "ai", "rsp", "otp", "nepse", "covid",
+            "http", "https", "json", "html", "ntc", "pdf", "id", "neb",
+        ];
+        let chat = ["bro", "vat"];
+        let meta = parse_meta(&make_stub_meta(true, &base, &chat)).expect("valid meta");
+        let direct: HashMap<String, Vec<String>> = [
+            ("namaste", "नमस्ते"),
+            ("kathmandu", "काठमाडौँ"),
+            ("nepal", "नेपाल"),
+            ("natak", "नाटक"),
+            ("chha", "छ"),
+            ("ko", "को"),
+            ("bro", "ब्रो"),
+            ("vat", "भात"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), vec![v.to_string()]))
+        .collect();
+
+        for tok in [
+            "PM", "QR", "NPL", "AI", "CAN", "NTA", "RSP", "NEA", "IME",
+            "OTP", "NEPSE", "COVID", "CCTV", "HTTP", "HTTPS", "JSON", "HTML", "USA",
+        ] {
+            assert!(keeps_latin_with_meta(&meta, &direct, true, tok), "expected acronym {tok:?} to stay Latin");
+            assert!(!is_word_with_meta(&meta, &direct, true, tok), "expected acronym {tok:?} not to be a word");
+        }
+
+        for tok in [
+            "NAMASTE", "KATHMANDU", "NEPAL", "SAHAKARI", "GAJEDI",
+            "NATAK", "CHEPARE", "DEUBA", "BALEN", "CHHA", "KO",
+        ] {
+            assert!(!keeps_latin_with_meta(&meta, &direct, true, tok), "expected uppercase Nepali {tok:?} not to stay Latin");
+            assert!(is_word_with_meta(&meta, &direct, true, tok), "expected uppercase Nepali {tok:?} to be a word");
+        }
+
+        // Short 2-4 letter uppercase words absent from direct stay Latin; pure digits fail ASCII letter check
+        assert!(keeps_latin_with_meta(&meta, &direct, true, "ABA"));
+        assert!(keeps_latin_with_meta(&meta, &direct, true, "THUG"));
+        assert!(!keeps_latin_with_meta(&meta, &direct, true, "2080"));
+        assert!(!is_word_with_meta(&meta, &direct, true, "2080"));
+
+        // Chat-keep uppercase tokens check keep before direct
+        assert!(keeps_latin_with_meta(&meta, &direct, true, "BRO"));
+        assert!(keeps_latin_with_meta(&meta, &direct, true, "VAT"));
+        assert!(!keeps_latin_with_meta(&meta, &direct, false, "BRO"));
+        assert!(!keeps_latin_with_meta(&meta, &direct, false, "VAT"));
+        assert!(is_word_with_meta(&meta, &direct, false, "BRO"));
+        assert!(is_word_with_meta(&meta, &direct, false, "VAT"));
+    }
 }
 
 const EN_CLAUSE_FUNC: &[&str] = &[
@@ -1839,6 +1852,56 @@ where
     }
     flush(&mut span, &mut mask);
     mask
+}
+
+fn keeps_latin_with(
+    base_keep: &HashSet<String>,
+    chat_keep: &HashSet<String>,
+    chat_keep_enabled: bool,
+    direct: &HashMap<String, Vec<String>>,
+    t: &str,
+) -> bool {
+    let lower = t.replace('\u{2019}', "'").to_lowercase();
+    let k = lower.trim_end_matches('\'');
+    let in_active = |s: &str| base_keep.contains(s) || (chat_keep_enabled && chat_keep.contains(s));
+    let in_active_norm = |s: &str| -> bool {
+        if s.is_empty() {
+            return false;
+        }
+        if in_active(s) {
+            return true;
+        }
+        let n1 = norm_roman(s);
+        if n1 != s {
+            if in_active(&n1) {
+                return true;
+            }
+            let n2 = norm_roman2(s);
+            if n2 != n1 && in_active(&n2) {
+                return true;
+            }
+        }
+        false
+    };
+    if in_active_norm(k) {
+        return true;
+    }
+    if k.contains('-') {
+        let stripped = k.replace('-', "");
+        if in_active_norm(&stripped) {
+            return true;
+        }
+    }
+    if is_english_contraction(k) {
+        return true;
+    }
+    if t.chars().count() >= 2 && t == t.to_uppercase() && t.bytes().any(|b| b.is_ascii_uppercase()) {
+        if direct.contains_key(k) {
+            return false;
+        }
+        return k.chars().count() <= 4 || !k.bytes().any(|b| matches!(b, b'a' | b'e' | b'i' | b'o' | b'u'));
+    }
+    false
 }
 
 fn is_english_contraction(norm: &str) -> bool {

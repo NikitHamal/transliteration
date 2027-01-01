@@ -18,7 +18,17 @@ function makeEngine({ chatKeep, includeTiers = true } = {}) {
     ['bro', ['ब्रो']],
     ['lol', ['लोल']],
     ['msg', ['म्यासेज']],
+    ['vat', ['भात']],
+    ['namaste', ['नमस्ते']],
+    ['kathmandu', ['काठमाडौँ']],
+    ['nepal', ['नेपाल']],
+    ['natak', ['नाटक']],
+    ['chha', ['छ']],
+    ['ko', ['को']],
   ]);
+  for (const w of FIXTURE.direct_words || []) {
+    if (!direct.has(w)) direct.set(w, ['ने']);
+  }
   const opts = chatKeep === undefined ? undefined : { chatKeep };
   return new Transliterator(null, [], cfg, lex, direct, opts);
 }

@@ -107,3 +107,70 @@ test('docs/tlm.js preserves hyphenated keep compounds and splits Nepali reduplic
   assert.equal(T.keepsLatin('e-sewa'), false);
   assert.equal((await T.analyze('e-sewa', { lang: 'ne', mode: 'byakaran' })).map((s) => s.out).join(''), 'ए-सेवा');
 });
+
+test('docs/tlm.js guards uppercase Latin preservation by acronym shape and direct dictionary', async () => {
+  const cfg = {
+    keep: ['pm', 'qr', 'npl', 'ai', 'rsp', 'otp', 'nepse', 'covid', 'http', 'https', 'json', 'html', 'ntc', 'pdf', 'id', 'neb'],
+    keep_tiers: { chat: ['bro', 'vat'] },
+    hybrid: {},
+    suffixes: {},
+    join: ['मा'],
+  };
+  const direct = new Map([
+    ['namaste', ['नमस्ते']],
+    ['kathmandu', ['काठमाडौँ']],
+    ['nepal', ['नेपाल']],
+    ['natak', ['नाटक']],
+    ['chha', ['छ']],
+    ['ko', ['को']],
+    ['bro', ['ब्रो']],
+    ['vat', ['भात']],
+  ]);
+  const lexNe = { freq: new Map([...direct.values()].map(([w]) => [w, 1000])) };
+  const T = new Transliterator(null, [], cfg, { ne: lexNe, hi: { freq: new Map() } }, direct, { chatKeep: true });
+  T.rankWord = async (w) => {
+    const mapped = direct.get(w.toLowerCase());
+    return [[mapped ? mapped[0] : w, 0]];
+  };
+
+  for (const tok of [
+    'PM', 'QR', 'NPL', 'AI', 'CAN', 'NTA', 'RSP', 'NEA', 'IME',
+    'OTP', 'NEPSE', 'COVID', 'CCTV', 'HTTP', 'HTTPS', 'JSON', 'HTML', 'USA',
+  ]) {
+    assert.equal(T.keepsLatin(tok), true, `expected acronym keepsLatin(${tok}) === true`);
+    assert.equal(T.isWord(tok), false, `expected acronym isWord(${tok}) === false`);
+    assert.equal((await T.analyze(tok, { lang: 'ne', mode: 'byakaran' })).map((s) => s.out).join(''), tok);
+  }
+
+  for (const tok of [
+    'NAMASTE', 'KATHMANDU', 'NEPAL', 'SAHAKARI', 'GAJEDI',
+    'NATAK', 'CHEPARE', 'DEUBA', 'BALEN', 'CHHA', 'KO',
+  ]) {
+    assert.equal(T.keepsLatin(tok), false, `expected Nepali uppercase keepsLatin(${tok}) === false`);
+    assert.equal(T.isWord(tok), true, `expected Nepali uppercase isWord(${tok}) === true`);
+  }
+
+  for (const [tok, expected] of [
+    ['NAMASTE', 'नमस्ते'],
+    ['KATHMANDU', 'काठमाडौँ'],
+    ['NEPAL', 'नेपाल'],
+    ['NATAK', 'नाटक'],
+    ['CHHA', 'छ'],
+    ['KO', 'को'],
+  ]) {
+    assert.equal((await T.analyze(tok, { lang: 'ne', mode: 'byakaran' })).map((s) => s.out).join(''), expected);
+  }
+
+  assert.equal(T.keepsLatin('ABA'), true);
+  assert.equal(T.keepsLatin('THUG'), true);
+  assert.equal(T.keepsLatin('2080'), false);
+  assert.equal(T.isWord('2080'), false);
+
+  assert.equal(T.keepsLatin('BRO'), true);
+  assert.equal(T.keepsLatin('VAT'), true);
+  T.setChatKeep(false);
+  assert.equal(T.keepsLatin('BRO'), false);
+  assert.equal(T.keepsLatin('VAT'), false);
+  assert.equal((await T.analyze('BRO', { lang: 'ne', mode: 'byakaran' })).map((s) => s.out).join(''), 'ब्रो');
+  assert.equal((await T.analyze('VAT', { lang: 'ne', mode: 'byakaran' })).map((s) => s.out).join(''), 'भात');
+});
