@@ -468,3 +468,133 @@ test('isLegacyFont and matchLegacyFont re-exports match all supported legacy fon
   assert.equal(matchLegacyFont('Sagarmatha')?.id, 'sagarmatha');
   assert.equal(isLegacyFont('Ananda'), false);
 });
+
+test('convertDocx manual legacyFont override converts unregistered fonts (Ananda, Ganess)', async () => {
+  const bodyXml = `
+    <w:p><w:r><w:rPr><w:rFonts w:ascii="Ananda"/></w:rPr><w:t>g]kfn</w:t></w:r></w:p>
+    <w:p><w:r><w:rPr><w:rFonts w:ascii="Ganess"/></w:rPr><w:t>gd:t]</w:t></w:r></w:p>`;
+  const bytes = await makeDocxFixture(bodyXml);
+
+  const res = await convertDocx(bytes, 'preeti2uni', {
+    DOMParser: MiniDOMParser,
+    XMLSerializer: MiniXMLSerializer,
+    legacyFont: 'preeti',
+  });
+
+  assert.equal(res.convertedRuns, 2);
+  assert.equal(res.totalRuns, 2);
+  assert.equal(res.untouchedRuns, 0);
+  assert.equal(res.outputText, 'नेपाल\nनमस्ते');
+  assert.deepEqual(res.fontSummary.converted, { Preeti: 2 });
+  assert.deepEqual(res.fontSummary.convertedById, { preeti: 2 });
+  assert.deepEqual(res.fontSummary.skipped, []);
+  assert.deepEqual(res.fontSummary.unrecognizedSkipped, []);
+
+  const outEntries = unzipEntries(res.bytes);
+  const outDocXml = dec.decode(await readEntryBytes(outEntries.find((e) => e.name === 'word/document.xml')));
+  assert.match(outDocXml, /Noto Sans Devanagari/);
+  assert.doesNotMatch(outDocXml, /Ananda|Ganess/);
+  assert.ok(outDocXml.includes('नेपाल'));
+  assert.ok(outDocXml.includes('नमस्ते'));
+
+  // Non-Preeti override (Kantipur) applies the selected layout converter
+  const kantipurBody = `<w:p><w:r><w:rPr><w:rFonts w:ascii="Ganess"/></w:rPr><w:t>¬ ¤/</w:t></w:r></w:p>`;
+  const kantipurBytes = await makeDocxFixture(kantipurBody);
+  const kantipurRes = await convertDocx(kantipurBytes, 'preeti2uni', {
+    DOMParser: MiniDOMParser,
+    XMLSerializer: MiniXMLSerializer,
+    legacyFont: 'kantipur',
+  });
+  assert.equal(kantipurRes.convertedRuns, 1);
+  assert.equal(kantipurRes.outputText, 'ॐ घर');
+  assert.deepEqual(kantipurRes.fontSummary.converted, { Kantipur: 1 });
+  assert.deepEqual(kantipurRes.fontSummary.convertedById, { kantipur: 1 });
+});
+
+test('convertDocx manual legacyFont override converts fallback font (Calibri) while Auto mode skips it', async () => {
+  const bodyXml = `
+    <w:p><w:r><w:rPr><w:rFonts w:ascii="Calibri"/></w:rPr><w:t>g]kfn</w:t></w:r></w:p>`;
+  const bytes = await makeDocxFixture(bodyXml);
+
+  const autoRes = await convertDocx(bytes, 'preeti2uni', {
+    DOMParser: MiniDOMParser,
+    XMLSerializer: MiniXMLSerializer,
+    legacyFont: 'auto',
+  });
+  assert.equal(autoRes.convertedRuns, 0);
+  assert.equal(autoRes.outputText, 'g]kfn');
+  assert.deepEqual(autoRes.fontSummary.skipped, ['Calibri']);
+
+  const overrideRes = await convertDocx(bytes, 'preeti2uni', {
+    DOMParser: MiniDOMParser,
+    XMLSerializer: MiniXMLSerializer,
+    legacyFont: 'preeti',
+  });
+  assert.equal(overrideRes.convertedRuns, 1);
+  assert.equal(overrideRes.untouchedRuns, 0);
+  assert.equal(overrideRes.outputText, 'नेपाल');
+  assert.deepEqual(overrideRes.fontSummary.converted, { Preeti: 1 });
+  assert.deepEqual(overrideRes.fontSummary.skipped, []);
+
+  const outEntries = unzipEntries(overrideRes.bytes);
+  const outDocXml = dec.decode(await readEntryBytes(outEntries.find((e) => e.name === 'word/document.xml')));
+  assert.match(outDocXml, /Noto Sans Devanagari/);
+  assert.doesNotMatch(outDocXml, /Calibri/);
+});
+
+test('convertDocx manual legacyFont override converts runs with missing font metadata', async () => {
+  const bodyXml = `<w:p><w:r><w:t>g]kfn</w:t></w:r></w:p>`;
+  const bytes = await makeDocxFixture(bodyXml);
+
+  const autoRes = await convertDocx(bytes, 'preeti2uni', {
+    DOMParser: MiniDOMParser,
+    XMLSerializer: MiniXMLSerializer,
+  });
+  assert.equal(autoRes.convertedRuns, 0);
+  assert.equal(autoRes.outputText, 'g]kfn');
+
+  const overrideRes = await convertDocx(bytes, 'preeti2uni', {
+    DOMParser: MiniDOMParser,
+    XMLSerializer: MiniXMLSerializer,
+    legacyFont: 'preeti',
+  });
+  assert.equal(overrideRes.convertedRuns, 1);
+  assert.equal(overrideRes.untouchedRuns, 0);
+  assert.equal(overrideRes.outputText, 'नेपाल');
+  assert.deepEqual(overrideRes.fontSummary.converted, { Preeti: 1 });
+
+  const outEntries = unzipEntries(overrideRes.bytes);
+  const outDocXml = dec.decode(await readEntryBytes(outEntries.find((e) => e.name === 'word/document.xml')));
+  assert.match(outDocXml, /Noto Sans Devanagari/);
+  assert.ok(outDocXml.includes('नेपाल'));
+});
+
+test('convertDocx manual legacyFont override preserves existing Unicode Devanagari and whitespace-only runs', async () => {
+  const bodyXml = `
+    <w:p>
+      <w:r><w:rPr><w:rFonts w:ascii="Mangal"/></w:rPr><w:t>नेपाल </w:t></w:r>
+      <w:r><w:rPr><w:rFonts w:ascii="Ganess"/></w:rPr><w:t>   </w:t></w:r>
+      <w:r><w:rPr><w:rFonts w:ascii="Ganess"/></w:rPr><w:t>gd:t]</w:t></w:r>
+    </w:p>`;
+  const bytes = await makeDocxFixture(bodyXml);
+
+  const res = await convertDocx(bytes, 'preeti2uni', {
+    DOMParser: MiniDOMParser,
+    XMLSerializer: MiniXMLSerializer,
+    legacyFont: 'preeti',
+  });
+
+  assert.equal(res.totalRuns, 3);
+  assert.equal(res.convertedRuns, 1);
+  assert.equal(res.untouchedRuns, 2);
+  assert.equal(res.outputText, 'नेपाल    नमस्ते');
+  assert.deepEqual(res.fontSummary.converted, { Preeti: 1 });
+  assert.deepEqual(res.fontSummary.skipped, []);
+
+  const outEntries = unzipEntries(res.bytes);
+  const outDocXml = dec.decode(await readEntryBytes(outEntries.find((e) => e.name === 'word/document.xml')));
+  assert.match(outDocXml, /w:ascii="Mangal"/);
+  assert.match(outDocXml, /Noto Sans Devanagari/);
+  assert.ok(outDocXml.includes('नेपाल '));
+  assert.ok(outDocXml.includes('नमस्ते'));
+});
