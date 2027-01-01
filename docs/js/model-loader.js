@@ -3,6 +3,7 @@ export const MODEL_BASE_URL = new URL('../model/', import.meta.url).href;
 // Model files are immutable per release. Bump MODEL_VERSION when they change.
 export const MODEL_VERSION = 'models-v1.3';
 export const MODEL_CACHE = `tlm-${MODEL_VERSION}`;
+export const LEX_INDEX_CACHE = `tlm-lex-index-${MODEL_VERSION}`;
 
 const DEFAULT_THROTTLE_MS = 100;
 const DEFAULT_THROTTLE_BYTES = 64 * 1024;
@@ -95,7 +96,8 @@ function pruneOldModelCaches(storage) {
   return storage.keys()
     .then((ks) => Promise.all(
       ks
-        .filter((k) => k.startsWith('tlm-models-') && k !== MODEL_CACHE)
+        .filter((k) => (k.startsWith('tlm-models-') && k !== MODEL_CACHE)
+          || (k.startsWith('tlm-lex-index-') && k !== LEX_INDEX_CACHE))
         .map((k) => storage.delete(k)),
     ))
     .catch(() => {});
@@ -372,7 +374,7 @@ export async function loadModelProfile({
   mem.set('config.json', cfgRaw);
 
   const buildFileList = (useGguf) => {
-    const files = new Set(['lex_ne.tsv', 'lex_hi.tsv', 'direct_ne.tsv']);
+    const files = new Set(['lex_ne.tsv', 'direct_ne.tsv']);
     if (useGguf) {
       files.add(`${singleSub}/model.q8_0.gguf`);
     } else {
@@ -460,7 +462,17 @@ export async function loadModelProfile({
 
   let T;
   try {
-    T = await Transliterator.create({ ort, gguf, base: './model', loader: memLoader, useCtx: true, chatKeep });
+    T = await Transliterator.create({
+      ort,
+      gguf,
+      base: './model',
+      loader: memLoader,
+      useCtx: true,
+      chatKeep,
+      lexCacheVersion: MODEL_VERSION,
+      lexCacheName: LEX_INDEX_CACHE,
+      cacheStorage,
+    });
   } catch (e) {
     if (isCanceled()) return null;
     const isFetchError = Boolean(e && (e.networkError || e.code === 'offline' || e.code === 'http'));
@@ -468,7 +480,17 @@ export async function loadModelProfile({
       if (!(await switchToOnnx({ evictGguf: true }))) return null;
       emitProgress('Starting', true);
       try {
-        T = await Transliterator.create({ ort, gguf: null, base: './model', loader: memLoader, useCtx: true });
+        T = await Transliterator.create({
+          ort,
+          gguf: null,
+          base: './model',
+          loader: memLoader,
+          useCtx: true,
+          chatKeep,
+          lexCacheVersion: MODEL_VERSION,
+          lexCacheName: LEX_INDEX_CACHE,
+          cacheStorage,
+        });
       } catch (e2) {
         if (isCanceled()) return null;
         if (e2 && e2.code) throw e2;

@@ -2,8 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import {
+  LEX_INDEX_CACHE,
   MODEL_BASE_URL,
   MODEL_CACHE,
+  MODEL_VERSION,
   fetchModelAsset,
   loadModelProfile,
   openCache,
@@ -77,13 +79,16 @@ function createChunkedResponse(chunks, { headers = {}, status = 200 } = {}) {
   return new Response(body, { status, headers });
 }
 
-test('openCache deletes older tlm-models-* caches while keeping tlm-shell-* and tlm-ort-* intact', async () => {
+test('openCache deletes older tlm-models-* and tlm-lex-index-* caches while keeping tlm-shell-* and tlm-ort-* intact', async () => {
   const storage = createMockCacheStorage([
     'tlm-shell-1.5.1',
     'tlm-ort-1.20.1',
     'tlm-models-v1.0',
     'tlm-models-v0.9',
+    'tlm-lex-index-v1',
+    'tlm-lex-index-models-v1.1',
     MODEL_CACHE,
+    LEX_INDEX_CACHE,
     'other-app-cache',
   ]);
 
@@ -92,10 +97,14 @@ test('openCache deletes older tlm-models-* caches while keeping tlm-shell-* and 
   // Allow background cleanup microtasks to settle
   await new Promise((r) => setTimeout(r, 10));
 
-  assert.deepEqual(storage.deleted.sort(), ['tlm-models-v0.9', 'tlm-models-v1.0']);
+  assert.deepEqual(
+    storage.deleted.sort(),
+    ['tlm-lex-index-models-v1.1', 'tlm-lex-index-v1', 'tlm-models-v0.9', 'tlm-models-v1.0'],
+  );
   assert.equal(storage.stores.has('tlm-shell-1.5.1'), true);
   assert.equal(storage.stores.has('tlm-ort-1.20.1'), true);
   assert.equal(storage.stores.has(MODEL_CACHE), true);
+  assert.equal(storage.stores.has(LEX_INDEX_CACHE), true);
   assert.equal(storage.stores.has('other-app-cache'), true);
 });
 
@@ -184,9 +193,11 @@ test('loadModelProfile streams throttled byte progress and resets per-load state
   ]);
 
   let networkFetches = 0;
+  const requestedAssets = [];
   const fetchImpl = async (url) => {
     networkFetches++;
     const name = url.slice(MODEL_BASE_URL.length);
+    requestedAssets.push(name);
     const entry = assets.get(name);
     assert.ok(entry, `Unexpected asset requested: ${url}`);
     const total = entry.chunks.reduce((sum, c) => sum + c.byteLength, 0);
@@ -195,15 +206,18 @@ test('loadModelProfile streams throttled byte progress and resets per-load state
     });
   };
 
+  let receivedOpts = null;
   const fakeTransliterator = {
-    async create({ loader }) {
+    async create(opts) {
+      receivedOpts = opts;
+      const { loader } = opts;
       const cfg = JSON.parse(await loader('config.json'));
       const enc = await loader('encoder.int8.onnx');
       const dec = await loader('decoder.int8.onnx');
       assert.equal(cfg.arch, 'seq2seq');
       assert.equal(enc.byteLength, encoderChunk.byteLength * 3);
       assert.equal(dec.byteLength, decoderChunk.byteLength * 2);
-      return { ready: true };
+      return { ready: true, loader };
     },
   };
 
@@ -220,8 +234,12 @@ test('loadModelProfile streams throttled byte progress and resets per-load state
     throttleBytes: 64 * 1024,
     onProgress: (ev) => coldEvents.push(ev),
   });
-  assert.deepEqual(t1, { ready: true });
-  assert.ok(networkFetches >= 8);
+  assert.equal(t1.ready, true);
+  assert.equal(networkFetches, 7, 'cold startup should fetch 7 assets (skipping lex_hi.tsv)');
+  assert.equal(requestedAssets.includes('lex_hi.tsv'), false, 'startup must not fetch lex_hi.tsv');
+  assert.equal(receivedOpts.lexCacheVersion, MODEL_VERSION);
+  assert.equal(receivedOpts.lexCacheName, LEX_INDEX_CACHE);
+  assert.equal(receivedOpts.cacheStorage, storage);
 
   const dlEvents = coldEvents.filter((e) => e.stage === 'Downloading');
   assert.ok(dlEvents.length >= 4, `expected incremental Downloading updates, got ${dlEvents.length}`);
@@ -243,7 +261,7 @@ test('loadModelProfile streams throttled byte progress and resets per-load state
     cacheStorage: storage,
     onProgress: (ev) => cachedEvents.push(ev),
   });
-  assert.deepEqual(t2, { ready: true });
+  assert.equal(t2.ready, true);
   assert.equal(networkFetches, fetchesBeforeCached, 'cached reload should not hit network');
   assert.equal(
     cachedEvents.some((e) => e.stage === 'Downloading'),
@@ -251,6 +269,12 @@ test('loadModelProfile streams throttled byte progress and resets per-load state
     `cached switch must never emit Downloading, got: ${JSON.stringify(cachedEvents)}`,
   );
   assert.equal(cachedEvents[cachedEvents.length - 1].stage, 'Starting');
+
+  // 3. Lazy lex_hi.tsv fetch through memLoader works on demand and caches for subsequent calls
+  const lhi = await t2.loader('lex_hi.tsv');
+  assert.equal(lhi, 'namaste\tनमस्ते\n');
+  assert.equal(networkFetches, fetchesBeforeCached + 1);
+  assert.equal(requestedAssets.includes('lex_hi.tsv'), true);
 });
 
 test('loadModelProfile reports bytesTotal: 0 when Content-Length is omitted on all responses', async () => {
