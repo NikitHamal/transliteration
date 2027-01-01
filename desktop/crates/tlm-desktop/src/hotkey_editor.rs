@@ -657,30 +657,17 @@ mod windows_ui {
     use super::ShortcutEditorState;
     use crate::hotkeys::{HotkeyAction, HotkeyPreset};
     use crate::platform_ffi::windows::{
-        wide, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, FillRect, SelectObject,
-        SetBkMode, SetTextColor, DT_CENTER, DT_LEFT, DT_SINGLELINE, DT_VCENTER, HDC, HWND, RECT,
-        TRANSPARENT,
+        wide, BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint,
+        FillRect, InvalidateRect, SelectObject, SetBkMode, SetTextColor, DT_CENTER, DT_LEFT,
+        DT_SINGLELINE, DT_VCENTER, HWND, PAINTSTRUCT, RECT, TRANSPARENT,
     };
     use tao::platform::windows::WindowExtWindows;
     use tao::window::Window;
 
     const DT_WORDBREAK: u32 = 0x0010;
 
-    #[repr(C)]
-    struct PAINTSTRUCT {
-        hdc: HDC,
-        f_erase: i32,
-        rc_paint: RECT,
-        f_restore: i32,
-        f_inc_update: i32,
-        rgb_reserved: [u8; 32],
-    }
-
     #[link(name = "user32")]
     extern "system" {
-        fn BeginPaint(hwnd: HWND, lp_paint: *mut PAINTSTRUCT) -> HDC;
-        fn EndPaint(hwnd: HWND, lp_paint: *const PAINTSTRUCT) -> i32;
-        fn InvalidateRect(hwnd: HWND, lp_rect: *const RECT, b_erase: i32) -> i32;
         fn GetClientRect(hwnd: HWND, lp_rect: *mut RECT) -> i32;
     }
 
@@ -911,12 +898,13 @@ mod macos_ui {
     use super::{command_to_tag, tag_to_command, EditorCommand, ShortcutEditorState};
     use crate::hotkeys::{HotkeyAction, HotkeyPreset};
     use crate::platform_ffi::macos::{
-        cls, msg_id, msg_id_f64, msg_id_rect, msg_id_rgba, msg_void_bool, msg_void_f64,
-        msg_void_id, msg_void_isize, msg_void_usize, ns_string, objc_msgSend, sel, Id, NSPoint,
-        NSRect, NSSize, Sel,
+        cg_color, class_addMethod, cls, msg_id, msg_id_f64, msg_id_rect, msg_void_bool,
+        msg_void_f64, msg_void_id, msg_void_isize, msg_void_usize, ns_color, ns_string,
+        objc_allocateClassPair, objc_msgSend, objc_registerClassPair, sel, view_is_flipped, Id,
+        NSPoint, NSRect, NSSize, Sel,
     };
     use std::cell::RefCell;
-    use std::ffi::{c_char, c_void, CString};
+    use std::ffi::{c_void, CString};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Once};
     use tao::platform::macos::WindowExtMacOS;
@@ -942,13 +930,6 @@ mod macos_ui {
         feedback_label: Id,
     }
 
-    #[link(name = "objc")]
-    extern "C" {
-        fn objc_allocateClassPair(superclass: Id, name: *const c_char, extra_bytes: usize) -> Id;
-        fn objc_registerClassPair(cls: Id);
-        fn class_addMethod(cls: Id, name: Sel, imp: *const c_void, types: *const c_char) -> i8;
-    }
-
     unsafe fn msg_isize(obj: Id, s: Sel) -> isize {
         let f: unsafe extern "C" fn(Id, Sel) -> isize =
             std::mem::transmute(objc_msgSend as *const ());
@@ -971,25 +952,6 @@ mod macos_ui {
         let f: unsafe extern "C" fn(Id, Sel, Id) -> Id =
             std::mem::transmute(objc_msgSend as *const ());
         f(obj, s, v)
-    }
-
-    unsafe fn ns_color(r: u8, g: u8, b: u8, a: f64) -> Id {
-        msg_id_rgba(
-            cls("NSColor"),
-            sel("colorWithSRGBRed:green:blue:alpha:"),
-            f64::from(r) / 255.0,
-            f64::from(g) / 255.0,
-            f64::from(b) / 255.0,
-            a,
-        )
-    }
-
-    unsafe fn cg_color(r: u8, g: u8, b: u8, a: f64) -> Id {
-        msg_id(ns_color(r, g, b, a), sel("CGColor"))
-    }
-
-    extern "C" fn view_is_flipped(_self: Id, _cmd: Sel) -> i8 {
-        1
     }
 
     extern "C" fn view_perform_key_equivalent(_self: Id, _cmd: Sel, _event: Id) -> i8 {
