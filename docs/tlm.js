@@ -1703,7 +1703,7 @@ export class Transliterator {
         wordCount++;
         this.stats.words++;
         segs.push({ src: t, out, word: true, alts, low: mode !== 'fast' && !this.lex[lang]?.freq.has(out) });
-      } else if (/^\d+(?:[.,]\d+)*$/.test(t) && lang === 'ne') segs.push({ src: t, out: t.replace(/\d/g, (d) => DEV_DIGITS[+d]), word: false });
+      } else if (/^\d+(?:[.,]\d+)*$/.test(t) && lang === 'ne' && devanagariDigits) segs.push({ src: t, out: t.replace(/\d/g, (d) => DEV_DIGITS[+d]), word: false });
       else if (t === '.') {
         const nxt = i + 1 < toks.length ? toks[i + 1] : ''; let prev = ''; for (let j = segs.length - 1; j >= 0; j--) { if (segs[j].out.includes('\n')) break; if (!/^\s+$/.test(segs[j].out)) { prev = segs[j].out; break; } }
         segs.push({ src: t, out: (nxt === '' || /^\s+$/.test(nxt)) && prev && DEVL.test(prev.slice(-1)) && !isNepaliAbbrev(prevNonWsRun(segs)) ? '।' : t, word: false });
@@ -2077,7 +2077,7 @@ export class UniTLM {
     this.cache.set(key, out); if (this.cache.size > 4000) this.cache.delete(this.cache.keys().next().value);
     return out;
   }
-  async analyze(text, { lang = 'ne', mode = 'byakaran' } = {}) {
+  async analyze(text, { lang = 'ne', mode = 'byakaran', devanagariDigits = true } = {}) {
     const toks = text.match(TOKEN_RE) || [];
     const isW = toks.map((t) => {
       if (!/^[A-Za-z][A-Za-z0-9_'\u2019]*$/.test(t) || /\d/.test(t)) return false;
@@ -2092,7 +2092,7 @@ export class UniTLM {
     for (const w of windows) dec.push((await this.decode([w], lang, 3))[0] || []);
     const out = toks.slice(), alts = new Map();
     idx.forEach((i, j) => { const d = dec[j] || []; if (d.length) { out[i] = d[0][0]; alts.set(i, d.slice(1).map((x) => x[0])); } });
-    for (let i = 0; i < toks.length; i++) if (!isW[i] && /^\d+([.,]\d+)*$/.test(toks[i])) out[i] = toks[i].replace(/\d/g, (d) => DEV_DIGITS[+d]);
+    for (let i = 0; i < toks.length; i++) if (!isW[i] && devanagariDigits && /^\d+([.,]\d+)*$/.test(toks[i])) out[i] = toks[i].replace(/\d/g, (d) => DEV_DIGITS[+d]);
     return toks.map((t, i) => isW[i] ? { word: t, src: t, out: out[i], alts: alts.get(i) || [] } : { word: t, src: t, out: out[i], alts: [] });
   }
 }

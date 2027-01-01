@@ -24,3 +24,26 @@ export function isSchemePrefix(span) {
 export function isWwwPrefix(span) {
   return /^www$/i.test((span || '').replace(/^[\(\[\{<"']+/, ''));
 }
+
+function isDigitChar(ch) {
+  return (ch >= '0' && ch <= '9') || (ch >= '०' && ch <= '९');
+}
+
+export function isNumericSlashSpan(span) {
+  if (!span) return false;
+  const s = String(span);
+  if (!s.includes('/') || s.includes('//') || !isDigitChar(s[0])) return false;
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (c !== '/' && !isDigitChar(c)) return false;
+  }
+  return true;
+}
+
+export function shouldSkipNumeralConversion(span) {
+  if (!span) return false;
+  const s = String(span).replace(/^[\(\[\{<"']+/, '');
+  if (!s || isNumericSlashSpan(s)) return false;
+  if (isGuardedSpan(span)) return true;
+  return /[A-Za-z]/.test(s);
+}

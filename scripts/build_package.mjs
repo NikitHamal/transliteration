@@ -30,7 +30,7 @@ cp(path.join(root, 'docs/texttools.js'), path.join(ext, 'engine/texttools.js'));
 cp(path.join(root, 'docs/wasm/tlm_wasm.js'), path.join(ext, 'wasm/tlm_wasm.js'));
 cp(path.join(root, 'docs/wasm/tlm_wasm.wasm'), path.join(ext, 'wasm/tlm_wasm.wasm'));
 const guardSrc = fs.readFileSync(path.join(root, 'docs/js/guard.js'), 'utf8').replace(/^export\s+/gm, '');
-const guardClassic = `// Generated from docs/js/guard.js by scripts/build_package.mjs — do not edit directly.\n(() => {\n${guardSrc.trimEnd()}\nglobalThis.__tlmGuard = { SCHEME_RE, spanBefore, isGuardedSpan, isSchemePrefix, isWwwPrefix };\n})();\n`;
+const guardClassic = `// Generated from docs/js/guard.js by scripts/build_package.mjs — do not edit directly.\n(() => {\n${guardSrc.trimEnd()}\nglobalThis.__tlmGuard = { SCHEME_RE, spanBefore, isGuardedSpan, isSchemePrefix, isWwwPrefix, isNumericSlashSpan, shouldSkipNumeralConversion };\n})();\n`;
 fs.mkdirSync(path.join(ext, 'engine'), { recursive: true });
 fs.writeFileSync(path.join(ext, 'engine/guard.js'), guardClassic);
 const kbdSrc = fs.readFileSync(path.join(root, 'docs/js/keyboard-data.js'), 'utf8').replace(/^export\s+/gm, '');

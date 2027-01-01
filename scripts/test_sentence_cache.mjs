@@ -387,3 +387,18 @@ test('ONNX CtxScorer caches 4096 (win, cand) entries with LRU eviction and defen
   await cx.score(makeWin(1), [1, 2]);
   assert.equal(runCalls, 4098);
 });
+
+test('transliterate and analyze respect devanagariDigits for standalone numbers in all modes', async () => {
+  const T = makeStubEngine();
+  for (const mode of ['byakaran', 'standard', 'fast']) {
+    const dev = await T.transliterate('namaste 2082 100.5 1,000', { lang: 'ne', mode, devanagariDigits: true });
+    assert.equal(dev, 'नमस्ते २०८२ १००.५ १,०००', `mode=${mode} devanagariDigits=true`);
+
+    const ascii = await T.transliterate('namaste 2082 100.5 1,000', { lang: 'ne', mode, devanagariDigits: false });
+    assert.equal(ascii, 'नमस्ते 2082 100.5 1,000', `mode=${mode} devanagariDigits=false`);
+
+    // Default remains devanagariDigits=true
+    const def = await T.transliterate('namaste 2082', { lang: 'ne', mode });
+    assert.equal(def, 'नमस्ते २०८२', `mode=${mode} default devanagariDigits`);
+  }
+});

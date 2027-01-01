@@ -753,7 +753,379 @@ test('offscreen.js and build_extension.mjs use GGUF runtime without ONNX Runtime
   assert.doesNotMatch(offscreenJs, /v6 Pro/i);
   assert.match(offscreenJs, /backend:\s*'gguf'/);
   assert.match(offscreenJs, /T\.analyze\(/);
+  assert.match(offscreenJs, /devanagariDigits:\s*m\.devanagariDigits\s*!==\s*false/);
 
   assert.doesNotMatch(buildExtJs, /onnxruntime-web|ORT_DIR|ort\.wasm/);
   assert.match(buildExtJs, /\bwasm\b/);
+});
+
+/* ---------- Requirement 9: Numeral guards, inputMode/autocomplete exclusions, rich-editor digit serialization, convertSelection devanagariDigits ---------- */
+function createContentEnv({ initialStorage = {}, onSendMessage } = {}) {
+  const sentMessages = [];
+  const runtimeListeners = [];
+  const winListeners = new Map();
+  const docListeners = new Map();
+  const storageState = {
+    enabled: true, lang: 'ne', danda: true, bar: true, vkb: false,
+    digits: true, autojoin: true, learn: true, ctx: true,
+    disabledHosts: [], pref: {}, enWords: {},
+    ...initialStorage,
+  };
+  let storageChangedCb = null;
+  const docRoot = new MockElement('html'); docRoot.isConnected = true;
+  const body = new MockElement('body'); docRoot.appendChild(body);
+
+  let currentRange = null;
+  const selection = {
+    get rangeCount() { return currentRange ? 1 : 0; },
+    get isCollapsed() {
+      return !currentRange || (currentRange.startContainer === currentRange.endContainer && currentRange.startOffset === currentRange.endOffset);
+    },
+    get anchorNode() { return currentRange ? currentRange.startContainer : null; },
+    get anchorOffset() { return currentRange ? currentRange.startOffset : 0; },
+    getRangeAt(i) { if (i !== 0 || !currentRange) throw new RangeError('no range'); return currentRange; },
+    removeAllRanges() { currentRange = null; },
+    addRange(r) { currentRange = r; },
+    toString() {
+      if (!currentRange || this.isCollapsed) return '';
+      if (currentRange.startContainer.nodeType === 3 && currentRange.startContainer === currentRange.endContainer) {
+        return currentRange.startContainer.data.slice(currentRange.startOffset, currentRange.endOffset);
+      }
+      return currentRange.startContainer.textContent;
+    },
+  };
+
+  const makeRange = (startContainer = null, startOffset = 0, endContainer = startContainer, endOffset = startOffset) => ({
+    startContainer,
+    startOffset,
+    endContainer,
+    endOffset,
+    get commonAncestorContainer() {
+      return this.startContainer === this.endContainer ? this.startContainer : (this.startContainer && this.startContainer.parentNode);
+    },
+    setStart(n, o) { this.startContainer = n; this.startOffset = o; },
+    setEnd(n, o) { this.endContainer = n; this.endOffset = o; },
+    selectNodeContents(el) { this.startContainer = el; this.startOffset = 0; this.endContainer = el; this.endOffset = el.childNodes.length; },
+    cloneRange() { return makeRange(this.startContainer, this.startOffset, this.endContainer, this.endOffset); },
+    collapse(toStart) {
+      if (toStart) { this.endContainer = this.startContainer; this.endOffset = this.startOffset; }
+      else { this.startContainer = this.endContainer; this.startOffset = this.endOffset; }
+    },
+    getClientRects() { return [{ left: 10, top: 20, right: 20, bottom: 40, width: 10, height: 20 }]; },
+    getBoundingClientRect() { return { left: 10, top: 20, right: 20, bottom: 40, width: 10, height: 20 }; },
+  });
+
+  const setRange = (startContainer, startOffset, endContainer = startContainer, endOffset = startOffset) => {
+    currentRange = makeRange(startContainer, startOffset, endContainer, endOffset);
+    for (const fn of (docListeners.get('selectionchange') || []).slice()) fn({ type: 'selectionchange' });
+  };
+
+  const chrome = {
+    runtime: {
+      id: 'ext-id',
+      lastError: null,
+      sendMessage: (msg, cb) => {
+        sentMessages.push(structuredClone(msg));
+        if (onSendMessage) { onSendMessage(msg, cb); return; }
+        if (msg.t === 'tlm:cands') {
+          if (msg.word === 'namaste') cb({ word: 'namaste', cands: ['नमस्ते'] });
+          else cb({ word: msg.word, cands: ['नेपाल'] });
+        } else if (msg.t === 'tlm:convert') {
+          cb({ out: msg.devanagariDigits === false ? 'नमस्ते 2082' : 'नमस्ते २०८२' });
+        } else {
+          cb({ ok: true });
+        }
+      },
+      onMessage: { addListener: (fn) => runtimeListeners.push(fn) },
+    },
+    storage: {
+      local: {
+        get: async () => ({ ...storageState }),
+        set: async (patch) => Object.assign(storageState, patch),
+      },
+      onChanged: { addListener: (fn) => { storageChangedCb = fn; } },
+    },
+  };
+
+  const doc = {
+    documentElement: docRoot,
+    body,
+    activeElement: null,
+    hasFocus: () => true,
+    addEventListener: (t, fn) => { if (!docListeners.has(t)) docListeners.set(t, []); docListeners.get(t).push(fn); },
+    removeEventListener: (t, fn) => { const a = docListeners.get(t); if (a) { const i = a.indexOf(fn); if (i >= 0) a.splice(i, 1); } },
+    createRange: () => ({
+      startContainer: null, startOffset: 0, endContainer: null, endOffset: 0,
+      setStart(n, o) { this.startContainer = n; this.startOffset = o; },
+      setEnd(n, o) { this.endContainer = n; this.endOffset = o; },
+      selectNodeContents(el) { this.startContainer = el; this.startOffset = 0; this.endContainer = el; this.endOffset = el.childNodes.length; },
+    }),
+    execCommand: (cmd, _ui, text) => {
+      if (cmd !== 'insertText') return false;
+      const ae = doc.activeElement;
+      if (ae && 'value' in ae) {
+        ae.setRangeText(text, ae.selectionStart, ae.selectionEnd);
+        return true;
+      }
+      if (currentRange && currentRange.startContainer) {
+        let n = currentRange.startContainer;
+        let s = currentRange.startOffset;
+        let e = currentRange.endOffset;
+        if (n.nodeType !== 3) {
+          const tn = new MockText(text);
+          n.replaceChildren(tn);
+          setRange(tn, text.length, tn, text.length);
+          return true;
+        }
+        if (currentRange.endContainer !== n) e = n.data.length;
+        n.data = n.data.slice(0, s) + text + n.data.slice(e);
+        setRange(n, s + text.length, n, s + text.length);
+        return true;
+      }
+      return false;
+    },
+    createElement: (tag) => new MockElement(tag),
+    createTextNode: (t) => new MockText(t),
+  };
+
+  const sandbox = {
+    console, setTimeout, clearTimeout, Promise, Set, Map, Array, Object, String, Number, Math, RegExp, parseFloat,
+    innerWidth: 1280, innerHeight: 800,
+    location: { hostname: 'example.com', pathname: '/', protocol: 'https:' },
+    Element: MockElement, HTMLInputElement: MockInput, HTMLTextAreaElement: MockTextArea,
+    InputEvent: class InputEvent { constructor(t) { this.type = t; } },
+    KeyboardEvent: class KeyboardEvent { constructor(t, init = {}) { this.type = t; Object.assign(this, init); } },
+    chrome,
+    __tlmGuard: guardMod,
+    __tlmComposeContext: composeContextMod,
+    requestAnimationFrame: (fn) => setTimeout(fn, 0),
+    cancelAnimationFrame: (id) => clearTimeout(id),
+    getComputedStyle: () => ({ lineHeight: '20px', borderLeftWidth: '0px', borderRightWidth: '0px' }),
+    getSelection: () => selection,
+    addEventListener: (t, fn) => { if (!winListeners.has(t)) winListeners.set(t, []); winListeners.get(t).push(fn); },
+    removeEventListener: () => {},
+    document: doc,
+  };
+  sandbox.window = sandbox; sandbox.top = sandbox; sandbox.globalThis = sandbox;
+  vm.runInNewContext(contentJs, sandbox, { filename: 'extension/content.js' });
+
+  const flush = async (n = 6) => { for (let i = 0; i < n; i++) await new Promise((r) => setImmediate(r)); };
+  const fire = (target, type, extra = {}) => {
+    const ev = {
+      type, target, isComposing: false, ctrlKey: false, metaKey: false, altKey: false, shiftKey: false,
+      defaultPrevented: false, preventDefault() { this.defaultPrevented = true; }, stopImmediatePropagation() {},
+      composedPath: () => [target, body, docRoot], ...extra,
+    };
+    for (const fn of (winListeners.get(type) || []).slice()) fn(ev);
+    return ev;
+  };
+  const sendRuntimeMsg = (msg) => {
+    for (const fn of runtimeListeners) fn(msg, {}, () => {});
+  };
+
+  return {
+    sandbox, doc, body, storageState, sentMessages, setRange, flush, fire, sendRuntimeMsg,
+    notifyStorageChanged: () => storageChangedCb && storageChangedCb(),
+    dispose: () => sandbox.__tlmKeyboard?.dispose(),
+  };
+}
+
+test('editableOf skips numeric/tel/email/url inputMode and OTP/payment autocomplete fields while accepting plain text inputs', async () => {
+  const env = createContentEnv();
+  await env.flush();
+
+  const tryDigit = (el) => {
+    env.doc.activeElement = el;
+    return env.fire(el, 'keydown', { key: '5' });
+  };
+
+  // Excluded inputMode on <input type="text">
+  for (const mode of ['numeric', 'decimal', 'tel', 'email', 'url', 'NUMERIC']) {
+    const inp = new MockInput('input');
+    inp.setAttribute('inputmode', mode);
+    env.body.appendChild(inp);
+    const ev = tryDigit(inp);
+    assert.equal(ev.defaultPrevented, false, `input[inputmode="${mode}"] must be skipped`);
+    assert.equal(inp.value, '', `input[inputmode="${mode}"] must not receive Devanagari digits`);
+  }
+
+  // Excluded inputMode on <textarea> and contenteditable (both host and child)
+  const ta = new MockTextArea();
+  ta.inputMode = 'decimal';
+  env.body.appendChild(ta);
+  assert.equal(tryDigit(ta).defaultPrevented, false, 'textarea[inputmode="decimal"] must be skipped');
+
+  const ce = new MockElement('div');
+  ce.isContentEditable = true;
+  ce.setAttribute('inputmode', 'numeric');
+  const ceChild = new MockElement('span');
+  ceChild.isContentEditable = true;
+  ce.appendChild(ceChild);
+  env.body.appendChild(ce);
+  assert.equal(tryDigit(ce).defaultPrevented, false, 'contenteditable[inputmode="numeric"] must be skipped');
+  assert.equal(tryDigit(ceChild).defaultPrevented, false, 'child of contenteditable[inputmode="numeric"] must be skipped');
+
+  // Excluded autocomplete tokens on <input type="text">
+  for (const ac of [
+    'one-time-code',
+    'cc-number',
+    'cc-exp',
+    'cc-exp-month',
+    'cc-exp-year',
+    'cc-csc',
+    'tel',
+    'tel-national',
+    'tel-country-code',
+    'postal-code',
+    'shipping postal-code',
+    'section-blue billing cc-number',
+    'email',
+    'username',
+    'current-password',
+    'new-password',
+  ]) {
+    const inp = new MockInput('input');
+    inp.setAttribute('autocomplete', ac);
+    env.body.appendChild(inp);
+    const ev = tryDigit(inp);
+    assert.equal(ev.defaultPrevented, false, `input[autocomplete="${ac}"] must be skipped`);
+    assert.equal(inp.value, '', `input[autocomplete="${ac}"] must not receive Devanagari digits`);
+  }
+
+  // Plain text input continues to convert digits
+  const plain = new MockInput('input');
+  plain.setAttribute('autocomplete', 'name');
+  env.body.appendChild(plain);
+  const okEv = tryDigit(plain);
+  assert.equal(okEv.defaultPrevented, true, 'plain text input must remain enabled');
+  assert.equal(plain.value, '५');
+
+  env.dispose();
+});
+
+test('content.js converts Nepali slash dates consistently and keeps Latin identifiers and paths ASCII', async () => {
+  const env = createContentEnv();
+  await env.flush();
+
+  const inp = new MockInput('input');
+  env.body.appendChild(inp);
+  env.doc.activeElement = inp;
+
+  const typeStr = (str) => {
+    for (const ch of str) {
+      const ev = env.fire(inp, 'keydown', { key: ch });
+      if (!ev.defaultPrevented) {
+        inp.setRangeText(ch, inp.selectionStart, inp.selectionEnd);
+        env.fire(inp, 'input');
+      }
+    }
+  };
+
+  // Nepali slash date -> all digits Devanagari
+  inp.value = ''; inp.setSelectionRange(0, 0);
+  typeStr('2082/01/15');
+  assert.equal(inp.value, '२०८२/०१/१५');
+
+  // Latin alphanumeric identifiers stay ASCII
+  inp.value = 'item_'; inp.setSelectionRange(5, 5);
+  typeStr('1');
+  assert.equal(inp.value, 'item_1');
+
+  inp.value = 'v2.'; inp.setSelectionRange(3, 3);
+  typeStr('0');
+  assert.equal(inp.value, 'v2.0');
+
+  // Filesystem path keeps ASCII digits
+  inp.value = '/2082/'; inp.setSelectionRange(6, 6);
+  typeStr('01');
+  assert.equal(inp.value, '/2082/01');
+
+  env.dispose();
+});
+
+test('contenteditable serializes queued digits during busy commit and converts non-collapsed selection replacements', async () => {
+  const env = createContentEnv();
+  await env.flush();
+
+  const ce = new MockElement('div');
+  ce.isContentEditable = true;
+  const tn = new MockText('namaste');
+  ce.appendChild(tn);
+  env.body.appendChild(ce);
+  env.doc.activeElement = ce;
+  env.setRange(tn, 7, tn, 7);
+
+  // 1) Trigger word lookup, then press Space (starts async commit -> busy=true) and immediately type '2026'
+  env.fire(ce, 'input');
+  await env.flush();
+  const sp = env.fire(ce, 'keydown', { key: ' ' });
+  assert.equal(sp.defaultPrevented, true);
+  for (const d of '2026') {
+    const ev = env.fire(ce, 'keydown', { key: d });
+    assert.equal(ev.defaultPrevented, true, `queued digit ${d} during busy must be captured`);
+  }
+  await new Promise((r) => setTimeout(r, 120));
+  assert.equal(ce.textContent, 'नमस्ते २०२६', 'queued digits after Space commit must convert in order without mixed script');
+
+  // 2) Rapid digit typing in contenteditable serializes through kq/drain in order
+  const tn2 = new MockText('');
+  ce.replaceChildren(tn2);
+  env.setRange(tn2, 0, tn2, 0);
+  for (const d of '2082') {
+    const ev = env.fire(ce, 'keydown', { key: d });
+    assert.equal(ev.defaultPrevented, true);
+  }
+  await new Promise((r) => setTimeout(r, 120));
+  assert.equal(ce.textContent, '२०८२', 'rapidly typed digits in contenteditable must stay in order');
+
+  // 3) Non-collapsed selection replacement in unguarded context converts digits
+  const tn3 = new MockText('hello world');
+  ce.replaceChildren(tn3);
+  env.setRange(tn3, 6, tn3, 11); // select "world"
+  const selEv = env.fire(ce, 'keydown', { key: '2' });
+  assert.equal(selEv.defaultPrevented, true, 'non-collapsed selection replacement after space must convert digit');
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(ce.textContent, 'hello २');
+
+  // 4) Non-collapsed selection replacement after Latin identifier keeps ASCII digit
+  const tn4 = new MockText('item_old');
+  ce.replaceChildren(tn4);
+  env.setRange(tn4, 5, tn4, 8); // select "old"
+  const guardedEv = env.fire(ce, 'keydown', { key: '3' });
+  assert.equal(guardedEv.defaultPrevented, false, 'selection replacement after item_ must stay ASCII');
+
+  env.dispose();
+});
+
+test('content:convertSelection propagates devanagariDigits from S.digits (true and false)', async () => {
+  const env = createContentEnv();
+  await env.flush();
+
+  const inp = new MockInput('input');
+  inp.value = 'namaste 2082';
+  inp.setSelectionRange(0, inp.value.length);
+  env.body.appendChild(inp);
+  env.doc.activeElement = inp;
+
+  // Default digits=true -> devanagariDigits: true
+  env.sendRuntimeMsg({ t: 'content:convertSelection' });
+  await env.flush();
+  const m1 = env.sentMessages.find((m) => m.t === 'tlm:convert');
+  assert.deepEqual(m1, { t: 'tlm:convert', text: 'namaste 2082', lang: 'ne', devanagariDigits: true });
+  assert.equal(inp.value, 'नमस्ते २०८२');
+
+  // Turn digits=false -> devanagariDigits: false
+  env.storageState.digits = false;
+  env.notifyStorageChanged();
+  await env.flush();
+  env.sentMessages.length = 0;
+  inp.value = 'namaste 2082';
+  inp.setSelectionRange(0, inp.value.length);
+  env.sendRuntimeMsg({ t: 'content:convertSelection' });
+  await env.flush();
+  const m2 = env.sentMessages.find((m) => m.t === 'tlm:convert');
+  assert.deepEqual(m2, { t: 'tlm:convert', text: 'namaste 2082', lang: 'ne', devanagariDigits: false });
+  assert.equal(inp.value, 'नमस्ते 2082');
+
+  env.dispose();
 });
