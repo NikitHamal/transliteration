@@ -204,6 +204,7 @@ enum AppEvent {
     LearnedWordsChanged(Vec<(String, String)>),
     ShowPopup(PopupModel),
     HidePopup,
+    CaretUpdated,
     PopupClicked(usize),
     EditorCommand(EditorCommand),
     WelcomeCommand(WelcomeCommand),
@@ -2192,6 +2193,27 @@ fn spawn_focus_watcher(
         });
 }
 
+fn spawn_caret_watcher(
+    shared_caret: caret::SharedCaretState,
+    refresh_rx: Receiver<()>,
+    proxy: EventLoopProxy<AppEvent>,
+) {
+    let _ = std::thread::Builder::new()
+        .name("tlm-caret-watch".into())
+        .spawn(move || {
+            let mut backend = caret::PlatformCaretBackend::default();
+            caret::run_caret_watcher_loop(
+                shared_caret,
+                refresh_rx,
+                &QUITTING,
+                || backend.query_raw(),
+                || {
+                    let _ = proxy.send_event(AppEvent::CaretUpdated);
+                },
+            );
+        });
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HotkeyDispatch {
     None,
@@ -2227,6 +2249,7 @@ struct ListenerState {
     mod_tracker: ModifierTracker,
     guard: InputGuard,
     shared_focus: os_context::SharedFocusState,
+    shared_caret: caret::SharedCaretState,
     welcome_focused: Arc<AtomicBool>,
     suppressed_keys: Vec<Key>,
 }
@@ -2237,14 +2260,25 @@ impl ListenerState {
         Self::new_with_welcome(shared_focus, Arc::new(AtomicBool::new(false)))
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn new_with_welcome(
         shared_focus: os_context::SharedFocusState,
+        welcome_focused: Arc<AtomicBool>,
+    ) -> Self {
+        let (shared_caret, _rx) = caret::SharedCaretState::new();
+        Self::new_with_welcome_and_caret(shared_focus, shared_caret, welcome_focused)
+    }
+
+    fn new_with_welcome_and_caret(
+        shared_focus: os_context::SharedFocusState,
+        shared_caret: caret::SharedCaretState,
         welcome_focused: Arc<AtomicBool>,
     ) -> Self {
         Self {
             mod_tracker: ModifierTracker::default(),
             guard: InputGuard::default(),
             shared_focus,
+            shared_caret,
             welcome_focused,
             suppressed_keys: Vec::with_capacity(4),
         }
@@ -2296,6 +2330,7 @@ impl ListenerState {
         if reset_buf.swap(false, Ordering::SeqCst) {
             self.guard.reset_buffers();
             self.shared_focus.request_refresh();
+            self.shared_caret.invalidate();
             live.lock().unwrap().clear();
             grab.release_all();
             send_ui(AppEvent::HidePopup);
@@ -2313,6 +2348,7 @@ impl ListenerState {
                     }
                 }
                 self.shared_focus.request_refresh();
+                self.shared_caret.invalidate();
                 self.guard.reset_buffers();
                 live.lock().unwrap().clear();
                 grab.release_all();
@@ -2379,6 +2415,7 @@ impl ListenerState {
                     let restored_enabled =
                         sync_enabled_for_focus(per_app, focus.app_id.as_deref(), enabled);
                     if focus_changed || restored_enabled.is_some() {
+                        self.shared_caret.invalidate();
                         live.lock().unwrap().clear();
                         grab.release_all();
                         send_ui(AppEvent::HidePopup);
@@ -2594,6 +2631,9 @@ impl ListenerState {
                             let _ = tx.send(Job::Warm);
                         }
                         if !self.guard.buf.is_empty() && !self.guard.span.is_guarded() {
+                            // Kick off async caret lookup in parallel with transliteration preview
+                            // so the fresh anchor is often ready before ShowPopup reaches the UI thread.
+                            self.shared_caret.request_refresh();
                             let seq = {
                                 let mut st = live.lock().unwrap();
                                 st.forward_erase = self.guard.forward_erase();
@@ -2841,6 +2881,7 @@ fn spawn_listener(
     excluded_apps: Arc<RwLock<Vec<String>>>,
     per_app: Arc<RwLock<PerAppInputState>>,
     shared_focus: os_context::SharedFocusState,
+    shared_caret: caret::SharedCaretState,
     hotkeys: Arc<RwLock<Hotkeys>>,
     recording_hotkeys: Arc<AtomicBool>,
     welcome_focused: Arc<AtomicBool>,
@@ -2855,7 +2896,8 @@ fn spawn_listener(
         return;
     }
     let _ = std::thread::Builder::new().name("tlm-listener".into()).spawn(move || {
-        let mut listener_state = ListenerState::new_with_welcome(shared_focus, welcome_focused);
+        let mut listener_state =
+            ListenerState::new_with_welcome_and_caret(shared_focus, shared_caret, welcome_focused);
         let cb_proxy = proxy.clone();
         let cb_grab = grab.clone();
         let result = key_hook::run_grabber(move |event| {
@@ -3087,6 +3129,7 @@ fn main() {
     );
 
     let (shared_focus, focus_refresh_rx) = os_context::SharedFocusState::new();
+    let (shared_caret, caret_refresh_rx) = caret::SharedCaretState::new();
 
     // Run the active conditional key grabber on a dedicated thread so the main thread runs the native UI event loop.
     spawn_listener(
@@ -3099,6 +3142,7 @@ fn main() {
         excluded_apps.clone(),
         per_app_state.clone(),
         shared_focus.clone(),
+        shared_caret.clone(),
         hotkeys_shared.clone(),
         recording_hotkeys.clone(),
         welcome_focused.clone(),
@@ -3114,6 +3158,13 @@ fn main() {
         shared_focus.clone(),
         focus_refresh_rx,
         excluded_apps.clone(),
+        proxy.clone(),
+    );
+    // Dedicated caret watcher owns all slow OS caret IPC (AT-SPI2 / X11 / macOS AX / Win32)
+    // so CandidatePopup::show never blocks the UI event loop.
+    spawn_caret_watcher(
+        shared_caret.clone(),
+        caret_refresh_rx,
         proxy.clone(),
     );
 
@@ -3205,6 +3256,7 @@ fn main() {
                 match CandidatePopup::new(
                     target,
                     popup_bounds.clone(),
+                    shared_caret.clone(),
                     Arc::new(move |idx| {
                         let _ = popup_proxy.send_event(AppEvent::PopupClicked(idx));
                     }),
@@ -3375,6 +3427,11 @@ fn main() {
                     grab_controller.release_all();
                     if let Some(ref mut p) = candidate_popup {
                         p.hide();
+                    }
+                }
+                AppEvent::CaretUpdated => {
+                    if let Some(ref mut p) = candidate_popup {
+                        p.on_caret_updated();
                     }
                 }
                 AppEvent::PopupClicked(slot) => {
@@ -3609,6 +3666,7 @@ fn main() {
                     if app_id.as_deref().is_some_and(os_context::is_self_app) {
                         return;
                     }
+                    shared_caret.invalidate();
                     if let Some(id) = app_id {
                         let resolved = config::resolve_app_display_name(&id, display_name.as_deref());
                         record_app_entry(&mut recent_apps, &id, Some(&resolved), MAX_RECENT_APPS);
@@ -3726,6 +3784,7 @@ fn main() {
                                 excluded_apps.clone(),
                                 per_app_state.clone(),
                                 shared_focus.clone(),
+                                shared_caret.clone(),
                                 hotkeys_shared.clone(),
                                 recording_hotkeys.clone(),
                                 welcome_focused.clone(),
@@ -3829,6 +3888,7 @@ fn main() {
                                     excluded_apps.clone(),
                                     per_app_state.clone(),
                                     shared_focus.clone(),
+                                    shared_caret.clone(),
                                     hotkeys_shared.clone(),
                                     recording_hotkeys.clone(),
                                     welcome_focused.clone(),
@@ -6797,5 +6857,123 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn listener_caret_prefetch_and_invalidation_rules() {
+        QUITTING.store(false, Ordering::SeqCst);
+        INJECTING.store(false, Ordering::SeqCst);
+
+        let (shared_focus, _focus_rx) = os_context::SharedFocusState::with_initial(
+            os_context::FocusContext {
+                app_id: Some("notes".into()),
+                display_name: Some("Notes".into()),
+                is_password_field: false,
+            },
+        );
+        let (shared_caret, caret_rx) = caret::SharedCaretState::new();
+        let mut listener = ListenerState::new_with_welcome_and_caret(
+            shared_focus.clone(),
+            shared_caret.clone(),
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        let (tx, _rx) = channel::<Job>();
+        let enabled = AtomicBool::new(true);
+        let preeti = AtomicBool::new(false);
+        let nepali_digits = AtomicBool::new(false);
+        let reset_buf = AtomicBool::new(false);
+        let commit_picked = AtomicBool::new(false);
+        let excluded = RwLock::new(Vec::<String>::new());
+        let per_app = RwLock::new(PerAppInputState::new(true, false));
+        let hotkeys = RwLock::new(Hotkeys::default());
+        let recording = AtomicBool::new(false);
+        let live = Mutex::new(LiveState::default());
+        let popup_bounds: SharedPopupBounds = Arc::new(Mutex::new(Some(popup::PopupBounds {
+            x: 100,
+            y: 200,
+            width: 240,
+            height: 150,
+            candidate_count: 3,
+        })));
+        let grab = GrabController::new();
+        let mut ui_events = Vec::new();
+
+        macro_rules! feed {
+            ($ev:expr) => {
+                listener.handle_event(
+                    $ev,
+                    &tx,
+                    &enabled,
+                    &preeti,
+                    &nepali_digits,
+                    &reset_buf,
+                    &commit_picked,
+                    &excluded,
+                    &per_app,
+                    &hotkeys,
+                    &recording,
+                    &live,
+                    &popup_bounds,
+                    &grab,
+                    &mut |e| ui_events.push(e),
+                )
+            };
+        }
+
+        // First letter of word (KeyAction::Warm) triggers async caret refresh.
+        let _ = feed!(InputEvent::KeyPress(Key::KeyN));
+        assert_eq!(caret_rx.try_recv(), Ok(()));
+
+        // Simulate watcher publishing anchor; subsequent letters & arrow keys must NOT re-trigger refresh.
+        assert!(shared_caret.publish(
+            2,
+            1,
+            Some(caret::RawCaretAnchor::Logical(caret::CaretAnchor {
+                x: 320,
+                y: 240,
+                line_height: 22,
+            })),
+        ));
+        {
+            let mut st = live.lock().unwrap();
+            st.roman = "n".into();
+            st.candidates = vec!["न".into(), "ना".into(), "ने".into()];
+        }
+        let _ = feed!(InputEvent::KeyPress(Key::KeyA));
+        let _ = feed!(InputEvent::KeyPress(Key::DownArrow));
+        let _ = feed!(InputEvent::KeyPress(Key::UpArrow));
+        assert!(caret_rx.try_recv().is_err());
+        assert!(shared_caret.snapshot().raw.is_some());
+
+        // Click INSIDE popup bounds must NOT invalidate cached caret anchor.
+        let _ = feed!(InputEvent::ButtonPress(Some((150.0, 240.0))));
+        assert!(shared_caret.snapshot().raw.is_some());
+
+        // Click OUTSIDE popup bounds MUST hard-invalidate cached caret anchor.
+        let _ = feed!(InputEvent::ButtonPress(Some((10.0, 10.0))));
+        assert_eq!(shared_caret.snapshot().raw, None);
+
+        // Seed anchor again, then switch focus to another app -> MUST hard-invalidate.
+        let _ = feed!(InputEvent::KeyPress(Key::KeyK));
+        let _ = caret_rx.try_recv();
+        assert!(shared_caret.publish(
+            4,
+            2,
+            Some(caret::RawCaretAnchor::Logical(caret::CaretAnchor {
+                x: 400,
+                y: 300,
+                line_height: 22,
+            })),
+        ));
+        assert!(shared_caret.snapshot().raw.is_some());
+
+        shared_focus.update(os_context::FocusContext {
+            app_id: Some("browser".into()),
+            display_name: Some("Browser".into()),
+            is_password_field: false,
+        });
+        let _ = feed!(InputEvent::KeyPress(Key::KeyA));
+        assert_eq!(shared_caret.snapshot().raw, None);
     }
 }
