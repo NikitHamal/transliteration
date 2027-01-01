@@ -1117,6 +1117,12 @@ impl Hybrid {
         }
         true
     }
+
+    /// Returns a boolean mask aligned with `raw_toks` marking tokens that belong to a
+    /// preserved multi-word English clause (O(N) with sorted-slice / hash-set lookups).
+    pub fn english_clause_mask(&self, raw_toks: &[(String, bool)]) -> Vec<bool> {
+        english_clause_mask_with(raw_toks, |k| self.is_active_keep(k))
+    }
 }
 
 #[cfg(test)]
@@ -1435,6 +1441,248 @@ mod tests {
             "samvidhan should skip alternate beam decoding once primary beam beats -alt_pen"
         );
     }
+
+    #[test]
+    fn shared_english_clause_parity_fixture() {
+        let raw = include_str!("../../../../tests/english_clause_parity_cases.json");
+        let keep_vec = parse_str_array(raw, "keep");
+        let keep_set: HashSet<String> = keep_vec.into_iter().collect();
+
+        // Extract each case object from "cases": [ { ... }, ... ]
+        let cases_start = raw.find("\"cases\"").expect("cases key missing");
+        let lb = raw[cases_start..].find('[').unwrap() + cases_start + 1;
+        let mut idx = lb;
+        let bytes = raw.as_bytes();
+        let mut case_count = 0usize;
+        while idx < bytes.len() {
+            let Some(obj_rel) = raw[idx..].find('{') else { break; };
+            let obj_start = idx + obj_rel;
+            let mut depth = 0usize;
+            let mut in_str = false;
+            let mut esc = false;
+            let mut obj_end = obj_start;
+            for (off, &b) in bytes[obj_start..].iter().enumerate() {
+                if in_str {
+                    if esc {
+                        esc = false;
+                    } else if b == b'\\' {
+                        esc = true;
+                    } else if b == b'"' {
+                        in_str = false;
+                    }
+                    continue;
+                }
+                match b {
+                    b'"' => in_str = true,
+                    b'{' => depth += 1,
+                    b'}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            obj_end = obj_start + off + 1;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let obj = &raw[obj_start..obj_end];
+            idx = obj_end;
+            case_count += 1;
+
+            let parse_str_field = |key: &str| -> String {
+                let pat = format!("\"{key}\"");
+                let p = obj.find(&pat).expect("field missing") + pat.len();
+                let q1 = obj[p..].find('"').unwrap() + p + 1;
+                let mut out = String::new();
+                let mut it = obj[q1..].chars();
+                while let Some(c) = it.next() {
+                    if c == '\\' {
+                        if let Some(n) = it.next() {
+                            out.push(n);
+                        }
+                    } else if c == '"' {
+                        break;
+                    } else {
+                        out.push(c);
+                    }
+                }
+                out
+            };
+
+            let id = parse_str_field("id");
+            let text = parse_str_field("text");
+            let expected = parse_str_array(obj, "expected_preserved");
+
+            let raw_toks = Engine::expand_tokens_with(Engine::tokenize_text(&text), |tok| {
+                let lower = tok.replace('\u{2019}', "'").to_lowercase();
+                let k = lower.trim_end_matches('\'');
+                keep_set.contains(k)
+                    || (k.contains('-') && {
+                        let s = k.replace('-', "");
+                        !s.is_empty() && keep_set.contains(&s)
+                    })
+                    || is_english_contraction(k)
+                    || (tok.chars().count() >= 2 && tok == tok.to_uppercase())
+            });
+            let mask = english_clause_mask_with(&raw_toks, |k| keep_set.contains(k));
+            let preserved: Vec<String> = raw_toks
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| mask[*i])
+                .map(|(_, (t, _))| t.clone())
+                .collect();
+            assert_eq!(preserved, expected, "English clause span mismatch for case {id}");
+        }
+        assert!(case_count >= 25, "Expected at least 25 parity cases, parsed {case_count}");
+        assert!(EN_CLAUSE_FUNC.len() >= 80 && EN_CLAUSE_FUNC.len() <= 120);
+        for w in EN_CLAUSE_FUNC {
+            assert!(!is_en_clause_veto(w), "Overlap between EN_CLAUSE_FUNC and EN_CLAUSE_VETO: {w}");
+        }
+    }
+}
+
+const EN_CLAUSE_FUNC: &[&str] = &[
+    "a", "about", "after", "all", "also", "am", "an", "and", "another", "any", "are", "as", "at",
+    "be", "because", "been", "before", "being", "between", "both", "but", "by",
+    "can", "cannot", "could",
+    "did", "do", "does",
+    "each", "every",
+    "for", "from",
+    "go",
+    "had", "has", "have", "he", "here", "him", "his", "how",
+    "i", "if", "in", "into", "is", "it", "its",
+    "just",
+    "know",
+    "let",
+    "many", "may", "me", "might", "more", "most", "much", "must", "my",
+    "no", "not", "now",
+    "of", "off", "on", "only", "or", "other", "our", "out", "over",
+    "please",
+    "ready",
+    "shall", "she", "should", "some", "such",
+    "than", "thank", "thanks", "that", "the", "their", "them", "then", "there", "these", "they", "this", "those", "through", "to", "too",
+    "under", "until", "up",
+    "very",
+    "was", "we", "well", "were", "what", "when", "where", "which", "while", "who", "why", "will", "with", "without", "would",
+    "you", "your", "yours",
+];
+
+const EN_CLAUSE_VETO: &[&str] = &[
+    "bata", "bhayo", "chha", "chhaina", "chhan", "dekhi", "garchha", "garna",
+    "haina", "hami", "hamro", "haru", "ho", "hola", "hun", "ka", "kasto", "ki",
+    "ko", "lai", "le", "ma", "malai", "mero", "na", "ni", "pani", "ra", "raicha",
+    "ramro", "sanga", "ta", "tapai", "thiyo", "timi", "timro", "vayo", "xa", "xaina",
+];
+
+#[inline]
+fn is_en_clause_func(k: &str) -> bool {
+    EN_CLAUSE_FUNC.binary_search(&k).is_ok()
+}
+
+#[inline]
+fn is_en_clause_veto(k: &str) -> bool {
+    EN_CLAUSE_VETO.binary_search(&k).is_ok()
+}
+
+fn is_en_clause_word(t: &str) -> bool {
+    let mut chars = t.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !first.is_ascii_alphabetic() {
+        return false;
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '\'' || c == '\u{2019}' || c == '-')
+}
+
+pub fn english_clause_mask_with<F>(raw_toks: &[(String, bool)], is_keep: F) -> Vec<bool>
+where
+    F: Fn(&str) -> bool,
+{
+    struct SpanItem {
+        idx: usize,
+        key: String,
+        is_c: bool,
+        is_f: bool,
+        is_sig: bool,
+    }
+
+    let mut mask = vec![false; raw_toks.len()];
+    let mut span: Vec<SpanItem> = Vec::new();
+
+    let flush = |span: &mut Vec<SpanItem>, mask: &mut [bool]| {
+        let n = span.len();
+        if n < 2 {
+            span.clear();
+            return;
+        }
+        let mut cond_a = false;
+        let mut func_cnt = 0usize;
+        let mut sig_cnt = 0usize;
+        let mut distinct_sig: HashSet<&str> = HashSet::new();
+        for j in 0..n {
+            if span[j].is_c && ((j > 0 && span[j - 1].is_sig) || (j + 1 < n && span[j + 1].is_sig)) {
+                cond_a = true;
+            }
+            if span[j].is_f {
+                func_cnt += 1;
+            }
+            if span[j].is_sig {
+                sig_cnt += 1;
+                distinct_sig.insert(span[j].key.as_str());
+            }
+        }
+        let cond_b = func_cnt >= 1 && distinct_sig.len() >= 2 && sig_cnt * 5 >= n * 2;
+        if cond_a || cond_b {
+            for item in span.iter() {
+                mask[item.idx] = true;
+            }
+        }
+        span.clear();
+    };
+
+    for (i, (tok, _)) in raw_toks.iter().enumerate() {
+        let is_boundary = tok == "."
+            || tok == "?"
+            || tok == "!"
+            || tok == "।"
+            || tok == "॥"
+            || tok.contains('\n')
+            || tok.contains('\r')
+            || tok.chars().any(|c| ('\u{0900}'..='\u{097F}').contains(&c));
+        if is_boundary {
+            flush(&mut span, &mut mask);
+            continue;
+        }
+        if !is_en_clause_word(tok) {
+            continue;
+        }
+        let lower = tok.replace('\u{2019}', "'").to_lowercase();
+        let key = lower.trim_end_matches('\'');
+        if key.is_empty() {
+            continue;
+        }
+        if is_en_clause_veto(key) {
+            flush(&mut span, &mut mask);
+            continue;
+        }
+        let is_c = key.contains('\'') && is_english_contraction(key);
+        let is_f = is_en_clause_func(key);
+        let is_k = is_keep(key)
+            || (key.contains('-') && {
+                let stripped = key.replace('-', "");
+                !stripped.is_empty() && is_keep(&stripped)
+            });
+        span.push(SpanItem {
+            idx: i,
+            key: key.to_string(),
+            is_c,
+            is_f,
+            is_sig: is_f || is_k || is_c,
+        });
+    }
+    flush(&mut span, &mut mask);
+    mask
 }
 
 fn is_english_contraction(norm: &str) -> bool {

@@ -1,0 +1,197 @@
+{
+  "description": "Shared cross-runtime parity fixture for deterministic English clause guard (14 Run 9 X corpus bilingual clauses + mixed-span splits + negative Romanized Nepali controls).",
+  "keep": ["account", "android", "answer", "apps", "chatgpt", "download", "youtube"],
+  "cases": [
+    {
+      "id": "run9_01_are_you_ready_lets_go",
+      "category": "bilingual_x_post",
+      "text": "हामी तयार छौं, are you ready ? ... Let’s go Nepal.",
+      "expected_preserved": ["are", "you", "ready", "Let’s", "go", "Nepal"],
+      "expected_latin_exact": "हामी तयार छौं, are you ready ? ... Let’s go Nepal.",
+      "expect_ascii_period": true
+    },
+    {
+      "id": "run9_02_interested_to_know",
+      "category": "bilingual_x_post",
+      "text": "यो कुन जिल्लाको कुन ठाउँ रैछ ! I am interested to know.",
+      "expected_preserved": ["I", "am", "interested", "to", "know"],
+      "expected_latin_exact": "यो कुन जिल्लाको कुन ठाउँ रैछ ! I am interested to know.",
+      "expect_ascii_period": true
+    },
+    {
+      "id": "run9_03_great_actor_comrade",
+      "category": "bilingual_x_post",
+      "text": "You’re a great actor, comrade.",
+      "expected_preserved": ["You’re", "a", "great", "actor", "comrade"],
+      "expected_latin_exact": "You’re a great actor, comrade.",
+      "expect_ascii_period": true
+    },
+    {
+      "id": "run9_04_alls_well_that_ends_well",
+      "category": "bilingual_x_post",
+      "text": "All's well that ends well",
+      "expected_preserved": ["All's", "well", "that", "ends", "well"],
+      "expected_latin_exact": "All's well that ends well",
+      "expect_ascii_period": false
+    },
+    {
+      "id": "run9_05_final_answer_losers",
+      "category": "bilingual_x_post",
+      "text": "That's the final answer. You guys are losers.",
+      "expected_preserved": ["That's", "the", "final", "answer", "You", "guys", "are", "losers"],
+      "expected_latin_exact": "That's the final answer. You guys are losers.",
+      "expect_ascii_period": true
+    },
+    {
+      "id": "run9_06_proud_of_you",
+      "category": "bilingual_x_post",
+      "text": "नेपाल जित्छ! We are proud of you.",
+      "expected_preserved": ["We", "are", "proud", "of", "you"],
+      "expected_latin_exact": "नेपाल जित्छ! We are proud of you.",
+      "expect_ascii_period": true
+    },
+    {
+      "id": "run9_07_what_do_you_think",
+      "category": "bilingual_x_post",
+      "text": "यो कुरा साँचो हो? What do you think about this?",
+      "expected_preserved": ["What", "do", "you", "think", "about", "this"],
+      "expected_latin_exact": "यो कुरा साँचो हो? What do you think about this?",
+      "expect_ascii_period": false
+    },
+    {
+      "id": "run9_08_thank_you_support",
+      "category": "bilingual_x_post",
+      "text": "धन्यवाद दाइ, thank you for your support.",
+      "expected_preserved": ["thank", "you", "for", "your", "support"],
+      "expected_latin_exact": "धन्यवाद दाइ, thank you for your support.",
+      "expect_ascii_period": true
+    },
+    {
+      "id": "run9_09_its_not_over_yet",
+      "category": "bilingual_x_post",
+      "text": "अब के हुन्छ? It’s not over yet.",
+      "expected_preserved": ["It’s", "not", "over", "yet"],
+      "expected_latin_exact": "अब के हुन्छ? It’s not over yet.",
+      "expect_ascii_period": true
+    },
+    {
+      "id": "run9_10_this_is_the_way",
+      "category": "bilingual_x_post",
+      "text": "एकदम सही भन्नुभयो। This is the way to go.",
+      "expected_preserved": ["This", "is", "the", "way", "to", "go"],
+      "expected_latin_exact": "एकदम सही भन्नुभयो। This is the way to go.",
+      "expect_ascii_period": true
+    },
+    {
+      "id": "run9_11_dont_know_happened",
+      "category": "bilingual_x_post",
+      "text": "किन यस्तो भयो? I don't know what happened.",
+      "expected_preserved": ["I", "don't", "know", "what", "happened"],
+      "expected_latin_exact": "किन यस्तो भयो? I don't know what happened.",
+      "expect_ascii_period": true
+    },
+    {
+      "id": "run9_12_please_be_careful",
+      "category": "bilingual_x_post",
+      "text": "साथीहरू, please be careful out there.",
+      "expected_preserved": ["please", "be", "careful", "out", "there"],
+      "expected_latin_exact": "साथीहरू, please be careful out there.",
+      "expect_ascii_period": true
+    },
+    {
+      "id": "run9_13_well_be_back_soon",
+      "category": "bilingual_x_post",
+      "text": "कति राम्रो दृश्य! We’ll be back soon.",
+      "expected_preserved": ["We’ll", "be", "back", "soon"],
+      "expected_latin_exact": "कति राम्रो दृश्य! We’ll be back soon.",
+      "expect_ascii_period": true
+    },
+    {
+      "id": "run9_14_you_can_do_it",
+      "category": "bilingual_x_post",
+      "text": "म सहमत छु। You can do it if you try.",
+      "expected_preserved": ["You", "can", "do", "it", "if", "you", "try"],
+      "expected_latin_exact": "म सहमत छु। You can do it if you try.",
+      "expect_ascii_period": true
+    },
+    {
+      "id": "mixed_split_01_haru_before_en",
+      "category": "mixed_split",
+      "text": "mero sathi haru are you ready ?",
+      "expected_preserved": ["are", "you", "ready"]
+    },
+    {
+      "id": "mixed_split_02_ko_before_en",
+      "category": "mixed_split",
+      "text": "maile bhane ko this is for you.",
+      "expected_preserved": ["this", "is", "for", "you"],
+      "expect_ascii_period": true
+    },
+    {
+      "id": "ctrl_01_timi_yo_sun",
+      "category": "romanized_nepali_control",
+      "text": "Timi yo sun.",
+      "expected_preserved": []
+    },
+    {
+      "id": "ctrl_02_haina_hola",
+      "category": "romanized_nepali_control",
+      "text": "Haina hola",
+      "expected_preserved": []
+    },
+    {
+      "id": "ctrl_03_zone_haru_ma_ticket",
+      "category": "romanized_nepali_control",
+      "text": "zone haru ma ticket",
+      "expected_preserved": []
+    },
+    {
+      "id": "ctrl_04_ma_ghar_janchhu",
+      "category": "romanized_nepali_control",
+      "text": "ma ghar janchhu.",
+      "expected_preserved": []
+    },
+    {
+      "id": "ctrl_05_mero_naam_ram_ho",
+      "category": "romanized_nepali_control",
+      "text": "mero naam ram ho.",
+      "expected_preserved": []
+    },
+    {
+      "id": "ctrl_06_tapai_lai_kasto_chha",
+      "category": "romanized_nepali_control",
+      "text": "tapai lai kasto chha?",
+      "expected_preserved": []
+    },
+    {
+      "id": "ctrl_07_hami_sabai_nepal_ma",
+      "category": "romanized_nepali_control",
+      "text": "hami sabai nepal ma baschhau.",
+      "expected_preserved": []
+    },
+    {
+      "id": "ctrl_08_yo_kura_thik_chhaina",
+      "category": "romanized_nepali_control",
+      "text": "yo kura thik chhaina ni.",
+      "expected_preserved": []
+    },
+    {
+      "id": "ctrl_09_short_content_phrase_out_of_scope",
+      "category": "romanized_nepali_control",
+      "text": "Green Run",
+      "expected_preserved": []
+    },
+    {
+      "id": "ctrl_10_keep_words_without_func_word",
+      "category": "romanized_nepali_control",
+      "text": "android apps download garnu",
+      "expected_preserved": []
+    },
+    {
+      "id": "ctrl_11_possessive_without_adjacent_signal",
+      "category": "romanized_nepali_control",
+      "text": "mero friend's house ma",
+      "expected_preserved": []
+    }
+  ]
+}

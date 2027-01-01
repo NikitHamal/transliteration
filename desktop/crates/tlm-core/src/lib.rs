@@ -307,18 +307,20 @@ impl Engine {
     /// Roman words are converted, digits become Devanagari digits, and a full stop after Devanagari becomes a danda.
     pub fn convert_text(&self, text: &str) -> String {
         let raw_toks = Self::expand_tokens_with(Self::tokenize_text(text), |tok| self.h.keeps_latin(tok));
+        let en_mask = self.h.english_clause_mask(&raw_toks);
         let has_ft = self.h.has_freq_tab();
         let sentence = raw_toks
             .iter()
-            .filter(|(t, is_alpha)| {
-                (*is_alpha && self.is_word(t))
+            .enumerate()
+            .filter(|(idx, (t, is_alpha))| {
+                (*is_alpha && !en_mask[*idx] && self.is_word(t))
                     || (has_ft && t.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric()))
             })
             .count()
             >= 2;
         let mut segs: Vec<post::Seg> = Vec::with_capacity(raw_toks.len());
         for (idx, (tok, is_alpha)) in raw_toks.iter().enumerate() {
-            if *is_alpha && self.is_word(tok) {
+            if *is_alpha && !en_mask[idx] && self.is_word(tok) {
                 let out = self.suggest_in(tok, 1, sentence).into_iter().next().unwrap_or_else(|| tok.clone());
                 segs.push(post::Seg { src: tok.clone(), out, word: true });
             } else if !*is_alpha && tok.chars().next().is_some_and(|c| c.is_ascii_digit()) {

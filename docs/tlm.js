@@ -78,6 +78,38 @@ const NL_LOOKAHEAD_PREV_RE = /^(?:ko+|co|ma|khana|pani|par+a+|ki+|kee)$/i;
 const NL_LOOKAHEAD_NEXT_RE = /^ma$/i;
 const SENTENCE_CACHE_MAX = 512;
 const EN_CONTRACTION_RE = /^(?:[a-z]+n't+|[a-z]+'(?:s+|m+|re+|ve+|ll+|d+)|y'a+ll+)$/;
+const EN_CLAUSE_WORD_RE = /^[A-Za-z][A-Za-z0-9_'\u2019-]*$/;
+const EN_CLAUSE_FUNC = new Set([
+  'a', 'about', 'after', 'all', 'also', 'am', 'an', 'and', 'another', 'any', 'are', 'as', 'at',
+  'be', 'because', 'been', 'before', 'being', 'between', 'both', 'but', 'by',
+  'can', 'cannot', 'could',
+  'did', 'do', 'does',
+  'each', 'every',
+  'for', 'from',
+  'go',
+  'had', 'has', 'have', 'he', 'here', 'him', 'his', 'how',
+  'i', 'if', 'in', 'into', 'is', 'it', 'its',
+  'just',
+  'know',
+  'let',
+  'many', 'may', 'me', 'might', 'more', 'most', 'much', 'must', 'my',
+  'no', 'not', 'now',
+  'of', 'off', 'on', 'only', 'or', 'other', 'our', 'out', 'over',
+  'please',
+  'ready',
+  'shall', 'she', 'should', 'some', 'such',
+  'than', 'thank', 'thanks', 'that', 'the', 'their', 'them', 'then', 'there', 'these', 'they', 'this', 'those', 'through', 'to', 'too',
+  'under', 'until', 'up',
+  'very',
+  'was', 'we', 'well', 'were', 'what', 'when', 'where', 'which', 'while', 'who', 'why', 'will', 'with', 'without', 'would',
+  'you', 'your', 'yours',
+]);
+const EN_CLAUSE_VETO = new Set([
+  'ma', 'ko', 'ka', 'ki', 'le', 'lai', 'ta', 'na', 'ni', 'ra', 'xa', 'chha', 'ho', 'hun',
+  'thiyo', 'pani', 'haru', 'timi', 'hami', 'mero', 'tapai', 'haina', 'hola',
+  'chhan', 'chhaina', 'xaina', 'bhayo', 'vayo', 'hamro', 'timro', 'malai',
+  'bata', 'dekhi', 'sanga', 'kasto', 'ramro', 'garna', 'garchha', 'raicha',
+]);
 const DEVA = /[\u0900-\u097F]/;
 const DEVL = /[\u0900-\u0963\u0971-\u097F]/;
 const NE_ABBREV = new Set(['डा', 'प्रा', 'ई', 'रू', 'रु', 'सं', 'पं', 'नं', 'पृ', 'स्व']);
@@ -1507,13 +1539,57 @@ export class Transliterator {
     if (start < text.length) rawChunks.push(text.slice(start));
     return rawChunks;
   }
+  _englishClauseIndices(toks) {
+    const preserved = new Set();
+    const span = [];
+    const flush = () => {
+      const n = span.length;
+      if (n < 2) { span.length = 0; return; }
+      let condA = false, funcCnt = 0, sigCnt = 0;
+      const distinctSig = new Set();
+      for (let j = 0; j < n; j++) {
+        const item = span[j];
+        if (item.isC && ((j > 0 && span[j - 1].isSig) || (j + 1 < n && span[j + 1].isSig))) condA = true;
+        if (item.isF) funcCnt++;
+        if (item.isSig) { sigCnt++; distinctSig.add(item.key); }
+      }
+      const condB = funcCnt >= 1 && distinctSig.size >= 2 && sigCnt * 5 >= n * 2;
+      if (condA || condB) {
+        for (let j = 0; j < n; j++) preserved.add(span[j].idx);
+      }
+      span.length = 0;
+    };
+    for (let i = 0; i < toks.length; i++) {
+      const t = toks[i];
+      if (t.includes('\n') || t.includes('\r') || t === '.' || t === '?' || t === '!' || t === '।' || t === '॥' || DEVA.test(t)) {
+        flush();
+        continue;
+      }
+      if (!EN_CLAUSE_WORD_RE.test(t)) continue;
+      const key = t.replaceAll('\u2019', "'").toLowerCase().replace(/'+$/, '');
+      if (!key) continue;
+      if (EN_CLAUSE_VETO.has(key)) { flush(); continue; }
+      const isC = key.includes("'") && EN_CONTRACTION_RE.test(key);
+      const isF = EN_CLAUSE_FUNC.has(key);
+      let isK = this.keep.has(key);
+      if (!isK && key.includes('-')) {
+        const stripped = key.replaceAll('-', '');
+        if (stripped && this.keep.has(stripped)) isK = true;
+      }
+      span.push({ idx: i, key, isC, isF, isSig: isF || isK || isC });
+    }
+    flush();
+    return preserved;
+  }
+
   async _analyzeUnit(text, { lang, mode, sent, devanagariDigits = true }) {
     if (lang === 'hi') await this.ensureLexHi();
     const toks = this._expandTokens(text.match(TOKEN_RE) || []), segs = [], ranked = new Map();
+    const enIdx = this._englishClauseIndices(toks);
     let wordCount = 0;
     for (let i = 0; i < toks.length; i++) {
       const t = toks[i];
-      if (this.isWord(t)) {
+      if (!enIdx.has(i) && this.isWord(t)) {
         let alts, out;
         if (mode === 'fast') {
           const sp = lang === 'ne' ? splitNepaliNumSuf(t.toLowerCase()) : null;
