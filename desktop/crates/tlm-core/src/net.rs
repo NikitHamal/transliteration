@@ -1533,8 +1533,16 @@ impl Seq2Seq {
         }
     }
 
+    /// Score-margin threshold (in log-prob units) below the leading hypothesis at which
+    /// unfinished beams are pruned. Finished beams are always retained for top-k ranking.
+    pub(crate) const BEAM_PRUNE_MARGIN: f32 = 4.0;
+
     /// Beam search. Returns `(token ids without BOS/EOS, log-prob)` best first.
     pub fn beam(&self, e: &Enc, k: usize) -> Vec<(Vec<usize>, f32)> {
+        self.beam_with_margin(e, k, Self::BEAM_PRUNE_MARGIN)
+    }
+
+    pub(crate) fn beam_with_margin(&self, e: &Enc, k: usize, margin: f32) -> Vec<(Vec<usize>, f32)> {
         if k == 0 {
             return Vec::new();
         }
@@ -1572,12 +1580,14 @@ impl Seq2Seq {
             cand.clear();
             active.clear();
             tokens.clear();
+            let best_sc = sc[..k].iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let min_sc = (best_sc - margin).max(-5e8);
             for b in 0..k {
                 if fin[b] {
                     cand.push((sc[b], b, 0));
                     continue;
                 }
-                if sc[b] < -5e8 {
+                if sc[b] < min_sc {
                     continue;
                 }
                 active.push(b);
@@ -1797,26 +1807,43 @@ mod tests {
         assert!(!got.is_empty());
 
         // Verify every beam hypothesis score matches teacher-forced Seq2Seq::score
-        // (proving KV prefix copies across steps and layers are exact).
+        // (proving KV prefix copies across steps and layers are exact and no
+        // unfinished prefix leaked without EOS when shorter than max_steps).
         let max_steps = 34.min(max_pos - 1);
-        let seqs: Vec<Vec<usize>> = got
-            .iter()
-            .map(|(toks, _)| {
-                let mut full = Vec::with_capacity(toks.len() + 2);
-                full.push(1);
-                full.extend_from_slice(toks);
-                if toks.len() < max_steps {
-                    full.push(2);
-                }
-                full
-            })
-            .collect();
-        let scored = model.score(&enc, &seqs);
-        for ((toks, beam_lp), &tf_lp) in got.iter().zip(&scored) {
-            assert!(
-                (beam_lp - tf_lp).abs() < 1e-5,
-                "toks={toks:?}: beam_lp={beam_lp} != teacher_forced={tf_lp}"
-            );
+        let verify_teacher_forced = |hyps: &[(Vec<usize>, f32)], label: &str| {
+            assert!(!hyps.is_empty(), "{label}: expected at least one hypothesis");
+            let seqs: Vec<Vec<usize>> = hyps
+                .iter()
+                .map(|(toks, _)| {
+                    let mut full = Vec::with_capacity(toks.len() + 2);
+                    full.push(1);
+                    full.extend_from_slice(toks);
+                    if toks.len() < max_steps {
+                        full.push(2);
+                    }
+                    full
+                })
+                .collect();
+            let scored = model.score(&enc, &seqs);
+            for ((toks, beam_lp), &tf_lp) in hyps.iter().zip(&scored) {
+                assert!(
+                    (beam_lp - tf_lp).abs() < 1e-5,
+                    "{label} toks={toks:?}: beam_lp={beam_lp} != teacher_forced={tf_lp}"
+                );
+            }
+        };
+        verify_teacher_forced(&got, "default_margin");
+
+        // Verify aggressive score-margin pruning also matches teacher-forced scores,
+        // never leaks unfinished prefixes, and preserves the unpruned top-1 winner.
+        let unpruned = model.beam_with_margin(&enc, k, f32::INFINITY);
+        verify_teacher_forced(&unpruned, "unpruned");
+        assert_eq!(got[0].0, unpruned[0].0, "default margin should preserve top-1");
+
+        for margin in [0.5f32, 1.5, 4.0] {
+            let pruned = model.beam_with_margin(&enc, k, margin);
+            verify_teacher_forced(&pruned, &format!("margin={margin}"));
+            assert!(pruned.len() <= k);
         }
 
         // Verify deterministic golden outputs across repeated runs.

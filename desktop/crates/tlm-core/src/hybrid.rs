@@ -293,6 +293,8 @@ pub struct Hybrid {
     tgt: Vec<String>,
     max_src: usize,
     cache: Mutex<HashMap<String, Vec<Ranked>>>,
+    #[cfg(test)]
+    alt_beam_calls: std::sync::atomic::AtomicUsize,
 }
 
 const VERB_CHHU: [&str; 5] = ["छौं", "छौँ", "छौ", "छु", "छ"];
@@ -349,6 +351,8 @@ impl Hybrid {
             tgt: m.tgt,
             max_src: m.max_src,
             cache: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            alt_beam_calls: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -875,28 +879,33 @@ impl Hybrid {
                     add_w.push(n);
                 }
             }
+            mx = pool.items.iter().map(|i| i.lp.unwrap_or(-1e9)).fold(-1e9, f64::max);
             if let Some(ea) = &ea {
-                let mut add_a: Vec<String> = Vec::new();
-                for (n, lp) in self.beam(ea, p.k) {
-                    let lp = lp - p.alt_pen;
-                    if let Some(&i) = pool.idx.get(&n) {
-                        let cur = pool.items[i].lp.unwrap_or(-1e9);
-                        pool.items[i].lp = Some(cur.max(lp));
-                    } else if fsm_ok(&n) {
-                        pool.push(n.clone(), Kind::Beam, 0.0, Some(lp));
-                        add_a.push(n);
+                if mx < -p.alt_pen {
+                    #[cfg(test)]
+                    self.alt_beam_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let mut add_a: Vec<String> = Vec::new();
+                    for (n, lp) in self.beam(ea, p.k) {
+                        let lp = lp - p.alt_pen;
+                        if let Some(&i) = pool.idx.get(&n) {
+                            let cur = pool.items[i].lp.unwrap_or(-1e9);
+                            pool.items[i].lp = Some(cur.max(lp));
+                        } else if fsm_ok(&n) {
+                            pool.push(n.clone(), Kind::Beam, 0.0, Some(lp));
+                            add_a.push(n);
+                        }
                     }
-                }
-                if !add_a.is_empty() {
-                    for (s, n) in self.score(&e, &add_a).into_iter().zip(&add_a) {
-                        let i = pool.idx[n];
-                        pool.items[i].lp = Some(pool.items[i].lp.unwrap_or(-1e9).max(s));
+                    if !add_a.is_empty() {
+                        for (s, n) in self.score(&e, &add_a).into_iter().zip(&add_a) {
+                            let i = pool.idx[n];
+                            pool.items[i].lp = Some(pool.items[i].lp.unwrap_or(-1e9).max(s));
+                        }
                     }
-                }
-                if !add_w.is_empty() {
-                    for (s, n) in self.score(ea, &add_w).into_iter().zip(&add_w) {
-                        let i = pool.idx[n];
-                        pool.items[i].lp = Some(pool.items[i].lp.unwrap_or(-1e9).max(s - p.alt_pen));
+                    if !add_w.is_empty() {
+                        for (s, n) in self.score(ea, &add_w).into_iter().zip(&add_w) {
+                            let i = pool.idx[n];
+                            pool.items[i].lp = Some(pool.items[i].lp.unwrap_or(-1e9).max(s - p.alt_pen));
+                        }
                     }
                 }
             }
@@ -1353,6 +1362,38 @@ mod tests {
             .map(|(t, _)| t)
             .collect();
         assert_eq!(expanded_off, vec!["e", "-", "sewa"]);
+    }
+
+    #[cfg(feature = "bundled")]
+    #[test]
+    fn samvidhan_skips_alt_beam_when_primary_beats_alt_pen() {
+        let mut h = Hybrid::new(
+            include_str!("../../../data/lex_ne.tsv"),
+            include_str!("../../../data/direct_ne.tsv"),
+            include_str!("../../../data/model.meta"),
+            include_bytes!("../../../data/s2s.tlmw").to_vec(),
+        )
+        .expect("bundled model is valid");
+        let lm_raw = include_str!("../../../data/subword_lm.tsv");
+        if !lm_raw.is_empty() {
+            h = h.with_lm(Some(CompactLM::parse(lm_raw)));
+        }
+        let ft_raw = include_bytes!("../../../data/freq_ne.bin");
+        if !ft_raw.is_empty() {
+            if let Ok(ft) = FreqTab::parse(ft_raw) {
+                h = h.with_freq_tab(Some(ft));
+            }
+        }
+
+        assert_eq!(alt_roman("samvidhan"), "sambhidhan");
+        let ranked = h.rank_uncached("samvidhan", false);
+        assert!(!ranked.is_empty());
+        assert_eq!(ranked[0].word, "संविधान");
+        assert_eq!(
+            h.alt_beam_calls.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "samvidhan should skip alternate beam decoding once primary beam beats -alt_pen"
+        );
     }
 }
 
