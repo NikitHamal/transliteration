@@ -30,6 +30,7 @@
         "engine/guard.js",
         "engine/keyboard-data.js",
         "engine/compose-context.js",
+        "engine/tools.js",
         "content.js"
       ],
       "all_frames": true,

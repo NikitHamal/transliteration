@@ -141,14 +141,42 @@
   } = globalThis.__tlmGuard || {};
   const VKB_DATA = globalThis.__tlmKeyboardData || null;
   const {
+    DEVA_RE = /[\u0900-\u097F]/,
     contextWordsBefore = () => [],
     mergeContextCandidates = () => null,
     shouldAutoJoin = () => false,
   } = globalThis.__tlmComposeContext || {};
+  const {
+    romanizeWord = (w) => w,
+  } = globalThis.__tlmTools || {};
 
-  const st = { el: null, word: '', cands: [], sel: 0, selMoved: false, seq: 0, skip: '', converted: false, loading: false, pending: null, last: null };
+  const DEVA_WORD_CHAR_RE = /[\u0900-\u0963\u0970-\u097F\u200c\u200d]/;
+  const DEVA_LETTER_RE = /[\u0900-\u0963\u0970-\u097F]/;
+  const HISTORY_MAX = 200;
+  const RECONV_MAX_CANDS = 7;
+
+  const st = { el: null, word: '', cands: [], sel: 0, selMoved: false, seq: 0, skip: '', converted: false, loading: false, pending: null, last: null, reconv: null };
   const cache = new Map();           // `${lang}|${word}` -> cands
   const ctxCache = new Map();        // `${lang}|${context}|${word}` -> cands
+  const commitHistory = new Map();   // per-tab in-memory ring buffer: devWord -> typed Roman (never persisted)
+
+  function recordCommitHistory(devWord, roman) {
+    if (!devWord || !roman || devWord === roman || !DEVA_RE.test(devWord)) return;
+    commitHistory.delete(devWord);
+    commitHistory.set(devWord, roman);
+    if (commitHistory.size > HISTORY_MAX) commitHistory.delete(commitHistory.keys().next().value);
+  }
+  function romanOf(word) {
+    if (!word) return '';
+    if (commitHistory.has(word)) return commitHistory.get(word);
+    if (S.learn && S.pref) {
+      const prefix = S.lang + '|';
+      for (const [k, v] of Object.entries(S.pref)) {
+        if (k.startsWith(prefix) && v === word) return k.slice(prefix.length);
+      }
+    }
+    return romanizeWord(word);
+  }
 
   // ---------------------------------------------------------------- editable helpers
   function composedTarget(e) {
@@ -241,6 +269,55 @@
     }
     return n.data.slice(0, o);
   }
+  function devaWordAtCaret(el) {
+    if (!el || !editableOf(el)) return null;
+    if (isVal(el)) {
+      const a = el.selectionStart, b = el.selectionEnd;
+      if (a === null || a !== b) return null;
+      const v = el.value;
+      let s = a, e = a;
+      while (s > 0 && DEVA_WORD_CHAR_RE.test(v[s - 1])) s--;
+      while (e < v.length && DEVA_WORD_CHAR_RE.test(v[e])) e++;
+      const word = v.slice(s, e);
+      if (!word || !DEVA_LETTER_RE.test(word)) return null;
+      return { el, word, start: s, end: e, beforeWord: v.slice(0, s), node: null };
+    }
+    let p = caretPos(el);
+    if (!p) {
+      const sel = selectionFor(el);
+      if (sel && sel.rangeCount && sel.isCollapsed && sel.anchorNode && el.contains(sel.anchorNode) && sel.anchorNode.nodeType !== 3) {
+        let c = sel.anchorNode.childNodes[sel.anchorOffset] || null;
+        while (c && c.nodeType !== 3) c = c.firstChild;
+        if (c && c.nodeType === 3) p = { node: c, offset: 0 };
+      }
+    }
+    if (!p) return null;
+    const v = p.node.data;
+    let s = p.offset, e = p.offset;
+    while (s > 0 && DEVA_WORD_CHAR_RE.test(v[s - 1])) s--;
+    while (e < v.length && DEVA_WORD_CHAR_RE.test(v[e])) e++;
+    const word = v.slice(s, e);
+    if (!word || !DEVA_LETTER_RE.test(word)) return null;
+    let beforeWord = v.slice(0, s);
+    if (!beforeWord.trim() && typeof document.createRange === 'function') {
+      try {
+        const r = document.createRange();
+        r.setStart(el, 0); r.setEnd(p.node, s);
+        const fullBefore = r.toString();
+        if (fullBefore) beforeWord = fullBefore;
+      } catch { /* fallback to local text node prefix */ }
+    }
+    return { el, word, start: s, end: e, beforeWord, node: p.node };
+  }
+  function moveCaretTo(el, node, offset) {
+    if (isVal(el)) { el.setSelectionRange(offset, offset); return true; }
+    const sel = selectionFor(el);
+    if (!sel || !node || !node.isConnected) return false;
+    const nr = document.createRange();
+    nr.setStart(node, offset); nr.setEnd(node, offset);
+    sel.removeAllRanges(); sel.addRange(nr);
+    return true;
+  }
   // ---- text insertion. Rich editors (WhatsApp Web = Lexical, ProseMirror, Slate, Draft) read their own model on a
   // *selectionchange* event, so after we move the DOM selection we must let that event land before inserting;
   // plain <input>/<textarea> are synchronous. Both paths end in execCommand('insertText') so undo + framework events work.
@@ -299,21 +376,21 @@
     });
   }
   const ENGINE_ERR_MSG = 'Keyboard engine unavailable — open the extension popup and click Restart engine';
-  async function candidatesFor(word) {
-    const key = S.lang + '|' + word;
+  async function candidatesFor(word, n = 5) {
+    const key = n === 5 ? S.lang + '|' + word : S.lang + '|' + n + '|' + word;
     if (cache.has(key)) return cache.get(key);
-    const r = await ask({ t: 'tlm:cands', word, lang: S.lang, n: 5 });
+    const r = await ask({ t: 'tlm:cands', word, lang: S.lang, n });
     if (r && r.error && !errShown && /engine|timeout|Extension context/i.test(r.error)) { errShown = true; toast(ENGINE_ERR_MSG, true); }
     if (r && r.cands && r.cands.length) { errShown = false; cache.set(key, r.cands); if (cache.size > 800) cache.delete(cache.keys().next().value); return r.cands; }
     return null;
   }
-  async function contextCandidatesFor(word, context, plain) {
+  async function contextCandidatesFor(word, context, plain, n = 5) {
     if (!S.ctx || S.lang !== 'ne' || !context || !word) return null;
-    const key = S.lang + '|' + context + '|' + word;
+    const key = n === 5 ? S.lang + '|' + context + '|' + word : S.lang + '|' + n + '|' + context + '|' + word;
     if (ctxCache.has(key)) return ctxCache.get(key);
-    const r = await ask({ t: 'tlm:ctxcands', context, word, lang: S.lang, n: 5 });
+    const r = await ask({ t: 'tlm:ctxcands', context, word, lang: S.lang, n });
     if (r && Array.isArray(r.cands) && r.cands.length) {
-      const merged = mergeContextCandidates(r.cands, plain, 5);
+      const merged = mergeContextCandidates(r.cands, plain, n);
       if (merged && merged.length) {
         ctxCache.set(key, merged);
         if (ctxCache.size > 800) ctxCache.delete(ctxCache.keys().next().value);
@@ -389,6 +466,8 @@
       .c.en{font:400 15px/20px Roboto,system-ui,sans-serif;letter-spacing:.1px;gap:8px;margin-left:2px}
       .c.en i{border:1px solid var(--ol);border-radius:4px;padding:0 5px;min-width:0;font-size:10px;line-height:16px}
       .c.en.s i{border-color:var(--onsc)}
+      .c.cue{min-height:28px;padding:0 10px;font:500 13px/18px 'Noto Sans Devanagari',Roboto,system-ui,sans-serif;gap:6px;border-radius:10px}
+      .c.cue i{border:1px solid var(--olv);border-radius:4px;padding:0 4px;font-size:10px;line-height:15px}
       .dv{width:1px;height:24px;background:var(--olv);margin:0 4px;flex:none}
       .hint{padding:8px 12px;color:var(--onv);font:400 13px/20px Roboto,system-ui,sans-serif}
     </style><div class="bar" part="bar"></div>`;
@@ -396,7 +475,11 @@
     barEl.addEventListener('mousedown', (e) => {
       e.preventDefault();
       const c = e.target.closest('.c');
-      if (c) { barClick = true; clearTimeout(barClickT); barClickT = setTimeout(() => { barClick = false; }, 400); pick(+c.dataset.i); }
+      if (c) {
+        barClick = true; clearTimeout(barClickT); barClickT = setTimeout(() => { barClick = false; }, 400);
+        if (c.dataset.cue) openReconversion();
+        else pick(+c.dataset.i);
+      }
     });
     (document.documentElement || document).appendChild(host);
   }
@@ -423,29 +506,47 @@
     return { left: x, top: y, bottom: y + h, right: x, width: 0, height: h };
   }
   function positionBar(rect) {
-    if (!st.el || !st.word || !barOpen()) return;
+    if (!st.el || (!st.word && !st.reconv) || !barOpen()) return;
     const r = rect || caretRect(st.el), bw = barEl.offsetWidth, bh = barEl.offsetHeight;
     let x = Math.max(4, Math.min(r.left, innerWidth - bw - 4)), y = r.bottom + 6;
     if (y + bh > innerHeight - 4) y = Math.max(4, r.top - bh - 6);
     barEl.style.left = x + 'px'; barEl.style.top = y + 'px';
   }
   function schedulePosition() {
-    if (scrollRaf || renderRaf || !st.word || !barOpen()) return;
+    if (scrollRaf || renderRaf || (!st.word && !st.reconv) || !barOpen()) return;
     scrollRaf = requestAnimationFrame(() => {
       scrollRaf = 0;
       positionBar();
     });
   }
+  const esc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
   function renderNow() {
-    if (!S.bar || !st.el || !st.word || (!st.cands.length && !st.loading)) return hideBar();
+    const isReconvOpen = !!(st.reconv && st.reconv.mode === 'open');
+    if ((!S.bar && !isReconvOpen) || !st.el || (!st.word && !st.reconv)) return hideBar();
+    if (!st.reconv && !st.cands.length && !st.loading) return hideBar();
     if (scrollRaf) { cancelAnimationFrame(scrollRaf); scrollRaf = 0; }
     const rect = caretRect(st.el);
     ensureBar();
+    if (st.reconv) {
+      if (st.reconv.mode === 'cue') {
+        barEl.innerHTML = `<div class="c cue" data-cue="1" title="Show Nepali alternatives (Alt+↓)"><span>अ↔</span><i>Alt+↓</i></div>`;
+      } else if (!st.cands.length) {
+        if (!st.loading) return hideBar();
+        barEl.innerHTML = `<div class="hint">loading…</div>`;
+      } else {
+        st.sel = Math.min(st.sel, st.cands.length);
+        const n = st.cands.length;
+        barEl.innerHTML = st.cands.map((c, i) => `<div class="c${i === st.sel ? ' s' : ''}" data-i="${i}"><i>${i + 1}</i>${esc(c)}</div>`).join('')
+          + `<span class="dv"></span><div class="c en rom${st.sel === n ? ' s' : ''}" data-i="${n}" data-act="roman" title="Edit in Roman"><span>${esc(st.reconv.roman)}</span><i>Edit in Roman</i></div>`;
+      }
+      barEl.style.display = 'flex';
+      positionBar(rect);
+      return;
+    }
     if (!st.cands.length) {
       barEl.innerHTML = `<div class="hint">${st.loading ? 'loading model…' : ''}</div>`;
     } else {
       st.sel = Math.min(st.sel, st.cands.length);
-      const esc = (t) => t.replace(/&/g, '&amp;').replace(/</g, '&lt;');
       const n = st.cands.length;
       barEl.innerHTML = st.cands.map((c, i) => `<div class="c${i === st.sel ? ' s' : ''}" data-i="${i}"><i>${i + 1}</i>${esc(c)}</div>`).join('')
         + `<span class="dv"></span><div class="c en${st.sel === n ? ' s' : ''}" data-i="${n}" title="Keep exactly as typed (English)"><span>${esc(st.word)}</span><i>Esc</i></div>`;
@@ -453,8 +554,10 @@
     barEl.style.display = 'flex';
     positionBar(rect);
   }
+  const render = renderNow;
   function scheduleRender() {
-    if (!S.bar || !st.el || !st.word || (!st.cands.length && !st.loading)) return hideBar();
+    const isReconvOpen = !!(st.reconv && st.reconv.mode === 'open');
+    if ((!S.bar && !isReconvOpen) || !st.el || (!st.word && !st.reconv) || (!st.reconv && !st.cands.length && !st.loading)) return hideBar();
     if (renderRaf) return;
     let ran = false;
     const id = requestAnimationFrame(() => {
@@ -465,7 +568,8 @@
     if (!ran) renderRaf = id;
   }
   function updateSelection() {
-    if (!S.bar || !st.el || !st.word) return hideBar();
+    const isReconvOpen = !!(st.reconv && st.reconv.mode === 'open');
+    if ((!S.bar && !isReconvOpen) || !st.el || (!st.word && !st.reconv)) return hideBar();
     if (renderRaf) return;
     if (!barEl || typeof barEl.querySelectorAll !== 'function') { scheduleRender(); return; }
     const chips = barEl.querySelectorAll('.c');
@@ -477,7 +581,7 @@
     if (scrollRaf) { cancelAnimationFrame(scrollRaf); scrollRaf = 0; }
     if (barEl) barEl.style.display = 'none';
   }
-  const barOpen = () => !!((barEl && barEl.style.display === 'flex') || (renderRaf && S.bar && st.el && st.word));
+  const barOpen = () => !!((barEl && barEl.style.display === 'flex') || (renderRaf && (S.bar || (st.reconv && st.reconv.mode === 'open')) && st.el && (st.word || st.reconv)));
 
   // ---------------------------------------------------------------- floating virtual keyboard (closed shadow root)
   let vkbHost = null, vkbRoot = null, vkbPanel = null, vkbPill = null, lastEditable = null;
@@ -843,8 +947,107 @@
   let busy = false; const kq = [];                  // keys typed while an async commit is in flight are replayed in order
   let barClick = false, barClickT = 0;
   const race = (p, ms) => Promise.race([p, new Promise((r) => setTimeout(() => r(null), ms))]);
-  function clear() { cancelSoft(); st.word = ''; st.cands = []; st.sel = 0; st.selMoved = false; st.seq++; hideBar(); }
+  function clear() { cancelSoft(); st.word = ''; st.cands = []; st.sel = 0; st.selMoved = false; st.reconv = null; st.seq++; hideBar(); }
   function active() { return S.enabled && !siteOff(); }
+
+  function buildReconvCands(targetWord, roman, rawList) {
+    const ranked = rank(roman, rawList || []);
+    return [targetWord, ...ranked.filter((x) => x && x !== targetWord)].slice(0, RECONV_MAX_CANDS);
+  }
+  function showReconvCue(el) {
+    if (!active() || !S.bar || st.word || busy || !el || canRevert(el)) {
+      if (st.reconv) clear();
+      return;
+    }
+    const hit = devaWordAtCaret(el);
+    if (!hit) { if (st.reconv) clear(); return; }
+    st.el = el;
+    st.reconv = { ...hit, roman: romanOf(hit.word), mode: 'cue' };
+    st.cands = [];
+    st.sel = 0;
+    st.selMoved = false;
+    st.loading = false;
+    render();
+  }
+  async function openReconversion(hitOrEl) {
+    if (!active() || busy) return false;
+    let hit = null;
+    if (hitOrEl && typeof hitOrEl.word === 'string' && hitOrEl.el) hit = hitOrEl;
+    else if (hitOrEl instanceof Element) hit = devaWordAtCaret(hitOrEl);
+    else if (st.reconv && st.reconv.el) hit = devaWordAtCaret(st.reconv.el) || st.reconv;
+    if (!hit || !hit.el || !editableOf(hit.el)) return false;
+    const roman = romanOf(hit.word);
+    if (!roman) return false;
+    const el = hit.el, lang = S.lang, seq = ++st.seq;
+    st.el = el;
+    st.word = '';
+    st.reconv = { el, word: hit.word, roman, start: hit.start, end: hit.end, beforeWord: hit.beforeWord, node: hit.node || null, mode: 'open' };
+    st.cands = [hit.word];
+    st.sel = 0;
+    st.selMoved = false;
+    st.loading = true;
+    render();
+    const ctxWords = (S.ctx && lang === 'ne') ? contextWordsBefore(hit.beforeWord, 6) : [];
+    const ctxKey = ctxWords.length ? ctxWords.join(' ') : '';
+    const plain = await candidatesFor(roman, RECONV_MAX_CANDS);
+    if (seq !== st.seq || lang !== S.lang || !st.reconv || st.reconv.mode !== 'open') return true;
+    st.loading = false;
+    st.cands = buildReconvCands(hit.word, roman, plain || []);
+    st.sel = Math.min(st.sel, st.cands.length);
+    render();
+    if (!plain || !plain.length || !ctxKey) return true;
+    const better = await contextCandidatesFor(roman, ctxKey, plain, RECONV_MAX_CANDS);
+    if (seq !== st.seq || lang !== S.lang || !st.reconv || st.reconv.mode !== 'open' || !better || !better.length || st.selMoved) return true;
+    const next = buildReconvCands(hit.word, roman, better);
+    if (next.join('|') === st.cands.join('|')) return true;
+    st.cands = next;
+    st.sel = Math.min(st.sel, st.cands.length);
+    render();
+    return true;
+  }
+  function reconvRangeStillMatches(rec) {
+    if (!rec || !rec.el || !rec.el.isConnected) return false;
+    if (isVal(rec.el)) return rec.el.value.slice(rec.start, rec.end) === rec.word;
+    return !!(rec.node && rec.node.isConnected && rec.node.data.slice(rec.start, rec.end) === rec.word);
+  }
+  function applyReconversion(i) {
+    const rec = st.reconv;
+    if (!rec || rec.mode !== 'open' || busy) return;
+    const el = rec.el;
+    if (!reconvRangeStillMatches(rec)) { clear(); return; }
+    if (i === st.cands.length) {
+      const roman = rec.roman;
+      clear();
+      st.last = null; st.skip = ''; st.converted = false;
+      el.focus && el.focus({ preventScroll: true });
+      if (!moveCaretTo(el, rec.node, rec.end)) return;
+      const len = rec.end - rec.start;
+      if (isVal(el)) {
+        replaceSync(el, len, roman);
+        refresh(el);
+        return;
+      }
+      busy = true;
+      replaceAsync(el, len, roman).then(() => { if (el.isConnected) return refresh(el); }).finally(() => { busy = false; });
+      return;
+    }
+    const chosen = st.cands[i];
+    if (!chosen) return;
+    if (chosen === rec.word) { clear(); el.focus && el.focus({ preventScroll: true }); return; }
+    learnPick(rec.roman, chosen, i > 0 ? i : 1);
+    recordCommitHistory(chosen, rec.roman);
+    clear();
+    st.last = null; st.skip = '';
+    el.focus && el.focus({ preventScroll: true });
+    if (!moveCaretTo(el, rec.node, rec.end)) return;
+    const len = rec.end - rec.start;
+    if (isVal(el)) {
+      replaceSync(el, len, chosen);
+      return;
+    }
+    busy = true;
+    replaceAsync(el, len, chosen).finally(() => { busy = false; });
+  }
 
   async function refresh(el) {
     if (!active()) { st.last = null; return clear(); }
@@ -853,7 +1056,7 @@
     const m = before && before.match(WORD_RE);
     if (!m) { st.skip = ''; return clear(); }
     if (st.skip && m[0].startsWith(st.skip)) return clear();      // Esc / English chip: this word stays Latin until a delimiter
-    st.skip = ''; st.last = null;
+    st.skip = ''; st.last = null; st.reconv = null;
     st.el = el; const word = m[0], lang = S.lang, seq = ++st.seq;
     const beforeWord = before.slice(0, before.length - word.length);
     const ctxWords = (S.ctx && lang === 'ne') ? contextWordsBefore(beforeWord, 6) : [];
@@ -911,7 +1114,7 @@
     const join = canJoinBefore(el, beforeWord, w, c);
     const restore = (join ? beforeWord.slice(-1) : '') + w;
     const replaceLen = join ? w.length + 1 : w.length;
-    learnPick(w, c, st.sel); replaceSync(el, replaceLen, insertDelim ? c + delim : c);
+    learnPick(w, c, st.sel); recordCommitHistory(c, w); replaceSync(el, replaceLen, insertDelim ? c + delim : c);
     st.converted = true; clear();
     st.last = { el, text: c, delim, out: c + delim, word: w, restore };
     return true;
@@ -924,7 +1127,7 @@
     const join = canJoinBefore(el, beforeWord, w, c);
     const restore = (join ? beforeWord.slice(-1) : '') + w;
     const replaceLen = join ? w.length + 1 : w.length;
-    learnPick(w, c, st.sel); clear(); await replaceAsync(el, replaceLen, c + tail, w);
+    learnPick(w, c, st.sel); recordCommitHistory(c, w); clear(); await replaceAsync(el, replaceLen, c + tail, w);
     st.converted = true;
     st.last = { el, text: c, delim: tail, out: c + tail, word: w, restore };
     return true;
@@ -1005,6 +1208,7 @@
     try { while (kq.length) await feed(el, kq.shift()); } catch (e) { kq.length = 0; console.warn('tlm', e); } finally { busy = false; }
   }
   function pick(i) {
+    if (st.reconv && st.reconv.mode === 'open') { applyReconversion(i); return; }
     const el = st.el; if (!el || busy) return;
     if (i === st.cands.length) { learnEn(st.word); st.skip = st.word; st.converted = false; st.last = null; el.focus && el.focus(); clear(); return; }   // English: leave the text exactly as typed
     if (!st.cands[i]) return;
@@ -1015,7 +1219,18 @@
 
   on('keydown', (e) => {
     if (e.__tlmReplay) return;
-    if (!active() || e.isComposing || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (!active() || e.isComposing) return;
+    const isReconvShortcut = (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.key === 'ArrowDown')
+      || (e.altKey && e.shiftKey && !e.ctrlKey && !e.metaKey && (e.key === 'R' || e.key === 'r' || e.code === 'KeyR'));
+    if (isReconvShortcut) {
+      const el = editableOf(composedTarget(e));
+      if (el && !busy) {
+        const hit = devaWordAtCaret(el);
+        if (hit) { e.preventDefault(); e.stopImmediatePropagation(); openReconversion(hit); return; }
+      }
+      return;
+    }
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
     const target = composedTarget(e);
     const el = editableOf(target);
     if (!el) {
@@ -1027,7 +1242,27 @@
       return;
     }
     const k = e.key;
-    if (busy) { if (k === 'Escape' && st.word) { e.preventDefault(); e.stopImmediatePropagation(); escHeld = true; return; } if (k.length === 1 || k === 'Enter') { e.preventDefault(); e.stopImmediatePropagation(); kq.push(k); } return; }
+    if (busy) { if (k === 'Escape' && (st.word || st.reconv)) { e.preventDefault(); e.stopImmediatePropagation(); escHeld = true; return; } if (k.length === 1 || k === 'Enter') { e.preventDefault(); e.stopImmediatePropagation(); kq.push(k); } return; }
+    if (st.reconv && st.reconv.el === el) {
+      if (st.reconv.mode === 'open') {
+        if (k === 'Escape') { e.preventDefault(); e.stopImmediatePropagation(); escHeld = true; clear(); return; }
+        if (barOpen()) {
+          if (k >= '1' && k <= '7' && st.cands[+k - 1]) { e.preventDefault(); e.stopImmediatePropagation(); pick(+k - 1); return; }
+          if (k === '0') { e.preventDefault(); e.stopImmediatePropagation(); pick(st.cands.length); return; }
+          if (k === 'ArrowDown' || k === 'ArrowUp' || k === 'ArrowRight' || k === 'ArrowLeft') {
+            e.preventDefault(); e.stopImmediatePropagation();
+            const next = k === 'ArrowDown' || k === 'ArrowRight';
+            st.sel = (st.sel + (next ? 1 : st.cands.length)) % (st.cands.length + 1);
+            st.selMoved = true;
+            render(); return;
+          }
+          if (k === 'Enter' || k === ' ') { e.preventDefault(); e.stopImmediatePropagation(); pick(st.sel); return; }
+        }
+        clear();
+      } else if (k === 'Escape' && barOpen()) {
+        e.preventDefault(); e.stopImmediatePropagation(); escHeld = true; clear(); return;
+      }
+    }
     if (!st.word || st.el !== el) {
       if (k === 'Backspace' && !e.shiftKey && canRevert(el)) {
         e.preventDefault(); e.stopImmediatePropagation();
@@ -1085,7 +1320,7 @@
     e.preventDefault(); e.stopImmediatePropagation(); kq.push(k); drain(el);   // rich editors / model still loading
   }, true);
 
-  const NAV_KEYS = new Set(['ArrowLeft', 'ArrowRight', 'Home', 'End', 'Backspace', 'Delete']);
+  const NAV_KEYS = new Set(['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End', 'Backspace', 'Delete']);
   let lastInputEl = null, lastInputPrefix = null;
   on('input', (e) => {
     const el = editableOf(composedTarget(e));
@@ -1104,6 +1339,7 @@
   on('compositionend', (e) => { const el = editableOf(composedTarget(e)); if (el && !busy) soft(el); }, true);
   on('keyup', (e) => { if (e.key === 'Escape' && escHeld) { escHeld = false; e.preventDefault(); e.stopImmediatePropagation(); } }, true);
   on('keyup', (e) => {
+    if (st.reconv && st.reconv.mode === 'open') return;
     if ((e.key === 'ArrowLeft' || e.key === 'ArrowRight') && st.word && st.cands.length && barOpen()) return;
     const isNav = NAV_KEYS.has(e.key);
     if ((isNav || (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey)) && !busy) {
@@ -1115,12 +1351,21 @@
       }
       lastInputEl = null; lastInputPrefix = null;
       refresh(el);
+      if (isNav && !st.word) showReconvCue(el);
     }
   }, true);
   on('click', (e) => {
-    if (barClick) { barClick = false; clearTimeout(barClickT); }
-    else st.last = null;
-    if (st.word) { const el = editableOf(composedTarget(e)); if (el) refresh(el); else clear(); }
+    if (barClick) {
+      barClick = false; clearTimeout(barClickT);
+      if (!e.target || e.target === host) return;
+    }
+    st.last = null;
+    const target = composedTarget(e);
+    if (target && target.closest && target.closest('a,button')) { clear(); return; }
+    const el = editableOf(target);
+    if (!el) { if (st.word || st.reconv) clear(); return; }
+    if (st.word) refresh(el);
+    if (!st.word) showReconvCue(el);
   }, true);
   on('focusin', (e) => {
     const ed = editableOf(composedTarget(e));
@@ -1146,8 +1391,8 @@
       st.last = null; clear();
     }
   }, true);
-  on('resize', () => { invalidateMirrorStyle(); if (st.word && barOpen()) schedulePosition(); if (vkbPos && vkbPanel && vkbPanel.classList.contains('show')) applyVkbPos(); }, true);
-  on('scroll', () => { if (st.word && barOpen()) schedulePosition(); }, true);
+  on('resize', () => { invalidateMirrorStyle(); if ((st.word || st.reconv) && barOpen()) schedulePosition(); if (vkbPos && vkbPanel && vkbPanel.classList.contains('show')) applyVkbPos(); }, true);
+  on('scroll', () => { if ((st.word || st.reconv) && barOpen()) schedulePosition(); }, true);
 
   // ---------------------------------------------------------------- relayed toasts + context menu actions
   const TOOL_LABELS = { fix: 'Fix spelling & spacing', formal: 'Make formal', summary: 'Summarize' };
