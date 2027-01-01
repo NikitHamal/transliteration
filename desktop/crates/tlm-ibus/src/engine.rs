@@ -17,6 +17,7 @@ use tlm_core::Engine;
 /// X11 / IBus keysym constants.
 pub const KEY_BACKSPACE: u32 = 0xff08;
 pub const KEY_TAB: u32 = 0xff09;
+pub const KEY_ISO_LEFT_TAB: u32 = 0xfe20;
 pub const KEY_RETURN: u32 = 0xff0d;
 pub const KEY_ESCAPE: u32 = 0xff1b;
 pub const KEY_SPACE: u32 = 0x0020;
@@ -76,7 +77,8 @@ pub const PROP_TYPE_TOGGLE: u32 = 1;
 pub const PROP_STATE_UNCHECKED: u32 = 0;
 pub const PROP_STATE_CHECKED: u32 = 1;
 
-pub const MAX_CANDIDATES: usize = 5;
+pub const PAGE_SIZE: usize = 5;
+pub const MAX_CANDIDATES: usize = 15;
 
 /// Descriptor for an IBus panel property (toggle or normal action).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1274,10 +1276,25 @@ impl SharedEngine {
     }
 }
 
+fn insert_char_at(s: &mut String, char_idx: usize, c: char) {
+    let byte_idx = s
+        .char_indices()
+        .nth(char_idx)
+        .map(|(i, _)| i)
+        .unwrap_or(s.len());
+    s.insert(byte_idx, c);
+}
+
+fn remove_char_at(s: &mut String, char_idx: usize) -> Option<char> {
+    let (byte_idx, _) = s.char_indices().nth(char_idx)?;
+    Some(s.remove(byte_idx))
+}
+
 /// Isolated per-input-context state owned by a single `IbusEngineObject`.
 pub struct IbusEngineState {
     shared: Arc<SharedEngine>,
     preedit: String,
+    preedit_cursor: usize,
     span: SpanBuffer,
     candidates: Vec<String>,
     cursor: usize,
@@ -1300,6 +1317,7 @@ impl IbusEngineState {
         Self {
             shared,
             preedit: String::new(),
+            preedit_cursor: 0,
             span: SpanBuffer::default(),
             candidates: Vec::new(),
             cursor: 0,
@@ -1312,6 +1330,11 @@ impl IbusEngineState {
     #[cfg(test)]
     pub fn preedit(&self) -> &str {
         &self.preedit
+    }
+
+    #[cfg(test)]
+    pub fn preedit_cursor(&self) -> usize {
+        self.preedit_cursor
     }
 
     #[cfg(test)]
@@ -1375,10 +1398,12 @@ impl IbusEngineState {
     fn refresh_candidates(&mut self) -> Vec<Action> {
         self.sync_preedit_active();
         if self.preedit.is_empty() {
+            self.preedit_cursor = 0;
             self.candidates.clear();
             self.cursor = 0;
             return vec![Action::HidePreedit, Action::HideLookupTable];
         }
+        self.preedit_cursor = self.preedit_cursor.min(self.preedit.chars().count());
         let pre = self.preedit.clone();
         let prev = self.prev_word.clone();
         let mut notify_action = None;
@@ -1410,7 +1435,7 @@ impl IbusEngineState {
         }
         actions.push(Action::UpdatePreedit {
             text: self.preedit.clone(),
-            cursor: self.preedit.chars().count() as u32,
+            cursor: self.preedit_cursor as u32,
         });
         if !self.candidates.is_empty() {
             actions.push(Action::UpdateLookupTable {
@@ -1423,8 +1448,27 @@ impl IbusEngineState {
         actions
     }
 
+    fn page_start(&self) -> usize {
+        (self.cursor / PAGE_SIZE) * PAGE_SIZE
+    }
+
+    fn move_candidate_page(&mut self, delta_pages: isize) -> Vec<Action> {
+        if self.candidates.is_empty() {
+            return Vec::new();
+        }
+        let page_count = self.candidates.len().div_ceil(PAGE_SIZE);
+        let cur_page = self.cursor / PAGE_SIZE;
+        let next_page = (cur_page as isize + delta_pages).rem_euclid(page_count as isize) as usize;
+        self.cursor = next_page * PAGE_SIZE;
+        vec![Action::UpdateLookupTable {
+            candidates: self.candidates.clone(),
+            cursor: self.cursor as u32,
+        }]
+    }
+
     fn commit_raw(&mut self, suffix: Option<char>) -> Vec<Action> {
         let mut raw = std::mem::take(&mut self.preedit);
+        self.preedit_cursor = 0;
         self.candidates.clear();
         self.cursor = 0;
         self.prev_word = None;
@@ -1441,6 +1485,7 @@ impl IbusEngineState {
 
     fn commit_index(&mut self, idx: usize, suffix: Option<char>, learn: bool) -> Vec<Action> {
         let roman = std::mem::take(&mut self.preedit);
+        self.preedit_cursor = 0;
         let chosen = self
             .candidates
             .get(idx)
@@ -1520,7 +1565,10 @@ impl IbusEngineState {
             || (b'A' as u32..=b'Z' as u32).contains(&keyval)
         {
             let ch = char::from_u32(keyval).unwrap();
-            self.span.push(ch);
+            let preedit_len = self.preedit.chars().count();
+            let insert_pos = self.preedit_cursor.min(preedit_len);
+            let span_base = self.span.char_len().saturating_sub(preedit_len);
+            self.span.insert_char_at(span_base + insert_pos, ch);
             if self.span.is_guarded() {
                 let actions = if !self.preedit.is_empty() {
                     self.commit_raw(None)
@@ -1530,7 +1578,8 @@ impl IbusEngineState {
                 return (false, actions);
             }
             if self.preedit.len() < 40 {
-                self.preedit.push(ch);
+                insert_char_at(&mut self.preedit, insert_pos, ch);
+                self.preedit_cursor = insert_pos + 1;
             }
             return (true, self.refresh_candidates());
         }
@@ -1581,6 +1630,7 @@ impl IbusEngineState {
                 KEY_SPACE
                     | KEY_RETURN
                     | KEY_TAB
+                    | KEY_ISO_LEFT_TAB
                     | KEY_ESCAPE
                     | KEY_LEFT
                     | KEY_RIGHT
@@ -1610,9 +1660,28 @@ impl IbusEngineState {
         // Active preedit handling:
         match keyval {
             KEY_BACKSPACE => {
-                self.preedit.pop();
-                self.span.pop();
-                (true, self.refresh_candidates())
+                if self.preedit_cursor > 0 {
+                    let preedit_len = self.preedit.chars().count();
+                    let remove_pos = self.preedit_cursor.min(preedit_len) - 1;
+                    let span_base = self.span.char_len().saturating_sub(preedit_len);
+                    remove_char_at(&mut self.preedit, remove_pos);
+                    self.span.remove_char_at(span_base + remove_pos);
+                    self.preedit_cursor = remove_pos;
+                    (true, self.refresh_candidates())
+                } else {
+                    (true, Vec::new())
+                }
+            }
+            KEY_DELETE => {
+                let preedit_len = self.preedit.chars().count();
+                if self.preedit_cursor < preedit_len {
+                    let span_base = self.span.char_len().saturating_sub(preedit_len);
+                    remove_char_at(&mut self.preedit, self.preedit_cursor);
+                    self.span.remove_char_at(span_base + self.preedit_cursor);
+                    (true, self.refresh_candidates())
+                } else {
+                    (true, Vec::new())
+                }
             }
             KEY_ESCAPE => {
                 self.span.clear();
@@ -1638,20 +1707,9 @@ impl IbusEngineState {
                     (true, self.commit_index(self.cursor, None, learn))
                 }
             }
-            KEY_DOWN | KEY_PAGE_DOWN | KEY_TAB => {
-                if !self.candidates.is_empty() {
-                    self.cursor = (self.cursor + 1) % self.candidates.len();
-                    return (
-                        true,
-                        vec![Action::UpdateLookupTable {
-                            candidates: self.candidates.clone(),
-                            cursor: self.cursor as u32,
-                        }],
-                    );
-                }
-                (true, Vec::new())
-            }
-            KEY_UP | KEY_PAGE_UP => {
+            KEY_PAGE_DOWN => (true, self.move_candidate_page(1)),
+            KEY_PAGE_UP => (true, self.move_candidate_page(-1)),
+            KEY_ISO_LEFT_TAB => {
                 if !self.candidates.is_empty() {
                     self.cursor = (self.cursor + self.candidates.len() - 1) % self.candidates.len();
                     return (
@@ -1664,12 +1722,52 @@ impl IbusEngineState {
                 }
                 (true, Vec::new())
             }
-            // Number keys '1'..'5' pick that candidate and learn the choice when a transliteration candidate exists
+            KEY_TAB if (state & MOD_SHIFT_MASK) != 0 => {
+                if !self.candidates.is_empty() {
+                    self.cursor = (self.cursor + self.candidates.len() - 1) % self.candidates.len();
+                    return (
+                        true,
+                        vec![Action::UpdateLookupTable {
+                            candidates: self.candidates.clone(),
+                            cursor: self.cursor as u32,
+                        }],
+                    );
+                }
+                (true, Vec::new())
+            }
+            KEY_DOWN | KEY_TAB => {
+                if !self.candidates.is_empty() {
+                    self.cursor = (self.cursor + 1) % self.candidates.len();
+                    return (
+                        true,
+                        vec![Action::UpdateLookupTable {
+                            candidates: self.candidates.clone(),
+                            cursor: self.cursor as u32,
+                        }],
+                    );
+                }
+                (true, Vec::new())
+            }
+            KEY_UP => {
+                if !self.candidates.is_empty() {
+                    self.cursor = (self.cursor + self.candidates.len() - 1) % self.candidates.len();
+                    return (
+                        true,
+                        vec![Action::UpdateLookupTable {
+                            candidates: self.candidates.clone(),
+                            cursor: self.cursor as u32,
+                        }],
+                    );
+                }
+                (true, Vec::new())
+            }
+            // Number keys '1'..'5' pick that candidate on the active page and learn the choice
             0x0031..=0x0035 if (state & MOD_SHIFT_MASK) == 0 => {
-                let idx = (keyval - 0x0031) as usize;
+                let slot = (keyval - 0x0031) as usize;
+                let idx = self.page_start() + slot;
                 let has_translit_cand = self.candidates.len() > 1
                     || self.candidates.first().is_some_and(|c| c != &self.preedit);
-                if has_translit_cand && idx < self.candidates.len() {
+                if has_translit_cand && slot < PAGE_SIZE && idx < self.candidates.len() {
                     self.span.clear();
                     (true, self.commit_index(idx, None, true))
                 } else {
@@ -1691,9 +1789,57 @@ impl IbusEngineState {
                     (true, self.commit_index(self.cursor, Some(ch), learn))
                 }
             }
-            KEY_LEFT | KEY_RIGHT => {
-                // Keep preedit stable while arrowing
-                (true, Vec::new())
+            KEY_LEFT => {
+                if self.preedit_cursor > 0 {
+                    self.preedit_cursor -= 1;
+                    (
+                        true,
+                        vec![Action::UpdatePreedit {
+                            text: self.preedit.clone(),
+                            cursor: self.preedit_cursor as u32,
+                        }],
+                    )
+                } else {
+                    self.span.clear();
+                    let actions = self.commit_index(self.cursor, None, self.cursor > 0);
+                    (false, actions)
+                }
+            }
+            KEY_RIGHT => {
+                if self.preedit_cursor < self.preedit.chars().count() {
+                    self.preedit_cursor += 1;
+                    (
+                        true,
+                        vec![Action::UpdatePreedit {
+                            text: self.preedit.clone(),
+                            cursor: self.preedit_cursor as u32,
+                        }],
+                    )
+                } else {
+                    self.span.clear();
+                    let actions = self.commit_index(self.cursor, None, self.cursor > 0);
+                    (false, actions)
+                }
+            }
+            KEY_HOME => {
+                self.preedit_cursor = 0;
+                (
+                    true,
+                    vec![Action::UpdatePreedit {
+                        text: self.preedit.clone(),
+                        cursor: 0,
+                    }],
+                )
+            }
+            KEY_END => {
+                self.preedit_cursor = self.preedit.chars().count();
+                (
+                    true,
+                    vec![Action::UpdatePreedit {
+                        text: self.preedit.clone(),
+                        cursor: self.preedit_cursor as u32,
+                    }],
+                )
             }
             _ => {
                 if let Some(ch) = is_ascii_printable(keyval).or_else(|| unshifted_digit(keyval, state)) {
@@ -1717,8 +1863,9 @@ impl IbusEngineState {
     }
 
     pub fn candidate_clicked(&mut self, index: u32) -> Vec<Action> {
-        let idx = index as usize;
-        if self.preedit.is_empty() || idx >= self.candidates.len() {
+        let slot = index as usize;
+        let idx = self.page_start() + slot;
+        if self.preedit.is_empty() || slot >= PAGE_SIZE || idx >= self.candidates.len() {
             return Vec::new();
         }
         self.span.clear();
@@ -1733,13 +1880,23 @@ impl IbusEngineState {
         self.process_key_event(KEY_DOWN, 0).1
     }
 
+    pub fn page_up(&mut self) -> Vec<Action> {
+        self.process_key_event(KEY_PAGE_UP, 0).1
+    }
+
+    pub fn page_down(&mut self) -> Vec<Action> {
+        self.process_key_event(KEY_PAGE_DOWN, 0).1
+    }
+
     pub fn reset(&mut self) -> Vec<Action> {
         self.prev_word = None;
         self.span.clear();
         if self.preedit.is_empty() && self.candidates.is_empty() {
+            self.preedit_cursor = 0;
             return Vec::new();
         }
         self.preedit.clear();
+        self.preedit_cursor = 0;
         self.candidates.clear();
         self.cursor = 0;
         self.sync_preedit_active();
@@ -1781,6 +1938,10 @@ mod tests {
             dict.insert("usr".into(), vec!["युएसआर".into()]);
             dict.insert("local".into(), vec!["लोकल".into()]);
             dict.insert("bin".into(), vec!["बिन".into()]);
+            dict.insert(
+                "bahu".into(),
+                (1..=12).map(|i| format!("बहु{i}")).collect(),
+            );
             Self {
                 dict,
                 learned: HashMap::new(),
@@ -2923,6 +3084,82 @@ mod tests {
     }
 
     #[test]
+    fn multi_page_navigation_and_page_relative_selection() {
+        let (shared, cp, lp) = mock_shared("paging", Config::default());
+        let mut st = IbusEngineState::new(Arc::clone(&shared));
+
+        for ch in "bahu".chars() {
+            let (handled, _) = st.process_key_event(ch as u32, 0);
+            assert!(handled);
+        }
+        assert_eq!(st.candidates().len(), 12);
+        assert_eq!(st.cursor(), 0);
+
+        // PageDown jumps by PAGE_SIZE = 5 across pages with wraparound: 0 -> 5 -> 10 -> 0
+        let (handled, _) = st.process_key_event(KEY_PAGE_DOWN, 0);
+        assert!(handled);
+        assert_eq!(st.cursor(), 5);
+
+        let (handled, _) = st.process_key_event(KEY_PAGE_DOWN, 0);
+        assert!(handled);
+        assert_eq!(st.cursor(), 10);
+
+        let (handled, _) = st.process_key_event(KEY_PAGE_DOWN, 0);
+        assert!(handled);
+        assert_eq!(st.cursor(), 0);
+
+        // PageUp jumps backwards by page with wraparound: 0 -> 10 -> 5 -> 0
+        let (handled, _) = st.process_key_event(KEY_PAGE_UP, 0);
+        assert!(handled);
+        assert_eq!(st.cursor(), 10);
+
+        let _ = st.page_up();
+        assert_eq!(st.cursor(), 5);
+
+        let _ = st.page_down();
+        assert_eq!(st.cursor(), 10);
+
+        // Tab steps forward by 1 and Shift+Tab (both KEY_TAB+SHIFT and KEY_ISO_LEFT_TAB) steps back by 1
+        let (handled, _) = st.process_key_event(KEY_TAB, 0);
+        assert!(handled);
+        assert_eq!(st.cursor(), 11);
+
+        let (handled, _) = st.process_key_event(KEY_TAB, 0);
+        assert!(handled);
+        assert_eq!(st.cursor(), 0);
+
+        let (handled, _) = st.process_key_event(KEY_TAB, MOD_SHIFT_MASK);
+        assert!(handled);
+        assert_eq!(st.cursor(), 11);
+
+        let (handled, _) = st.process_key_event(KEY_ISO_LEFT_TAB, MOD_SHIFT_MASK);
+        assert!(handled);
+        assert_eq!(st.cursor(), 10);
+
+        // On page 2 (cursor 5..10), pressing '2' commits global index 6 ("बहु7") and learns it
+        let _ = st.page_up();
+        assert_eq!(st.cursor(), 5);
+        let (handled, actions) = st.process_key_event('2' as u32, 0);
+        assert!(handled);
+        assert!(actions.contains(&Action::CommitText("बहु7".to_string())));
+
+        // Retype "bahu": "बहु7" is promoted to index 0; jump to page 3 (start=10) and click slot 1 (global idx 11)
+        for ch in "bahu".chars() {
+            st.process_key_event(ch as u32, 0);
+        }
+        assert_eq!(st.candidates()[0], "बहु7");
+        let _ = st.page_down();
+        let _ = st.page_down();
+        assert_eq!(st.cursor(), 10);
+        let expected_last = st.candidates()[11].clone();
+        let click_actions = st.candidate_clicked(1);
+        assert!(click_actions.contains(&Action::CommitText(expected_last)));
+
+        let _ = std::fs::remove_file(&cp);
+        let _ = std::fs::remove_file(&lp);
+    }
+
+    #[test]
     fn version_ordered_learned_word_updates_handle_out_of_order_and_concurrent_mutations() {
         let (shared, cp, lp) = mock_shared("versioned-user", Config::default());
 
@@ -3326,6 +3563,91 @@ mod tests {
                 body: "No learned words were saved.".to_string(),
             }]
         );
+
+        let _ = std::fs::remove_file(&cp);
+        let _ = std::fs::remove_file(&lp);
+    }
+
+    #[test]
+    fn mid_preedit_cursor_editing_and_boundary_exit() {
+        let (shared, cp, lp) = mock_shared("cursor", Config::default());
+        let mut st = IbusEngineState::new(shared);
+
+        // Type "nmaste" (typo missing 'a' after 'n')
+        for ch in "nmaste".chars() {
+            st.process_key_event(ch as u32, 0);
+        }
+        assert_eq!(st.preedit(), "nmaste");
+        assert_eq!(st.preedit_cursor(), 6);
+
+        // Home moves cursor to 0, Right moves to 1, inserting 'a' fixes to "namaste"
+        let (handled, actions) = st.process_key_event(KEY_HOME, 0);
+        assert!(handled);
+        assert_eq!(st.preedit_cursor(), 0);
+        assert!(actions.contains(&Action::UpdatePreedit {
+            text: "nmaste".to_string(),
+            cursor: 0,
+        }));
+
+        let (handled, actions) = st.process_key_event(KEY_RIGHT, 0);
+        assert!(handled);
+        assert_eq!(st.preedit_cursor(), 1);
+        assert!(actions.contains(&Action::UpdatePreedit {
+            text: "nmaste".to_string(),
+            cursor: 1,
+        }));
+
+        let (handled, actions) = st.process_key_event('a' as u32, 0);
+        assert!(handled);
+        assert_eq!(st.preedit(), "namaste");
+        assert_eq!(st.preedit_cursor(), 2);
+        assert_eq!(st.candidates()[0], "नमस्ते");
+        assert!(actions.contains(&Action::UpdatePreedit {
+            text: "namaste".to_string(),
+            cursor: 2,
+        }));
+
+        // End moves to 7; Left x2 moves to 5; Delete removes 't'; Backspace removes 's'
+        let (handled, _) = st.process_key_event(KEY_END, 0);
+        assert!(handled);
+        assert_eq!(st.preedit_cursor(), 7);
+        st.process_key_event(KEY_LEFT, 0);
+        st.process_key_event(KEY_LEFT, 0);
+        assert_eq!(st.preedit_cursor(), 5);
+
+        let (handled, _) = st.process_key_event(KEY_DELETE, 0);
+        assert!(handled);
+        assert_eq!(st.preedit(), "namase");
+        assert_eq!(st.preedit_cursor(), 5);
+
+        let (handled, _) = st.process_key_event(KEY_BACKSPACE, 0);
+        assert!(handled);
+        assert_eq!(st.preedit(), "namae");
+        assert_eq!(st.preedit_cursor(), 4);
+
+        // Fix back to "namaste" and exit by arrowing left past index 0
+        st.process_key_event('s' as u32, 0);
+        st.process_key_event('t' as u32, 0);
+        assert_eq!(st.preedit(), "namaste");
+        st.process_key_event(KEY_HOME, 0);
+        let (handled, actions) = st.process_key_event(KEY_LEFT, 0);
+        assert!(!handled, "arrowing left past index 0 must hand control back to host app");
+        assert!(actions.contains(&Action::CommitText("नमस्ते".to_string())));
+        assert!(actions.contains(&Action::HidePreedit));
+        assert!(actions.contains(&Action::HideLookupTable));
+        assert!(st.preedit().is_empty());
+        assert_eq!(st.preedit_cursor(), 0);
+
+        // Exit by arrowing right past end of word
+        for ch in "nepal".chars() {
+            st.process_key_event(ch as u32, 0);
+        }
+        assert_eq!(st.preedit_cursor(), 5);
+        let (handled, actions) = st.process_key_event(KEY_RIGHT, 0);
+        assert!(!handled, "arrowing right past end must hand control back to host app");
+        assert!(actions.contains(&Action::CommitText("नेपाल".to_string())));
+        assert!(st.preedit().is_empty());
+        assert_eq!(st.preedit_cursor(), 0);
 
         let _ = std::fs::remove_file(&cp);
         let _ = std::fs::remove_file(&lp);

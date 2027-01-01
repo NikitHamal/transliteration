@@ -111,12 +111,35 @@ impl SpanBuffer {
         &self.text
     }
 
+    pub fn char_len(&self) -> usize {
+        self.text.chars().count()
+    }
+
     pub fn push(&mut self, c: char) {
         if c.is_whitespace() {
             self.text.clear();
         } else if self.text.len() < MAX_SPAN_LEN {
             self.text.push(c);
         }
+    }
+
+    pub fn insert_char_at(&mut self, char_idx: usize, c: char) {
+        if c.is_whitespace() {
+            self.text.clear();
+        } else if self.text.len() < MAX_SPAN_LEN {
+            let byte_idx = self
+                .text
+                .char_indices()
+                .nth(char_idx)
+                .map(|(i, _)| i)
+                .unwrap_or(self.text.len());
+            self.text.insert(byte_idx, c);
+        }
+    }
+
+    pub fn remove_char_at(&mut self, char_idx: usize) -> Option<char> {
+        let (byte_idx, _) = self.text.char_indices().nth(char_idx)?;
+        Some(self.text.remove(byte_idx))
     }
 
     pub fn pop(&mut self) {
@@ -324,5 +347,21 @@ mod tests {
         assert!(span.should_skip_numeral_conversion());
         span.push(' ');
         assert!(!span.should_skip_numeral_conversion());
+    }
+
+    #[test]
+    fn span_buffer_supports_mid_span_insert_and_remove() {
+        let mut span = SpanBuffer::default();
+        for c in "(nmaste".chars() {
+            span.push(c);
+        }
+        assert_eq!(span.char_len(), 7);
+        span.insert_char_at(2, 'a');
+        assert_eq!(span.as_str(), "(namaste");
+        assert!(!span.is_guarded());
+
+        assert_eq!(span.remove_char_at(4), Some('a'));
+        assert_eq!(span.as_str(), "(namste");
+        assert_eq!(span.remove_char_at(99), None);
     }
 }

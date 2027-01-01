@@ -291,6 +291,7 @@ struct LiveState {
     roman: String,
     candidates: Vec<String>,
     selected: usize,
+    forward_erase: usize,
     seq: u64,
 }
 
@@ -299,7 +300,27 @@ impl LiveState {
         self.roman.clear();
         self.candidates.clear();
         self.selected = 0;
+        self.forward_erase = 0;
         self.seq = self.seq.wrapping_add(1);
+    }
+
+    fn page_start(&self) -> usize {
+        (self.selected / popup::PAGE_SIZE) * popup::PAGE_SIZE
+    }
+
+    fn visible_count(&self) -> usize {
+        self.candidates
+            .len()
+            .saturating_sub(self.page_start())
+            .min(popup::PAGE_SIZE)
+    }
+
+    fn global_index_for_slot(&self, slot: usize) -> Option<usize> {
+        if slot < self.visible_count() {
+            Some(self.page_start() + slot)
+        } else {
+            None
+        }
     }
 
     fn move_selection(&mut self, delta: isize, preeti: bool) -> Option<PopupModel> {
@@ -308,6 +329,22 @@ impl LiveState {
         }
         let len = self.candidates.len() as isize;
         self.selected = (self.selected as isize + delta).rem_euclid(len) as usize;
+        Some(PopupModel::new(
+            self.roman.clone(),
+            self.candidates.clone(),
+            self.selected,
+            preeti,
+        ))
+    }
+
+    fn move_page(&mut self, delta_pages: isize, preeti: bool) -> Option<PopupModel> {
+        if self.candidates.is_empty() {
+            return None;
+        }
+        let page_count = self.candidates.len().div_ceil(popup::PAGE_SIZE);
+        let cur_page = self.selected / popup::PAGE_SIZE;
+        let next_page = (cur_page as isize + delta_pages).rem_euclid(page_count as isize) as usize;
+        self.selected = next_page * popup::PAGE_SIZE;
         Some(PopupModel::new(
             self.roman.clone(),
             self.candidates.clone(),
@@ -475,8 +512,8 @@ struct Typed {
 
 enum Job {
     Preview { roman: String, seq: u64 },
-    Convert { roman: String, delimiter: char, selected: usize, typed: Arc<Mutex<Typed>> },
-    CommitPick { roman: String, idx: usize, extra_erase: usize },
+    Convert { roman: String, delimiter: char, selected: usize, forward_erase: usize, typed: Arc<Mutex<Typed>> },
+    CommitPick { roman: String, idx: usize, extra_erase: usize, forward_erase: usize },
     Numeral(char),
     Cycle,
     Revert,
@@ -560,17 +597,20 @@ fn delimiter(k: Key, shift: bool) -> Option<char> {
 }
 
 trait TextInjector {
-    fn replace(&mut self, erase: usize, text: &str);
+    fn replace(&mut self, erase: usize, forward_erase: usize, text: &str);
     fn chord(&mut self, c: char);
 }
 
 impl TextInjector for Enigo {
-    fn replace(&mut self, erase: usize, text: &str) {
+    fn replace(&mut self, erase: usize, forward_erase: usize, text: &str) {
         let t0 = Instant::now();
         INJECTING.store(true, Ordering::SeqCst);
         std::thread::sleep(Duration::from_millis(2));
         for _ in 0..erase {
             let _ = self.key(EKey::Backspace, Direction::Click);
+        }
+        for _ in 0..forward_erase {
+            let _ = self.key(EKey::Delete, Direction::Click);
         }
         // ASCII goes out as plain key presses (libxdo drops a trailing space), everything else as text
         let mut run = String::new();
@@ -726,7 +766,7 @@ fn apply_cycle_or_revert<I: TextInjector>(
     let is_cand = l.idx < l.cands.len();
     let word = l.cands.get(l.idx).cloned().unwrap_or_else(|| l.roman.clone());
     let text = format_committed_word(&word, l.delimiter, use_danda, use_preeti && is_cand);
-    inj.replace(l.shown, &text);
+    inj.replace(l.shown, 0, &text);
     l.shown = text.chars().count();
     if cycle && is_cand {
         record_learned(state, &l.roman, &word);
@@ -744,17 +784,34 @@ fn apply_cycle_or_revert<I: TextInjector>(
 enum KeyAction {
     None,
     Warm,
+    CursorMoved,
     Numeral(char),
     Convert {
         roman: String,
         delimiter: char,
+        forward_erase: usize,
         typed: Arc<Mutex<Typed>>,
     },
+}
+
+fn insert_char_at(s: &mut String, char_idx: usize, c: char) {
+    let byte_idx = s
+        .char_indices()
+        .nth(char_idx)
+        .map(|(i, _)| i)
+        .unwrap_or(s.len());
+    s.insert(byte_idx, c);
+}
+
+fn remove_char_at(s: &mut String, char_idx: usize) -> Option<char> {
+    let (byte_idx, _) = s.char_indices().nth(char_idx)?;
+    Some(s.remove(byte_idx))
 }
 
 #[derive(Default)]
 struct InputGuard {
     buf: String,
+    cursor: usize,
     span: span::SpanBuffer,
     fresh: bool,
     pending: Option<Arc<Mutex<Typed>>>,
@@ -765,6 +822,7 @@ struct InputGuard {
 impl InputGuard {
     fn reset_buffers(&mut self) {
         self.buf.clear();
+        self.cursor = 0;
         self.span.clear();
         self.fresh = false;
         if let Some(ref pending) = self.pending {
@@ -775,6 +833,14 @@ impl InputGuard {
             }
         }
         self.pending = None;
+    }
+
+    fn forward_erase(&self) -> usize {
+        self.buf.chars().count().saturating_sub(self.cursor)
+    }
+
+    fn span_base(&self) -> usize {
+        self.span.char_len().saturating_sub(self.buf.chars().count())
     }
 
     /// Updates focus and auto-pause state. Clears buffers on focus change or auto-pause entry.
@@ -837,15 +903,61 @@ impl InputGuard {
             self.reset_buffers();
             return KeyAction::None;
         }
+        if k == Key::LeftArrow {
+            if !shift && !self.buf.is_empty() && !self.span.is_guarded() && self.cursor > 0 {
+                self.cursor -= 1;
+                self.fresh = false;
+                return KeyAction::CursorMoved;
+            }
+            self.reset_buffers();
+            return KeyAction::None;
+        }
+        if k == Key::RightArrow {
+            let len = self.buf.chars().count();
+            if !shift && !self.buf.is_empty() && !self.span.is_guarded() && self.cursor < len {
+                self.cursor += 1;
+                self.fresh = false;
+                return KeyAction::CursorMoved;
+            }
+            self.reset_buffers();
+            return KeyAction::None;
+        }
         if k == Key::Backspace {
-            self.buf.pop();
+            if !self.buf.is_empty() {
+                if self.cursor > 0 {
+                    let remove_pos = self.cursor.min(self.buf.chars().count()) - 1;
+                    let span_idx = self.span_base() + remove_pos;
+                    remove_char_at(&mut self.buf, remove_pos);
+                    self.span.remove_char_at(span_idx);
+                    self.cursor = remove_pos;
+                    self.fresh = false;
+                    return KeyAction::None;
+                }
+                self.reset_buffers();
+                return KeyAction::None;
+            }
             self.span.pop();
+            self.cursor = 0;
             self.fresh = false;
+            return KeyAction::None;
+        }
+        if k == Key::Delete {
+            let len = self.buf.chars().count();
+            if !shift && !self.buf.is_empty() && !self.span.is_guarded() && self.cursor < len {
+                let span_idx = self.span_base() + self.cursor;
+                remove_char_at(&mut self.buf, self.cursor);
+                self.span.remove_char_at(span_idx);
+                self.fresh = false;
+                return KeyAction::None;
+            }
+            self.reset_buffers();
             return KeyAction::None;
         }
         if let Some(d) = delimiter(k, shift) {
             let skip = self.span.should_skip_delimiter(d);
+            let forward_erase = self.forward_erase();
             let roman = std::mem::take(&mut self.buf);
+            self.cursor = 0;
             if d.is_whitespace() {
                 self.span.clear();
             } else {
@@ -855,17 +967,21 @@ impl InputGuard {
                 let typed = Arc::new(Mutex::new(Typed::default()));
                 self.pending = Some(typed.clone());
                 self.fresh = true;
-                return KeyAction::Convert { roman, delimiter: d, typed };
+                return KeyAction::Convert { roman, delimiter: d, forward_erase, typed };
             }
             self.fresh = false;
             return KeyAction::None;
         }
         if let Some(c) = letter(k, shift) {
             let warm = self.buf.is_empty() && !self.span.is_guarded();
+            let len = self.buf.chars().count();
+            let pos = self.cursor.min(len);
+            let span_idx = self.span_base() + pos;
             if self.buf.len() < 40 {
-                self.buf.push(c);
+                insert_char_at(&mut self.buf, pos, c);
+                self.cursor = pos + 1;
             }
-            self.span.push(c);
+            self.span.insert_char_at(span_idx, c);
             self.fresh = false;
             return if warm { KeyAction::Warm } else { KeyAction::None };
         }
@@ -876,6 +992,7 @@ impl InputGuard {
         if let Some(d) = digit(k, shift) {
             let skip = self.span.should_skip_numeral_conversion();
             self.buf.clear();
+            self.cursor = 0;
             self.span.push(d);
             self.fresh = false;
             if convert_digits && !skip {
@@ -887,6 +1004,7 @@ impl InputGuard {
         }
         if let Some(c) = span::key_to_span_char(k, shift) {
             self.buf.clear();
+            self.cursor = 0;
             self.span.push(c);
             self.fresh = false;
             return KeyAction::None;
@@ -1050,7 +1168,7 @@ fn worker_with_deps<I, FInit, FFind>(
                     state.send_event(AppEvent::HidePopup);
                     continue;
                 }
-                let cands = engine.suggest_with_context(&roman, prev_word.as_deref(), 5);
+                let cands = engine.suggest_with_context(&roman, prev_word.as_deref(), popup::MAX_CANDIDATES);
                 let model = {
                     let mut st = live.lock().unwrap();
                     if st.seq != seq {
@@ -1071,29 +1189,33 @@ fn worker_with_deps<I, FInit, FFind>(
                 }
                 let Some(inj) = ensure_injector(&mut enigo, &mut init_injector, &state) else { continue };
                 let mut buf = [0u8; 4];
-                inj.replace(1, ch.encode_utf8(&mut buf));
+                inj.replace(1, 0, ch.encode_utf8(&mut buf));
             }
-            Job::CommitPick { roman, idx, extra_erase } => {
+            Job::CommitPick { roman, idx, extra_erase, forward_erase } => {
                 last = None;
                 let Some(inj) = ensure_injector(&mut enigo, &mut init_injector, &state) else { continue };
                 let Some(engine) = state.engine() else { continue };
                 if !engine.is_word(&roman) {
                     continue;
                 }
-                let cands = engine.suggest_with_context(&roman, prev_word.as_deref(), 5);
+                let cands = engine.suggest_with_context(&roman, prev_word.as_deref(), popup::MAX_CANDIDATES);
                 let picked_idx = idx.min(cands.len().saturating_sub(1));
                 let Some(word) = cands.get(picked_idx).cloned() else { continue };
                 let text = format_committed_word(&word, None, use_danda, use_preeti);
                 let shown = text.chars().count();
+                let backward_erase = roman.chars().count().saturating_sub(forward_erase) + extra_erase;
                 if std::env::var_os("TLM_DEBUG").is_some() {
-                    eprintln!("pick len={} idx={picked_idx} -> len={shown}", roman.chars().count());
+                    eprintln!(
+                        "pick len={} back={backward_erase} fwd={forward_erase} idx={picked_idx} -> len={shown}",
+                        roman.chars().count()
+                    );
                 }
-                inj.replace(roman.chars().count() + extra_erase, &text);
+                inj.replace(backward_erase, forward_erase, &text);
                 record_learned(&mut state, &roman, &word);
                 prev_word = Some(word);
                 last = Some(Last { roman, cands, idx: picked_idx, delimiter: None, shown, learned: true });
             }
-            Job::Convert { roman, delimiter, selected, typed } => {
+            Job::Convert { roman, delimiter, selected, forward_erase, typed } => {
                 last = None;
                 let Some(inj) = ensure_injector(&mut enigo, &mut init_injector, &state) else { continue };
                 let Some(engine) = state.engine() else { continue };
@@ -1101,7 +1223,7 @@ fn worker_with_deps<I, FInit, FFind>(
                     prev_word = None;
                     continue;
                 }
-                let cands = engine.suggest_with_context(&roman, prev_word.as_deref(), 5);
+                let cands = engine.suggest_with_context(&roman, prev_word.as_deref(), popup::MAX_CANDIDATES);
                 let picked_idx = selected.min(cands.len().saturating_sub(1));
                 let Some(word) = cands.get(picked_idx).cloned() else { continue };
                 // keys typed while the model was working are still on screen after the word: put them back
@@ -1115,15 +1237,17 @@ fn worker_with_deps<I, FInit, FFind>(
                 }
                 let text = format_committed_word(&word, Some(delimiter), use_danda, use_preeti);
                 let shown = text.chars().count();
+                let backward_erase =
+                    roman.chars().count().saturating_sub(forward_erase) + 1 + extra.chars().count();
                 if std::env::var_os("TLM_DEBUG").is_some() {
                     eprintln!(
-                        "convert len={} -> len={} extra_len={}",
+                        "convert len={} back={backward_erase} fwd={forward_erase} -> len={} extra_len={}",
                         roman.chars().count(),
                         shown,
                         extra.chars().count()
                     );
                 }
-                inj.replace(roman.chars().count() + 1 + extra.chars().count(), &format!("{text}{extra}"));
+                inj.replace(backward_erase, forward_erase, &format!("{text}{extra}"));
                 let learned = picked_idx > 0;
                 if learned {
                     record_learned(&mut state, &roman, &word);
@@ -2203,6 +2327,31 @@ impl ListenerState {
                             return KeyDecision::Suppress;
                         }
                     }
+                    if k == Key::Tab {
+                        let use_preeti = preeti.load(Ordering::SeqCst);
+                        let delta = if shift { -1 } else { 1 };
+                        if let Some(model) = live.lock().unwrap().move_selection(delta, use_preeti) {
+                            send_ui(AppEvent::ShowPopup(model));
+                            self.mark_suppressed(k);
+                            return KeyDecision::Suppress;
+                        }
+                    }
+                    if k == Key::PageDown && !shift {
+                        let use_preeti = preeti.load(Ordering::SeqCst);
+                        if let Some(model) = live.lock().unwrap().move_page(1, use_preeti) {
+                            send_ui(AppEvent::ShowPopup(model));
+                            self.mark_suppressed(k);
+                            return KeyDecision::Suppress;
+                        }
+                    }
+                    if k == Key::PageUp && !shift {
+                        let use_preeti = preeti.load(Ordering::SeqCst);
+                        if let Some(model) = live.lock().unwrap().move_page(-1, use_preeti) {
+                            send_ui(AppEvent::ShowPopup(model));
+                            self.mark_suppressed(k);
+                            return KeyDecision::Suppress;
+                        }
+                    }
                     if k == Key::DownArrow {
                         let use_preeti = preeti.load(Ordering::SeqCst);
                         if let Some(model) = live.lock().unwrap().move_selection(1, use_preeti) {
@@ -2232,34 +2381,38 @@ impl ListenerState {
                         };
                         if let Some(idx) = picked {
                             let extra_erase = if grab.is_key_suppressed(k) { 0 } else { 1 };
+                            let forward_erase = self.guard.forward_erase();
                             let roman = std::mem::take(&mut self.guard.buf);
+                            self.guard.cursor = 0;
                             self.guard.span.clear();
                             self.guard.fresh = true;
                             grab.release_all();
                             send_ui(AppEvent::HidePopup);
-                            let _ = tx.send(Job::CommitPick { roman, idx, extra_erase });
+                            let _ = tx.send(Job::CommitPick { roman, idx, extra_erase, forward_erase });
                             self.mark_suppressed(k);
                             return KeyDecision::Suppress;
                         }
                     }
-                    if let Some(idx) = candidate_digit(k, shift) {
-                        let can_pick = {
+                    if let Some(slot) = candidate_digit(k, shift) {
+                        let picked = {
                             let mut st = live.lock().unwrap();
-                            if idx < st.candidates.len() {
+                            if let Some(idx) = st.global_index_for_slot(slot) {
                                 st.clear();
-                                true
+                                Some(idx)
                             } else {
-                                false
+                                None
                             }
                         };
-                        if can_pick {
+                        if let Some(idx) = picked {
                             let extra_erase = if grab.is_key_suppressed(k) { 0 } else { 1 };
+                            let forward_erase = self.guard.forward_erase();
                             let roman = std::mem::take(&mut self.guard.buf);
+                            self.guard.cursor = 0;
                             self.guard.span.clear();
                             self.guard.fresh = true;
                             grab.release_all();
                             send_ui(AppEvent::HidePopup);
-                            let _ = tx.send(Job::CommitPick { roman, idx, extra_erase });
+                            let _ = tx.send(Job::CommitPick { roman, idx, extra_erase, forward_erase });
                             self.mark_suppressed(k);
                             return KeyDecision::Suppress;
                         }
@@ -2278,11 +2431,15 @@ impl ListenerState {
                         if !self.guard.buf.is_empty() && !self.guard.span.is_guarded() {
                             let seq = {
                                 let mut st = live.lock().unwrap();
+                                st.forward_erase = self.guard.forward_erase();
                                 st.seq = st.seq.wrapping_add(1);
                                 st.seq
                             };
                             let _ = tx.send(Job::Preview { roman: self.guard.buf.clone(), seq });
                         }
+                    }
+                    KeyAction::CursorMoved => {
+                        live.lock().unwrap().forward_erase = self.guard.forward_erase();
                     }
                     KeyAction::Numeral(ch) => {
                         let had_live = {
@@ -2297,7 +2454,7 @@ impl ListenerState {
                         }
                         let _ = tx.send(Job::Numeral(ch));
                     }
-                    KeyAction::Convert { roman, delimiter, typed } => {
+                    KeyAction::Convert { roman, delimiter, forward_erase, typed } => {
                         let selected = {
                             let mut st = live.lock().unwrap();
                             let s = st.selected;
@@ -2306,15 +2463,16 @@ impl ListenerState {
                         };
                         grab.release_all();
                         send_ui(AppEvent::HidePopup);
-                        let _ = tx.send(Job::Convert { roman, delimiter, selected, typed });
+                        let _ = tx.send(Job::Convert { roman, delimiter, selected, forward_erase, typed });
                     }
                     KeyAction::None => {
                         if !self.guard.buf.is_empty()
                             && !self.guard.span.is_guarded()
-                            && (letter(k, shift).is_some() || k == Key::Backspace)
+                            && (letter(k, shift).is_some() || matches!(k, Key::Backspace | Key::Delete))
                         {
                             let seq = {
                                 let mut st = live.lock().unwrap();
+                                st.forward_erase = self.guard.forward_erase();
                                 st.seq = st.seq.wrapping_add(1);
                                 st.seq
                             };
@@ -2766,7 +2924,7 @@ fn main() {
             }
             Event::UserEvent(app_event) => match app_event {
                 AppEvent::ShowPopup(model) => {
-                    grab_controller.set_active_candidates(model.candidates.len());
+                    grab_controller.set_active_candidates(model.visible_candidates().len());
                     if let Some(ref mut p) = candidate_popup {
                         p.show(&model);
                     }
@@ -2777,25 +2935,30 @@ fn main() {
                         p.hide();
                     }
                 }
-                AppEvent::PopupClicked(idx) => {
-                    let picked_roman = {
+                AppEvent::PopupClicked(slot) => {
+                    let picked = {
                         let mut st = live_state.lock().unwrap();
-                        if idx < st.candidates.len() && !st.roman.is_empty() {
-                            let roman = st.roman.clone();
-                            st.clear();
-                            Some(roman)
+                        if !st.roman.is_empty() {
+                            if let Some(idx) = st.global_index_for_slot(slot) {
+                                let roman = st.roman.clone();
+                                let forward_erase = st.forward_erase;
+                                st.clear();
+                                Some((roman, idx, forward_erase))
+                            } else {
+                                None
+                            }
                         } else {
                             None
                         }
                     };
-                    if let Some(roman) = picked_roman {
+                    if let Some((roman, idx, forward_erase)) = picked {
                         commit_picked.store(true, Ordering::SeqCst);
                         grab_controller.release_all();
                         if let Some(ref mut p) = candidate_popup {
                             p.hide();
                         }
                         if let Some(ref tx) = job_tx {
-                            let _ = tx.send(Job::CommitPick { roman, idx, extra_erase: 0 });
+                            let _ = tx.send(Job::CommitPick { roman, idx, extra_erase: 0, forward_erase });
                         }
                     }
                 }
@@ -3618,13 +3781,17 @@ mod tests {
         assert!(paused.is_none());
         assert!(changed);
 
-        // Navigation key clears both buffers
+        // Out-of-bounds navigation key clears both buffers; in-bounds LeftArrow moves cursor
         for c in "nepal".chars() {
             let (k, shift) = key_for_char(c);
             guard.handle_key_press(k, shift, false, false, false);
         }
         guard.handle_key_press(Key::LeftArrow, false, false, false, false);
+        assert_eq!(guard.buf, "nepal");
+        assert_eq!(guard.cursor, 4);
+        guard.handle_key_press(Key::Home, false, false, false, false);
         assert!(guard.buf.is_empty());
+        assert_eq!(guard.cursor, 0);
         assert!(guard.span.as_str().is_empty());
     }
 
@@ -3891,7 +4058,7 @@ mod tests {
     }
 
     impl TextInjector for MockInjector {
-        fn replace(&mut self, erase: usize, text: &str) {
+        fn replace(&mut self, erase: usize, _forward_erase: usize, text: &str) {
             self.replaced.lock().unwrap().push((erase, text.to_string()));
         }
 
@@ -3968,7 +4135,7 @@ mod tests {
 
         if has_real_data {
             let typed = Arc::new(Mutex::new(Typed::default()));
-            tx.send(Job::Convert { roman: "nepal".into(), delimiter: ' ', selected: 0, typed })
+            tx.send(Job::Convert { roman: "nepal".into(), delimiter: ' ', selected: 0, forward_erase: 0, typed })
                 .expect("worker accepts conversion after recovery");
         }
 
@@ -4078,6 +4245,7 @@ mod tests {
             roman: "kam".into(),
             candidates: vec!["काम".into(), "कम".into(), "कम्".into()],
             selected: 0,
+            forward_erase: 0,
             seq: 1,
         };
         let m = live.move_selection(1, true).unwrap();
@@ -4282,10 +4450,11 @@ mod tests {
         assert!(listener.guard.buf.is_empty());
         assert!(listener.guard.fresh);
         match rx.try_recv().expect("expected CommitPick from Return") {
-            Job::CommitPick { roman, idx, extra_erase } => {
+            Job::CommitPick { roman, idx, extra_erase, forward_erase } => {
                 assert_eq!(roman, "kam");
                 assert_eq!(idx, 1);
                 assert_eq!(extra_erase, 0);
+                assert_eq!(forward_erase, 0);
             }
             _ => panic!("expected Job::CommitPick"),
         }
@@ -4304,10 +4473,11 @@ mod tests {
         while rx.try_recv().is_ok() {}
         assert_eq!(feed!(InputEvent::KeyPress(Key::KpReturn)), KeyDecision::Suppress);
         match rx.try_recv().expect("expected CommitPick from KpReturn") {
-            Job::CommitPick { roman, idx, extra_erase } => {
+            Job::CommitPick { roman, idx, extra_erase, forward_erase } => {
                 assert_eq!(roman, "kam");
                 assert_eq!(idx, 2);
                 assert_eq!(extra_erase, 0);
+                assert_eq!(forward_erase, 0);
             }
             _ => panic!("expected Job::CommitPick"),
         }
@@ -4340,10 +4510,11 @@ mod tests {
         while rx.try_recv().is_ok() {}
         assert_eq!(feed!(InputEvent::KeyPress(Key::Num2)), KeyDecision::Suppress);
         match rx.try_recv().expect("expected CommitPick job") {
-            Job::CommitPick { roman, idx, extra_erase } => {
+            Job::CommitPick { roman, idx, extra_erase, forward_erase } => {
                 assert_eq!(roman, "kam");
                 assert_eq!(idx, 1);
                 assert_eq!(extra_erase, 0);
+                assert_eq!(forward_erase, 0);
             }
             _ => panic!("expected Job::CommitPick"),
         }
@@ -4489,13 +4660,14 @@ mod tests {
             while rx.try_recv().is_ok() {}
             assert_eq!(feed!(InputEvent::KeyPress(commit_key)), KeyDecision::Suppress);
             match rx.try_recv().expect("expected CommitPick job") {
-                Job::CommitPick { roman, idx, extra_erase } => {
+                Job::CommitPick { roman, idx, extra_erase, forward_erase } => {
                     assert_eq!(roman, "kam");
                     assert_eq!(idx, expected_idx);
                     assert_eq!(
                         extra_erase, 1,
                         "expected extra_erase == 1 on passive fallback for {commit_key:?}"
                     );
+                    assert_eq!(forward_erase, 0);
                 }
                 _ => panic!("expected Job::CommitPick"),
             }
@@ -5388,5 +5560,327 @@ mod tests {
             )),
             "expected FocusChanged event for excluded app 'code'"
         );
+    }
+
+    #[test]
+    fn multi_page_navigation_tab_page_keys_and_page_relative_digit_selection() {
+        QUITTING.store(false, Ordering::SeqCst);
+        INJECTING.store(false, Ordering::SeqCst);
+
+        let (tx, rx) = channel::<Job>();
+        let enabled = AtomicBool::new(true);
+        let preeti = AtomicBool::new(false);
+        let nepali_digits = AtomicBool::new(false);
+        let reset_buf = AtomicBool::new(false);
+        let commit_picked = AtomicBool::new(false);
+        let excluded = RwLock::new(config::default_excluded_apps());
+        let per_app = RwLock::new(PerAppInputState::new(true, true));
+        let hotkeys = RwLock::new(Hotkeys::from_preset(HotkeyPreset::CtrlAlt));
+        let recording = AtomicBool::new(false);
+        let live = Mutex::new(LiveState::default());
+        let popup_bounds: SharedPopupBounds = Arc::new(Mutex::new(None));
+        let grab = GrabController::new();
+        let mut ui_events = Vec::new();
+
+        let (shared_focus, _focus_rx) = os_context::SharedFocusState::with_initial(
+            os_context::FocusContext {
+                app_id: Some("slack".into()),
+                display_name: Some("Slack".into()),
+                is_password_field: false,
+            },
+        );
+        let mut listener = ListenerState::new(shared_focus);
+
+        macro_rules! feed {
+            ($ev:expr) => {
+                listener.handle_event(
+                    $ev,
+                    &tx,
+                    &enabled,
+                    &preeti,
+                    &nepali_digits,
+                    &reset_buf,
+                    &commit_picked,
+                    &excluded,
+                    &per_app,
+                    &hotkeys,
+                    &recording,
+                    &live,
+                    &popup_bounds,
+                    &grab,
+                    &mut |ev| ui_events.push(ev),
+                )
+            };
+        }
+
+        // Before typing, Tab/PageUp/PageDown pass through
+        for k in [Key::Tab, Key::PageUp, Key::PageDown] {
+            assert_eq!(feed!(InputEvent::KeyPress(k)), KeyDecision::Pass);
+        }
+
+        // Type "bahu" and populate 12 candidates (3 pages: 5, 5, 2)
+        for k in [Key::KeyB, Key::KeyA, Key::KeyH, Key::KeyU] {
+            let _ = feed!(InputEvent::KeyPress(k));
+        }
+        {
+            let mut st = live.lock().unwrap();
+            st.roman = "bahu".into();
+            st.candidates = (1..=12).map(|i| format!("बहु{i}")).collect();
+            st.selected = 0;
+        }
+
+        // PageDown jumps 0 -> 5 -> 10 -> 0 without clearing guard.buf
+        assert_eq!(feed!(InputEvent::KeyPress(Key::PageDown)), KeyDecision::Suppress);
+        assert_eq!(feed!(InputEvent::KeyRelease(Key::PageDown)), KeyDecision::Suppress);
+        assert_eq!(listener.guard.buf, "bahu");
+        assert_eq!(live.lock().unwrap().selected, 5);
+        assert!(matches!(
+            ui_events.last(),
+            Some(AppEvent::ShowPopup(m)) if m.page_badge().as_deref() == Some("2/3") && m.selected == 5
+        ));
+
+        assert_eq!(feed!(InputEvent::KeyPress(Key::PageDown)), KeyDecision::Suppress);
+        assert_eq!(live.lock().unwrap().selected, 10);
+        assert!(matches!(
+            ui_events.last(),
+            Some(AppEvent::ShowPopup(m)) if m.page_badge().as_deref() == Some("3/3") && m.visible_candidates().len() == 2
+        ));
+
+        // On page 3 (2 visible items), slot 1 maps to global index 11, slot 2 is out of range
+        assert_eq!(live.lock().unwrap().global_index_for_slot(1), Some(11));
+        assert_eq!(live.lock().unwrap().global_index_for_slot(2), None);
+
+        // PageDown wraps back to page 1 (index 0)
+        assert_eq!(feed!(InputEvent::KeyPress(Key::PageDown)), KeyDecision::Suppress);
+        assert_eq!(live.lock().unwrap().selected, 0);
+
+        // PageUp wraps backwards to page 3 (index 10), then page 2 (index 5)
+        assert_eq!(feed!(InputEvent::KeyPress(Key::PageUp)), KeyDecision::Suppress);
+        assert_eq!(live.lock().unwrap().selected, 10);
+        assert_eq!(feed!(InputEvent::KeyPress(Key::PageUp)), KeyDecision::Suppress);
+        assert_eq!(live.lock().unwrap().selected, 5);
+
+        // Tab advances +1 (5 -> 6) and Shift+Tab steps back -1 (6 -> 5 -> 4)
+        assert_eq!(feed!(InputEvent::KeyPress(Key::Tab)), KeyDecision::Suppress);
+        assert_eq!(live.lock().unwrap().selected, 6);
+        assert_eq!(feed!(InputEvent::KeyPress(Key::ShiftLeft)), KeyDecision::Pass);
+        assert_eq!(feed!(InputEvent::KeyPress(Key::Tab)), KeyDecision::Suppress);
+        assert_eq!(live.lock().unwrap().selected, 5);
+        assert_eq!(feed!(InputEvent::KeyPress(Key::Tab)), KeyDecision::Suppress);
+        assert_eq!(live.lock().unwrap().selected, 4);
+        assert_eq!(feed!(InputEvent::KeyRelease(Key::ShiftLeft)), KeyDecision::Pass);
+
+        // Jump to page 2 (index 5) and press '2' -> commits global index 6
+        assert_eq!(feed!(InputEvent::KeyPress(Key::PageDown)), KeyDecision::Suppress);
+        assert_eq!(live.lock().unwrap().selected, 5);
+        grab.set_verified_keys_for_test(&[Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5]);
+        while rx.try_recv().is_ok() {}
+        assert_eq!(feed!(InputEvent::KeyPress(Key::Num2)), KeyDecision::Suppress);
+        match rx.try_recv().expect("expected page-relative CommitPick") {
+            Job::CommitPick { roman, idx, extra_erase, forward_erase } => {
+                assert_eq!(roman, "bahu");
+                assert_eq!(idx, 6);
+                assert_eq!(extra_erase, 0);
+                assert_eq!(forward_erase, 0);
+            }
+            _ => panic!("expected Job::CommitPick"),
+        }
+
+        // Ctrl+Tab must NOT be suppressed even when popup is active
+        for k in [Key::KeyB, Key::KeyA, Key::KeyH, Key::KeyU] {
+            let _ = feed!(InputEvent::KeyPress(k));
+        }
+        {
+            let mut st = live.lock().unwrap();
+            st.roman = "bahu".into();
+            st.candidates = (1..=12).map(|i| format!("बहु{i}")).collect();
+            st.selected = 0;
+        }
+        assert_eq!(feed!(InputEvent::KeyPress(Key::ControlLeft)), KeyDecision::Pass);
+        assert_eq!(feed!(InputEvent::KeyPress(Key::Tab)), KeyDecision::Pass);
+        assert_eq!(feed!(InputEvent::KeyRelease(Key::ControlLeft)), KeyDecision::Pass);
+    }
+
+    #[test]
+    fn mid_word_cursor_editing_forward_erase_and_boundary_reset() {
+        QUITTING.store(false, Ordering::SeqCst);
+        INJECTING.store(false, Ordering::SeqCst);
+
+        let (tx, rx) = channel::<Job>();
+        let enabled = AtomicBool::new(true);
+        let preeti = AtomicBool::new(false);
+        let nepali_digits = AtomicBool::new(false);
+        let reset_buf = AtomicBool::new(false);
+        let commit_picked = AtomicBool::new(false);
+        let excluded = RwLock::new(config::default_excluded_apps());
+        let per_app = RwLock::new(PerAppInputState::new(true, true));
+        let hotkeys = RwLock::new(Hotkeys::from_preset(HotkeyPreset::CtrlAlt));
+        let recording = AtomicBool::new(false);
+        let live = Mutex::new(LiveState::default());
+        let popup_bounds: SharedPopupBounds = Arc::new(Mutex::new(None));
+        let grab = GrabController::new();
+        let mut ui_events = Vec::new();
+
+        let (shared_focus, _focus_rx) = os_context::SharedFocusState::with_initial(
+            os_context::FocusContext {
+                app_id: Some("slack".into()),
+                display_name: Some("Slack".into()),
+                is_password_field: false,
+            },
+        );
+        let mut listener = ListenerState::new(shared_focus);
+
+        macro_rules! feed {
+            ($ev:expr) => {
+                listener.handle_event(
+                    $ev,
+                    &tx,
+                    &enabled,
+                    &preeti,
+                    &nepali_digits,
+                    &reset_buf,
+                    &commit_picked,
+                    &excluded,
+                    &per_app,
+                    &hotkeys,
+                    &recording,
+                    &live,
+                    &popup_bounds,
+                    &grab,
+                    &mut |ev| ui_events.push(ev),
+                )
+            };
+        }
+
+        // Type "(nmaste" (leading wrapper + typo missing 'a')
+        let _ = feed!(InputEvent::KeyPress(Key::ShiftLeft));
+        let _ = feed!(InputEvent::KeyPress(Key::Num9)); // '('
+        let _ = feed!(InputEvent::KeyRelease(Key::ShiftLeft));
+        for k in [Key::KeyN, Key::KeyM, Key::KeyA, Key::KeyS, Key::KeyT, Key::KeyE] {
+            let _ = feed!(InputEvent::KeyPress(k));
+        }
+        assert_eq!(listener.guard.buf, "nmaste");
+        assert_eq!(listener.guard.cursor, 6);
+        assert_eq!(listener.guard.span.as_str(), "(nmaste");
+        {
+            let mut st = live.lock().unwrap();
+            st.roman = "nmaste".into();
+            st.candidates = vec!["नमस्ते".into()];
+            st.selected = 0;
+        }
+
+        // Arrow left 5 times to index 1 (between 'n' and 'm'): popup stays alive
+        ui_events.clear();
+        for _ in 0..5 {
+            assert_eq!(feed!(InputEvent::KeyPress(Key::LeftArrow)), KeyDecision::Pass);
+        }
+        assert_eq!(listener.guard.cursor, 1);
+        assert_eq!(listener.guard.forward_erase(), 5);
+        assert_eq!(live.lock().unwrap().forward_erase, 5);
+        assert!(
+            !ui_events.iter().any(|e| matches!(e, AppEvent::HidePopup)),
+            "in-bounds LeftArrow must not hide popup"
+        );
+
+        // Insert 'a' at cursor=1 -> "namaste", cursor=2, span="(namaste", Preview refreshed
+        while rx.try_recv().is_ok() {}
+        assert_eq!(feed!(InputEvent::KeyPress(Key::KeyA)), KeyDecision::Pass);
+        assert_eq!(listener.guard.buf, "namaste");
+        assert_eq!(listener.guard.cursor, 2);
+        assert_eq!(listener.guard.span.as_str(), "(namaste");
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Job::Preview { roman, .. }) if roman == "namaste"
+        ));
+
+        // Delete removes 'm' at cursor=2 -> "naaste", re-insert 'm' -> "namaste" (cursor=3, forward_erase=4)
+        assert_eq!(feed!(InputEvent::KeyPress(Key::Delete)), KeyDecision::Pass);
+        assert_eq!(listener.guard.buf, "naaste");
+        assert_eq!(listener.guard.cursor, 2);
+        assert_eq!(listener.guard.span.as_str(), "(naaste");
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Job::Preview { roman, .. }) if roman == "naaste"
+        ));
+
+        assert_eq!(feed!(InputEvent::KeyPress(Key::KeyM)), KeyDecision::Pass);
+        assert_eq!(listener.guard.buf, "namaste");
+        assert_eq!(listener.guard.cursor, 3);
+        assert_eq!(listener.guard.span.as_str(), "(namaste");
+        assert_eq!(listener.guard.forward_erase(), 4);
+
+        // Committing mid-word with Return carries forward_erase = 4
+        {
+            let mut st = live.lock().unwrap();
+            st.roman = "namaste".into();
+            st.candidates = vec!["नमस्ते".into(), "नमस्तै".into()];
+            st.selected = 0;
+        }
+        grab.set_verified_keys_for_test(&[Key::Return]);
+        while rx.try_recv().is_ok() {}
+        assert_eq!(feed!(InputEvent::KeyPress(Key::Return)), KeyDecision::Suppress);
+        match rx.try_recv().expect("expected mid-word CommitPick") {
+            Job::CommitPick { roman, idx, extra_erase, forward_erase } => {
+                assert_eq!(roman, "namaste");
+                assert_eq!(idx, 0);
+                assert_eq!(extra_erase, 0);
+                assert_eq!(forward_erase, 4);
+            }
+            _ => panic!("expected Job::CommitPick"),
+        }
+
+        // Committing mid-word with Space carries forward_erase = 3
+        for k in [Key::KeyN, Key::KeyE, Key::KeyP, Key::KeyA, Key::KeyL] {
+            let _ = feed!(InputEvent::KeyPress(k));
+        }
+        for _ in 0..3 {
+            let _ = feed!(InputEvent::KeyPress(Key::LeftArrow));
+        }
+        assert_eq!(listener.guard.cursor, 2);
+        while rx.try_recv().is_ok() {}
+        assert_eq!(feed!(InputEvent::KeyPress(Key::Space)), KeyDecision::Pass);
+        match rx.try_recv().expect("expected mid-word Convert") {
+            Job::Convert { roman, delimiter, forward_erase, .. } => {
+                assert_eq!(roman, "nepal");
+                assert_eq!(delimiter, ' ');
+                assert_eq!(forward_erase, 3);
+            }
+            _ => panic!("expected Job::Convert"),
+        }
+
+        // Out-of-bounds RightArrow at end of word resets buffers and hides popup
+        for k in [Key::KeyK, Key::KeyA, Key::KeyM] {
+            let _ = feed!(InputEvent::KeyPress(k));
+        }
+        {
+            let mut st = live.lock().unwrap();
+            st.roman = "kam".into();
+            st.candidates = vec!["काम".into()];
+        }
+        ui_events.clear();
+        assert_eq!(feed!(InputEvent::KeyPress(Key::RightArrow)), KeyDecision::Pass);
+        assert!(listener.guard.buf.is_empty());
+        assert_eq!(listener.guard.cursor, 0);
+        assert!(ui_events.iter().any(|e| matches!(e, AppEvent::HidePopup)));
+
+        // Out-of-bounds LeftArrow past index 0 resets buffers and hides popup
+        for k in [Key::KeyK, Key::KeyA, Key::KeyM] {
+            let _ = feed!(InputEvent::KeyPress(k));
+        }
+        {
+            let mut st = live.lock().unwrap();
+            st.roman = "kam".into();
+            st.candidates = vec!["काम".into()];
+        }
+        for _ in 0..3 {
+            let _ = feed!(InputEvent::KeyPress(Key::LeftArrow));
+        }
+        assert_eq!(listener.guard.cursor, 0);
+        assert_eq!(listener.guard.buf, "kam");
+        ui_events.clear();
+        assert_eq!(feed!(InputEvent::KeyPress(Key::LeftArrow)), KeyDecision::Pass);
+        assert!(listener.guard.buf.is_empty());
+        assert_eq!(listener.guard.cursor, 0);
+        assert!(ui_events.iter().any(|e| matches!(e, AppEvent::HidePopup)));
     }
 }
