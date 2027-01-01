@@ -198,10 +198,69 @@ export function lmSkel(s) {
   return s.replace(/ृ/g, 'रि').replace(/्+$/, '').replace(/्$/, '');
 }
 export const ENS = { pan_primary: false, conf: -0.55, defer: 0.25, w: 0.30, w_a4: null, std_lp: null, cap: 0.25, cap_conf: -1.2, cap_multi: true, cap_common_f: 15, cap_dial: null, dial_tier: 1, sw_bm: -0.10, sw_dm: 0.80 }; // s43 Dual-Core weighting + cap=0.25 + single-word common threshold (mirrors model/hybrid.py ENS)
-class CompactLM {
-  constructor(text) {
-    this.u = new Map(); this.b = new Map(); this.suf = []; this._sk = new Map(); this._lp = new Map(); let sec = '';
-    for (const ln of text.split('\n')) {
+const CLM1_MAGIC = 'CLM1';
+const CLM1_CACHE = 'tlm-clm1-v1';
+
+function _toUint8Array(x) {
+  if (x instanceof Uint8Array) return x;
+  if (x instanceof ArrayBuffer) return new Uint8Array(x);
+  if (ArrayBuffer.isView(x)) return new Uint8Array(x.buffer, x.byteOffset, x.byteLength);
+  return null;
+}
+
+function isCLM1Bytes(x) {
+  const buf = _toUint8Array(x);
+  return !!(buf && buf.byteLength >= 4 && buf[0] === 67 && buf[1] === 76 && buf[2] === 77 && buf[3] === 49);
+}
+
+class _LazyCLM1Map {
+  constructor(buf, baseOff, dir, valDecoder, prefixLen = 2, splitLastTab = false) {
+    this._buf = buf;
+    this._base = baseOff;
+    this._dir = dir;
+    this._dec = valDecoder;
+    this._plen = prefixLen;
+    this._lastTab = splitLastTab;
+    this._loaded = new Map();
+    this._td = new TextDecoder();
+  }
+  _bucket(k) {
+    if (typeof k !== 'string' || !k.length) return null;
+    const b = k.slice(0, this._plen);
+    let m = this._loaded.get(b);
+    if (m !== undefined) return m;
+    const span = this._dir[b];
+    if (!span) { this._loaded.set(b, null); return null; }
+    const [off, len] = span;
+    if (off < 0 || len < 0 || this._base + off + len > this._buf.byteLength) {
+      throw new Error('CLM1 snapshot truncated');
+    }
+    const txt = this._td.decode(this._buf.subarray(this._base + off, this._base + off + len));
+    m = new Map();
+    if (txt.length) {
+      for (const line of txt.split('\n')) {
+        const t = this._lastTab ? line.lastIndexOf('\t') : line.indexOf('\t');
+        if (t > 0) m.set(line.slice(0, t), this._dec(line.slice(t + 1)));
+      }
+    }
+    this._loaded.set(b, m);
+    return m;
+  }
+  get(k) { const m = this._bucket(k); return m ? m.get(k) : undefined; }
+  has(k) { const m = this._bucket(k); return m ? m.has(k) : false; }
+}
+
+export class CompactLM {
+  constructor(input) {
+    this._sk = new Map(); this._lp = new Map();
+    const bin = _toUint8Array(input);
+    if (bin) {
+      this._initClm1(bin);
+      return;
+    }
+    this.u = new Map(); this.b = new Map(); this.suf = []; let sec = '';
+    for (const rawLn of String(input).split('\n')) {
+      const ln = rawLn.endsWith('\r') ? rawLn.slice(0, -1) : rawLn;
       if (!ln) continue;
       if (ln.startsWith('#H')) { const p = ln.split('\t'); this.N = parseFloat(p[1]); this.NB = parseFloat(p[2]); this.d = parseFloat(p[3]); continue; }
       if (ln.startsWith('#S')) { const p = ln.split('\t'); this.suf.push([p[1], parseInt(p[2], 10) / 100]); continue; }
@@ -210,6 +269,60 @@ class CompactLM {
       if (sec === '#U') this.u.set(p[0], [parseFloat(p[1]), parseFloat(p[2]), parseFloat(p[3])]); else this.b.set(p[0] + '\t' + p[1], parseFloat(p[2]));
     }
     this.suf.sort((a, b) => b[0].length - a[0].length);
+  }
+  _initClm1(buf) {
+    if (buf.byteLength < 12 || buf[0] !== 67 || buf[1] !== 76 || buf[2] !== 77 || buf[3] !== 49) {
+      throw new Error('Invalid CLM1 magic');
+    }
+    const hdrLen = new DataView(buf.buffer, buf.byteOffset, buf.byteLength).getUint32(4, true);
+    if (hdrLen <= 0 || 8 + hdrLen > buf.byteLength) throw new Error('Corrupt CLM1 header');
+    let hdr;
+    try {
+      hdr = JSON.parse(new TextDecoder().decode(buf.subarray(8, 8 + hdrLen)));
+    } catch (e) {
+      throw new Error(`Corrupt CLM1 header JSON: ${e.message}`);
+    }
+    if (!hdr || typeof hdr !== 'object' || hdr.v !== 1) throw new Error('Unsupported CLM1 schema');
+    if (!Number.isFinite(hdr.N) || !Number.isFinite(hdr.NB) || !Number.isFinite(hdr.d)) {
+      throw new Error('Invalid CLM1 scalar parameters');
+    }
+    if (!Array.isArray(hdr.suf)) throw new Error('Invalid CLM1 suffix table');
+    const suf = [];
+    for (const entry of hdr.suf) {
+      if (!Array.isArray(entry) || entry.length !== 2 || typeof entry[0] !== 'string' || !Number.isFinite(entry[1])) {
+        throw new Error('Invalid CLM1 suffix entry');
+      }
+      suf.push([entry[0], entry[1]]);
+    }
+    const uPlen = hdr.u_plen ?? 2;
+    const bPlen = hdr.b_plen ?? 2;
+    if (!Number.isInteger(uPlen) || uPlen < 1 || !Number.isInteger(bPlen) || bPlen < 1) {
+      throw new Error('Invalid CLM1 prefix length');
+    }
+    if (!hdr.u || typeof hdr.u !== 'object' || Array.isArray(hdr.u) || !hdr.b || typeof hdr.b !== 'object' || Array.isArray(hdr.b)) {
+      throw new Error('Invalid CLM1 bucket directory');
+    }
+    const baseOff = 8 + hdrLen;
+    for (const sec of [hdr.u, hdr.b]) {
+      for (const k in sec) {
+        const span = sec[k];
+        if (!Array.isArray(span) || span.length !== 2) throw new Error('Invalid CLM1 bucket span');
+        const [off, len] = span;
+        if (!Number.isInteger(off) || !Number.isInteger(len) || off < 0 || len < 0 || baseOff + off + len > buf.byteLength) {
+          throw new Error('Truncated CLM1 payload');
+        }
+      }
+    }
+    this.N = hdr.N;
+    this.NB = hdr.NB;
+    this.d = hdr.d;
+    this.suf = suf;
+    this._clm1Bytes = buf;
+    this.u = new _LazyCLM1Map(buf, baseOff, hdr.u, (v) => {
+      const p = v.split('\t');
+      return [parseFloat(p[0]), parseFloat(p[1]), parseFloat(p[2])];
+    }, uPlen, false);
+    this.b = new _LazyCLM1Map(buf, baseOff, hdr.b, (v) => parseFloat(v), bPlen, true);
   }
   sk(w) { let r = this._sk.get(w); if (r === undefined) { if (this._sk.size > 100000) this._sk.clear(); r = lmSkel(w); this._sk.set(w, r); } return r; }
   pk(s) { const u = this.u.get(s); return u ? Math.max(u[2], 0.5) / this.NB : 1e-7; }
@@ -234,6 +347,87 @@ class CompactLM {
     if (this._lp.size > 400000) this._lp.clear();
     this._lp.set(key, l); return l;
   }
+}
+
+/** Build a lazy-bucketed CLM1 binary snapshot from a CompactLM instance or raw TSV string. */
+export function buildCompactLMSnapshot(lmOrRaw, { uPlen = 2, bPlen = 2 } = {}) {
+  const lm = typeof lmOrRaw === 'string' ? new CompactLM(lmOrRaw) : lmOrRaw;
+  if (lm && lm._clm1Bytes) return lm._clm1Bytes;
+  if (!lm || !Number.isFinite(lm.N) || !Number.isFinite(lm.NB) || !Number.isFinite(lm.d)) {
+    throw new Error('Invalid CompactLM header');
+  }
+  const enc = new TextEncoder();
+  const chunks = [];
+  let offset = 0;
+  const packMap = (map, valEncoder, prefixLen) => {
+    const groups = new Map();
+    for (const [k, v] of map) {
+      const b = k.length ? k.slice(0, prefixLen) : '';
+      let arr = groups.get(b);
+      if (!arr) { arr = []; groups.set(b, arr); }
+      arr.push(`${k}\t${valEncoder(v)}`);
+    }
+    const dir = {};
+    for (const [b, lines] of groups) {
+      const bytes = enc.encode(lines.join('\n'));
+      dir[b] = [offset, bytes.byteLength];
+      chunks.push(bytes);
+      offset += bytes.byteLength;
+    }
+    return dir;
+  };
+  const headerObj = {
+    v: 1,
+    N: lm.N,
+    NB: lm.NB,
+    d: lm.d,
+    suf: lm.suf,
+    u_plen: uPlen,
+    b_plen: bPlen,
+    u: packMap(lm.u, (v) => `${v[0]}\t${v[1]}\t${v[2]}`, uPlen),
+    b: packMap(lm.b, (v) => String(v), bPlen),
+  };
+  const hdrBytes = enc.encode(JSON.stringify(headerObj));
+  const total = 8 + hdrBytes.byteLength + offset;
+  const out = new Uint8Array(total);
+  out[0] = 67; out[1] = 76; out[2] = 77; out[3] = 49; // 'CLM1'
+  new DataView(out.buffer).setUint32(4, hdrBytes.byteLength, true);
+  out.set(hdrBytes, 8);
+  let pos = 8 + hdrBytes.byteLength;
+  for (const ch of chunks) { out.set(ch, pos); pos += ch.byteLength; }
+  return out;
+}
+
+/** Load a cached CLM1 CompactLM from Cache API when available, or parse raw TSV and populate cache in background. */
+export async function loadOrBuildCompactLM(rawOrBytes, { cacheKey = null, cache = true } = {}) {
+  if (isCLM1Bytes(rawOrBytes)) return new CompactLM(rawOrBytes);
+  const rawTsv = typeof rawOrBytes === 'string' ? rawOrBytes : new TextDecoder().decode(rawOrBytes);
+  if (cache && cacheKey && typeof caches !== 'undefined') {
+    try {
+      const c = await caches.open(CLM1_CACHE);
+      const hit = await c.match(cacheKey);
+      if (hit) {
+        try {
+          const bytes = new Uint8Array(await hit.arrayBuffer());
+          return new CompactLM(bytes);
+        } catch (_) {
+          // Corrupt or truncated snapshot: evict and fall back cleanly to raw TSV
+          c.delete(cacheKey).catch(() => {});
+        }
+      }
+      const lm = new CompactLM(rawTsv);
+      if (Number.isFinite(lm.N) && Number.isFinite(lm.NB) && Number.isFinite(lm.d)) {
+        Promise.resolve().then(() => {
+          const snap = buildCompactLMSnapshot(lm);
+          if (typeof Response !== 'undefined') {
+            return c.put(cacheKey, new Response(snap, { headers: { 'Content-Type': 'application/octet-stream' } }));
+          }
+        }).catch(() => {});
+      }
+      return lm;
+    } catch (_) {}
+  }
+  return new CompactLM(rawTsv);
 }
 
 export class CtxScorer {
@@ -710,7 +904,7 @@ export class Transliterator {
       throw new Error(`Transliterator: invalid backend "${backend}" (use 'auto' | 'gguf' | 'onnx')`);
     }
     const resolveLazy = async (m) => (typeof m === 'function' ? await m() : (m && typeof m.then === 'function' ? await m : m));
-    const L = loader || (async (n) => { const r = await fetch(`${base}/${n}`); if (!r.ok) throw new Error(n); return (n.endsWith('.onnx') || n.endsWith('.gguf') || n.endsWith('.bin')) ? new Uint8Array(await r.arrayBuffer()) : await r.text(); });
+    const L = loader || (async (n) => { const r = await fetch(`${base}/${n}`); if (!r.ok) throw new Error(n); return (n.endsWith('.onnx') || n.endsWith('.gguf') || n.endsWith('.bin') || n.endsWith('.clm1')) ? new Uint8Array(await r.arrayBuffer()) : await r.text(); });
     const S = (x) => (typeof x === 'string' ? x : new TextDecoder().decode(x)), J = (x) => JSON.parse(S(x));
     const wantGguf = backend === 'gguf' || (backend === 'auto' && (Boolean(gguf) || !ort));
     const allowFallback = backend === 'auto' && Boolean(ort);
@@ -770,7 +964,47 @@ export class Transliterator {
         T.cx = new CtxScorer(resolvedOrt, await resolvedOrt.InferenceSession.create(cb, sessionOptions), S(cv).split('\n'));
       }
     }
-    if (cfgo.lm_file) { try { T.lm = new CompactLM(S(await L(cfgo.lm_file))); } catch (e) { T.lm = null; } }
+    const clm1File = cfgo.lm_clm1 || (cfgo.lm_file && cfgo.lm_file.endsWith('.clm1') ? cfgo.lm_file : null);
+    const tsvFile = cfgo.lm_file && !cfgo.lm_file.endsWith('.clm1') ? cfgo.lm_file : (clm1File ? clm1File.replace(/\.clm1$/i, '.tsv') : null);
+    if (clm1File || tsvFile) {
+      let lm = null;
+      if (clm1File) {
+        try {
+          lm = new CompactLM(await L(clm1File));
+        } catch (_) {
+          // Corrupt or missing CLM1: evict any cached .clm1 entries and fall back cleanly to TSV
+          if (cache && typeof caches !== 'undefined' && typeof caches.keys === 'function') {
+            caches.keys().then((ks) => Promise.all(
+              ks.filter((k) => k.startsWith('tlm-models-')).map((k) =>
+                caches.open(k).then((c) => typeof c.keys === 'function'
+                  ? c.keys().then((reqs) => Promise.all(
+                    reqs.filter((req) => {
+                      const u = typeof req === 'string' ? req : req?.url;
+                      return u && u.endsWith(`/${clm1File}`);
+                    }).map((req) => c.delete(req).catch(() => {})),
+                  ))
+                  : c.delete(`${base}/${clm1File}`).catch(() => {})),
+              ),
+            )).catch(() => {});
+          }
+          lm = null;
+        }
+      }
+      if (!lm && tsvFile) {
+        try {
+          const raw = await L(tsvFile);
+          if (isCLM1Bytes(raw)) {
+            try { lm = new CompactLM(raw); } catch (_) { lm = null; }
+          }
+          if (!lm) {
+            const txt = S(raw);
+            const cacheKey = `https://tlm.local/clm1/v1/${encodeURIComponent(base)}/${encodeURIComponent(tsvFile)}/${txt.length}`;
+            lm = await loadOrBuildCompactLM(txt, { cacheKey, cache });
+          }
+        } catch (_) { lm = null; }
+      }
+      T.lm = lm;
+    }
     T.ft = await Transliterator._loadFreqTab(L, cfgo);
     return T;
   }

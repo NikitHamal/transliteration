@@ -147,7 +147,7 @@ export async function fetchModelAsset(name, {
   onChunk,
 } = {}) {
   const url = new URL(name, baseUrl).href;
-  const bin = name.endsWith('.onnx') || name.endsWith('.gguf') || name.endsWith('.bin');
+  const bin = name.endsWith('.onnx') || name.endsWith('.gguf') || name.endsWith('.bin') || name.endsWith('.clm1');
   const read = async (r) => (bin ? new Uint8Array(await r.arrayBuffer()) : await r.text());
 
   const cache = customCachePromise !== undefined
@@ -373,6 +373,7 @@ export async function loadModelProfile({
   const baseCfg = JSON.parse(cfgRaw);
   mem.set('config.json', cfgRaw);
 
+  let useClm1 = Boolean(baseCfg.lm_clm1);
   const buildFileList = (useGguf) => {
     const files = new Set(['lex_ne.tsv', 'direct_ne.tsv']);
     if (useGguf) {
@@ -387,7 +388,8 @@ export async function loadModelProfile({
       files.add(useGguf ? 'ctx.q8_0.gguf' : 'ctx.int8.onnx');
       files.add('ctx_vocab.txt');
     }
-    if (baseCfg.lm_file) files.add(baseCfg.lm_file);
+    if (useClm1 && baseCfg.lm_clm1) files.add(baseCfg.lm_clm1);
+    else if (baseCfg.lm_file) files.add(baseCfg.lm_file);
     if (baseCfg.hybrid && baseCfg.hybrid.freq_tab) files.add(baseCfg.hybrid.freq_tab);
     return [...files];
   };
@@ -427,9 +429,32 @@ export async function loadModelProfile({
   try {
     await fetchFileList(fileList);
   } catch (e) {
-    if (!gguf || !isMissingGgufAssetError(e)) throw e;
-    // GGUF asset missing (HTTP 404 or 410): fall back cleanly to ONNX
-    if (!(await switchToOnnx())) return null;
+    const isMissingClm1 = Boolean(
+      useClm1
+      && baseCfg.lm_clm1
+      && baseCfg.lm_file
+      && e
+      && (e.status === 404 || e.status === 410)
+      && e.asset === baseCfg.lm_clm1,
+    );
+    if (isMissingClm1) {
+      useClm1 = false;
+      mem.delete(baseCfg.lm_clm1);
+      fileList = buildFileList(Boolean(gguf));
+      resetProgress(fileList.length);
+      emitProgress(progress.fromNetwork ? 'Downloading' : 'Loading', true);
+      try {
+        await fetchFileList(fileList);
+      } catch (e2) {
+        if (!gguf || !isMissingGgufAssetError(e2)) throw e2;
+        if (!(await switchToOnnx())) return null;
+      }
+    } else if (gguf && isMissingGgufAssetError(e)) {
+      // GGUF asset missing (HTTP 404 or 410): fall back cleanly to ONNX
+      if (!(await switchToOnnx())) return null;
+    } else {
+      throw e;
+    }
   }
   if (isCanceled()) return null;
 
@@ -454,6 +479,8 @@ export async function loadModelProfile({
       delete merged.rerank;
       merged.ctx = !!baseCfg.ctx;
       if (baseCfg.lm_file) merged.lm_file = baseCfg.lm_file;
+      if (useClm1 && baseCfg.lm_clm1) merged.lm_clm1 = baseCfg.lm_clm1;
+      else delete merged.lm_clm1;
       return JSON.stringify(merged);
     }
     if (mem.has(name)) return mem.get(name);
