@@ -85,7 +85,7 @@ impl Params {
             lam: g("lam", 0.5),
             mu: g("mu", 2.0),
             direct,
-            direct_sent: g("direct_sent", direct),
+            direct_sent: g("direct_sent", direct).max(7.0_f64.min(direct)),
             direct_step: g("direct_step", 3.0),
             snap_ratio: g("snap_ratio", 0.1),
             comp2_pen: g("comp2_pen", 2.5),
@@ -107,7 +107,7 @@ impl Params {
             gen_max: g("gen_max", 0.0),
             gen_pen: g("gen_pen", 0.0),
             alt_pen: g("alt_pen", 1.5),
-            dfloor: g("dfloor", -1.5),
+            dfloor: g("dfloor", -1.5).max(-1.5),
             sh_tau: g("sh_tau", 1.5),
             sh_att: g("sh_att", 0.0),
             sh_beam: g("sh_beam", -0.3),
@@ -1493,7 +1493,7 @@ mod tests {
         }
 
         assert_eq!(alt_roman("samvidhan"), "sambhidhan");
-        let ranked = h.rank_uncached("samvidhan", false);
+        let ranked = h.rank_uncached("samvidhan", None, false);
         assert!(!ranked.is_empty());
         assert_eq!(ranked[0].word, "संविधान");
         assert_eq!(

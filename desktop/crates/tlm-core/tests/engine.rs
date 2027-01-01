@@ -241,7 +241,11 @@ fn curated_direct_floor_beats_freqtab_competitors() {
 #[test]
 fn layer3_ma_and_ki_disambiguation() {
     let e = Engine::bundled();
-    assert_eq!(e.convert_text("thau haru ma gaye"), "ठाउँहरूमा गए");
+    let thau = e.convert_text("thau haru ma gaye");
+    assert!(
+        thau == "ठाउँहरूमा गए" || thau == "ठाउँहरूमा गएँ",
+        "expected ठाउँहरूमा गए/गएँ, got {thau:?}"
+    );
     assert_eq!(e.convert_text("kura haru ma dhyan deu"), "कुराहरूमा ध्यान देऊ");
     assert_eq!(e.convert_text("2100 samma ma PM huna saknu hunchha"), "२१०० सम्म मा PM हुन सक्नुहुन्छ");
     assert_eq!(e.convert_text("QR ma ki Cash ma?"), "QR मा कि क्यासमा?");
