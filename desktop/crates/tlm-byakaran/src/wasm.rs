@@ -34,9 +34,25 @@ impl WasmByakaran {
         Ok(())
     }
 
+    /// Return the loaded `.byk4` binary container format version (`1` or `2`).
+    pub fn format_version(&self) -> u32 {
+        self.model.format_version()
+    }
+
     /// Return available gate preset names as a JSON array string.
     pub fn presets_json(&self) -> String {
-        let names: Vec<&str> = self.model.gate_presets().keys().map(String::as_str).collect();
+        let presets = self.model.gate_presets();
+        let names: Vec<String> = if !presets.is_empty() {
+            presets.keys().cloned().collect()
+        } else if self.model.format_version() == crate::format::BYK4_FORMAT_VERSION_V2 {
+            crate::span::default_v0_1_span_gate_presets()
+                .into_keys()
+                .collect()
+        } else {
+            crate::model::default_v0_1_gate_presets()
+                .into_keys()
+                .collect()
+        };
         serde_json::to_string(&names).unwrap_or_else(|_| "[]".to_string())
     }
 
@@ -46,9 +62,13 @@ impl WasmByakaran {
         src_ids: &[u32],
         preset: Option<String>,
         max_passes: usize,
+        sent_threshold: Option<f32>,
+        span_margin: Option<f32>,
     ) -> Result<String, JsValue> {
         let opts = CorrectionOptions {
             preset,
+            sent_threshold,
+            span_margin,
             max_passes: max_passes.clamp(1, 2),
             ..Default::default()
         };
@@ -71,6 +91,8 @@ impl WasmByakaran {
         min_span_err_prob: Option<f32>,
         min_edit_margin: Option<f32>,
         max_span_copy_prob: Option<f32>,
+        sent_threshold: Option<f32>,
+        span_margin: Option<f32>,
     ) -> Result<String, JsValue> {
         let tok = self
             .tokenizer
@@ -78,6 +100,8 @@ impl WasmByakaran {
             .ok_or_else(|| JsValue::from_str("tokenizer not loaded; call load_tokenizer_json first"))?;
         let opts = CorrectionOptions {
             preset,
+            sent_threshold,
+            span_margin,
             max_passes: max_passes.clamp(1, 2),
             apply_guard,
             verify_word_diffs: verify_word_diffs.unwrap_or(true),

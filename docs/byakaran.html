@@ -1,0 +1,345 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Byakaran v0.1 | Nepali Grammar &amp; Spelling Checker</title>
+<meta name="description" content="Try Byakaran v0.1 — on-device Nepali neural grammar, spelling, and homograph checker running locally in your browser via WebAssembly.">
+<meta name="theme-color" content="#f6f8ff">
+<link rel="icon" type="image/svg+xml" href="favicon.svg">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Figtree:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&family=Noto+Sans+Devanagari:wght@400;500;600&display=swap">
+<link rel="stylesheet" href="style.css">
+<script>
+  (function () {
+    try {
+      var s = JSON.parse(localStorage.getItem('tlm.v2.settings') || '{}');
+      var dark = s.theme ? s.theme === 'dark' : matchMedia('(prefers-color-scheme: dark)').matches;
+      document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+    } catch (e) {}
+  })();
+</script>
+<style>
+  .byk-page { min-height: 100dvh; display: flex; flex-direction: column; }
+  .byk-top {
+    position: sticky; top: 0; z-index: 25;
+    display: flex; align-items: center; gap: 10px;
+    height: 54px; padding: 0 20px;
+    background: color-mix(in srgb, var(--bg) 88%, transparent);
+    backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
+    border-bottom: 1px solid var(--line);
+  }
+  .byk-brand-link {
+    display: inline-flex; align-items: center; gap: 9px;
+    text-decoration: none; color: var(--on); font-weight: 700; font-size: 14px;
+    letter-spacing: -.01em;
+  }
+  .byk-brand-link img { width: 28px; height: 28px; border-radius: 8px; }
+  .byk-badge {
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 3px 9px; border-radius: 999px;
+    background: var(--pri-c); color: var(--on-pri-c);
+    font: 600 11px/1 var(--font-ui); white-space: nowrap;
+  }
+  .byk-stage {
+    width: 100%; max-width: 860px; margin: 0 auto;
+    padding: 22px 18px 48px; flex: 1;
+    display: flex; flex-direction: column; gap: 16px;
+  }
+  .byk-hero { display: flex; flex-direction: column; gap: 6px; }
+  .byk-hero h1 {
+    margin: 0; font: 700 24px/1.2 var(--font-ui); letter-spacing: -.02em;
+    display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  }
+  .byk-hero p { margin: 0; color: var(--on-var); font-size: 13px; line-height: 1.5; max-width: 68ch; }
+
+  .byk-load-card {
+    display: flex; flex-direction: column; gap: 10px;
+    padding: 14px 16px; border-radius: 16px;
+    background: var(--s1); border: 1px solid var(--line);
+  }
+  .byk-load-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+  .byk-load-info { display: flex; align-items: center; gap: 9px; min-width: 0; }
+  .byk-dot {
+    width: 9px; height: 9px; border-radius: 50%; flex: none;
+    background: var(--outline);
+  }
+  .byk-dot[data-state="ready"] { background: var(--ok); }
+  .byk-dot[data-state="loading"] { background: var(--pri); animation: byk-pulse 1.1s ease-in-out infinite; }
+  .byk-dot[data-state="error"] { background: var(--bad); }
+  @keyframes byk-pulse { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: .45; transform: scale(.85); } }
+  .byk-load-title { font-weight: 600; font-size: 13px; color: var(--on); }
+  .byk-load-sub { font-size: 12px; color: var(--on-var); }
+  .byk-progress-track {
+    width: 100%; height: 6px; border-radius: 999px;
+    background: var(--s3); overflow: hidden;
+  }
+  .byk-progress-fill {
+    height: 100%; width: 0%; border-radius: 999px;
+    background: var(--pri); transition: width .2s var(--emph);
+  }
+  .byk-progress-fill.indeterminate {
+    width: 35%; animation: byk-indet 1.2s ease-in-out infinite;
+  }
+  @keyframes byk-indet {
+    0% { transform: translateX(-110%); }
+    100% { transform: translateX(310%); }
+  }
+
+  .byk-card {
+    background: var(--s1); border: 1px solid var(--line); border-radius: 20px;
+    padding: 16px; display: flex; flex-direction: column; gap: 14px;
+  }
+  .byk-controls {
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 10px; flex-wrap: wrap;
+  }
+  .byk-presets {
+    display: inline-flex; flex-wrap: wrap; gap: 4px;
+    padding: 3px; border-radius: 14px; background: var(--s2); border: 1px solid var(--line);
+  }
+  .byk-preset-btn {
+    height: 30px; padding: 0 12px; border-radius: 10px;
+    font: 600 12px/1 var(--font-ui); color: var(--on-var);
+    transition: background-color .15s, color .15s;
+  }
+  .byk-preset-btn:hover { color: var(--on); background: var(--s3); }
+  .byk-preset-btn[aria-pressed="true"] {
+    background: var(--pri-c); color: var(--on-pri-c);
+  }
+  .byk-preset-desc { font-size: 11px; color: var(--on-var); }
+
+  .byk-textarea {
+    width: 100%; min-height: 132px; resize: vertical;
+    padding: 14px 16px; border-radius: 14px;
+    border: 1px solid var(--line); background: var(--s2);
+    font: 400 18px/1.65 var(--font-dev); color: var(--on);
+    transition: border-color .15s, background-color .15s;
+  }
+  .byk-textarea:focus {
+    border-color: var(--pri); background: var(--s1);
+  }
+  .byk-textarea::placeholder { color: var(--outline); }
+
+  .byk-actions {
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 10px; flex-wrap: wrap;
+  }
+  .byk-actions-left, .byk-actions-right {
+    display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  }
+  .byk-hint { font-size: 11px; color: var(--on-var); display: inline-flex; align-items: center; gap: 5px; }
+
+  .byk-samples { display: flex; flex-direction: column; gap: 8px; }
+  .byk-section-label {
+    font: 600 11px/1 var(--font-ui); text-transform: uppercase; letter-spacing: .06em;
+    color: var(--on-var);
+  }
+  .byk-sample-grid {
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr));
+    gap: 8px;
+  }
+  .byk-sample-btn {
+    display: flex; flex-direction: column; align-items: flex-start; gap: 4px;
+    padding: 10px 12px; border-radius: 12px; text-align: left;
+    background: var(--s2); border: 1px solid var(--line);
+    transition: border-color .15s, background-color .15s, transform .15s;
+  }
+  .byk-sample-btn:hover {
+    border-color: var(--pri); background: var(--s1); transform: translateY(-1px);
+  }
+  .byk-sample-text { font: 500 15px/1.4 var(--font-dev); color: var(--on); }
+  .byk-sample-tag { font: 600 10px/1 var(--font-ui); color: var(--on-var); }
+
+  .byk-result-head {
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 10px; flex-wrap: wrap;
+  }
+  .byk-metrics { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .byk-pill {
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 4px 10px; border-radius: 999px;
+    background: var(--s2); border: 1px solid var(--line);
+    font: 500 11px/1.2 var(--font-mono); color: var(--on-var);
+  }
+  .byk-pill.ok { background: var(--ok-c); color: var(--ok); border-color: transparent; }
+  .byk-pill.changed { background: var(--pri-c); color: var(--on-pri-c); border-color: transparent; }
+
+  .byk-diff-box {
+    padding: 14px 16px; border-radius: 14px;
+    background: var(--s2); border: 1px solid var(--line);
+    font: 400 18px/1.8 var(--font-dev); color: var(--on);
+    word-break: break-word; min-height: 58px;
+  }
+  .byk-diff-del {
+    background: var(--bad-c); color: var(--on-bad-c);
+    text-decoration: line-through; padding: 1px 5px; border-radius: 6px;
+    margin: 0 1px;
+  }
+  .byk-diff-ins {
+    background: var(--ok-c); color: var(--ok);
+    font-weight: 600; padding: 1px 5px; border-radius: 6px;
+    margin: 0 1px;
+  }
+  .byk-output-box {
+    padding: 12px 16px; border-radius: 14px;
+    background: var(--s1); border: 1px solid var(--line);
+    font: 500 17px/1.65 var(--font-dev); color: var(--on);
+    word-break: break-word;
+  }
+  .byk-footer {
+    padding: 16px 20px 24px; text-align: center;
+    font-size: 12px; color: var(--on-var);
+  }
+  .byk-footer a { color: var(--pri); text-decoration: none; font-weight: 600; }
+  .byk-footer a:hover { text-decoration: underline; }
+
+  @media (max-width: 600px) {
+    .byk-top { padding: 0 14px; }
+    .byk-top .byk-badge { display: none; }
+    .byk-stage { padding: 16px 12px 36px; }
+    .byk-hero h1 { font-size: 20px; }
+    .byk-textarea { font-size: 16px; min-height: 112px; }
+    .byk-diff-box, .byk-output-box { font-size: 16px; }
+    .byk-sample-grid { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body class="byk-page">
+<svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false">
+  <symbol id="i-back" viewBox="0 0 24 24"><path d="M19 12H5"/><path d="M11 6l-6 6 6 6"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="M9 11l3 3 8-8"/><path d="M20 12v7a2 2 0 01-2 2H6a2 2 0 01-2-2V7a2 2 0 012-2h9"/></symbol>
+  <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="12" height="12" rx="3"/><path d="M5 15a2 2 0 01-2-2V5a2 2 0 012-2h8a2 2 0 012 2"/></symbol>
+  <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 3v12"/><path d="M7 11l5 5 5-5"/><path d="M5 21h14"/></symbol>
+  <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16"/><path d="M10 11v6M14 11v6"/><path d="M6 7l1 13a2 2 0 002 2h6a2 2 0 002-2l1-13"/><path d="M9 7V4h6v3"/></symbol>
+  <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></symbol>
+  <symbol id="i-moon" viewBox="0 0 24 24"><path d="M21 13A9 9 0 1111 3a7 7 0 0010 10z"/></symbol>
+  <symbol id="i-spark" viewBox="0 0 24 24"><path d="M11 3l1.8 5.2L18 10l-5.2 1.8L11 17l-1.8-5.2L4 10l5.2-1.8z"/><path d="M19 15v4M17 17h4"/></symbol>
+  <symbol id="i-tick" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></symbol>
+</svg>
+
+<header class="byk-top">
+  <a class="byk-brand-link" href="index.html">
+    <img src="favicon.svg" alt="" width="28" height="28">
+    <span>transliterationlm</span>
+  </a>
+  <span class="byk-badge">Byakaran v0.1</span>
+  <div class="grow"></div>
+  <a class="chip-btn" href="index.html" style="text-decoration:none">
+    <svg class="ic"><use href="#i-back"/></svg><span>Writer</span>
+  </a>
+  <button id="byk-theme" class="icon-btn" type="button" aria-label="Toggle theme" data-tip="Theme">
+    <svg class="ic" id="byk-theme-ic"><use href="#i-moon"/></svg>
+  </button>
+</header>
+
+<main class="byk-stage">
+  <section class="byk-hero">
+    <h1>
+      <span>Byakaran v0.1</span>
+      <span class="byk-badge">On-device WASM</span>
+    </h1>
+    <p>
+      Neural Nepali grammar, spelling, and homograph correction running 100% locally in your browser.
+      Your text never leaves your device. Model weights (~44.7 MB) download on demand from Hugging Face and cache offline.
+    </p>
+  </section>
+
+  <section class="byk-load-card" aria-live="polite">
+    <div class="byk-load-row">
+      <div class="byk-load-info">
+        <span id="byk-dot" class="byk-dot" data-state="idle"></span>
+        <div>
+          <div id="byk-load-title" class="byk-load-title">Model not loaded yet</div>
+          <div id="byk-load-sub" class="byk-load-sub">Downloads on first check or click Load Model (~44.7 MB, cached offline).</div>
+        </div>
+      </div>
+      <button id="byk-load-btn" class="btn tonal" type="button">
+        <svg class="ic"><use href="#i-download"/></svg><span>Load Model</span>
+      </button>
+    </div>
+    <div id="byk-progress-track" class="byk-progress-track" hidden>
+      <div id="byk-progress-fill" class="byk-progress-fill"></div>
+    </div>
+  </section>
+
+  <section class="byk-card" aria-label="Grammar checker">
+    <div class="byk-controls">
+      <div id="byk-presets" class="byk-presets" role="group" aria-label="Precision preset"></div>
+      <span id="byk-preset-desc" class="byk-preset-desc"></span>
+    </div>
+
+    <textarea
+      id="byk-input"
+      class="byk-textarea"
+      lang="ne"
+      spellcheck="false"
+      autocomplete="off"
+      placeholder="यहाँ नेपाली वाक्य लेख्नुहोस् वा तलको नमूना छान्नुहोस्…"
+      aria-label="Nepali input text"
+    >कहाँ जना लाग्नुभएको हो?</textarea>
+
+    <div class="byk-actions">
+      <div class="byk-actions-left">
+        <button id="byk-check-btn" class="btn filled" type="button">
+          <svg class="ic"><use href="#i-spark"/></svg><span>Check Grammar</span>
+        </button>
+        <button id="byk-clear-btn" class="btn" type="button">
+          <svg class="ic"><use href="#i-trash"/></svg><span>Clear</span>
+        </button>
+      </div>
+      <div class="byk-actions-right">
+        <span class="byk-hint"><kbd id="byk-shortcut">Ctrl Enter</kbd> to check</span>
+      </div>
+    </div>
+
+    <div class="byk-samples">
+      <div class="byk-section-label">Try sample sentences</div>
+      <div id="byk-sample-grid" class="byk-sample-grid"></div>
+    </div>
+  </section>
+
+  <section id="byk-result-card" class="byk-card" aria-live="polite" hidden>
+    <div class="byk-result-head">
+      <div class="byk-section-label">Result &amp; Word-Level Diff</div>
+      <div class="byk-metrics">
+        <span id="byk-status-pill" class="byk-pill"></span>
+        <span id="byk-latency-pill" class="byk-pill"></span>
+        <span id="byk-score-pill" class="byk-pill" hidden></span>
+      </div>
+    </div>
+
+    <div id="byk-diff" class="byk-diff-box" lang="ne"></div>
+
+    <div class="byk-section-label">Corrected Text</div>
+    <div id="byk-output" class="byk-output-box" lang="ne"></div>
+
+    <div class="byk-actions">
+      <div class="byk-actions-left">
+        <button id="byk-copy-btn" class="btn tonal" type="button">
+          <svg class="ic"><use href="#i-copy"/></svg><span>Copy Result</span>
+        </button>
+        <button id="byk-apply-btn" class="btn" type="button">
+          <svg class="ic"><use href="#i-tick"/></svg><span>Apply to Input</span>
+        </button>
+      </div>
+      <div class="byk-actions-right">
+        <span id="byk-copy-note" class="byk-hint"></span>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer class="byk-footer">
+  <span>Byakaran v0.1 runs locally in WebAssembly. Weights served from </span>
+  <a href="https://huggingface.co/NikitHamal/transliteration-lm/tree/main/byakaran-v0.1" target="_blank" rel="noopener noreferrer">Hugging Face</a>
+  <span> · </span>
+  <a href="index.html">Back to transliterationlm</a>
+</footer>
+
+<script type="module" src="js/byakaran-page.js"></script>
+</body>
+</html>

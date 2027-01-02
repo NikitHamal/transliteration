@@ -63,9 +63,10 @@ export const BYAKARAN_ASSETS = Object.freeze({
   modelFile: 'byakaran_v0.1_q4_b128_embq8.byk4',
   tokenizerFile: 'tokenizer.json',
   manifestFile: 'manifest.json',
-  modelSha256: '1a1e99f51dd9dd9082eb9fe731a9ebdf2e1998e059a24885b192815cb502c39b',
+  modelSha256: '491c73e0c003b132d031dd778210bef9ced7ddbca03c30638ecd825eeef6ab3c',
   tokenizerSha256: 'c07180056992c20d81be7fcc8485a347dced4497bd808d83211e1389a5f94703',
-  presets: Object.freeze(['balanced', 'high_prec_90', 'strict_95', 'ultra_safe_97', 'max_safe_98']),
+  sizeBytes: 44315456,
+  presets: Object.freeze(['balanced', 'max_recall', 'high_prec_95', 'ultra_safe_97']),
 });
 
 const isNode = typeof process !== 'undefined' && !!process.versions?.node && typeof window === 'undefined' && typeof importScripts === 'undefined';

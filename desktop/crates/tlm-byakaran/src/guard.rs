@@ -23,9 +23,8 @@ pub const STRICT_GUARD_FIXES: &[(&str, &str)] = &[
 
 const TRAILING_PUNCT: &[char] = &['।', ',', '?', '!', ';', ':'];
 
-/// Apply the Byakaran v0.1 zero-FP guard to `text`.
-pub fn byakaran_guard(text: &str) -> String {
-    // 1. NFC normalize + collapse whitespace + strip
+/// Normalize Nepali text: Unicode NFC, collapse whitespace (`\s+` -> `" "`), and trim.
+pub fn normalize_ne(text: &str) -> String {
     let nfc: String = text.nfc().collect();
     let mut collapsed = String::with_capacity(nfc.len());
     let mut in_ws = false;
@@ -42,6 +41,13 @@ pub fn byakaran_guard(text: &str) -> String {
             collapsed.push(ch);
         }
     }
+    collapsed
+}
+
+/// Apply the Byakaran v0.1 zero-FP guard to `text`.
+pub fn byakaran_guard(text: &str) -> String {
+    // 1. NFC normalize + collapse whitespace + strip
+    let collapsed = normalize_ne(text);
 
     if collapsed.is_empty() {
         return collapsed;

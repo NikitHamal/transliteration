@@ -82,24 +82,29 @@ export const BYAKARAN_MODEL = {
   modelFile: 'byakaran_v0.1_q4_b128_embq8.byk4',
   tokenizerFile: 'tokenizer.json',
   manifestFile: 'manifest.json',
-  modelSha256: '1a1e99f51dd9dd9082eb9fe731a9ebdf2e1998e059a24885b192815cb502c39b',
+  modelSha256: '491c73e0c003b132d031dd778210bef9ced7ddbca03c30638ecd825eeef6ab3c',
   tokenizerSha256: 'c07180056992c20d81be7fcc8485a347dced4497bd808d83211e1389a5f94703',
-  sizeBytes: 26812288,
+  sizeBytes: 44315456,
   tokenizerSizeBytes: 2551655,
-  size: '28.0 MB',
+  size: '44.7 MB',
   defaultPreset: 'balanced',
 };
 
 export const BYAKARAN_PRESETS = [
   { id: 'balanced', label: 'Balanced', description: 'Best mix of recall and precision (default)' },
-  { id: 'high_prec_90', label: 'High precision', description: 'Fewer edits, ~90% precision target' },
-  { id: 'strict_95', label: 'Strict', description: 'Conservative edits, ~95% precision target' },
-  { id: 'ultra_safe_97', label: 'Ultra safe', description: 'Very conservative edits, ~97% precision target' },
-  { id: 'max_safe_98', label: 'Max safe', description: 'Strictest gate, ~98% precision target' },
+  { id: 'high_prec_95', label: 'High Precision', description: 'Conservative edits, ~95% precision target' },
+  { id: 'ultra_safe_97', label: 'Ultra Safe', description: 'Very conservative edits, ~97% precision target' },
+  { id: 'max_recall', label: 'Max Recall', description: 'Catches more subtle errors, higher recall' },
 ];
 
 const BYAKARAN_PRESET_IDS = new Set(BYAKARAN_PRESETS.map((p) => p.id));
+const BYAKARAN_LEGACY_PRESETS = {
+  high_prec_90: 'high_prec_95',
+  strict_95: 'high_prec_95',
+  max_safe_98: 'ultra_safe_97',
+};
 
 export function resolveByakaranPreset(id) {
-  return BYAKARAN_PRESET_IDS.has(id) ? id : BYAKARAN_MODEL.defaultPreset;
+  const mapped = BYAKARAN_LEGACY_PRESETS[id] || id;
+  return BYAKARAN_PRESET_IDS.has(mapped) ? mapped : BYAKARAN_MODEL.defaultPreset;
 }

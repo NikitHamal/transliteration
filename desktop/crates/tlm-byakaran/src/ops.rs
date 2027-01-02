@@ -69,6 +69,28 @@ pub fn softmax_inplace(logits: &mut [f32]) {
     }
 }
 
+/// Numerically stable log-softmax: `out[i] = logits[i] - log(sum_j exp(logits[j]))`.
+pub fn log_softmax(logits: &[f32], out: &mut [f32]) {
+    debug_assert_eq!(logits.len(), out.len());
+    if logits.is_empty() {
+        return;
+    }
+    let max_val = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    if !max_val.is_finite() {
+        let uniform = -(logits.len() as f32).ln();
+        out.fill(uniform);
+        return;
+    }
+    let mut sum_exp = 0.0f32;
+    for &v in logits {
+        sum_exp += (v - max_val).exp();
+    }
+    let lse = max_val + sum_exp.ln();
+    for (o, &v) in out.iter_mut().zip(logits.iter()) {
+        *o = v - lse;
+    }
+}
+
 #[inline]
 pub fn sigmoid(x: f32) -> f32 {
     if x >= 0.0 {
@@ -138,5 +160,12 @@ mod tests {
         let sum: f32 = logits.iter().sum();
         assert!((sum - 1.0).abs() < 1e-6);
         assert!(logits[2] > logits[1] && logits[1] > logits[0]);
+
+        let raw = [1.0f32, 2.0, 3.0];
+        let mut lp = [0.0f32; 3];
+        log_softmax(&raw, &mut lp);
+        for i in 0..3 {
+            assert!((lp[i].exp() - logits[i]).abs() < 1e-6);
+        }
     }
 }

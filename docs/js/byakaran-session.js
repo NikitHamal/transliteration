@@ -82,6 +82,13 @@ export class ByakaranSession {
     return new ByakaranSession(inst, { version: assets.version || BYAKARAN_VERSION });
   }
 
+  formatVersion() {
+    if (!this._inst || typeof this._inst.format_version !== 'function') {
+      return 1;
+    }
+    return Number(this._inst.format_version()) || 1;
+  }
+
   presets() {
     if (!this._presets) {
       try {
@@ -97,6 +104,23 @@ export class ByakaranSession {
     return this._presets.slice();
   }
 
+  _adaptPreset(preset) {
+    const resolved = resolveByakaranPreset(preset);
+    const available = this.presets();
+    if (available.includes(resolved)) return resolved;
+    if (resolved === 'high_prec_95') {
+      if (available.includes('strict_95')) return 'strict_95';
+      if (available.includes('high_prec_90')) return 'high_prec_90';
+    }
+    if (resolved === 'max_recall' && available.includes('balanced')) {
+      return 'balanced';
+    }
+    if (resolved === 'ultra_safe_97' && available.includes('max_safe_98')) {
+      return 'max_safe_98';
+    }
+    return available.includes('balanced') ? 'balanced' : (available[0] || resolved);
+  }
+
   correctText(text, {
     preset = 'balanced',
     maxPasses = 1,
@@ -105,11 +129,13 @@ export class ByakaranSession {
     minSpanErrProb = undefined,
     minEditMargin = undefined,
     maxSpanCopyProb = undefined,
+    sentThreshold = undefined,
+    spanMargin = undefined,
   } = {}) {
     if (!this._inst) {
       throw new Error('Byakaran session has been disposed');
     }
-    const resolvedPreset = resolveByakaranPreset(preset);
+    const resolvedPreset = this._adaptPreset(preset);
     const passes = Math.max(1, Math.min(2, Number(maxPasses) || 1));
     const raw = this._inst.correct_text_json(
       String(text ?? ''),
@@ -120,6 +146,8 @@ export class ByakaranSession {
       minSpanErrProb,
       minEditMargin,
       maxSpanCopyProb,
+      sentThreshold,
+      spanMargin,
     );
     return JSON.parse(raw);
   }
@@ -147,6 +175,8 @@ export async function correctWithFallback({
   minSpanErrProb,
   minEditMargin,
   maxSpanCopyProb,
+  sentThreshold,
+  spanMargin,
 } = {}) {
   const input = String(text ?? '');
   if (!input.trim()) {
@@ -162,6 +192,8 @@ export async function correctWithFallback({
         minSpanErrProb,
         minEditMargin,
         maxSpanCopyProb,
+        sentThreshold,
+        spanMargin,
       });
       const out = typeof res?.text === 'string' ? res.text : input;
       return {

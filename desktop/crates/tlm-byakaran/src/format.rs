@@ -1,8 +1,8 @@
-//! `.byk4` v1 binary format parser and builder for Byakaran v0.1.
+//! `.byk4` v1 and v2 binary format parser and builder for Byakaran v0.1.
 //!
 //! Layout:
 //! - `bytes[0..4]`:   ASCII magic `b"BYK4"`
-//! - `bytes[4..8]`:   `u32` LE `format_version = 1`
+//! - `bytes[4..8]`:   `u32` LE `format_version` (`1` = Seq2Seq, `2` = Span-Only Tagger + Infill)
 //! - `bytes[8..12]`:  `u32` LE `header_len`
 //! - `bytes[12..12+header_len]`: UTF-8 JSON header
 //! - Zero-padding to next 32-byte boundary:
@@ -16,8 +16,12 @@ use std::fmt;
 
 pub const BYK4_MAGIC: &[u8; 4] = b"BYK4";
 pub const BYK4_FORMAT_VERSION: u32 = 1;
+pub const BYK4_FORMAT_VERSION_V2: u32 = 2;
 pub const BYK4_FORMAT_NAME: &str = "byakaran_q4_b128_v1";
+pub const BYK4_FORMAT_NAME_V2: &str = "byakaran_span_q4_b128_v2";
 pub const BYK4_ALIGNMENT: usize = 32;
+pub const DEFAULT_SPAN_MARGIN: f32 = 2.0;
+pub const DEFAULT_MAX_SPAN_TOKENS: usize = 8;
 
 /// Errors returned when parsing or validating a `.byk4` binary file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,12 +47,18 @@ impl fmt::Display for Byk4Error {
             }
             Byk4Error::BadMagic(m) => write!(f, "invalid byk4 magic: {m:?} (expected b\"BYK4\")"),
             Byk4Error::UnsupportedVersion(v) => {
-                write!(f, "unsupported byk4 format_version: {v} (expected {BYK4_FORMAT_VERSION})")
+                write!(
+                    f,
+                    "unsupported byk4 format_version: {v} (expected {BYK4_FORMAT_VERSION} or {BYK4_FORMAT_VERSION_V2})"
+                )
             }
             Byk4Error::InvalidHeaderUtf8(e) => write!(f, "invalid byk4 header UTF-8: {e}"),
             Byk4Error::InvalidHeaderJson(e) => write!(f, "invalid byk4 header JSON: {e}"),
             Byk4Error::UnsupportedFormat(s) => {
-                write!(f, "unsupported byk4 format '{s}' (expected '{BYK4_FORMAT_NAME}')")
+                write!(
+                    f,
+                    "unsupported byk4 format '{s}' (expected '{BYK4_FORMAT_NAME}' or '{BYK4_FORMAT_NAME_V2}')"
+                )
             }
             Byk4Error::TensorOutOfBounds { name, end, file_len } => {
                 write!(f, "tensor '{name}' exceeds file bounds ({end} > {file_len})")
@@ -68,15 +78,21 @@ impl fmt::Display for Byk4Error {
 impl std::error::Error for Byk4Error {}
 
 /// Model architecture hyperparameters stored in the `.byk4` header.
+///
+/// Supports both v1 keys (`d`, `ff`) and v2 keys (`d_model`, `d_ff`, `d_dec_ff`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ByakaranConfig {
     pub vocab_size: usize,
+    #[serde(alias = "d_model")]
     pub d: usize,
     pub n_enc: usize,
     pub n_dec: usize,
     pub n_heads: usize,
     pub n_kv_heads: usize,
+    #[serde(alias = "d_ff")]
     pub ff: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub d_dec_ff: Option<usize>,
     pub max_len: usize,
     pub pad_id: u32,
     pub bos_id: u32,
@@ -116,9 +132,28 @@ impl ByakaranConfig {
     pub const fn kv_dim(&self) -> usize {
         self.n_kv_heads * self.head_dim()
     }
+
+    pub const fn dec_ff(&self) -> usize {
+        match self.d_dec_ff {
+            Some(v) => v,
+            None => self.ff,
+        }
+    }
 }
 
-/// Dual-head error detector gating mode.
+fn default_gate_mode() -> GateMode {
+    GateMode::SentOnly
+}
+
+fn default_emb_quant() -> EmbQuant {
+    EmbQuant::Q8_0
+}
+
+fn default_format_version() -> u32 {
+    BYK4_FORMAT_VERSION
+}
+
+/// Error detector gating mode (v1 Dual-Head and v2 Span-Only Tagger).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GateMode {
     #[serde(rename = "weighted")]
@@ -129,24 +164,49 @@ pub enum GateMode {
     AndDecode,
     #[serde(rename = "or_decode")]
     OrDecode,
+    #[serde(rename = "span_tagger_1pass")]
+    SpanTagger1Pass,
 }
 
-/// Dual-head gate policy (thresholds + mode).
+/// Gate policy (thresholds + mode) for v1 and v2 `.byk4` headers.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GatePolicy {
+    #[serde(default = "default_gate_mode")]
     pub mode: GateMode,
     pub sent_threshold: f32,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_tok_threshold: Option<f32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub weight: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub span_margin: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_span_tokens: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passes: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_preset: Option<String>,
 }
 
 impl GatePolicy {
-    /// Returns `true` if the decoder should run, `false` for early exit.
+    /// Construct a `.byk4` v2 Span-Only gate policy.
+    pub fn span_tagger(sent_threshold: f32, span_margin: f32) -> Self {
+        Self {
+            mode: GateMode::SpanTagger1Pass,
+            sent_threshold,
+            max_tok_threshold: None,
+            weight: None,
+            span_margin: Some(span_margin),
+            max_span_tokens: Some(DEFAULT_MAX_SPAN_TOKENS),
+            passes: Some(1),
+            default_preset: None,
+        }
+    }
+
+    /// Returns `true` if the decoder / tagger should run, `false` for early exit.
     pub fn should_decode(&self, sent_prob: f32, max_tok_prob: f32) -> bool {
         match self.mode {
-            GateMode::SentOnly => sent_prob >= self.sent_threshold,
+            GateMode::SentOnly | GateMode::SpanTagger1Pass => sent_prob >= self.sent_threshold,
             GateMode::AndDecode => {
                 let tok_th = self.max_tok_threshold.unwrap_or(0.0);
                 sent_prob >= self.sent_threshold && max_tok_prob >= tok_th
@@ -187,20 +247,26 @@ pub struct TensorMeta {
     pub name: String,
     pub shape: Vec<usize>,
     pub dtype: DType,
+    #[serde(default)]
     pub block_size: usize,
     pub offset: usize,
     pub nbytes: usize,
 }
 
-/// Parsed JSON header of a `.byk4` v1 file.
+/// Parsed JSON header of a `.byk4` v1 or v2 file.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Byk4Header {
     pub format: String,
+    #[serde(default = "default_format_version")]
+    pub format_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arch: Option<String>,
     pub model_version: String,
     #[serde(default)]
     pub step: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub soup_alpha: Option<f32>,
+    #[serde(default = "default_emb_quant")]
     pub emb_quant: EmbQuant,
     #[serde(default)]
     pub weight_tying: HashMap<String, String>,
@@ -221,7 +287,7 @@ pub struct Byk4File {
 }
 
 impl Byk4File {
-    /// Parse and validate a `.byk4` v1 binary buffer.
+    /// Parse and validate a `.byk4` v1 or v2 binary buffer.
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, Byk4Error> {
         if bytes.len() < 12 {
             return Err(Byk4Error::TooShort { len: bytes.len(), needed: 12 });
@@ -231,7 +297,7 @@ impl Byk4File {
             return Err(Byk4Error::BadMagic(magic));
         }
         let version = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
-        if version != BYK4_FORMAT_VERSION {
+        if version != BYK4_FORMAT_VERSION && version != BYK4_FORMAT_VERSION_V2 {
             return Err(Byk4Error::UnsupportedVersion(version));
         }
         let header_len = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
@@ -241,11 +307,29 @@ impl Byk4File {
         }
         let header_str = std::str::from_utf8(&bytes[12..header_end])
             .map_err(|e| Byk4Error::InvalidHeaderUtf8(e.to_string()))?;
-        let header: Byk4Header = serde_json::from_str(header_str)
+        let mut header: Byk4Header = serde_json::from_str(header_str)
             .map_err(|e| Byk4Error::InvalidHeaderJson(e.to_string()))?;
 
-        if header.format != BYK4_FORMAT_NAME {
+        let expected_format = match version {
+            BYK4_FORMAT_VERSION => BYK4_FORMAT_NAME,
+            BYK4_FORMAT_VERSION_V2 => BYK4_FORMAT_NAME_V2,
+            _ => unreachable!(),
+        };
+        if header.format != expected_format {
             return Err(Byk4Error::UnsupportedFormat(header.format.clone()));
+        }
+        header.format_version = version;
+        if version == BYK4_FORMAT_VERSION_V2 {
+            header.gate_policy.mode = GateMode::SpanTagger1Pass;
+            for preset in header.gate_presets.values_mut() {
+                preset.mode = GateMode::SpanTagger1Pass;
+                if preset.max_span_tokens.is_none() {
+                    preset.max_span_tokens = header.gate_policy.max_span_tokens;
+                }
+                if preset.passes.is_none() {
+                    preset.passes = Some(1);
+                }
+            }
         }
         header.config.validate()?;
 
@@ -255,7 +339,10 @@ impl Byk4File {
         }
 
         let mut index = HashMap::with_capacity(header.tensors.len());
-        for (i, t) in header.tensors.iter().enumerate() {
+        for (i, t) in header.tensors.iter_mut().enumerate() {
+            if t.block_size == 0 {
+                t.block_size = t.dtype.block_size();
+            }
             let end = payload_base_offset
                 .saturating_add(t.offset)
                 .saturating_add(t.nbytes);
@@ -303,8 +390,10 @@ pub const fn align_up(val: usize, align: usize) -> usize {
     val.div_ceil(align) * align
 }
 
-/// Builder for creating valid `.byk4` v1 binary buffers (useful for synthetic tests and tooling).
+/// Builder for creating valid `.byk4` v1 or v2 binary buffers (useful for synthetic tests and tooling).
 pub struct Byk4Builder {
+    format_version: u32,
+    arch: Option<String>,
     model_version: String,
     step: u64,
     emb_quant: EmbQuant,
@@ -316,6 +405,7 @@ pub struct Byk4Builder {
 }
 
 impl Byk4Builder {
+    /// Create a `.byk4` v1 (Seq2Seq) builder.
     pub fn new(
         model_version: impl Into<String>,
         emb_quant: EmbQuant,
@@ -324,9 +414,32 @@ impl Byk4Builder {
         gate_presets: BTreeMap<String, GatePolicy>,
     ) -> Self {
         Self {
+            format_version: BYK4_FORMAT_VERSION,
+            arch: None,
             model_version: model_version.into(),
             step: 0,
             emb_quant,
+            config,
+            gate_policy,
+            gate_presets,
+            tensors: Vec::new(),
+            payload: Vec::new(),
+        }
+    }
+
+    /// Create a `.byk4` v2 (Span-Only Tagger + Local Span Infill) builder.
+    pub fn new_v2(
+        model_version: impl Into<String>,
+        config: ByakaranConfig,
+        gate_policy: GatePolicy,
+        gate_presets: BTreeMap<String, GatePolicy>,
+    ) -> Self {
+        Self {
+            format_version: BYK4_FORMAT_VERSION_V2,
+            arch: Some("ByakaranSpan".to_string()),
+            model_version: model_version.into(),
+            step: 0,
+            emb_quant: EmbQuant::Q8_0,
             config,
             gate_policy,
             gate_presets,
@@ -354,8 +467,16 @@ impl Byk4Builder {
         let mut weight_tying = HashMap::new();
         weight_tying.insert("lm_head.weight".to_string(), "tok_emb.weight".to_string());
 
+        let format = if self.format_version == BYK4_FORMAT_VERSION_V2 {
+            BYK4_FORMAT_NAME_V2.to_string()
+        } else {
+            BYK4_FORMAT_NAME.to_string()
+        };
+
         let header = Byk4Header {
-            format: BYK4_FORMAT_NAME.to_string(),
+            format,
+            format_version: self.format_version,
+            arch: self.arch,
             model_version: self.model_version,
             step: self.step,
             soup_alpha: None,
@@ -372,7 +493,7 @@ impl Byk4Builder {
 
         let mut out = Vec::with_capacity(payload_base + self.payload.len());
         out.extend_from_slice(BYK4_MAGIC);
-        out.extend_from_slice(&BYK4_FORMAT_VERSION.to_le_bytes());
+        out.extend_from_slice(&self.format_version.to_le_bytes());
         out.extend_from_slice(&header_len.to_le_bytes());
         out.extend_from_slice(&header_json);
         out.resize(payload_base, 0);
@@ -396,6 +517,7 @@ mod tests {
             n_heads: 2,
             n_kv_heads: 1,
             ff: 16,
+            d_dec_ff: None,
             max_len: 32,
             pad_id: 0,
             bos_id: 1,
@@ -406,6 +528,10 @@ mod tests {
             sent_threshold: 0.5,
             max_tok_threshold: None,
             weight: Some(0.6),
+            span_margin: None,
+            max_span_tokens: None,
+            passes: None,
+            default_preset: None,
         };
         let mut presets = BTreeMap::new();
         presets.insert("balanced".into(), policy.clone());
@@ -435,9 +561,82 @@ mod tests {
             Err(Byk4Error::BadMagic(_))
         ));
         assert!(matches!(
-            Byk4File::from_bytes(b"BYK4\x02\x00\x00\x00\x00\x00\x00\x00".to_vec()),
-            Err(Byk4Error::UnsupportedVersion(2))
+            Byk4File::from_bytes(b"BYK4\x03\x00\x00\x00\x00\x00\x00\x00".to_vec()),
+            Err(Byk4Error::UnsupportedVersion(3))
         ));
+    }
+
+    #[test]
+    fn byk4_v2_json_schema_with_aliases_and_omitted_optional_fields() {
+        let header_json = serde_json::json!({
+            "format": "byakaran_span_q4_b128_v2",
+            "format_version": 2,
+            "arch": "ByakaranSpan",
+            "model_version": "v0.1",
+            "config": {
+                "vocab_size": 32768,
+                "d_model": 512,
+                "n_enc": 12,
+                "n_dec": 2,
+                "n_heads": 8,
+                "n_kv_heads": 2,
+                "d_ff": 1536,
+                "d_dec_ff": 1536,
+                "max_len": 256,
+                "pad_id": 31745,
+                "bos_id": 31746,
+                "eos_id": 31747,
+                "dropout": 0.05,
+                "arch": "ByakaranSpan",
+                "version": "v0.1"
+            },
+            "tokenizer": {
+                "name": "consica-v11-nepali-32k",
+                "vocab_size": 32768,
+                "pad_id": 31745,
+                "bos_id": 31746,
+                "eos_id": 31747
+            },
+            "weight_tying": {"lm_head.weight": "tok_emb.weight"},
+            "gate_policy": {
+                "mode": "span_tagger_1pass",
+                "default_preset": "balanced",
+                "sent_threshold": 0.7,
+                "span_margin": 2.0,
+                "max_span_tokens": 8,
+                "passes": 1
+            },
+            "gate_presets": {
+                "balanced": {"sent_threshold": 0.7, "span_margin": 2.0},
+                "max_recall": {"sent_threshold": 0.6, "span_margin": 1.5},
+                "high_prec_95": {"sent_threshold": 0.85, "span_margin": 3.0},
+                "ultra_safe_97": {"sent_threshold": 0.92, "span_margin": 4.0}
+            },
+            "tensors": [
+                {"name": "enc_norm.weight", "dtype": "fp16", "shape": [2], "offset": 0, "nbytes": 4}
+            ]
+        });
+        let hbytes = serde_json::to_vec(&header_json).unwrap();
+        let payload_base = align_up(12 + hbytes.len(), BYK4_ALIGNMENT);
+        let mut buf = Vec::with_capacity(payload_base + 4);
+        buf.extend_from_slice(BYK4_MAGIC);
+        buf.extend_from_slice(&2u32.to_le_bytes());
+        buf.extend_from_slice(&(hbytes.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&hbytes);
+        buf.resize(payload_base, 0);
+        buf.extend_from_slice(&quantize_fp16(&[1.0, 2.0]));
+
+        let parsed = Byk4File::from_bytes(buf).expect("parse v2 byk4");
+        assert_eq!(parsed.header.format_version, 2);
+        assert_eq!(parsed.header.format, BYK4_FORMAT_NAME_V2);
+        assert_eq!(parsed.header.model_version, "v0.1");
+        assert_eq!(parsed.header.config.d, 512);
+        assert_eq!(parsed.header.config.ff, 1536);
+        assert_eq!(parsed.header.config.dec_ff(), 1536);
+        assert_eq!(parsed.header.gate_policy.mode, GateMode::SpanTagger1Pass);
+        assert_eq!(parsed.header.gate_presets["high_prec_95"].mode, GateMode::SpanTagger1Pass);
+        assert_eq!(parsed.header.gate_presets["high_prec_95"].span_margin, Some(3.0));
+        assert_eq!(parsed.tensor_meta("enc_norm.weight").unwrap().block_size, 1);
     }
 
     #[test]
@@ -447,6 +646,10 @@ mod tests {
             sent_threshold: 0.7,
             max_tok_threshold: None,
             weight: None,
+            span_margin: None,
+            max_span_tokens: None,
+            passes: None,
+            default_preset: None,
         };
         assert!(!sent_only.should_decode(0.69, 0.99));
         assert!(sent_only.should_decode(0.70, 0.01));
@@ -456,6 +659,10 @@ mod tests {
             sent_threshold: 0.6,
             max_tok_threshold: Some(0.5),
             weight: None,
+            span_margin: None,
+            max_span_tokens: None,
+            passes: None,
+            default_preset: None,
         };
         assert!(!and_dec.should_decode(0.8, 0.4));
         assert!(and_dec.should_decode(0.8, 0.6));
@@ -465,6 +672,10 @@ mod tests {
             sent_threshold: 0.8,
             max_tok_threshold: Some(0.7),
             weight: None,
+            span_margin: None,
+            max_span_tokens: None,
+            passes: None,
+            default_preset: None,
         };
         assert!(!or_dec.should_decode(0.5, 0.5));
         assert!(or_dec.should_decode(0.5, 0.75));
@@ -474,10 +685,18 @@ mod tests {
             sent_threshold: 0.6,
             max_tok_threshold: None,
             weight: Some(0.7),
+            span_margin: None,
+            max_span_tokens: None,
+            passes: None,
+            default_preset: None,
         };
         // 0.7*0.5 + 0.3*0.9 = 0.35 + 0.27 = 0.62 >= 0.6
         assert!(weighted.should_decode(0.5, 0.9));
         // 0.7*0.5 + 0.3*0.5 = 0.50 < 0.6
         assert!(!weighted.should_decode(0.5, 0.5));
+
+        let span = GatePolicy::span_tagger(0.7, 2.0);
+        assert!(!span.should_decode(0.69, 0.0));
+        assert!(span.should_decode(0.70, 0.0));
     }
 }

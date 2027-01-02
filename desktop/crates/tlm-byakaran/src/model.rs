@@ -1,11 +1,18 @@
-//! Byakaran v0.1 Transformer encoder-decoder with Dual-Head Error Detector,
-//! KV-cached greedy decoder, Pointer-Generator copy gate, and optional 2-pass refinement.
+//! Byakaran v0.1 Transformer runtime supporting both:
+//! - `.byk4` v1 (`format_version: 1`): Copy-Gated Seq2Seq with Dual-Head Error Detector and optional 2-pass refinement.
+//! - `.byk4` v2 (`format_version: 2`): Span-Only Encoder Tagger + Local Span Infill Micro-Decoder (1-pass).
 
 use crate::diff_verify::{verify_word_diffs, DiffVerifyOptions, SpanSignals, WordDiffReport};
-use crate::format::{ByakaranConfig, Byk4Error, Byk4File, GateMode, GatePolicy};
-use crate::guard::byakaran_guard;
-use crate::ops::{apply_rope_interleaved, dot_f32, rmsnorm, rope_inv_freq, sigmoid, silu, softmax_inplace};
+use crate::format::{
+    ByakaranConfig, Byk4Error, Byk4File, GateMode, GatePolicy, BYK4_FORMAT_VERSION_V2,
+    DEFAULT_MAX_SPAN_TOKENS, DEFAULT_SPAN_MARGIN,
+};
+use crate::guard::{byakaran_guard, normalize_ne};
+use crate::ops::{
+    apply_rope_interleaved, dot_f32, rmsnorm, rope_inv_freq, sigmoid, silu, softmax_inplace,
+};
 use crate::quant::{dequant_fp16, embed_row, matvec, DType};
+use crate::span::{default_v0_1_span_gate_presets, SpanV2Weights};
 use crate::tokenizer::{BpeTokenizer, DEFAULT_MAX_INPUT_TOKENS};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -26,6 +33,10 @@ pub fn default_v0_1_gate_presets() -> BTreeMap<String, GatePolicy> {
             sent_threshold: 0.35,
             max_tok_threshold: None,
             weight: None,
+            span_margin: None,
+            max_span_tokens: None,
+            passes: None,
+            default_preset: None,
         },
     );
     presets.insert(
@@ -35,6 +46,10 @@ pub fn default_v0_1_gate_presets() -> BTreeMap<String, GatePolicy> {
             sent_threshold: 0.8,
             max_tok_threshold: None,
             weight: None,
+            span_margin: None,
+            max_span_tokens: None,
+            passes: None,
+            default_preset: None,
         },
     );
     presets.insert(
@@ -44,6 +59,10 @@ pub fn default_v0_1_gate_presets() -> BTreeMap<String, GatePolicy> {
             sent_threshold: 0.96,
             max_tok_threshold: Some(0.96),
             weight: Some(0.5),
+            span_margin: None,
+            max_span_tokens: None,
+            passes: None,
+            default_preset: None,
         },
     );
     presets.insert(
@@ -53,6 +72,10 @@ pub fn default_v0_1_gate_presets() -> BTreeMap<String, GatePolicy> {
             sent_threshold: 0.98,
             max_tok_threshold: None,
             weight: None,
+            span_margin: None,
+            max_span_tokens: None,
+            passes: None,
+            default_preset: None,
         },
     );
     presets.insert(
@@ -62,6 +85,10 @@ pub fn default_v0_1_gate_presets() -> BTreeMap<String, GatePolicy> {
             sent_threshold: 0.99,
             max_tok_threshold: Some(0.99),
             weight: Some(0.5),
+            span_margin: None,
+            max_span_tokens: None,
+            passes: None,
+            default_preset: None,
         },
     );
     presets
@@ -70,14 +97,19 @@ pub fn default_v0_1_gate_presets() -> BTreeMap<String, GatePolicy> {
 /// Options controlling Byakaran v0.1 inference.
 #[derive(Debug, Clone)]
 pub struct CorrectionOptions {
-    /// Named gate preset (e.g. `balanced`, `high_prec_90`, `strict_95`, `ultra_safe_97`, `max_safe_98`).
+    /// Named gate preset (v2: `balanced`, `max_recall`, `high_prec_95`, `ultra_safe_97`;
+    /// v1: `balanced`, `high_prec_90`, `strict_95`, `ultra_safe_97`, `max_safe_98`).
     /// When `None`, uses the model header's default `gate_policy`.
     pub preset: Option<String>,
     /// Explicit gate policy override (takes precedence over `preset` when set).
     pub gate_override: Option<GatePolicy>,
-    /// Maximum number of refinement passes (`1` or `2`). Defaults to `1`.
+    /// Optional sentence error probability threshold override (applies to both v1 and v2).
+    pub sent_threshold: Option<f32>,
+    /// Optional per-token log-probability margin override for `.byk4` v2 Span-Only tagger.
+    pub span_margin: Option<f32>,
+    /// Maximum number of refinement passes (`1` or `2`; v2 always runs 1 pass). Defaults to `1`.
     pub max_passes: usize,
-    /// Maximum generated tokens per pass. Defaults to `110`.
+    /// Maximum generated tokens per pass (v1 Seq2Seq). Defaults to `110`.
     pub max_new_tokens: usize,
     /// Whether to apply `byakaran_guard()` in `correct_text`. Defaults to `true`.
     pub apply_guard: bool,
@@ -102,6 +134,8 @@ impl Default for CorrectionOptions {
         Self {
             preset: None,
             gate_override: None,
+            sent_threshold: None,
+            span_margin: None,
             max_passes: 1,
             max_new_tokens: DEFAULT_MAX_NEW_TOKENS,
             apply_guard: true,
@@ -156,46 +190,46 @@ pub type CorrectionResult = TextCorrectionResult;
 
 /// Reference to a quantized 2D weight matrix inside the `.byk4` payload buffer.
 #[derive(Debug, Clone, Copy)]
-struct QuantWeight {
-    offset: usize,
-    nbytes: usize,
-    rows: usize,
-    cols: usize,
-    dtype: DType,
+pub(crate) struct QuantWeight {
+    pub(crate) offset: usize,
+    pub(crate) nbytes: usize,
+    pub(crate) rows: usize,
+    pub(crate) cols: usize,
+    pub(crate) dtype: DType,
 }
 
 impl QuantWeight {
-    fn slice<'a>(&self, file: &'a Byk4File) -> &'a [u8] {
+    pub(crate) fn slice<'a>(&self, file: &'a Byk4File) -> &'a [u8] {
         let start = file.payload_base_offset + self.offset;
         &file.as_bytes()[start..start + self.nbytes]
     }
 }
 
-struct EncLayer {
-    n1: Vec<f32>,
-    q_proj: QuantWeight,
-    k_proj: QuantWeight,
-    v_proj: QuantWeight,
-    o_proj: QuantWeight,
-    n2: Vec<f32>,
-    w12: QuantWeight,
-    w3: QuantWeight,
+pub(crate) struct EncLayer {
+    pub(crate) n1: Vec<f32>,
+    pub(crate) q_proj: QuantWeight,
+    pub(crate) k_proj: QuantWeight,
+    pub(crate) v_proj: QuantWeight,
+    pub(crate) o_proj: QuantWeight,
+    pub(crate) n2: Vec<f32>,
+    pub(crate) w12: QuantWeight,
+    pub(crate) w3: QuantWeight,
 }
 
-struct DecLayer {
-    n1: Vec<f32>,
-    self_q: QuantWeight,
-    self_k: QuantWeight,
-    self_v: QuantWeight,
-    self_o: QuantWeight,
-    n2: Vec<f32>,
-    cross_q: QuantWeight,
-    cross_k: QuantWeight,
-    cross_v: QuantWeight,
-    cross_o: QuantWeight,
-    n3: Vec<f32>,
-    w12: QuantWeight,
-    w3: QuantWeight,
+pub(crate) struct DecLayer {
+    pub(crate) n1: Vec<f32>,
+    pub(crate) self_q: QuantWeight,
+    pub(crate) self_k: QuantWeight,
+    pub(crate) self_v: QuantWeight,
+    pub(crate) self_o: QuantWeight,
+    pub(crate) n2: Vec<f32>,
+    pub(crate) cross_q: QuantWeight,
+    pub(crate) cross_k: QuantWeight,
+    pub(crate) cross_v: QuantWeight,
+    pub(crate) cross_o: QuantWeight,
+    pub(crate) n3: Vec<f32>,
+    pub(crate) w12: QuantWeight,
+    pub(crate) w3: QuantWeight,
 }
 
 struct Fp16Linear {
@@ -220,9 +254,7 @@ impl Fp16Linear {
     }
 }
 
-/// Pure-Rust Byakaran v0.1 runtime loaded from a `.byk4` v1 binary file.
-pub struct ByakaranModel {
-    file: Byk4File,
+struct Seq2SeqV1Weights {
     tok_emb: QuantWeight,
     enc_layers: Vec<EncLayer>,
     enc_norm: Vec<f32>,
@@ -234,10 +266,21 @@ pub struct ByakaranModel {
     copy_q: Fp16Linear,
     copy_k: Fp16Linear,
     copy_gate: Fp16Linear,
+}
+
+enum ModelBackend {
+    Seq2SeqV1(Box<Seq2SeqV1Weights>),
+    SpanV2(Box<SpanV2Weights>),
+}
+
+/// Pure-Rust Byakaran v0.1 runtime loaded from a `.byk4` v1 or v2 binary file.
+pub struct ByakaranModel {
+    file: Byk4File,
+    backend: ModelBackend,
     inv_freq: Vec<f32>,
 }
 
-fn load_quant_weight(
+pub(crate) fn load_quant_weight(
     file: &Byk4File,
     name: &str,
     expected_shape: [usize; 2],
@@ -277,7 +320,11 @@ fn load_quant_weight(
     })
 }
 
-fn load_fp16_vec(file: &Byk4File, name: &str, expected_len: usize) -> Result<Vec<f32>, Byk4Error> {
+pub(crate) fn load_fp16_vec(
+    file: &Byk4File,
+    name: &str,
+    expected_len: usize,
+) -> Result<Vec<f32>, Byk4Error> {
     let (meta, bytes) = file.tensor_bytes(name)?;
     if meta.dtype != DType::Fp16 {
         return Err(Byk4Error::DTypeMismatch {
@@ -358,16 +405,31 @@ fn load_fp16_linear(
 }
 
 impl ByakaranModel {
-    /// Load a Byakaran v0.1 model from raw `.byk4` bytes (native & WASM).
+    /// Load a Byakaran v0.1 model from raw `.byk4` (v1 or v2) bytes (native & WASM).
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, Byk4Error> {
         let file = Byk4File::from_bytes(bytes)?;
-        let cfg = file.header.config.clone();
+        let inv_freq = rope_inv_freq(file.header.config.head_dim());
+
+        let backend = match file.header.format_version {
+            BYK4_FORMAT_VERSION_V2 => ModelBackend::SpanV2(Box::new(SpanV2Weights::load(&file)?)),
+            _ => ModelBackend::Seq2SeqV1(Box::new(Self::load_v1(&file)?)),
+        };
+
+        Ok(Self {
+            file,
+            backend,
+            inv_freq,
+        })
+    }
+
+    fn load_v1(file: &Byk4File) -> Result<Seq2SeqV1Weights, Byk4Error> {
+        let cfg = &file.header.config;
         let d = cfg.d;
         let kv_dim = cfg.kv_dim();
         let ff = cfg.ff;
 
         let tok_emb = load_quant_weight(
-            &file,
+            file,
             "tok_emb.weight",
             [cfg.vocab_size, d],
             Some(file.header.emb_quant.as_dtype()),
@@ -377,23 +439,23 @@ impl ByakaranModel {
         for i in 0..cfg.n_enc {
             let p = format!("enc_layers.{i}");
             enc_layers.push(EncLayer {
-                n1: load_fp16_vec(&file, &format!("{p}.n1.weight"), d)?,
-                q_proj: load_quant_weight(&file, &format!("{p}.attn.q_proj.weight"), [d, d], Some(DType::Q4B128))?,
-                k_proj: load_quant_weight(&file, &format!("{p}.attn.k_proj.weight"), [kv_dim, d], Some(DType::Q4B128))?,
-                v_proj: load_quant_weight(&file, &format!("{p}.attn.v_proj.weight"), [kv_dim, d], Some(DType::Q4B128))?,
-                o_proj: load_quant_weight(&file, &format!("{p}.attn.o_proj.weight"), [d, d], Some(DType::Q4B128))?,
-                n2: load_fp16_vec(&file, &format!("{p}.n2.weight"), d)?,
-                w12: load_quant_weight(&file, &format!("{p}.ffn.w12.weight"), [2 * ff, d], Some(DType::Q4B128))?,
-                w3: load_quant_weight(&file, &format!("{p}.ffn.w3.weight"), [d, ff], Some(DType::Q4B128))?,
+                n1: load_fp16_vec(file, &format!("{p}.n1.weight"), d)?,
+                q_proj: load_quant_weight(file, &format!("{p}.attn.q_proj.weight"), [d, d], Some(DType::Q4B128))?,
+                k_proj: load_quant_weight(file, &format!("{p}.attn.k_proj.weight"), [kv_dim, d], Some(DType::Q4B128))?,
+                v_proj: load_quant_weight(file, &format!("{p}.attn.v_proj.weight"), [kv_dim, d], Some(DType::Q4B128))?,
+                o_proj: load_quant_weight(file, &format!("{p}.attn.o_proj.weight"), [d, d], Some(DType::Q4B128))?,
+                n2: load_fp16_vec(file, &format!("{p}.n2.weight"), d)?,
+                w12: load_quant_weight(file, &format!("{p}.ffn.w12.weight"), [2 * ff, d], Some(DType::Q4B128))?,
+                w3: load_quant_weight(file, &format!("{p}.ffn.w3.weight"), [d, ff], Some(DType::Q4B128))?,
             });
         }
 
-        let enc_norm = load_fp16_vec(&file, "enc_norm.weight", d)?;
-        let tok_err_head = load_fp16_linear(&file, "tok_err_head.weight", Some("tok_err_head.bias"), Some(1), d)?;
-        let sent_err_0 = load_fp16_linear(&file, "sent_err_head.0.weight", Some("sent_err_head.0.bias"), None, 3 * d)?;
+        let enc_norm = load_fp16_vec(file, "enc_norm.weight", d)?;
+        let tok_err_head = load_fp16_linear(file, "tok_err_head.weight", Some("tok_err_head.bias"), Some(1), d)?;
+        let sent_err_0 = load_fp16_linear(file, "sent_err_head.0.weight", Some("sent_err_head.0.bias"), None, 3 * d)?;
         let sent_hidden = sent_err_0.rows;
         let sent_err_2 = load_fp16_linear(
-            &file,
+            file,
             "sent_err_head.2.weight",
             Some("sent_err_head.2.bias"),
             Some(1),
@@ -404,31 +466,28 @@ impl ByakaranModel {
         for i in 0..cfg.n_dec {
             let p = format!("dec_layers.{i}");
             dec_layers.push(DecLayer {
-                n1: load_fp16_vec(&file, &format!("{p}.n1.weight"), d)?,
-                self_q: load_quant_weight(&file, &format!("{p}.self_attn.q_proj.weight"), [d, d], Some(DType::Q4B128))?,
-                self_k: load_quant_weight(&file, &format!("{p}.self_attn.k_proj.weight"), [kv_dim, d], Some(DType::Q4B128))?,
-                self_v: load_quant_weight(&file, &format!("{p}.self_attn.v_proj.weight"), [kv_dim, d], Some(DType::Q4B128))?,
-                self_o: load_quant_weight(&file, &format!("{p}.self_attn.o_proj.weight"), [d, d], Some(DType::Q4B128))?,
-                n2: load_fp16_vec(&file, &format!("{p}.n2.weight"), d)?,
-                cross_q: load_quant_weight(&file, &format!("{p}.cross_attn.q_proj.weight"), [d, d], Some(DType::Q4B128))?,
-                cross_k: load_quant_weight(&file, &format!("{p}.cross_attn.k_proj.weight"), [kv_dim, d], Some(DType::Q4B128))?,
-                cross_v: load_quant_weight(&file, &format!("{p}.cross_attn.v_proj.weight"), [kv_dim, d], Some(DType::Q4B128))?,
-                cross_o: load_quant_weight(&file, &format!("{p}.cross_attn.o_proj.weight"), [d, d], Some(DType::Q4B128))?,
-                n3: load_fp16_vec(&file, &format!("{p}.n3.weight"), d)?,
-                w12: load_quant_weight(&file, &format!("{p}.ffn.w12.weight"), [2 * ff, d], Some(DType::Q4B128))?,
-                w3: load_quant_weight(&file, &format!("{p}.ffn.w3.weight"), [d, ff], Some(DType::Q4B128))?,
+                n1: load_fp16_vec(file, &format!("{p}.n1.weight"), d)?,
+                self_q: load_quant_weight(file, &format!("{p}.self_attn.q_proj.weight"), [d, d], Some(DType::Q4B128))?,
+                self_k: load_quant_weight(file, &format!("{p}.self_attn.k_proj.weight"), [kv_dim, d], Some(DType::Q4B128))?,
+                self_v: load_quant_weight(file, &format!("{p}.self_attn.v_proj.weight"), [kv_dim, d], Some(DType::Q4B128))?,
+                self_o: load_quant_weight(file, &format!("{p}.self_attn.o_proj.weight"), [d, d], Some(DType::Q4B128))?,
+                n2: load_fp16_vec(file, &format!("{p}.n2.weight"), d)?,
+                cross_q: load_quant_weight(file, &format!("{p}.cross_attn.q_proj.weight"), [d, d], Some(DType::Q4B128))?,
+                cross_k: load_quant_weight(file, &format!("{p}.cross_attn.k_proj.weight"), [kv_dim, d], Some(DType::Q4B128))?,
+                cross_v: load_quant_weight(file, &format!("{p}.cross_attn.v_proj.weight"), [kv_dim, d], Some(DType::Q4B128))?,
+                cross_o: load_quant_weight(file, &format!("{p}.cross_attn.o_proj.weight"), [d, d], Some(DType::Q4B128))?,
+                n3: load_fp16_vec(file, &format!("{p}.n3.weight"), d)?,
+                w12: load_quant_weight(file, &format!("{p}.ffn.w12.weight"), [2 * ff, d], Some(DType::Q4B128))?,
+                w3: load_quant_weight(file, &format!("{p}.ffn.w3.weight"), [d, ff], Some(DType::Q4B128))?,
             });
         }
 
-        let dec_norm = load_fp16_vec(&file, "dec_norm.weight", d)?;
-        let copy_q = load_fp16_linear(&file, "copy_q.weight", None, Some(d), d)?;
-        let copy_k = load_fp16_linear(&file, "copy_k.weight", None, Some(d), d)?;
-        let copy_gate = load_fp16_linear(&file, "copy_gate.weight", Some("copy_gate.bias"), Some(1), 2 * d)?;
+        let dec_norm = load_fp16_vec(file, "dec_norm.weight", d)?;
+        let copy_q = load_fp16_linear(file, "copy_q.weight", None, Some(d), d)?;
+        let copy_k = load_fp16_linear(file, "copy_k.weight", None, Some(d), d)?;
+        let copy_gate = load_fp16_linear(file, "copy_gate.weight", Some("copy_gate.bias"), Some(1), 2 * d)?;
 
-        let inv_freq = rope_inv_freq(cfg.head_dim());
-
-        Ok(Self {
-            file,
+        Ok(Seq2SeqV1Weights {
             tok_emb,
             enc_layers,
             enc_norm,
@@ -440,8 +499,12 @@ impl ByakaranModel {
             copy_q,
             copy_k,
             copy_gate,
-            inv_freq,
         })
+    }
+
+    /// Binary container format version (`1` = Seq2Seq, `2` = Span-Only Tagger + Infill).
+    pub fn format_version(&self) -> u32 {
+        self.file.header.format_version
     }
 
     /// Model architecture config.
@@ -469,39 +532,75 @@ impl ByakaranModel {
     /// Precedence:
     /// 1. `opts.gate_override` (if set)
     /// 2. `.byk4` header-embedded `gate_presets[name]` (authoritative when present)
-    /// 3. Built-in Byakaran v0.1 fallback preset (`default_v0_1_gate_presets()`)
+    /// 3. Built-in Byakaran v0.1 fallback preset for the loaded format version
     /// 4. `.byk4` header default `gate_policy` (when `opts.preset` is `None`)
+    ///
+    /// Finally applies `opts.sent_threshold` and `opts.span_margin` overrides if set.
     pub fn resolve_gate_policy(&self, opts: &CorrectionOptions) -> Result<GatePolicy, String> {
-        if let Some(ref ov) = opts.gate_override {
-            return Ok(ov.clone());
-        }
-        if let Some(ref name) = opts.preset {
-            if let Some(policy) = self.file.header.gate_presets.get(name) {
-                return Ok(policy.clone());
-            }
-            let fallbacks = default_v0_1_gate_presets();
-            if let Some(policy) = fallbacks.get(name) {
-                return Ok(policy.clone());
-            }
-            let mut avail: Vec<&str> = self
-                .file
-                .header
-                .gate_presets
-                .keys()
-                .map(String::as_str)
-                .collect();
-            for k in fallbacks.keys() {
-                if !avail.contains(&k.as_str()) {
-                    avail.push(k.as_str());
+        let mut policy = if let Some(ref ov) = opts.gate_override {
+            ov.clone()
+        } else if let Some(ref name) = opts.preset {
+            if let Some(p) = self.file.header.gate_presets.get(name) {
+                p.clone()
+            } else {
+                let fallbacks = if self.format_version() == BYK4_FORMAT_VERSION_V2 {
+                    default_v0_1_span_gate_presets()
+                } else {
+                    default_v0_1_gate_presets()
+                };
+                if let Some(p) = fallbacks.get(name) {
+                    p.clone()
+                } else {
+                    let mut avail: Vec<&str> = self
+                        .file
+                        .header
+                        .gate_presets
+                        .keys()
+                        .map(String::as_str)
+                        .collect();
+                    for k in fallbacks.keys() {
+                        if !avail.contains(&k.as_str()) {
+                            avail.push(k.as_str());
+                        }
+                    }
+                    avail.sort_unstable();
+                    return Err(format!(
+                        "unknown gate preset '{name}' (available: {})",
+                        avail.join(", ")
+                    ));
                 }
             }
-            avail.sort_unstable();
-            return Err(format!(
-                "unknown gate preset '{name}' (available: {})",
-                avail.join(", ")
-            ));
+        } else {
+            self.file.header.gate_policy.clone()
+        };
+
+        if let Some(st) = opts.sent_threshold {
+            policy.sent_threshold = st;
         }
-        Ok(self.file.header.gate_policy.clone())
+        if let Some(sm) = opts.span_margin {
+            policy.span_margin = Some(sm);
+        }
+        if self.format_version() == BYK4_FORMAT_VERSION_V2 {
+            if policy.span_margin.is_none() {
+                policy.span_margin = Some(
+                    self.file
+                        .header
+                        .gate_policy
+                        .span_margin
+                        .unwrap_or(DEFAULT_SPAN_MARGIN),
+                );
+            }
+            if policy.max_span_tokens.is_none() {
+                policy.max_span_tokens = Some(
+                    self.file
+                        .header
+                        .gate_policy
+                        .max_span_tokens
+                        .unwrap_or(DEFAULT_MAX_SPAN_TOKENS),
+                );
+            }
+        }
+        Ok(policy)
     }
 
     /// Wrap content token IDs as `[bos_id] + ids[:110] + [eos_id]`.
@@ -561,33 +660,42 @@ impl ByakaranModel {
             });
         }
 
-        let max_passes = opts.max_passes.clamp(1, 2);
-        let pass1 = self.run_single_pass(wrapped_src_ids, &policy, opts.max_new_tokens);
+        match &self.backend {
+            ModelBackend::SpanV2(span_weights) => {
+                // `.byk4` v2 Span-Only always runs 1 pass.
+                Ok(span_weights.run_single_pass(&self.file, &self.inv_freq, wrapped_src_ids, &policy))
+            }
+            ModelBackend::Seq2SeqV1(v1) => {
+                let max_passes = opts.max_passes.clamp(1, 2);
+                let pass1 = self.run_single_pass_v1(v1, wrapped_src_ids, &policy, opts.max_new_tokens);
 
-        if max_passes >= 2 && !pass1.early_exit {
-            let content_src = self.strip_special_ids(wrapped_src_ids);
-            if pass1.out_ids != content_src && !pass1.out_ids.is_empty() {
-                let pass2_wrapped = self.wrap_ids(&pass1.out_ids);
-                let pass2 = self.run_single_pass(&pass2_wrapped, &policy, opts.max_new_tokens);
-                let (out_ids, step_p_copy, step_top1_margin) = if pass2.early_exit {
-                    (pass1.out_ids, pass1.step_p_copy, pass1.step_top1_margin)
-                } else {
-                    (pass2.out_ids, pass2.step_p_copy, pass2.step_top1_margin)
-                };
-                return Ok(IdCorrectionResult {
-                    out_ids,
-                    sent_prob: pass1.sent_prob,
-                    max_tok_prob: pass1.max_tok_prob,
-                    tok_err_probs: pass1.tok_err_probs,
-                    step_p_copy,
-                    step_top1_margin,
-                    early_exit: false,
-                    passes: 2,
-                });
+                if max_passes >= 2 && !pass1.early_exit {
+                    let content_src = self.strip_special_ids(wrapped_src_ids);
+                    if pass1.out_ids != content_src && !pass1.out_ids.is_empty() {
+                        let pass2_wrapped = self.wrap_ids(&pass1.out_ids);
+                        let pass2 =
+                            self.run_single_pass_v1(v1, &pass2_wrapped, &policy, opts.max_new_tokens);
+                        let (out_ids, step_p_copy, step_top1_margin) = if pass2.early_exit {
+                            (pass1.out_ids, pass1.step_p_copy, pass1.step_top1_margin)
+                        } else {
+                            (pass2.out_ids, pass2.step_p_copy, pass2.step_top1_margin)
+                        };
+                        return Ok(IdCorrectionResult {
+                            out_ids,
+                            sent_prob: pass1.sent_prob,
+                            max_tok_prob: pass1.max_tok_prob,
+                            tok_err_probs: pass1.tok_err_probs,
+                            step_p_copy,
+                            step_top1_margin,
+                            early_exit: false,
+                            passes: 2,
+                        });
+                    }
+                }
+
+                Ok(pass1)
             }
         }
-
-        Ok(pass1)
     }
 
     /// Run Byakaran v0.1 correction on UTF-8 Nepali text using a `BpeTokenizer`.
@@ -598,11 +706,21 @@ impl ByakaranModel {
         opts: &CorrectionOptions,
     ) -> Result<TextCorrectionResult, String> {
         let cfg = self.config();
-        let src_ids = tokenizer.encode_wrapped(text, cfg.bos_id, cfg.eos_id, DEFAULT_MAX_INPUT_TOKENS);
+        let is_v2 = self.format_version() == BYK4_FORMAT_VERSION_V2;
+        let enc_input = if is_v2 {
+            normalize_ne(text)
+        } else {
+            text.to_string()
+        };
+        let src_ids =
+            tokenizer.encode_wrapped(&enc_input, cfg.bos_id, cfg.eos_id, DEFAULT_MAX_INPUT_TOKENS);
         let res = self.correct_wrapped_ids(&src_ids, opts)?;
         let (decoded, dst_token_spans) = if res.early_exit {
             // Preserve original text on early exit (then optionally run diff verify + guard)
             (text.to_string(), Vec::new())
+        } else if is_v2 {
+            let (raw_dec, spans) = tokenizer.decode_with_spans(&res.out_ids, true);
+            (normalize_ne(&raw_dec), spans)
         } else {
             tokenizer.decode_with_spans(&res.out_ids, true)
         };
@@ -656,14 +774,15 @@ impl ByakaranModel {
         })
     }
 
-    fn run_single_pass(
+    fn run_single_pass_v1(
         &self,
+        v1: &Seq2SeqV1Weights,
         src_ids: &[u32],
         policy: &GatePolicy,
         max_new_tokens: usize,
     ) -> IdCorrectionResult {
-        let enc_out = self.encode(src_ids);
-        let (sent_prob, max_tok_prob, tok_err_probs) = self.detect_errors(src_ids, &enc_out);
+        let enc_out = self.encode_v1(v1, src_ids);
+        let (sent_prob, max_tok_prob, tok_err_probs) = self.detect_errors_v1(v1, src_ids, &enc_out);
 
         if !policy.should_decode(sent_prob, max_tok_prob) {
             return IdCorrectionResult {
@@ -679,7 +798,7 @@ impl ByakaranModel {
         }
 
         let (out_ids, step_p_copy, step_top1_margin) =
-            self.decode_greedy(src_ids, &enc_out, max_new_tokens);
+            self.decode_greedy_v1(v1, src_ids, &enc_out, max_new_tokens);
         IdCorrectionResult {
             out_ids,
             sent_prob,
@@ -698,19 +817,19 @@ impl ByakaranModel {
     }
 
     #[inline]
-    fn lookup_emb(&self, token_id: u32, out: &mut [f32]) {
-        let idx = (token_id as usize).min(self.tok_emb.rows.saturating_sub(1));
+    fn lookup_emb_v1(&self, v1: &Seq2SeqV1Weights, token_id: u32, out: &mut [f32]) {
+        let idx = (token_id as usize).min(v1.tok_emb.rows.saturating_sub(1));
         embed_row(
-            self.tok_emb.slice(&self.file),
-            self.tok_emb.dtype,
+            v1.tok_emb.slice(&self.file),
+            v1.tok_emb.dtype,
             idx,
-            self.tok_emb.cols,
+            v1.tok_emb.cols,
             out,
         );
     }
 
-    /// Run the full encoder stack and return flattened `[Ts, d]` `enc_out`.
-    fn encode(&self, src_ids: &[u32]) -> Vec<f32> {
+    /// Run the full v1 encoder stack and return flattened `[Ts, d]` `enc_out`.
+    fn encode_v1(&self, v1: &Seq2SeqV1Weights, src_ids: &[u32]) -> Vec<f32> {
         let cfg = self.config();
         let ts = src_ids.len();
         let d = cfg.d;
@@ -724,7 +843,7 @@ impl ByakaranModel {
 
         let mut x = vec![0.0f32; ts * d];
         for (t, &id) in src_ids.iter().enumerate() {
-            self.lookup_emb(id, &mut x[t * d..(t + 1) * d]);
+            self.lookup_emb_v1(v1, id, &mut x[t * d..(t + 1) * d]);
         }
 
         let mut norm_buf = vec![0.0f32; ts * d];
@@ -737,7 +856,7 @@ impl ByakaranModel {
         let mut w12_out = vec![0.0f32; 2 * ff];
         let mut swiglu_buf = vec![0.0f32; ff];
 
-        for layer in &self.enc_layers {
+        for layer in &v1.enc_layers {
             // 1. Pre-norm + QKV projections + RoPE
             for t in 0..ts {
                 rmsnorm(&x[t * d..(t + 1) * d], &layer.n1, &mut norm_buf[t * d..(t + 1) * d]);
@@ -810,13 +929,13 @@ impl ByakaranModel {
 
         // Final encoder RMSNorm
         for t in 0..ts {
-            rmsnorm(&x[t * d..(t + 1) * d], &self.enc_norm, &mut norm_buf[t * d..(t + 1) * d]);
+            rmsnorm(&x[t * d..(t + 1) * d], &v1.enc_norm, &mut norm_buf[t * d..(t + 1) * d]);
         }
         norm_buf
     }
 
     /// Dual-head error detector returning `(sent_prob, max_tok_prob, content_tok_err_probs)`.
-    fn detect_errors(&self, src_ids: &[u32], enc_out: &[f32]) -> (f32, f32, Vec<f32>) {
+    fn detect_errors_v1(&self, v1: &Seq2SeqV1Weights, src_ids: &[u32], enc_out: &[f32]) -> (f32, f32, Vec<f32>) {
         let cfg = self.config();
         let ts = src_ids.len();
         let d = cfg.d;
@@ -829,7 +948,7 @@ impl ByakaranModel {
 
         for (t, &id) in src_ids.iter().enumerate() {
             let h = &enc_out[t * d..(t + 1) * d];
-            self.tok_err_head.matvec(h, &mut single);
+            v1.tok_err_head.matvec(h, &mut single);
             let logit = single[0];
             tok_logits.push(logit);
 
@@ -882,13 +1001,13 @@ impl ByakaranModel {
         concat.extend_from_slice(&max_pool);
         concat.extend_from_slice(&err_pool);
 
-        let mut hidden = vec![0.0f32; self.sent_err_0.rows];
-        self.sent_err_0.matvec(&concat, &mut hidden);
+        let mut hidden = vec![0.0f32; v1.sent_err_0.rows];
+        v1.sent_err_0.matvec(&concat, &mut hidden);
         for v in &mut hidden {
             *v = silu(*v);
         }
         let mut sent_logit = [0.0f32; 1];
-        self.sent_err_2.matvec(&hidden, &mut sent_logit);
+        v1.sent_err_2.matvec(&hidden, &mut sent_logit);
         let sent_prob = sigmoid(sent_logit[0]);
 
         (sent_prob, max_tok_prob, tok_err_probs)
@@ -896,8 +1015,9 @@ impl ByakaranModel {
 
     /// KV-cached greedy decoder with Pointer-Generator copy gate in `f32`.
     /// Returns `(out_ids, step_p_copy, step_top1_margin)`.
-    fn decode_greedy(
+    fn decode_greedy_v1(
         &self,
+        v1: &Seq2SeqV1Weights,
         src_ids: &[u32],
         enc_out: &[f32],
         max_new_tokens: usize,
@@ -918,14 +1038,14 @@ impl ByakaranModel {
         // 1. Precompute copy_k_proj = copy_k(enc_out) [Ts, d]
         let mut copy_k_proj = vec![0.0f32; ts * d];
         for s in 0..ts {
-            self.copy_k
+            v1.copy_k
                 .matvec(&enc_out[s * d..(s + 1) * d], &mut copy_k_proj[s * d..(s + 1) * d]);
         }
 
         // 2. Precompute cross-attention K/V caches for each decoder layer [Ts, kv_dim]
         let mut cross_k_cache: Vec<Vec<f32>> = Vec::with_capacity(cfg.n_dec);
         let mut cross_v_cache: Vec<Vec<f32>> = Vec::with_capacity(cfg.n_dec);
-        for layer in &self.dec_layers {
+        for layer in &v1.dec_layers {
             let mut ck = vec![0.0f32; ts * kv_dim];
             let mut cv = vec![0.0f32; ts * kv_dim];
             for s in 0..ts {
@@ -973,9 +1093,9 @@ impl ByakaranModel {
         let mut cur_tok = cfg.bos_id;
 
         for step in 0..cap_steps {
-            self.lookup_emb(cur_tok, &mut x);
+            self.lookup_emb_v1(v1, cur_tok, &mut x);
 
-            for (l_idx, layer) in self.dec_layers.iter().enumerate() {
+            for (l_idx, layer) in v1.dec_layers.iter().enumerate() {
                 // (a) Causal self-attention with RoPE at pos = step
                 rmsnorm(&x, &layer.n1, &mut norm_buf);
                 self.matvec_q(layer.self_q, &norm_buf, &mut q);
@@ -1072,15 +1192,15 @@ impl ByakaranModel {
             }
 
             // Final decoder RMSNorm
-            rmsnorm(&x, &self.dec_norm, &mut y_norm);
+            rmsnorm(&x, &v1.dec_norm, &mut y_norm);
 
             // Pointer-Generator Copy Gate in f32:
             // 1. gen_logits = y_norm @ tok_emb.T (direct quantized matvec) -> p_gen = softmax(gen_logits)
-            self.matvec_q(self.tok_emb, &y_norm, &mut p_final);
+            self.matvec_q(v1.tok_emb, &y_norm, &mut p_final);
             softmax_inplace(&mut p_final);
 
             // 2. cq = copy_q(y_norm); scores = (cq @ copy_k_proj.T) / sqrt(d); copy_attn = softmax(scores)
-            self.copy_q.matvec(&y_norm, &mut cq);
+            v1.copy_q.matvec(&y_norm, &mut cq);
             for s in 0..ts {
                 if src_ids[s] == cfg.pad_id {
                     copy_scores[s] = f32::NEG_INFINITY;
@@ -1102,7 +1222,7 @@ impl ByakaranModel {
             // 4. p_copy = sigmoid(copy_gate(concat(y_norm, copy_ctx)))
             gate_in[..d].copy_from_slice(&y_norm);
             gate_in[d..].copy_from_slice(&copy_ctx);
-            self.copy_gate.matvec(&gate_in, &mut gate_out);
+            v1.copy_gate.matvec(&gate_in, &mut gate_out);
             let p_copy = sigmoid(gate_out[0]);
 
             // 5. p_final = (1 - p_copy) * p_gen; p_final[src_ids[s]] += p_copy * copy_attn[s]
@@ -1165,6 +1285,7 @@ mod tests {
             n_heads: 2,
             n_kv_heads: 1,
             ff: 16,
+            d_dec_ff: None,
             max_len: 32,
             pad_id: 0,
             bos_id: 1,
@@ -1180,6 +1301,10 @@ mod tests {
             sent_threshold: 0.5,
             max_tok_threshold: None,
             weight: Some(0.5),
+            span_margin: None,
+            max_span_tokens: None,
+            passes: None,
+            default_preset: None,
         };
         let mut presets = BTreeMap::new();
         presets.insert("balanced".into(), default_policy.clone());
@@ -1190,6 +1315,10 @@ mod tests {
                 sent_threshold: 0.95,
                 max_tok_threshold: Some(0.9),
                 weight: None,
+                span_margin: None,
+                max_span_tokens: None,
+                passes: None,
+                default_preset: None,
             },
         );
 
@@ -1321,6 +1450,10 @@ mod tests {
                 sent_threshold: 0.35,
                 max_tok_threshold: None,
                 weight: None,
+                span_margin: None,
+                max_span_tokens: None,
+                passes: None,
+                default_preset: None,
             }
         );
         assert_eq!(
@@ -1330,6 +1463,10 @@ mod tests {
                 sent_threshold: 0.8,
                 max_tok_threshold: None,
                 weight: None,
+                span_margin: None,
+                max_span_tokens: None,
+                passes: None,
+                default_preset: None,
             }
         );
         assert_eq!(
@@ -1339,6 +1476,10 @@ mod tests {
                 sent_threshold: 0.96,
                 max_tok_threshold: Some(0.96),
                 weight: Some(0.5),
+                span_margin: None,
+                max_span_tokens: None,
+                passes: None,
+                default_preset: None,
             }
         );
         assert_eq!(
@@ -1348,6 +1489,10 @@ mod tests {
                 sent_threshold: 0.98,
                 max_tok_threshold: None,
                 weight: None,
+                span_margin: None,
+                max_span_tokens: None,
+                passes: None,
+                default_preset: None,
             }
         );
         assert_eq!(
@@ -1357,6 +1502,10 @@ mod tests {
                 sent_threshold: 0.99,
                 max_tok_threshold: Some(0.99),
                 weight: Some(0.5),
+                span_margin: None,
+                max_span_tokens: None,
+                passes: None,
+                default_preset: None,
             }
         );
 

@@ -11,7 +11,7 @@ fn usage() {
 
 fn byakaran_usage() {
     eprintln!(
-        "tlm byakaran (Byakaran {})\n\nusage:\n  tlm byakaran [OPTIONS] [TEXT...]\n\noptions:\n  --model <path>             Path to .byk4 model (or BYAKARAN_MODEL_PATH)\n  --tokenizer <path>         Path to Consica-v11 tokenizer.json (or BYAKARAN_TOKENIZER_PATH)\n  --preset <name>            Gate preset (balanced, high_prec_90, strict_95, ultra_safe_97, max_safe_98)\n  --max-passes <1|2>         Number of refinement passes (default: 1)\n  --no-guard                 Disable zero-FP byakaran_guard() post-processor\n  --no-diff-verify           Disable word-level diff verification & protected-span guard\n  --min-span-err-prob <f32>  Revert edited spans whose max source token error prob is below threshold\n  --min-edit-margin <f32>    Revert edited spans whose mean decoded top1-top2 margin is below threshold\n  --max-span-copy-prob <f32> Revert edited spans whose mean decoded copy-gate prob exceeds threshold\n  --json                     Emit JSON result per line (includes diff_report)\n  --bench                    Print timing and throughput benchmark summary to stderr\n  -h, --help                 Show this help message\n\nReads positional text arguments or stdin line by line.",
+        "tlm byakaran (Byakaran {})\n\nusage:\n  tlm byakaran [OPTIONS] [TEXT...]\n\noptions:\n  --model <path>             Path to .byk4 model (or BYAKARAN_MODEL_PATH)\n  --tokenizer <path>         Path to Consica-v11 tokenizer.json (or BYAKARAN_TOKENIZER_PATH)\n  --preset <name>            Gate preset (balanced, max_recall, high_prec_95, ultra_safe_97; legacy: high_prec_90, strict_95, max_safe_98)\n  --sent-threshold <f32>     Override sentence error probability gate threshold\n  --span-margin <f32>        Override per-token span tagger log-probability margin\n  --max-passes <1|2>         Number of refinement passes (default: 1)\n  --no-guard                 Disable zero-FP byakaran_guard() post-processor\n  --no-diff-verify           Disable word-level diff verification & protected-span guard\n  --min-span-err-prob <f32>  Revert edited spans whose max source token error prob is below threshold\n  --min-edit-margin <f32>    Revert edited spans whose mean decoded top1-top2 margin is below threshold\n  --max-span-copy-prob <f32> Revert edited spans whose mean decoded copy-gate prob exceeds threshold\n  --json                     Emit JSON result per line (includes diff_report)\n  --bench                    Print timing and throughput benchmark summary to stderr\n  -h, --help                 Show this help message\n\nReads positional text arguments or stdin line by line.",
         tlm_byakaran::BYAKARAN_VERSION
     );
 }
@@ -20,6 +20,8 @@ fn run_byakaran(args: &[String]) {
     let mut model_path: Option<String> = std::env::var("BYAKARAN_MODEL_PATH").ok();
     let mut tokenizer_path: Option<String> = std::env::var("BYAKARAN_TOKENIZER_PATH").ok();
     let mut preset: Option<String> = None;
+    let mut sent_threshold: Option<f32> = None;
+    let mut span_margin: Option<f32> = None;
     let mut max_passes: usize = 1;
     let mut apply_guard = true;
     let mut verify_word_diffs = true;
@@ -48,6 +50,14 @@ fn run_byakaran(args: &[String]) {
             "--preset" => {
                 i += 1;
                 preset = args.get(i).cloned();
+            }
+            "--sent-threshold" => {
+                i += 1;
+                sent_threshold = args.get(i).and_then(|s| s.parse::<f32>().ok());
+            }
+            "--span-margin" => {
+                i += 1;
+                span_margin = args.get(i).and_then(|s| s.parse::<f32>().ok());
             }
             "--max-passes" => {
                 i += 1;
@@ -110,6 +120,8 @@ fn run_byakaran(args: &[String]) {
 
     let opts = tlm_byakaran::CorrectionOptions {
         preset,
+        sent_threshold,
+        span_margin,
         max_passes,
         apply_guard,
         verify_word_diffs,

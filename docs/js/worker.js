@@ -112,6 +112,7 @@ const scheduler = createJobQueue({
           ready: Boolean(byakaranSession),
           loading: byakaranLoading,
           version: BYAKARAN_VERSION,
+          formatVersion: byakaranSession ? byakaranSession.formatVersion() : null,
           presets: byakaranSession ? byakaranSession.presets() : BYAKARAN_PRESETS.map((p) => p.id),
         },
       });
@@ -123,6 +124,7 @@ const scheduler = createJobQueue({
           result: {
             ready: true,
             version: byakaranSession.version,
+            formatVersion: byakaranSession.formatVersion(),
             presets: byakaranSession.presets(),
           },
         });
@@ -151,6 +153,7 @@ const scheduler = createJobQueue({
           result: {
             ready: true,
             version: byakaranSession.version,
+            formatVersion: byakaranSession.formatVersion(),
             presets: byakaranSession.presets(),
           },
         });
@@ -171,6 +174,8 @@ const scheduler = createJobQueue({
         maxPasses: job.maxPasses,
         applyGuard: job.applyGuard !== false,
         verifyWordDiffs: job.verifyWordDiffs !== false,
+        sentThreshold: job.sentThreshold,
+        spanMargin: job.spanMargin,
       });
       self.postMessage({ type: 'res', id: job.id, result: res });
     } else if (!engine) {
