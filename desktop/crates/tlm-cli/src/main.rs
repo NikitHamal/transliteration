@@ -4,7 +4,7 @@ use tlm_core::Engine;
 
 fn usage() {
     eprintln!(
-        "tlm {}\n\nusage:\n  tlm convert <text>            convert text\n  tlm suggest <word>            list candidates\n  tlm eval <file.tsv>           roman<TAB>expected, prints top-1 / top-5\n  tlm dump <file>               one roman word per line, prints the top 5 candidates (tab separated)\n  tlm fix|formal|summary        writing tools on Devanagari text from the arguments or stdin\n  tlm byakaran [opts]           Byakaran v0.1 Nepali grammar & spelling runtime (.byk4)\n  tlm preeti-to-unicode [text]  convert Preeti text to Unicode (arguments or stdin)\n  tlm unicode-to-preeti [text]  convert Unicode text to Preeti (arguments or stdin)\n  echo text | tlm               convert stdin line by line",
+        "tlm {}\n\nusage:\n  tlm convert <text>            convert text\n  tlm suggest <word>            list candidates\n  tlm eval <file.tsv>           roman<TAB>expected, prints top-1 / top-5\n  tlm dump <file>               one roman word per line, prints the top 5 candidates (tab separated)\n  tlm fix|formal|summary        writing tools on Devanagari text from the arguments or stdin\n  tlm byakaran [opts]           Byakaran v0.1 Nepali grammar & spelling runtime (.byk4)\n  tlm pack <data-dir>           pre-compile lex_ne.tlxb + subword_lm.clm1 for fast cold start\n  tlm bench [opts]              benchmark cold start, ms/word, homograph suite, and Byakaran\n  tlm preeti-to-unicode [text]  convert Preeti text to Unicode (arguments or stdin)\n  tlm unicode-to-preeti [text]  convert Unicode text to Preeti (arguments or stdin)\n  echo text | tlm               convert stdin line by line",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -192,10 +192,172 @@ fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> 
     })
 }
 
+
+fn run_pack(args: &[String]) {
+    let dir = args
+        .first()
+        .cloned()
+        .or_else(|| std::env::var("TLM_DATA").ok())
+        .unwrap_or_else(|| "data".to_string());
+    let p = std::path::Path::new(&dir);
+    let t0 = Instant::now();
+    match Engine::pack_dir(p) {
+        Ok((tlxb, clm1)) => {
+            println!(
+                "Packed {} in {:.1}ms: lex_ne.tlxb ({:.2} MB), subword_lm.clm1 ({:.2} MB)",
+                p.display(),
+                t0.elapsed().as_secs_f64() * 1000.0,
+                tlxb as f64 / 1_048_576.0,
+                clm1 as f64 / 1_048_576.0
+            );
+        }
+        Err(e) => {
+            eprintln!("error packing '{}': {e}", p.display());
+            std::process::exit(1);
+        }
+    }
+}
+
+fn run_bench(args: &[String]) {
+    let mut data_dir: Option<String> = std::env::var("TLM_DATA").ok();
+    let mut iters: usize = 100;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--data" => {
+                i += 1;
+                data_dir = args.get(i).cloned();
+            }
+            "--iters" => {
+                i += 1;
+                iters = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(100).max(1);
+            }
+            other if !other.starts_with('-') && data_dir.is_none() => {
+                data_dir = Some(other.to_string());
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    let t_load = Instant::now();
+    let engine = if let Some(ref d) = data_dir {
+        Engine::load_dir(std::path::Path::new(d)).unwrap_or_else(|e| {
+            eprintln!("error loading '{d}': {e}");
+            std::process::exit(1);
+        })
+    } else {
+        Engine::bundled()
+    };
+    let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
+
+    let words: &[&str] = &[
+        "namaste", "nepal", "kathmandu", "bholi", "airport", "jana", "parxa", "chiso", "pani",
+        "khana", "man", "lagyo", "ghar", "kam", "xa", "malai", "timi", "kata", "lageko", "hami",
+        "pokhara", "uniharu", "aaye", "paisa", "vayo", "usle", "kitab", "padhna", "bidyarthi",
+        "tapai", "ramro", "sathi", "kura", "garna", "din", "raat", "samaya", "desh", "bhasa",
+        "sarkar", "bikas", "shiksha", "swasthya", "jindagi", "maya", "khusi", "dukha", "aaja",
+        "hijo", "parsi", "bihana", "beluka", "kati", "kina", "kasari", "kahile", "sabai", "dherai",
+        "thorai", "thulo",
+    ];
+
+    // 1. Uncached cold-word pass (every word seen once, zero cache hits)
+    let mut cold_us: Vec<f64> = Vec::with_capacity(words.len());
+    let t_cold = Instant::now();
+    for &w in words {
+        let tw = Instant::now();
+        let _ = engine.suggest(w, 5);
+        cold_us.push(tw.elapsed().as_secs_f64() * 1_000_000.0);
+    }
+    let cold_total_ms = t_cold.elapsed().as_secs_f64() * 1000.0;
+    cold_us.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let cn = cold_us.len();
+    let cold_mean_ms = cold_total_ms / (cn as f64);
+    let cold_p50_ms = cold_us[cn / 2] / 1000.0;
+    let cold_p95_ms = cold_us[(cn * 95) / 100] / 1000.0;
+    let cold_p99_ms = cold_us[(cn * 99) / 100] / 1000.0;
+
+    // 2. Warm cached pass
+    let mut per_word_us: Vec<f64> = Vec::with_capacity(words.len() * iters);
+    let t_all = Instant::now();
+    for _ in 0..iters {
+        for &w in words {
+            let tw = Instant::now();
+            let _ = engine.suggest(w, 5);
+            per_word_us.push(tw.elapsed().as_secs_f64() * 1_000_000.0);
+        }
+    }
+    let total_ms = t_all.elapsed().as_secs_f64() * 1000.0;
+    per_word_us.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let n = per_word_us.len();
+    let mean_ms = total_ms / (n as f64);
+    let p50_ms = per_word_us[n / 2] / 1000.0;
+
+    let homographs: &[(&str, &str)] = &[
+        ("bholi airport jana parxa", "जान"),
+        ("chiso pani khana man lagyo", "चिसो पानी"),
+        ("ghar ma kam xa", "काम"),
+        ("paisa kam vayo", "पैसा कम"),
+        ("malai pani jana man xa", "पनि जान"),
+        ("tato pani dinu na", "तातो पानी"),
+        ("ek glass pani dinus", "ग्लास पानी"),
+        ("uniharu ghar aaye", "आए"),
+        ("ma ghar aaye", "आएँ"),
+        ("timi kata jana lageko", "कता जान"),
+        ("ramro katha sunau", "कथा"),
+        ("kti ko nam k ho", "केटी"),
+        ("5 jana manxe aaye", "जना"),
+        ("yo kta ho", "केटा"),
+    ];
+    let mut h_pass = 0usize;
+    for &(inp, expect_sub) in homographs {
+        let out = engine.convert_text(inp);
+        if out.contains(expect_sub) {
+            h_pass += 1;
+        } else {
+            eprintln!("  [MISS] {inp:?} -> {out:?} (expected substring {expect_sub:?})");
+        }
+    }
+
+    let t_sent = Instant::now();
+    let sent_iters = iters.min(50);
+    let mut sent_words = 0usize;
+    for _ in 0..sent_iters {
+        for &(inp, _) in homographs {
+            let _ = engine.convert_text(inp);
+            sent_words += inp.split_whitespace().count();
+        }
+    }
+    let sent_total_ms = t_sent.elapsed().as_secs_f64() * 1000.0;
+    let sent_ms_per_word = sent_total_ms / (sent_words.max(1) as f64);
+
+    println!("=== tlm-core benchmark ===");
+    println!("  cold_load_ms     : {load_ms:.2} ms ({} words)", engine.word_count());
+    println!(
+        "  uncached_suggest : mean={cold_mean_ms:.4} ms/word | p50={cold_p50_ms:.4} ms | p95={cold_p95_ms:.4} ms | p99={cold_p99_ms:.4} ms ({cn} unique words)"
+    );
+    println!(
+        "  cached_suggest   : mean={mean_ms:.4} ms/word | p50={p50_ms:.4} ms ({n} lookups, {:.0} words/sec)",
+        (n as f64) / (total_ms / 1000.0)
+    );
+    println!(
+        "  convert_text     : {sent_ms_per_word:.4} ms/word with contextual reranker + padayog ({sent_words} words)"
+    );
+    println!("  homographs       : {h_pass}/{} passed", homographs.len());
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("byakaran") {
         run_byakaran(&args[1..]);
+        return;
+    }
+    if args.first().map(String::as_str) == Some("pack") {
+        run_pack(&args[1..]);
+        return;
+    }
+    if args.first().map(String::as_str) == Some("bench") {
+        run_bench(&args[1..]);
         return;
     }
     if let Some(cmd @ ("preeti-to-unicode" | "unicode-to-preeti")) = args.first().map(String::as_str) {

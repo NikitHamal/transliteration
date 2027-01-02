@@ -446,6 +446,156 @@ impl CompactLM {
         Self { n_total, n_bi, discount, suf, words, offs, index, unigrams, bigrams, by_prev: OnceLock::new() }
     }
 
+    /// Serialize this `CompactLM` into a flat binary `CLM1` v1 image for sub-2ms cold loads.
+    pub fn to_clm1_bytes(&self) -> Vec<u8> {
+        let words_b = self.words.as_bytes();
+        let suf_bytes: usize = self.suf.iter().map(|(s, _, _)| 4 + s.len() + 4 + 8).sum();
+        let total = 56
+            + suf_bytes
+            + words_b.len()
+            + self.offs.len() * 4
+            + self.index.len() * 8
+            + self.unigrams.len() * 24
+            + self.bigrams.len() * 16;
+        let mut out = Vec::with_capacity(total);
+        out.extend_from_slice(b"CLM1");
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&self.n_total.to_le_bytes());
+        out.extend_from_slice(&self.n_bi.to_le_bytes());
+        out.extend_from_slice(&self.discount.to_le_bytes());
+        out.extend_from_slice(&(self.suf.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(words_b.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(self.offs.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(self.index.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(self.unigrams.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(self.bigrams.len() as u32).to_le_bytes());
+        for (s, cc, lp) in &self.suf {
+            let sb = s.as_bytes();
+            out.extend_from_slice(&(sb.len() as u32).to_le_bytes());
+            out.extend_from_slice(sb);
+            out.extend_from_slice(&(*cc as u32).to_le_bytes());
+            out.extend_from_slice(&lp.to_le_bytes());
+        }
+        out.extend_from_slice(words_b);
+        for &v in &self.offs {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        for &(a, b) in &self.index {
+            out.extend_from_slice(&a.to_le_bytes());
+            out.extend_from_slice(&b.to_le_bytes());
+        }
+        for &(a, b, c) in &self.unigrams {
+            out.extend_from_slice(&a.to_le_bytes());
+            out.extend_from_slice(&b.to_le_bytes());
+            out.extend_from_slice(&c.to_le_bytes());
+        }
+        for &(k, v) in &self.bigrams {
+            out.extend_from_slice(&k.to_le_bytes());
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out
+    }
+
+    /// Load a pre-indexed `CLM1` v1 binary language model without TSV parsing or re-hashing.
+    pub fn from_clm1_bytes(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() < 56 || &bytes[0..4] != b"CLM1" {
+            return Err("invalid CLM1 magic".into());
+        }
+        let ru32 = |o: usize| u32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]);
+        let rf64 = |o: usize| f64::from_le_bytes(bytes[o..o + 8].try_into().unwrap());
+        let ver = ru32(4);
+        if ver != 1 {
+            return Err(format!("unsupported CLM1 version {ver}"));
+        }
+        let n_total = rf64(8);
+        let n_bi = rf64(16);
+        let discount = rf64(24);
+        let suf_len = ru32(32) as usize;
+        let words_len = ru32(36) as usize;
+        let offs_len = ru32(40) as usize;
+        let index_len = ru32(44) as usize;
+        let unigrams_len = ru32(48) as usize;
+        let bigrams_len = ru32(52) as usize;
+        if index_len == 0 || !index_len.is_power_of_two() || bigrams_len == 0 || !bigrams_len.is_power_of_two() {
+            return Err("CLM1 hash table sizes must be powers of two".into());
+        }
+        let mut pos = 56usize;
+        let mut suf = Vec::with_capacity(suf_len);
+        for _ in 0..suf_len {
+            if pos + 4 > bytes.len() {
+                return Err("CLM1 truncated suffix".into());
+            }
+            let slen = ru32(pos) as usize;
+            pos += 4;
+            if pos + slen + 12 > bytes.len() {
+                return Err("CLM1 truncated suffix payload".into());
+            }
+            let s = std::str::from_utf8(&bytes[pos..pos + slen])
+                .map_err(|e| format!("CLM1 invalid suffix UTF-8: {e}"))?
+                .to_string();
+            pos += slen;
+            let cc = ru32(pos) as usize;
+            pos += 4;
+            let lp = rf64(pos);
+            pos += 8;
+            suf.push((s, cc, lp));
+        }
+        let need = words_len
+            .checked_add(offs_len.checked_mul(4).ok_or("CLM1 overflow")?)
+            .and_then(|v| v.checked_add(index_len.checked_mul(8)?))
+            .and_then(|v| v.checked_add(unigrams_len.checked_mul(24)?))
+            .and_then(|v| v.checked_add(bigrams_len.checked_mul(16)?))
+            .ok_or("CLM1 overflow")?;
+        if pos + need != bytes.len() {
+            return Err(format!("CLM1 size mismatch: got {}, expected {}", bytes.len(), pos + need));
+        }
+        let words = std::str::from_utf8(&bytes[pos..pos + words_len])
+            .map_err(|e| format!("CLM1 invalid words UTF-8: {e}"))?
+            .to_string();
+        pos += words_len;
+        let mut offs = Vec::with_capacity(offs_len);
+        for c in bytes[pos..pos + offs_len * 4].chunks_exact(4) {
+            offs.push(u32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+        }
+        pos += offs_len * 4;
+        let mut index = Vec::with_capacity(index_len);
+        for c in bytes[pos..pos + index_len * 8].chunks_exact(8) {
+            index.push((
+                u32::from_le_bytes([c[0], c[1], c[2], c[3]]),
+                u32::from_le_bytes([c[4], c[5], c[6], c[7]]),
+            ));
+        }
+        pos += index_len * 8;
+        let mut unigrams = Vec::with_capacity(unigrams_len);
+        for c in bytes[pos..pos + unigrams_len * 24].chunks_exact(24) {
+            unigrams.push((
+                f64::from_le_bytes(c[0..8].try_into().unwrap()),
+                f64::from_le_bytes(c[8..16].try_into().unwrap()),
+                f64::from_le_bytes(c[16..24].try_into().unwrap()),
+            ));
+        }
+        pos += unigrams_len * 24;
+        let mut bigrams = Vec::with_capacity(bigrams_len);
+        for c in bytes[pos..pos + bigrams_len * 16].chunks_exact(16) {
+            bigrams.push((
+                u64::from_le_bytes(c[0..8].try_into().unwrap()),
+                f64::from_le_bytes(c[8..16].try_into().unwrap()),
+            ));
+        }
+        Ok(CompactLM {
+            n_total,
+            n_bi,
+            discount,
+            suf,
+            words,
+            offs,
+            index,
+            unigrams,
+            bigrams,
+            by_prev: OnceLock::new(),
+        })
+    }
+
     pub fn is_empty(&self) -> bool {
         self.unigrams.is_empty()
     }
@@ -923,5 +1073,22 @@ mod tests {
                 "expected zero heap allocations in CompactLM::kn({ps:?}, {s:?}), got {allocs}"
             );
         }
+    }
+
+    #[test]
+    fn clm1_binary_roundtrip_matches_parse() {
+        let raw = "#H	1000	200	0.75
+#S	को	-1.2
+#U	घर	50	3	2
+#U	जान	80	2	4
+#B	घर	जान	25
+";
+        let orig = CompactLM::parse(raw);
+        let bytes = orig.to_clm1_bytes();
+        let loaded = CompactLM::from_clm1_bytes(&bytes).expect("valid CLM1");
+        let a = orig.lp(Some("घर"), "जान", 0.85);
+        let b = loaded.lp(Some("घर"), "जान", 0.85);
+        assert!((a - b).abs() < 1e-12, "lp mismatch: {a} vs {b}");
+        assert!(CompactLM::from_clm1_bytes(b"NOPE").is_err());
     }
 }

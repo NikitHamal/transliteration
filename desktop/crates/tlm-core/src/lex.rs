@@ -3,6 +3,37 @@
 
 use crate::keys::{dkey, h32, hash_dkey_and_nokey, hash_hdkey, hdkey, nokey};
 
+/// Stack-allocated key buffer avoiding heap allocations on hot phonetic lookups (99.9% <= 48B).
+enum SmallKey {
+    Inline([u8; 48], u8),
+    Heap(String),
+}
+
+impl SmallKey {
+    #[inline]
+    fn from_str(s: &str) -> Self {
+        let b = s.as_bytes();
+        if b.len() <= 48 {
+            let mut buf = [0u8; 48];
+            buf[..b.len()].copy_from_slice(b);
+            SmallKey::Inline(buf, b.len() as u8)
+        } else {
+            SmallKey::Heap(s.to_string())
+        }
+    }
+
+    #[inline]
+    fn as_str(&self) -> &str {
+        match self {
+            SmallKey::Inline(buf, len) => {
+                // SAFETY: constructed strictly from valid UTF-8 &str bytes.
+                unsafe { std::str::from_utf8_unchecked(&buf[..*len as usize]) }
+            }
+            SmallKey::Heap(s) => s.as_str(),
+        }
+    }
+}
+
 type Index = Vec<(u32, u32)>;
 
 pub struct Lex {
@@ -94,13 +125,103 @@ impl Lex {
         self.find(w).is_some()
     }
 
+    /// Serialize this lexicon into a flat, zero-sort binary `TLXB` v1 image.
+    pub fn to_tlxb_bytes(&self) -> Vec<u8> {
+        let n = self.freq.len();
+        let words_bytes = self.words.as_bytes();
+        // Header (32B) + offs ((n+1)*4) + freq (n*4) + 4 indexes (4*n*8) + words
+        let total = 32 + (n + 1) * 4 + n * 4 + n * 32 + words_bytes.len();
+        let mut out = Vec::with_capacity(total);
+        out.extend_from_slice(b"TLXB");
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&(n as u32).to_le_bytes());
+        out.extend_from_slice(&(words_bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes()); // flags
+        out.extend_from_slice(&[0u8; 12]); // reserved
+        for &v in &self.offs {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        for &v in &self.freq {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        for ix in [&self.full, &self.nn, &self.snap, &self.byw] {
+            for &(a, b) in ix {
+                out.extend_from_slice(&a.to_le_bytes());
+                out.extend_from_slice(&b.to_le_bytes());
+            }
+        }
+        out.extend_from_slice(words_bytes);
+        out
+    }
+
+    /// Load a pre-indexed `TLXB` v1 binary lexicon with zero TSV parsing, hashing, or sorting.
+    pub fn from_tlxb_bytes(bytes: &[u8]) -> Result<Lex, String> {
+        if bytes.len() < 32 || &bytes[0..4] != b"TLXB" {
+            return Err("invalid TLXB magic".into());
+        }
+        let read_u32 = |off: usize| -> u32 {
+            u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+        };
+        let ver = read_u32(4);
+        if ver != 1 {
+            return Err(format!("unsupported TLXB version {ver}"));
+        }
+        let n = read_u32(8) as usize;
+        let words_len = read_u32(12) as usize;
+        let expected = 32usize
+            .checked_add((n + 1).checked_mul(4).ok_or("TLXB size overflow")?)
+            .and_then(|v| v.checked_add(n.checked_mul(36)?))
+            .and_then(|v| v.checked_add(words_len))
+            .ok_or("TLXB size overflow")?;
+        if bytes.len() != expected {
+            return Err(format!("TLXB size mismatch: got {}, expected {expected}", bytes.len()));
+        }
+        let mut pos = 32usize;
+        let read_u32_vec = |count: usize, p: &mut usize| -> Vec<u32> {
+            let mut v = Vec::with_capacity(count);
+            for chunk in bytes[*p..*p + count * 4].chunks_exact(4) {
+                v.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+            }
+            *p += count * 4;
+            v
+        };
+        let read_pair_vec = |count: usize, p: &mut usize| -> Index {
+            let mut v = Vec::with_capacity(count);
+            for chunk in bytes[*p..*p + count * 8].chunks_exact(8) {
+                let a = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                let b = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+                v.push((a, b));
+            }
+            *p += count * 8;
+            v
+        };
+        let offs = read_u32_vec(n + 1, &mut pos);
+        let freq = read_u32_vec(n, &mut pos);
+        let full = read_pair_vec(n, &mut pos);
+        let nn = read_pair_vec(n, &mut pos);
+        let snap = read_pair_vec(n, &mut pos);
+        let byw = read_pair_vec(n, &mut pos);
+        let words = std::str::from_utf8(&bytes[pos..pos + words_len])
+            .map_err(|e| format!("TLXB invalid UTF-8: {e}"))?
+            .to_string();
+        if offs.first().copied().unwrap_or(1) != 0 || offs.last().copied().unwrap_or(0) as usize != words.len() {
+            return Err("TLXB invalid offset table".into());
+        }
+        for w in offs.windows(2) {
+            if w[0] > w[1] || !words.is_char_boundary(w[0] as usize) {
+                return Err("TLXB non-monotonic or misaligned word offset".into());
+            }
+        }
+        Ok(Lex { words, offs, freq, full, nn, snap, byw })
+    }
+
     /// Words and frequencies with exactly this skeleton key, most frequent first.
     pub fn full_with_freq<'a>(&'a self, key: &str) -> impl Iterator<Item = (&'a str, u32)> + 'a {
         let iter = run(&self.full, key);
-        let key = key.to_string();
+        let key_small = SmallKey::from_str(key);
         iter.filter_map(move |i| {
             let w = self.word(i);
-            (dkey(w) == key).then_some((w, self.freq[i as usize]))
+            (dkey(w) == key_small.as_str()).then_some((w, self.freq[i as usize]))
         })
     }
 
@@ -112,10 +233,10 @@ impl Lex {
     /// Words and frequencies whose nasal-free key matches, most frequent first.
     pub fn nn_with_freq<'a>(&'a self, nk: &str) -> impl Iterator<Item = (&'a str, u32)> + 'a {
         let iter = run(&self.nn, nk);
-        let nk = nk.to_string();
+        let nk_small = SmallKey::from_str(nk);
         iter.filter_map(move |i| {
             let w = self.word(i);
-            (nokey(&dkey(w)) == nk).then_some((w, self.freq[i as usize]))
+            (nokey(&dkey(w)) == nk_small.as_str()).then_some((w, self.freq[i as usize]))
         })
     }
 
@@ -309,5 +430,18 @@ mod tests {
             assert_eq!(hash_dkey_and_nokey(w), (h32(&k), h32(&nokey(&k))), "mismatch for {w}");
             assert_eq!(hash_hdkey(w), h32(&hdkey(w)), "hdkey mismatch for {w}");
         }
+    }
+
+    #[test]
+    fn tlxb_binary_roundtrip_matches_parse() {
+        let text = "नमस्ते\t900\nकार\t500\nकर्ण\t400\nकरन\t300\nकिरण\t250\nकनार\t200\nकर\t100\n";
+        let orig = Lex::parse(text);
+        let bytes = orig.to_tlxb_bytes();
+        let loaded = Lex::from_tlxb_bytes(&bytes).expect("valid TLXB");
+        assert_eq!(loaded.len(), orig.len());
+        assert_eq!(loaded.full("kr").collect::<Vec<_>>(), orig.full("kr").collect::<Vec<_>>());
+        assert_eq!(loaded.nn("kr").collect::<Vec<_>>(), orig.nn("kr").collect::<Vec<_>>());
+        assert_eq!(loaded.freq("नमस्ते"), Some(900));
+        assert!(Lex::from_tlxb_bytes(b"BAD!").is_err());
     }
 }

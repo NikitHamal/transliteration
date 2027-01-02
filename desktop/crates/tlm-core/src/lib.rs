@@ -123,24 +123,59 @@ impl Engine {
         })
     }
 
-    /// Loads `lex_ne.tsv`, `direct_ne.tsv`, `model.meta` and `s2s.tlmw` from a directory.
+    /// Loads `lex_ne.tlxb` (or `lex_ne.tsv`), `direct_ne.tsv`, `model.meta`, and `s2s.tlmw` from a directory.
     pub fn load_dir(dir: &Path) -> Result<Engine, String> {
-        let lex_path = dir.join("lex_ne.tsv");
-        // the lexicon text is parsed and dropped before the weights are read, which keeps the peak low
-        let lex = Arc::new(Lex::parse(
-            &std::fs::read_to_string(&lex_path).map_err(|e| format!("{}: {e}", lex_path.display()))?,
-        ));
+        let tlxb_path = dir.join("lex_ne.tlxb");
+        let lex = if let Some(parsed) = std::fs::read(&tlxb_path).ok().and_then(|b| Lex::from_tlxb_bytes(&b).ok()) {
+            Arc::new(parsed)
+        } else {
+            let lex_path = dir.join("lex_ne.tsv");
+            // the lexicon text is parsed and dropped before the weights are read, which keeps the peak low
+            Arc::new(Lex::parse(
+                &std::fs::read_to_string(&lex_path).map_err(|e| format!("{}: {e}", lex_path.display()))?,
+            ))
+        };
         Engine::load_dir_with_lex(dir, lex)
     }
 
-    /// Loads `direct_ne.tsv`, `model.meta`, `s2s.tlmw`, optional `subword_lm.tsv`, and optional `freq_ne.bin` from a directory using an already parsed lexicon.
+    /// Pre-compiles `lex_ne.tsv` -> `lex_ne.tlxb` and optional `subword_lm.tsv` -> `subword_lm.clm1`
+    /// in `dir` for fast cold starts. Returns `(tlxb_bytes, clm1_bytes)`.
+    pub fn pack_dir(dir: &Path) -> Result<(usize, usize), String> {
+        let lex_path = dir.join("lex_ne.tsv");
+        let lex_text = std::fs::read_to_string(&lex_path).map_err(|e| format!("{}: {e}", lex_path.display()))?;
+        let lex = Lex::parse(&lex_text);
+        let tlxb = lex.to_tlxb_bytes();
+        std::fs::write(dir.join("lex_ne.tlxb"), &tlxb).map_err(|e| format!("write lex_ne.tlxb: {e}"))?;
+
+        let lm_path = dir.join("subword_lm.tsv");
+        let clm1_len = if let Ok(lm_text) = std::fs::read_to_string(&lm_path) {
+            if !lm_text.is_empty() {
+                let lm = CompactLM::parse(&lm_text);
+                let clm1 = lm.to_clm1_bytes();
+                std::fs::write(dir.join("subword_lm.clm1"), &clm1).map_err(|e| format!("write subword_lm.clm1: {e}"))?;
+                clm1.len()
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        Ok((tlxb.len(), clm1_len))
+    }
+
+    /// Loads `direct_ne.tsv`, `model.meta`, `s2s.tlmw`, optional `subword_lm.clm1`/`subword_lm.tsv`, and optional `freq_ne.bin` from a directory using an already parsed lexicon.
     pub fn load_dir_with_lex(dir: &Path, lex: Arc<Lex>) -> Result<Engine, String> {
         let text = |n: &str| std::fs::read_to_string(dir.join(n)).map_err(|e| format!("{}: {e}", dir.join(n).display()));
         let weights = std::fs::read(dir.join("s2s.tlmw")).map_err(|e| format!("s2s.tlmw: {e}"))?;
-        let lm = std::fs::read_to_string(dir.join("subword_lm.tsv"))
+        let lm = std::fs::read(dir.join("subword_lm.clm1"))
             .ok()
-            .filter(|s| !s.is_empty())
-            .map(|s| CompactLM::parse(&s));
+            .and_then(|b| CompactLM::from_clm1_bytes(&b).ok())
+            .or_else(|| {
+                std::fs::read_to_string(dir.join("subword_lm.tsv"))
+                    .ok()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| CompactLM::parse(&s))
+            });
         let ft = load_freq_tab(dir);
         let ctx_table = std::fs::read(dir.join("ctx_table.bin"))
             .ok()
