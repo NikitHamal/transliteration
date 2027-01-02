@@ -1001,14 +1001,16 @@ impl Hybrid {
             mx = pool.items.iter().map(|i| i.lp.unwrap_or(-1e9)).fold(-1e9, f64::max);
         }
         let thr = if sent { p.beam_thr.max(p.sh_beam) } else { p.beam_thr };
-        if pool.items.is_empty() || mx < thr {
+        let run_full_beam = pool.items.is_empty() || mx < thr;
+        let beam_k = if !sent { p.k.max(12) } else { p.k };
+        if run_full_beam {
             let c2: Vec<(String, f64)> = self.comp2_cands(w).into_iter().filter(|(n, _)| !pool.has(n)).collect();
             for (n, f) in c2 {
                 pool.push(n, Kind::Comp2, f, None);
             }
             self.fill_scores(&mut pool, &e);
             let mut add_w: Vec<String> = Vec::new();
-            for (n, lp) in self.beam(&e, p.k) {
+            for (n, lp) in self.beam(&e, beam_k) {
                 if let Some(&i) = pool.idx.get(&n) {
                     let cur = pool.items[i].lp.unwrap_or(-1e9);
                     pool.items[i].lp = Some(if !active_eas.is_empty() { cur.max(lp) } else { lp });
@@ -1045,6 +1047,12 @@ impl Hybrid {
                             pool.items[i].lp = Some(pool.items[i].lp.unwrap_or(-1e9).max(s - p.alt_pen));
                         }
                     }
+                }
+            }
+        } else if !sent {
+            for (n, lp) in self.beam(&e, beam_k) {
+                if !pool.idx.contains_key(&n) && fsm_ok(&n) {
+                    pool.push(n, Kind::Beam, 0.0, Some(lp.min(mx - 0.5)));
                 }
             }
         }
