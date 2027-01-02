@@ -916,6 +916,7 @@ impl Engine {
         let mut committed_words: Vec<String> = Vec::new();
         type PrevSegState = (usize, String, Vec<String>, Vec<(String, f64)>);
         let mut prev_state: Option<PrevSegState> = None;
+        let mut prev_prev_state: Option<PrevSegState> = None;
 
         for (idx, (tok, is_alpha)) in raw_toks.iter().enumerate() {
             if *is_alpha && !en_mask[idx] && self.is_word(tok) {
@@ -953,13 +954,14 @@ impl Engine {
                     (top, Some(base))
                 };
 
-                if let Some((prev_seg_idx, prev_roman, prev_left, prev_base)) = prev_state.take() {
+                let prev_saved = prev_state.take();
+                if let Some((prev_seg_idx, ref prev_roman, ref prev_left, ref prev_base)) = prev_saved {
                     if prev_base.len() >= 2 {
                         let prev_reranked = rerank_candidates(
-                            &prev_base,
-                            &prev_left,
+                            prev_base,
+                            prev_left,
                             Some(&cur_word),
-                            Some(&prev_roman),
+                            Some(prev_roman),
                             self.h.lm(),
                             self.ctx_table.as_ref(),
                         );
@@ -968,6 +970,28 @@ impl Engine {
                                 segs[prev_seg_idx].out = new_prev.clone();
                                 if let Some(last) = committed_words.last_mut() {
                                     *last = new_prev.clone();
+                                }
+                                // Cascade one step back if flipping prev_state resolves an earlier homograph.
+                                if let Some((pp_seg_idx, ref pp_roman, ref pp_left, ref pp_base)) = prev_prev_state {
+                                    if pp_base.len() >= 2 {
+                                        let pp_reranked = rerank_candidates(
+                                            pp_base,
+                                            pp_left,
+                                            Some(new_prev),
+                                            Some(pp_roman),
+                                            self.h.lm(),
+                                            self.ctx_table.as_ref(),
+                                        );
+                                        if let Some((new_pp, _)) = pp_reranked.first() {
+                                            if *new_pp != segs[pp_seg_idx].out {
+                                                segs[pp_seg_idx].out = new_pp.clone();
+                                                let cw_len = committed_words.len();
+                                                if cw_len >= 2 {
+                                                    committed_words[cw_len - 2] = new_pp.clone();
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                                 if let Some(ref base) = base_opt {
                                     let refreshed_left: Vec<String> = if committed_words.len() > 4 {
@@ -997,11 +1021,12 @@ impl Engine {
                 let seg_idx = segs.len();
                 segs.push(post::Seg { src: tok.clone(), out: cur_word.clone(), word: true });
                 committed_words.push(cur_word);
+                prev_prev_state = prev_saved;
                 prev_state = base_opt.map(|b| (seg_idx, tok.clone(), left_now, b));
             } else if !*is_alpha && tok.chars().next().is_some_and(|c| c.is_ascii_digit()) {
                 let out: String = tok.chars().map(|c| ascii_digit_to_devanagari(c).unwrap_or(c)).collect();
                 committed_words.push(out.clone());
-                prev_state = None;
+                prev_state = None; prev_prev_state = None;
                 segs.push(post::Seg { src: tok.clone(), out, word: false });
             } else if tok == "." {
                 let nxt_ws = raw_toks.get(idx + 1).is_none_or(|(n, _)| n.chars().all(|c| c.is_whitespace()));
@@ -1017,15 +1042,15 @@ impl Engine {
                     ".".to_string()
                 };
                 committed_words.clear();
-                prev_state = None;
+                prev_state = None; prev_prev_state = None;
                 segs.push(post::Seg { src: tok.clone(), out, word: false });
             } else {
                 if tok.chars().any(|c| matches!(c, '\n' | '!' | '?' | '।' | ',' | ';')) {
                     committed_words.clear();
-                    prev_state = None;
+                    prev_state = None; prev_prev_state = None;
                 } else if *is_alpha {
                     committed_words.push(tok.clone());
-                    prev_state = None;
+                    prev_state = None; prev_prev_state = None;
                 }
                 segs.push(post::Seg { src: tok.clone(), out: tok.clone(), word: false });
             }

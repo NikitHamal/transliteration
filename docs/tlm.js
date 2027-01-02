@@ -2616,6 +2616,13 @@ const _CTX_SUBJ_1S = new Set(['म', 'मैले']);
 const _CTX_SUBJ_2 = new Set(['तिमी', 'तिमीले']);
 const _CTX_SUBJ_1P = new Set(['हामी', 'हामीले', 'हामीहरू', 'हामीहरूले']);
 const _CTX_SUBJ_3P = new Set(['उनीहरू', 'तिनीहरू', 'तपाईंहरू', 'सबै', 'मानिसहरू', 'विद्यार्थीहरू', 'बच्चाहरू', 'नेताहरू', 'साथीहरू', 'उनी', 'उहाँ']);
+const _CTX_KAM_LESS_LEFT = new Set(['अलि', 'धेरै', 'न्यून', 'पैसा', 'समय', 'तौल', 'उमेर', 'मूल्य', 'दाम', 'मात्रा', 'बजेट', 'खर्च', 'तलब', 'अङ्क', 'नम्बर', 'तापक्रम', 'भोल्टेज', 'स्पिड']);
+const _CTX_KAM_LESS_RIGHT = new Set(['छ', 'भयो', 'भए', 'हुन्छ', 'गर्न', 'गर्नु', 'पर्छ', 'पर्‍यो', 'लाग्छ', 'देखिन्छ', 'रहेछ', 'थियो', 'हो']);
+const _CTX_KAAM_WORK_LEFT = new Set(['मेरो', 'तिम्रो', 'हाम्रो', 'तपाईंको', 'उसको', 'उनको', 'अफिसको', 'घरको', 'नयाँ', 'ठूलो', 'जरुरी', 'सरकारी']);
+const _CTX_KAAM_WORK_RIGHT = new Set(['सकियो', 'बाँकी', 'बाकी', 'गर्न', 'गर्नु', 'गर्छु', 'गरेँ', 'गरे', 'गर्दै', 'छ', 'पाएँ', 'खोज्दै']);
+const _CTX_PAST_3P_PLURAL_PAIRS = [['आए', 'आएँ'], ['गए', 'गएँ'], ['खाए', 'खाएँ'], ['भए', 'भएँ'], ['बसे', 'बसेँ']];
+const _CTX_KATA_WHERE_RIGHT = new Set(['जान', 'जाने', 'गए', 'गयो', 'गयौ', 'गयौं', 'गयौँ', 'गएँ', 'गएको', 'गएकी', 'जान्छु', 'जान्छौ', 'जान्छ', 'जाँदै', 'हिँडेको', 'हिँड्यौ', 'पुग्यौ', 'पुग्यो', 'तिर', 'बाट', 'पट्टि', 'आएको']);
+const _CTX_KATHA_STORY_CTX = new Set(['सुनाउ', 'सुनाऊ', 'सुनाउनु', 'पढ्न', 'पढेँ', 'पढ्यो', 'लेख्न', 'लेख्यो', 'राम्रो', 'रोचक', 'लामो', 'छोटो', 'लोक', 'पुस्तक', 'किताब', 'भन', 'भन्नु']);
 const _CTX_COPULA = new Set(['छ', 'छु', 'छन्', 'छौ', 'छौँ', 'छौं']);
 
 const _CTX_CURATED_TRIGRAMS = new Map([
@@ -2800,6 +2807,35 @@ function _ctxRuleDelta(cand, candSet, prev1, prev2, left, nxt) {
       delta += cand === 'बस्न' ? 3.0 : -1.5;
     }
   }
+  if ((cand === 'कता' || cand === 'कथा') && candSet.has('कता') && candSet.has('कथा')) {
+    const whereRight = _CTX_KATA_WHERE_RIGHT.has(nxt);
+    const storyCtx = _CTX_KATHA_STORY_CTX.has(prev1) || _CTX_KATHA_STORY_CTX.has(nxt) || last2.some((w) => _CTX_KATHA_STORY_CTX.has(w));
+    if (whereRight && !storyCtx) delta += cand === 'कता' ? 4.5 : -2.0;
+    else if (storyCtx && !whereRight) delta += cand === 'कथा' ? 3.5 : -1.5;
+  }
+  if (cand === 'कम' || cand === 'काम') {
+    const lessLeft = _CTX_KAM_LESS_LEFT.has(prev1) || last2.some((w) => _CTX_KAM_LESS_LEFT.has(w));
+    const lessRight = _CTX_KAM_LESS_RIGHT.has(nxt);
+    const workLeft = _CTX_KAAM_WORK_LEFT.has(prev1) || last2.some((w) => _CTX_KAAM_WORK_LEFT.has(w));
+    const workRight = _CTX_KAAM_WORK_RIGHT.has(nxt);
+    if (lessLeft && lessRight && !workLeft && !workRight) delta += cand === 'कम' ? 6.5 : -3.0;
+    else if ((workLeft || workRight) && !(lessLeft && lessRight)) delta += cand === 'काम' ? 3.0 : -1.5;
+  }
+  for (const [p3, p1] of _CTX_PAST_3P_PLURAL_PAIRS) {
+    if ((cand === p3 || cand === p1) && candSet.has(p3) && candSet.has(p1)) {
+      let subjIs1s = false;
+      let subjIs3p = false;
+      for (let i = left.length - 1; i >= 0; i--) {
+        const w = left[i];
+        if (_CTX_SUBJ_1S.has(w)) { subjIs1s = true; break; }
+        if (_CTX_SUBJ_3P.has(w) || w === 'जना' || w === 'मान्छे' || w === 'साथी' || (w.length >= 5 && (w.endsWith('हरू') || w.endsWith('हरु')))) {
+          subjIs3p = true; break;
+        }
+      }
+      if (subjIs3p) delta += cand === p3 ? 3.5 : -2.5;
+      else if (subjIs1s) delta += cand === p1 ? 2.5 : -1.5;
+    }
+  }
   if (_CTX_COPULA.has(cand)) {
     let copCount = 0;
     for (const c of _CTX_COPULA) if (candSet.has(c)) copCount++;
@@ -2860,6 +2896,7 @@ export function rerankCandidates(cands, leftContext = [], rightContext = null, {
 
   const scored = work.map(([w, sc], idx) => {
     let adj = sc + _ctxRuleDelta(w, candSet, prev1, prev2, left, nxt);
+    if ((romanL === 'kti' && w === 'केटी') || (romanL === 'kta' && w === 'केटा')) adj += 2.5;
     if (triBoost.has(w)) adj += triBoost.get(w);
     if (lm) {
       if (prev1 && lmLeftW > 0) adj += lmLeftW * lm.lp(prev1, w, 0.85);

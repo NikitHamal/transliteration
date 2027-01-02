@@ -144,6 +144,15 @@ const PAST_3P_PLURAL_PAIRS: &[(&str, &str)] = &[
     ("भए", "भएँ"),
     ("बसे", "बसेँ"),
 ];
+const KATA_WHERE_RIGHT: &[&str] = &[
+    "जान", "जाने", "गए", "गयो", "गयौ", "गयौं", "गयौँ", "गएँ", "गएको", "गएकी",
+    "जान्छु", "जान्छौ", "जान्छ", "जाँदै", "हिँडेको", "हिँड्यौ", "पुग्यौ", "पुग्यो",
+    "तिर", "बाट", "पट्टि", "आएको",
+];
+const KATHA_STORY_CTX: &[&str] = &[
+    "सुनाउ", "सुनाऊ", "सुनाउनु", "पढ्न", "पढेँ", "पढ्यो", "लेख्न", "लेख्यो",
+    "राम्रो", "रोचक", "लामो", "छोटो", "लोक", "पुस्तक", "किताब", "भन", "भन्नु",
+];
 
 const COPULA_SET: &[&str] = &["छ", "छु", "छन्", "छौ", "छौँ", "छौं"];
 
@@ -497,6 +506,17 @@ fn rule_delta(
             };
         } else if JANA_MODAL_NEXT.contains(&nxt) {
             delta += if cand == "बस्न" { 3.0 } else { -1.5 };
+        }
+    }
+    if (cand == "कता" || cand == "कथा") && cand_set.contains("कता") && cand_set.contains("कथा") {
+        let where_right = KATA_WHERE_RIGHT.contains(&nxt);
+        let story_ctx = KATHA_STORY_CTX.contains(&prev1)
+            || KATHA_STORY_CTX.contains(&nxt)
+            || last2.iter().any(|w| KATHA_STORY_CTX.contains(w));
+        if where_right && !story_ctx {
+            delta += if cand == "कता" { 4.5 } else { -2.0 };
+        } else if story_ctx && !where_right {
+            delta += if cand == "कथा" { 3.5 } else { -1.5 };
         }
     }
     if cand == "कम" || cand == "काम" {

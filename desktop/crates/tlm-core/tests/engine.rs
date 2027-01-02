@@ -361,4 +361,8 @@ fn contextual_homographs_in_convert_text() {
     assert!(five_people.contains("जना") && five_people.ends_with("आए"), "got {five_people:?}");
     let paisa = e.convert_text("paisa kam paryo");
     assert!(paisa.contains("पैसा कम"), "expected पैसा कम in {paisa:?}");
+    let kata_go = e.convert_text("timi kata jana lageko");
+    assert!(kata_go.contains("कता जान"), "expected कता जान in {kata_go:?}");
+    let katha = e.convert_text("ramro katha sunau");
+    assert!(katha.contains("कथा"), "expected कथा in {katha:?}");
 }
