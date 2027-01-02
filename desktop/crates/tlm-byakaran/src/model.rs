@@ -753,7 +753,7 @@ impl ByakaranModel {
             (decoded, None)
         };
 
-        let paani_safe = restore_unambiguous_paani(text, &verified);
+        let paani_safe = restore_unambiguous_nepali_guards(text, &restore_unambiguous_paani(text, &verified));
         let final_text = if opts.apply_guard {
             byakaran_guard(&paani_safe)
         } else {
@@ -1605,4 +1605,76 @@ fn restore_unambiguous_paani(src: &str, candidate: &str) -> String {
         }
     }
     candidate.to_string()
+}
+
+fn has_dative_experiencer_predicate(text: &str) -> bool {
+    const CUES: &[&str] = &[
+        "मन पर्", "मन लाग", "चाहि", "थाहा", "खानु छ", "जानु छ", "गर्नु छ",
+        "भोक लाग", "तिर्खा लाग", "निद्रा लाग", "डर लाग", "दुःख लाग", "रमाइलो लाग",
+    ];
+    CUES.iter().any(|c| text.contains(c))
+}
+
+/// Zero-FP Nepali structural guards on top of neural span/seq2seq output:
+/// 1. Never corrupt valid dative `मलाई` -> `मेरो` in dative-experiencer clauses (e.g. `मलाई ... मन पर्छ।`).
+/// 2. Normalize unambiguous misspelled `मलाइ` -> `मलाई` when the micro-decoder garbles it (e.g. `मैलेलाइ`)
+///    and prevent spurious `खानु छ -> खानु छु` agreement corruption on the same clause.
+fn restore_unambiguous_nepali_guards(src: &str, candidate: &str) -> String {
+    let mut out = candidate.to_string();
+    let punct: &[char] = &['।', ',', '?', '!', ';', ':'];
+
+    // Guard 1: valid `मलाई` -> `मेरो` in dative-experiencer clauses
+    if src.contains("मलाई") && out.contains("मेरो") && has_dative_experiencer_predicate(src) {
+        let sws: Vec<&str> = src.split_whitespace().collect();
+        let dws: Vec<&str> = out.split_whitespace().collect();
+        if sws.len() == dws.len() {
+            let mut fixed = Vec::with_capacity(dws.len());
+            let mut changed = false;
+            for (sw, dw) in sws.iter().zip(dws.iter()) {
+                let sb = sw.trim_end_matches(punct);
+                let db = dw.trim_end_matches(punct);
+                let dp = &dw[db.len()..];
+                if sb == "मलाई" && db == "मेरो" {
+                    fixed.push(format!("मलाई{dp}"));
+                    changed = true;
+                } else {
+                    fixed.push((*dw).to_string());
+                }
+            }
+            if changed {
+                out = fixed.join(" ");
+            }
+        }
+    }
+
+    // Guard 2: misspelled `मलाइ` -> garbled `मैलेलाइ` (or left unfixed `मलाइ`)
+    if src.contains("मलाइ") {
+        let sws: Vec<&str> = src.split_whitespace().collect();
+        let dws: Vec<&str> = out.split_whitespace().collect();
+        if sws.len() == dws.len() {
+            let mut fixed = Vec::with_capacity(dws.len());
+            let mut changed = false;
+            let mut fixed_malai = false;
+            for (sw, dw) in sws.iter().zip(dws.iter()) {
+                let sb = sw.trim_end_matches(punct);
+                let db = dw.trim_end_matches(punct);
+                let dp = &dw[db.len()..];
+                if sb == "मलाइ" && (db == "मलाइ" || db == "मैलेलाइ" || db == "मैलेलाई") {
+                    fixed.push(format!("मलाई{dp}"));
+                    changed = true;
+                    fixed_malai = true;
+                } else if fixed_malai && sb == "छ" && db == "छु" && (src.contains("खानु छ") || src.contains("जानु छ") || src.contains("गर्नु छ")) {
+                    fixed.push(format!("छ{dp}"));
+                    changed = true;
+                } else {
+                    fixed.push((*dw).to_string());
+                }
+            }
+            if changed {
+                out = fixed.join(" ");
+            }
+        }
+    }
+
+    out
 }
