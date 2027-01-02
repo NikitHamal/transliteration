@@ -15,9 +15,10 @@ use tlm_byakaran::format::{Byk4Builder, EmbQuant, GateMode, GatePolicy};
 use tlm_byakaran::ops::{rmsnorm, sigmoid, silu, softmax_inplace};
 use tlm_byakaran::quant::{quantize_fp16, quantize_q4_b128, quantize_q8_0, DType};
 use tlm_byakaran::{
-    byakaran_guard, default_v0_1_gate_presets, verify_word_diffs, BpeTokenizer, ByakaranConfig,
-    ByakaranModel, CorrectionOptions, DiffVerifyOptions, EditAction, RevertReason, SpanSignals,
-    BYAKARAN_VERSION, DEFAULT_MAX_INPUT_TOKENS,
+    byakaran_guard, default_v0_1_gate_presets, default_v0_1_span_gate_presets, verify_word_diffs,
+    BpeTokenizer, ByakaranConfig, ByakaranModel, CorrectionOptions, DiffVerifyOptions, EditAction,
+    RevertReason, SpanSignals, BYAKARAN_VERSION, BYK4_FORMAT_NAME_V2, BYK4_FORMAT_VERSION_V2,
+    DEFAULT_MAX_INPUT_TOKENS,
 };
 
 struct GoldenVector {
@@ -93,6 +94,45 @@ const V0_1_GOLDEN_VECTORS: &[GoldenVector] = &[
         output_balanced: "नेपालको राजधानी काठमाडौँ हो ।",
         early_exit_balanced: false,
     },
+];
+
+struct SpanGoldenVector {
+    id: &'static str,
+    input: &'static str,
+    expect_unchanged: bool,
+    must_contain: Option<&'static str>,
+}
+
+/// Curated Byakaran v0.1 Span-Only (`.byk4` v2) golden vector fixtures covering
+/// clean preservation, homographs (`जना`/`जान`, `पानी`/`पनि`), clean homographs,
+/// and hard Nepali grammar/spelling cases.
+const V0_1_SPAN_GOLDEN_VECTORS: &[SpanGoldenVector] = &[
+    SpanGoldenVector { id: "clean_keep_1", input: "म घर जान्छु ।", expect_unchanged: true, must_contain: Some("जान्छु") },
+    SpanGoldenVector { id: "clean_keep_2", input: "आज मौसम धेरै राम्रो छ ।", expect_unchanged: true, must_contain: Some("राम्रो") },
+    SpanGoldenVector { id: "homograph_jana_1", input: "यहाँ पाँच जन मानिस छन् ।", expect_unchanged: false, must_contain: Some("जना") },
+    SpanGoldenVector { id: "homograph_jana_2", input: "दुई जन विद्यार्थी आए ।", expect_unchanged: false, must_contain: Some("जना") },
+    SpanGoldenVector { id: "homograph_jana_3", input: "म बजार जना चाहन्छु ।", expect_unchanged: false, must_contain: Some("जान") },
+    SpanGoldenVector { id: "homograph_jana_4", input: "उहाँ घर जना तयार हुनुहुन्छ ।", expect_unchanged: false, must_contain: Some("जान") },
+    SpanGoldenVector { id: "homograph_pani_1", input: "तिमीले धेरै दिन पछि पानि खायौ।", expect_unchanged: false, must_contain: Some("पानी") },
+    SpanGoldenVector { id: "homograph_pani_3", input: "म पानि पिउन चाहन्छु ।", expect_unchanged: false, must_contain: Some("पानी") },
+    SpanGoldenVector { id: "clean_homograph_1", input: "यहाँ तीन जना विद्यार्थी छन् ।", expect_unchanged: true, must_contain: Some("जना") },
+    SpanGoldenVector { id: "clean_homograph_2", input: "म विद्यालय जान तयार छु ।", expect_unchanged: true, must_contain: Some("जान") },
+    SpanGoldenVector { id: "clean_homograph_3", input: "म पनि सँगै जान्छु ।", expect_unchanged: true, must_contain: Some("पनि") },
+    SpanGoldenVector { id: "clean_homograph_4", input: "चिसो पानी स्वास्थ्यका लागि राम्रो छ ।", expect_unchanged: true, must_contain: Some("पानी") },
+    SpanGoldenVector { id: "hard_01", input: "यो फुल धेरै राम्रो छ ।", expect_unchanged: false, must_contain: Some("फूल") },
+    SpanGoldenVector { id: "hard_02", input: "म बगैँचाबाट सुन्दर फुल टिपेर ल्याएँ।", expect_unchanged: false, must_contain: Some("फूल") },
+    SpanGoldenVector { id: "hard_03", input: "हामीले यसपाली धान रोप्नुभएन।", expect_unchanged: false, must_contain: Some("रोपेनौँ") },
+    SpanGoldenVector { id: "hard_04", input: "उनीहरू बिहानै विद्यालय गएको थियो।", expect_unchanged: false, must_contain: Some("गएका") },
+    SpanGoldenVector { id: "hard_05", input: "तपाईं भोलि कार्यालय जान्छ।", expect_unchanged: false, must_contain: None },
+    SpanGoldenVector { id: "hard_06", input: "नेपाल को राजधानी काठमाडौँ हो।", expect_unchanged: false, must_contain: None },
+    SpanGoldenVector { id: "hard_12", input: "विध्यार्थी हरुले आजको परिक्षा राम्ररी दियो |", expect_unchanged: false, must_contain: Some("विद्यार्थी") },
+    SpanGoldenVector { id: "hard_13", input: "अन्तराष्ट्रिय राजनितिक अध्यन आवस्यक छ|", expect_unchanged: false, must_contain: Some("अन्तर्राष्ट्रिय") },
+    SpanGoldenVector { id: "hard_14", input: "राजनिती र प्रतिकृया राष्टिय विषय हुन्|", expect_unchanged: false, must_contain: Some("राजनीति") },
+    SpanGoldenVector { id: "hard_15", input: "घर बाट निस्केर म बजार गएँ।", expect_unchanged: false, must_contain: None },
+    SpanGoldenVector { id: "hard_16", input: "तिमी कहाँ जाँदै छौ?", expect_unchanged: true, must_contain: None },
+    SpanGoldenVector { id: "hard_17", input: "खाना खायौ त?", expect_unchanged: true, must_contain: None },
+    SpanGoldenVector { id: "hard_18", input: "नेपाल एक सुन्दर देश हो।", expect_unchanged: true, must_contain: Some("नेपाल एक सुन्दर देश हो।") },
+    SpanGoldenVector { id: "hard_19", input: "आज मौसम निकै रमाइलो छ ।", expect_unchanged: true, must_contain: Some("छ ।") },
 ];
 
 struct HardCase {
@@ -248,6 +288,7 @@ fn production_129_tensor_layout_count_and_load() {
         n_heads: 6,
         n_kv_heads: 2,
         ff: 24,
+        d_dec_ff: None,
         max_len: 32,
         pad_id: 0,
         bos_id: 1,
@@ -263,6 +304,10 @@ fn production_129_tensor_layout_count_and_load() {
         sent_threshold: 0.5,
         max_tok_threshold: None,
         weight: Some(0.5),
+        span_margin: None,
+        max_span_tokens: None,
+        passes: None,
+        default_preset: None,
     };
     let mut presets = BTreeMap::new();
     for name in ["balanced", "high_prec_90", "strict_95", "ultra_safe_97", "max_safe_98"] {
@@ -534,78 +579,69 @@ fn monotonic_gate_4_manifest_and_golden_vector_integrity() {
         .join("../../../scripts/byakaran-v0.1-manifest.json");
     let raw = fs::read_to_string(&manifest_path)
         .unwrap_or_else(|e| panic!("failed to read {}: {e}", manifest_path.display()));
+    // Branding check: strictly zero 0.2 / v0.2 / v02 / V02 strings in manifest
+    for forbidden in ["v0.2", "0.2", "v02", "V02"] {
+        assert!(
+            !raw.contains(forbidden),
+            "manifest must not contain forbidden version string '{forbidden}'"
+        );
+    }
     let val: serde_json::Value = serde_json::from_str(&raw).expect("valid manifest JSON");
 
+    assert_eq!(val["model_name"].as_str(), Some("Byakaran v0.1"));
     assert_eq!(val["version"].as_str(), Some("v0.1"));
+    assert_eq!(val["artifact"].as_str(), Some("byakaran_v0.1_q4_b128_embq8.byk4"));
+    assert_eq!(val["format"].as_str(), Some(BYK4_FORMAT_NAME_V2));
+    assert_eq!(val["format_version"].as_u64(), Some(BYK4_FORMAT_VERSION_V2 as u64));
+    assert_eq!(val["size_bytes"].as_u64(), Some(44_315_456));
+    assert_eq!(
+        val["sha256"].as_str(),
+        Some("491c73e0c003b132d031dd778210bef9ced7ddbca03c30638ecd825eeef6ab3c"),
+        "manifest must pin Byakaran v0.1 Span-Only SHA256"
+    );
+    assert_eq!(val["total_params"].as_u64(), Some(62_019_078));
+    assert_eq!(val["n_tensors"].as_u64(), Some(137));
+    assert_eq!(val["default_preset"].as_str(), Some("balanced"));
     assert_eq!(val["default_target"].as_str(), Some("v0.1"));
-    assert_eq!(val["targets"]["v0.1"]["size_bytes"].as_u64(), Some(26_812_288));
+    assert_eq!(val["targets"]["v0.1"]["size_bytes"].as_u64(), Some(44_315_456));
     assert_eq!(
         val["targets"]["v0.1"]["sha256"].as_str(),
-        Some("1a1e99f51dd9dd9082eb9fe731a9ebdf2e1998e059a24885b192815cb502c39b"),
-        "manifest must pin Byakaran v0.1 SHA256"
+        Some("491c73e0c003b132d031dd778210bef9ced7ddbca03c30638ecd825eeef6ab3c"),
     );
 
     let presets = val["gate_presets"]
         .as_object()
         .expect("gate_presets object");
-    assert_eq!(presets.len(), 5, "manifest must contain all 5 calibrated presets");
+    assert_eq!(presets.len(), 4, "manifest must contain all 4 calibrated span presets");
 
-    struct ExpectedPreset {
-        name: &'static str,
-        mode: &'static str,
-        sent_th: f64,
-        tok_th: Option<f64>,
-        weight: Option<f64>,
-    }
     let expected_presets = [
-        ExpectedPreset { name: "balanced", mode: "sent_only", sent_th: 0.35, tok_th: None, weight: None },
-        ExpectedPreset { name: "high_prec_90", mode: "sent_only", sent_th: 0.8, tok_th: None, weight: None },
-        ExpectedPreset { name: "strict_95", mode: "weighted", sent_th: 0.96, tok_th: Some(0.96), weight: Some(0.5) },
-        ExpectedPreset { name: "ultra_safe_97", mode: "sent_only", sent_th: 0.98, tok_th: None, weight: None },
-        ExpectedPreset { name: "max_safe_98", mode: "weighted", sent_th: 0.99, tok_th: Some(0.99), weight: Some(0.5) },
+        ("balanced", 0.7f64, 2.0f64),
+        ("max_recall", 0.6, 1.5),
+        ("high_prec_95", 0.85, 3.0),
+        ("ultra_safe_97", 0.92, 4.0),
     ];
-    let fallbacks = default_v0_1_gate_presets();
-    for ep in &expected_presets {
-        let name = ep.name;
+    let fallbacks = default_v0_1_span_gate_presets();
+    for &(name, sent_th, span_margin) in &expected_presets {
         let p = presets
             .get(name)
             .unwrap_or_else(|| panic!("missing preset '{name}' in manifest"));
-        assert_eq!(p["mode"].as_str(), Some(ep.mode), "preset {name} mode mismatch");
         assert!(
-            (p["sent_threshold"].as_f64().unwrap() - ep.sent_th).abs() < 1e-6,
+            (p["sent_threshold"].as_f64().unwrap() - sent_th).abs() < 1e-6,
             "preset {name} sent_threshold mismatch"
         );
-        match ep.tok_th {
-            Some(expected_tok) => assert!(
-                (p["max_tok_threshold"].as_f64().unwrap() - expected_tok).abs() < 1e-6,
-                "preset {name} max_tok_threshold mismatch"
-            ),
-            None => assert!(
-                p.get("max_tok_threshold").is_none(),
-                "preset {name} should not set max_tok_threshold"
-            ),
-        }
-        match ep.weight {
-            Some(w) => assert!(
-                (p["weight"].as_f64().unwrap() - w).abs() < 1e-6,
-                "preset {name} weight mismatch"
-            ),
-            None => assert!(
-                p.get("weight").is_none(),
-                "preset {name} should not set weight"
-            ),
-        }
-        // Built-in fallback presets must match manifest presets exactly
-        let parsed: GatePolicy =
-            serde_json::from_value(p.clone()).expect("manifest preset deserializes as GatePolicy");
-        assert_eq!(
-            fallbacks.get(name),
-            Some(&parsed),
-            "fallback preset '{name}' must match manifest"
+        assert!(
+            (p["span_margin"].as_f64().unwrap() - span_margin).abs() < 1e-6,
+            "preset {name} span_margin mismatch"
         );
+        let fb = fallbacks
+            .get(name)
+            .unwrap_or_else(|| panic!("missing fallback span preset '{name}'"));
+        assert!((fb.sent_threshold as f64 - sent_th).abs() < 1e-6);
+        assert!((fb.span_margin.unwrap() as f64 - span_margin).abs() < 1e-6);
     }
 
     assert_eq!(V0_1_GOLDEN_VECTORS.len(), 6);
+    assert_eq!(V0_1_SPAN_GOLDEN_VECTORS.len(), 26);
 }
 
 #[test]
@@ -623,7 +659,54 @@ fn golden_v0_1_parity_when_model_present() {
         BpeTokenizer::from_json_str(&json).expect("parse tokenizer.json")
     });
 
-    // Raw neural parity mode: verify_word_diffs = false, apply_guard = false
+    if model.format_version() == BYK4_FORMAT_VERSION_V2 {
+        let Some(ref tok) = tokenizer else {
+            eprintln!("skipping v2 span golden parity (BYAKARAN_TOKENIZER_PATH unset)");
+            return;
+        };
+        let opts = CorrectionOptions {
+            preset: Some("balanced".to_string()),
+            apply_guard: true,
+            verify_word_diffs: true,
+            ..Default::default()
+        };
+        let t_start = Instant::now();
+        for gv in V0_1_SPAN_GOLDEN_VECTORS {
+            let res = model
+                .correct_text(tok, gv.input, &opts)
+                .unwrap_or_else(|e| panic!("span golden '{}' failed: {e}", gv.id));
+            assert_eq!(res.passes, 1, "span golden '{}' must run 1 pass", gv.id);
+            if gv.expect_unchanged {
+                assert_eq!(
+                    res.text,
+                    byakaran_guard(gv.input),
+                    "span golden '{}' expected unchanged for: {}",
+                    gv.id,
+                    gv.input
+                );
+            }
+            if let Some(sub) = gv.must_contain {
+                assert!(
+                    res.text.contains(sub),
+                    "span golden '{}' expected '{}' in '{}' for input '{}'",
+                    gv.id,
+                    sub,
+                    res.text,
+                    gv.input
+                );
+            }
+        }
+        let elapsed_ms = t_start.elapsed().as_secs_f64() * 1000.0;
+        eprintln!(
+            "golden_v0_1_parity (span v2): {} vectors verified in {:.1}ms ({:.1}ms/vec)",
+            V0_1_SPAN_GOLDEN_VECTORS.len(),
+            elapsed_ms,
+            elapsed_ms / V0_1_SPAN_GOLDEN_VECTORS.len() as f64
+        );
+        return;
+    }
+
+    // Raw neural parity mode (v1): verify_word_diffs = false, apply_guard = false
     let ungated_opts = CorrectionOptions {
         preset: None,
         gate_override: Some(GatePolicy {
@@ -631,6 +714,10 @@ fn golden_v0_1_parity_when_model_present() {
             sent_threshold: 0.0,
             max_tok_threshold: None,
             weight: None,
+            span_margin: None,
+            max_span_tokens: None,
+            passes: None,
+            default_preset: None,
         }),
         max_passes: 1,
         apply_guard: false,

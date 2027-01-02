@@ -8,7 +8,7 @@ export const MODEL_VERSION = 'models-v2.0';
 export const MODEL_CACHE = `tlm-${MODEL_VERSION}`;
 export const LEX_INDEX_CACHE = `tlm-lex-index-${MODEL_VERSION}`;
 export const BYAKARAN_VERSION = 'v0.1';
-export const BYAKARAN_CACHE = `tlm-byakaran-${BYAKARAN_VERSION}`;
+export const BYAKARAN_CACHE = `tlm-byakaran-${BYAKARAN_VERSION}-r2`;
 
 const DEFAULT_THROTTLE_MS = 100;
 const DEFAULT_THROTTLE_BYTES = 64 * 1024;

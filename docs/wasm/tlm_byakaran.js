@@ -17,13 +17,17 @@ export class WasmByakaran {
      * @param {Uint32Array | number[]} src_ids
      * @param {string | null | undefined} preset
      * @param {number} max_passes
+     * @param {number | null} [sent_threshold]
+     * @param {number | null} [span_margin]
      * @returns {string}
      */
-    correct_ids_json(src_ids, preset, max_passes) {
-        let deferred5_0;
-        let deferred5_1;
+    correct_ids_json(src_ids, preset, max_passes, sent_threshold, span_margin) {
+        let deferred7_0;
+        let deferred7_1;
         try {
             const val3 = +max_passes;
+            const val4 = +(isLikeNone(sent_threshold) ? Number.MAX_SAFE_INTEGER : Math.fround(sent_threshold));
+            const val5 = +(isLikeNone(span_margin) ? Number.MAX_SAFE_INTEGER : Math.fround(span_margin));
             let ptr0, len0, ptr1, len1;
             try {
                 ptr0 = passArray32ToWasm0(src_ids, wasm.__wbindgen_malloc);
@@ -35,18 +39,18 @@ export class WasmByakaran {
                 if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 4, 4); }
                 throw e;
             }
-            const ret = wasm.wasmbyakaran_correct_ids_json(this.__wbg_ptr, ptr0, len0, ptr1, len1, val3);
-            var ptr4 = ret[0];
-            var len4 = ret[1];
+            const ret = wasm.wasmbyakaran_correct_ids_json(this.__wbg_ptr, ptr0, len0, ptr1, len1, val3, val4, val5);
+            var ptr6 = ret[0];
+            var len6 = ret[1];
             if (ret[3]) {
-                ptr4 = 0; len4 = 0;
+                ptr6 = 0; len6 = 0;
                 throw takeFromExternrefTable0(ret[2]);
             }
-            deferred5_0 = ptr4;
-            deferred5_1 = len4;
-            return getStringFromWasm0(ptr4, len4);
+            deferred7_0 = ptr6;
+            deferred7_1 = len6;
+            return getStringFromWasm0(ptr6, len6);
         } finally {
-            wasm.__wbindgen_free(deferred5_0, deferred5_1, 1);
+            wasm.__wbindgen_free(deferred7_0, deferred7_1, 1);
         }
     }
     /**
@@ -59,17 +63,21 @@ export class WasmByakaran {
      * @param {number | null} [min_span_err_prob]
      * @param {number | null} [min_edit_margin]
      * @param {number | null} [max_span_copy_prob]
+     * @param {number | null} [sent_threshold]
+     * @param {number | null} [span_margin]
      * @returns {string}
      */
-    correct_text_json(text, preset, max_passes, apply_guard, verify_word_diffs, min_span_err_prob, min_edit_margin, max_span_copy_prob) {
-        let deferred9_0;
-        let deferred9_1;
+    correct_text_json(text, preset, max_passes, apply_guard, verify_word_diffs, min_span_err_prob, min_edit_margin, max_span_copy_prob, sent_threshold, span_margin) {
+        let deferred11_0;
+        let deferred11_1;
         try {
             const val3 = +max_passes;
             const val4 = +apply_guard;
             const val5 = +(isLikeNone(min_span_err_prob) ? Number.MAX_SAFE_INTEGER : Math.fround(min_span_err_prob));
             const val6 = +(isLikeNone(min_edit_margin) ? Number.MAX_SAFE_INTEGER : Math.fround(min_edit_margin));
             const val7 = +(isLikeNone(max_span_copy_prob) ? Number.MAX_SAFE_INTEGER : Math.fround(max_span_copy_prob));
+            const val8 = +(isLikeNone(sent_threshold) ? Number.MAX_SAFE_INTEGER : Math.fround(sent_threshold));
+            const val9 = +(isLikeNone(span_margin) ? Number.MAX_SAFE_INTEGER : Math.fround(span_margin));
             let ptr0, len0, ptr1, len1;
             try {
                 ptr0 = passStringToWasm0(text, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
@@ -81,19 +89,27 @@ export class WasmByakaran {
                 if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
                 throw e;
             }
-            const ret = wasm.wasmbyakaran_correct_text_json(this.__wbg_ptr, ptr0, len0, ptr1, len1, val3, val4, isLikeNone(verify_word_diffs) ? 0xFFFFFF : verify_word_diffs ? 1 : 0, val5, val6, val7);
-            var ptr8 = ret[0];
-            var len8 = ret[1];
+            const ret = wasm.wasmbyakaran_correct_text_json(this.__wbg_ptr, ptr0, len0, ptr1, len1, val3, val4, isLikeNone(verify_word_diffs) ? 0xFFFFFF : verify_word_diffs ? 1 : 0, val5, val6, val7, val8, val9);
+            var ptr10 = ret[0];
+            var len10 = ret[1];
             if (ret[3]) {
-                ptr8 = 0; len8 = 0;
+                ptr10 = 0; len10 = 0;
                 throw takeFromExternrefTable0(ret[2]);
             }
-            deferred9_0 = ptr8;
-            deferred9_1 = len8;
-            return getStringFromWasm0(ptr8, len8);
+            deferred11_0 = ptr10;
+            deferred11_1 = len10;
+            return getStringFromWasm0(ptr10, len10);
         } finally {
-            wasm.__wbindgen_free(deferred9_0, deferred9_1, 1);
+            wasm.__wbindgen_free(deferred11_0, deferred11_1, 1);
         }
+    }
+    /**
+     * Return the loaded `.byk4` binary container format version (`1` or `2`).
+     * @returns {number}
+     */
+    format_version() {
+        const ret = wasm.wasmbyakaran_format_version(this.__wbg_ptr);
+        return ret >>> 0;
     }
     /**
      * Attach a HuggingFace `tokenizer.json` string for `correct_text`.

@@ -49,7 +49,7 @@ done
 BASE_URL="https://huggingface.co/NikitHamal/transliteration-lm/resolve/main/byakaran-v0.1/"
 REMOTE_PATH="byakaran_v0.1_q4_b128_embq8.byk4"
 LOCAL_FILENAME="byakaran_v0.1_q4_b128_embq8.byk4"
-EXPECTED_SHA256="1a1e99f51dd9dd9082eb9fe731a9ebdf2e1998e059a24885b192815cb502c39b"
+EXPECTED_SHA256="491c73e0c003b132d031dd778210bef9ced7ddbca03c30638ecd825eeef6ab3c"
 TOK_REMOTE="tokenizer.json"
 TOK_LOCAL="byakaran_v0.1_tokenizer.json"
 TOK_SHA256="c07180056992c20d81be7fcc8485a347dced4497bd808d83211e1389a5f94703"
