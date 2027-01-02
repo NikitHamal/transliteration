@@ -124,6 +124,27 @@ const SUBJ_1S: &[&str] = &["म", "मैले"];
 const SUBJ_2: &[&str] = &["तिमी", "तिमीले"];
 const SUBJ_1P: &[&str] = &["हामी", "हामीले", "हामीहरू", "हामीहरूले"];
 const SUBJ_3P: &[&str] = &["उनीहरू", "तिनीहरू", "तपाईंहरू", "सबै", "मानिसहरू", "विद्यार्थीहरू", "बच्चाहरू", "नेताहरू", "साथीहरू", "उनी", "उहाँ"];
+const KAM_LESS_LEFT: &[&str] = &[
+    "पैसा", "बजेट", "समय", "मूल्य", "दाम", "भार", "तौल", "उमेर", "तापक्रम", "संख्या",
+    "खर्च", "दूरी", "लम्बाइ", "उचाइ", "शक्ति", "क्षमता", "सम्भावना", "अलि", "एकदम", "धेरै",
+];
+const KAM_LESS_RIGHT: &[&str] = &[
+    "पर्‍यो", "पर्यो", "पर्छ", "भयो", "हुन्छ", "छ", "छैन", "गर्नु", "गर्न", "गरेको", "हुँदै", "मात्र", "मात्रा",
+];
+const KAAM_WORK_LEFT: &[&str] = &[
+    "मेरो", "तिम्रो", "हाम्रो", "तपाईंको", "उसको", "उनको", "अफिसको", "घरको", "नयाँ", "ठूलो", "जरुरी", "सरकारी",
+];
+const KAAM_WORK_RIGHT: &[&str] = &[
+    "सकियो", "बाँकी", "बाकी", "गर्न", "गर्नु", "गर्छु", "गरेँ", "गरे", "गर्दै", "छ", "पाएँ", "खोज्दै",
+];
+const PAST_3P_PLURAL_PAIRS: &[(&str, &str)] = &[
+    ("आए", "आएँ"),
+    ("गए", "गएँ"),
+    ("खाए", "खाएँ"),
+    ("भए", "भएँ"),
+    ("बसे", "बसेँ"),
+];
+
 const COPULA_SET: &[&str] = &["छ", "छु", "छन्", "छौ", "छौँ", "छौं"];
 
 fn academy_norm(w: &str) -> &str {
@@ -478,6 +499,43 @@ fn rule_delta(
             delta += if cand == "बस्न" { 3.0 } else { -1.5 };
         }
     }
+    if cand == "कम" || cand == "काम" {
+        let less_left = KAM_LESS_LEFT.contains(&prev1) || last2.iter().any(|w| KAM_LESS_LEFT.contains(w));
+        let less_right = KAM_LESS_RIGHT.contains(&nxt);
+        let work_left = KAAM_WORK_LEFT.contains(&prev1) || last2.iter().any(|w| KAAM_WORK_LEFT.contains(w));
+        let work_right = KAAM_WORK_RIGHT.contains(&nxt);
+        if less_left && less_right && !work_left && !work_right {
+            delta += if cand == "कम" { 6.5 } else { -3.0 };
+        } else if (work_left || work_right) && !(less_left && less_right) {
+            delta += if cand == "काम" { 3.0 } else { -1.5 };
+        }
+    }
+    for &(p3, p1) in PAST_3P_PLURAL_PAIRS {
+        if (cand == p3 || cand == p1) && cand_set.contains(p3) && cand_set.contains(p1) {
+            let mut subj_is_1s = false;
+            let mut subj_is_3p = false;
+            for &w in left.iter().rev() {
+                if SUBJ_1S.contains(&w) {
+                    subj_is_1s = true;
+                    break;
+                }
+                if SUBJ_3P.contains(&w)
+                    || w == "जना"
+                    || w == "मान्छे"
+                    || w == "साथी"
+                    || (w.chars().count() >= 5 && (w.ends_with("हरू") || w.ends_with("हरु")))
+                {
+                    subj_is_3p = true;
+                    break;
+                }
+            }
+            if subj_is_3p {
+                delta += if cand == p3 { 3.5 } else { -2.5 };
+            } else if subj_is_1s {
+                delta += if cand == p1 { 2.5 } else { -1.5 };
+            }
+        }
+    }
     if COPULA_SET.contains(&cand) {
         let cop_cnt = COPULA_SET.iter().filter(|c| cand_set.contains(*c)).count();
         if cop_cnt >= 2 {
@@ -592,6 +650,9 @@ pub fn rerank_candidates(
             if !nxt.is_empty() {
                 adj += 0.30 * lm_ref.lp(Some(w), &nxt, 0.85);
             }
+        }
+        if (roman_l == "kti" && w == "केटी") || (roman_l == "kta" && w == "केटा") {
+            adj += 2.5;
         }
         scored.push((adj, idx, w.clone()));
     }

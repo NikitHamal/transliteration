@@ -330,3 +330,35 @@ fn no_duplicate_vowels_or_doubled_compound_suffixes() {
     assert_eq!(top(&e, "gaunlele"), "गाउँलेले");
 }
 
+
+#[test]
+fn contextual_homographs_in_convert_text() {
+    let e = Engine::bundled();
+    let jana_airport = e.convert_text("bholi airport jana parxa");
+    assert!(
+        jana_airport.contains("जान") && !jana_airport.contains("जना"),
+        "expected जान (not जना) in {jana_airport:?}"
+    );
+    let jana_office = e.convert_text("aaja office jana parxa");
+    assert!(
+        jana_office.contains("जान") && !jana_office.contains("जना"),
+        "expected जान (not जना) in {jana_office:?}"
+    );
+    let jana_pokhara = e.convert_text("pokhara jana man xa");
+    assert!(
+        jana_pokhara.contains("जान") && !jana_pokhara.contains("जना"),
+        "expected जान (not जना) in {jana_pokhara:?}"
+    );
+    let chiso = e.convert_text("chiso pani khana man lagyo");
+    assert!(chiso.contains("चिसो पानी"), "expected चिसो पानी in {chiso:?}");
+    let tato = e.convert_text("tato pani piunu parxa");
+    assert!(tato.contains("तातो पानी"), "expected तातो पानी in {tato:?}");
+    let khola = e.convert_text("khola ko pani safa xa");
+    assert!(khola.contains("पानी"), "expected पानी in {khola:?}");
+    let ma_pani = e.convert_text("ma pani bholi auxu");
+    assert!(ma_pani.contains("म पनि"), "expected म पनि in {ma_pani:?}");
+    let five_people = e.convert_text("5 jana manxe aaye");
+    assert!(five_people.contains("जना") && five_people.ends_with("आए"), "got {five_people:?}");
+    let paisa = e.convert_text("paisa kam paryo");
+    assert!(paisa.contains("पैसा कम"), "expected पैसा कम in {paisa:?}");
+}

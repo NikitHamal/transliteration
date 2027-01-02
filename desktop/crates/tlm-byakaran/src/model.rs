@@ -753,10 +753,11 @@ impl ByakaranModel {
             (decoded, None)
         };
 
+        let paani_safe = restore_unambiguous_paani(text, &verified);
         let final_text = if opts.apply_guard {
-            byakaran_guard(&verified)
+            byakaran_guard(&paani_safe)
         } else {
-            verified
+            paani_safe
         };
 
         Ok(TextCorrectionResult {
@@ -1532,4 +1533,76 @@ mod tests {
             .unwrap();
         assert_eq!(fallback_ultra, fallbacks["ultra_safe_97"]);
     }
+}
+
+
+fn is_paani_water_or_rain_cue(tok: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "पर्", "परे", "पर्यो", "पिउ", "पिए", "पिय", "खा", "तातो", "चिसो",
+        "शुद्ध", "सफा", "ग्लास", "बोतल", "धारा", "खोला", "नदी", "वर्षा",
+        "झरी", "कुवा", "इनार", "ट्याङ्की", "उमाल", "बग", "हल्का", "भारी",
+    ];
+    PREFIXES.iter().any(|p| tok.starts_with(p))
+}
+
+/// Guard against neural collapse of `पानि`/`पानी` ("water/rain") into `पनि` ("also").
+/// 1. `पानि` (aa-kar + hraswa i-kar) is never a valid Nepali word — it is always misspelled `पानी`.
+/// 2. Valid `पानी` adjacent to a water/rain cue (e.g. `पानी परेको छ`, `चिसो पानी`) must not be
+///    corrupted into `पनि`.
+fn restore_unambiguous_paani(src: &str, candidate: &str) -> String {
+    let has_misspelled = src.contains("पानि");
+    let has_valid_paani = src.contains("पानी");
+    if !has_misspelled && !has_valid_paani {
+        return candidate.to_string();
+    }
+    let src_words: Vec<&str> = src.split_whitespace().collect();
+    let dst_words: Vec<&str> = candidate.split_whitespace().collect();
+    let punct: &[char] = &['।', ',', '?', '!', ';', ':'];
+    if src_words.len() == dst_words.len() {
+        let mut fixed = Vec::with_capacity(dst_words.len());
+        let mut changed = false;
+        for (i, (sw, dw)) in src_words.iter().zip(dst_words.iter()).enumerate() {
+            let sb = sw.trim_end_matches(punct);
+            let db = dw.trim_end_matches(punct);
+            let dp = &dw[db.len()..];
+            let restore_misspelled = sb == "पानि" && (db == "पनि" || db == "पानि");
+            let restore_valid = sb == "पानी" && db == "पनि" && {
+                let prev_cue = i > 0
+                    && is_paani_water_or_rain_cue(src_words[i - 1].trim_end_matches(punct));
+                let next_cue = i + 1 < src_words.len()
+                    && is_paani_water_or_rain_cue(src_words[i + 1].trim_end_matches(punct));
+                prev_cue || next_cue
+            };
+            if restore_misspelled || restore_valid {
+                fixed.push(format!("पानी{dp}"));
+                changed = true;
+            } else {
+                fixed.push((*dw).to_string());
+            }
+        }
+        if changed {
+            return fixed.join(" ");
+        }
+    } else if has_misspelled
+        && src_words.iter().any(|w| w.trim_end_matches(punct) == "पानि")
+        && !candidate.contains("पानी")
+    {
+        // Fallback when word count shifted (e.g. Padayog join like दिन पछि -> दिनपछि)
+        let mut fixed = Vec::with_capacity(dst_words.len());
+        let mut changed = false;
+        for dw in &dst_words {
+            let db = dw.trim_end_matches(punct);
+            let dp = &dw[db.len()..];
+            if !changed && (db == "पनि" || db == "पानि") {
+                fixed.push(format!("पानी{dp}"));
+                changed = true;
+            } else {
+                fixed.push((*dw).to_string());
+            }
+        }
+        if changed {
+            return fixed.join(" ");
+        }
+    }
+    candidate.to_string()
 }

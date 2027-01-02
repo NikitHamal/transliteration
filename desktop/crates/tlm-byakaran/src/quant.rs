@@ -251,6 +251,321 @@ fn dot_q8_0_aligned(row_bytes: &[u8], x: &[f32]) -> f32 {
 ///
 /// Uses direct block-wise dot products without allocating when `cols` is a multiple of
 /// `dtype.block_size()` (true for all Byakaran v0.1 production matrices).
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn hsum256_ps(v: std::arch::x86_64::__m256) -> f32 {
+    use std::arch::x86_64::*;
+    let lo = _mm256_castps256_ps128(v);
+    let hi = _mm256_extractf128_ps(v, 1);
+    let sum128 = _mm_add_ps(lo, hi);
+    let shuf = _mm_movehdup_ps(sum128);
+    let sums = _mm_add_ps(sum128, shuf);
+    let shuf2 = _mm_movehl_ps(sums, sums);
+    _mm_cvtss_f32(_mm_add_ss(sums, shuf2))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_q4_b128_aligned_avx2(row_bytes: &[u8], x: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+    let n_blocks = x.len() / Q4_B128_BLOCK_SIZE;
+    let mask_lo = _mm_set1_epi8(0x0F);
+    let bias8 = _mm_set1_epi8(8);
+    let mut sum = 0.0f32;
+    let x_ptr = x.as_ptr();
+    let r_ptr = row_bytes.as_ptr();
+
+    for b_idx in 0..n_blocks {
+        let blk_ptr = r_ptr.add(b_idx * Q4_B128_BLOCK_BYTES);
+        let scale_bits = u16::from_le_bytes([*blk_ptr, *blk_ptr.add(1)]);
+        let scale = f16_to_f32(scale_bits);
+        let p_ptr = blk_ptr.add(2);
+        let xb_ptr = x_ptr.add(b_idx * Q4_B128_BLOCK_SIZE);
+
+        let mut acc0 = _mm256_setzero_ps();
+        let mut acc1 = _mm256_setzero_ps();
+
+        for g in 0..8 {
+            // 8 packed bytes -> 16 interleaved 4-bit weights
+            let raw = _mm_loadl_epi64(p_ptr.add(g * 8) as *const __m128i);
+            let lo = _mm_and_si128(raw, mask_lo);
+            let hi = _mm_and_si128(_mm_srli_epi16(raw, 4), mask_lo);
+            let inter = _mm_sub_epi8(_mm_unpacklo_epi8(lo, hi), bias8);
+
+            let w0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(inter));
+            let x0 = _mm256_loadu_ps(xb_ptr.add(g * 16));
+            acc0 = _mm256_fmadd_ps(w0, x0, acc0);
+
+            let inter_hi = _mm_srli_si128(inter, 8);
+            let w1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(inter_hi));
+            let x1 = _mm256_loadu_ps(xb_ptr.add(g * 16 + 8));
+            acc1 = _mm256_fmadd_ps(w1, x1, acc1);
+        }
+
+        sum += hsum256_ps(_mm256_add_ps(acc0, acc1)) * scale;
+    }
+    sum
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_q8_0_aligned_avx2(row_bytes: &[u8], x: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+    let n_blocks = x.len() / Q8_0_BLOCK_SIZE;
+    let mut sum = 0.0f32;
+    let x_ptr = x.as_ptr();
+    let r_ptr = row_bytes.as_ptr();
+
+    for b_idx in 0..n_blocks {
+        let blk_ptr = r_ptr.add(b_idx * Q8_0_BLOCK_BYTES);
+        let scale_bits = u16::from_le_bytes([*blk_ptr, *blk_ptr.add(1)]);
+        let scale = f16_to_f32(scale_bits);
+        let q_ptr = blk_ptr.add(2);
+        let xb_ptr = x_ptr.add(b_idx * Q8_0_BLOCK_SIZE);
+
+        let q01 = _mm_loadu_si128(q_ptr as *const __m128i);
+        let q23 = _mm_loadu_si128(q_ptr.add(16) as *const __m128i);
+
+        let w0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q01));
+        let w1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(q01, 8)));
+        let w2 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q23));
+        let w3 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(q23, 8)));
+
+        let mut acc0 = _mm256_mul_ps(w0, _mm256_loadu_ps(xb_ptr));
+        let mut acc1 = _mm256_mul_ps(w1, _mm256_loadu_ps(xb_ptr.add(8)));
+        acc0 = _mm256_fmadd_ps(w2, _mm256_loadu_ps(xb_ptr.add(16)), acc0);
+        acc1 = _mm256_fmadd_ps(w3, _mm256_loadu_ps(xb_ptr.add(24)), acc1);
+
+        sum += hsum256_ps(_mm256_add_ps(acc0, acc1)) * scale;
+    }
+    sum
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn dot_fp16_avx2_f16c(row_bytes: &[u8], x: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+    let cols = x.len();
+    let chunks = cols / 8;
+    let mut acc = _mm256_setzero_ps();
+    let r_ptr = row_bytes.as_ptr();
+    let x_ptr = x.as_ptr();
+    for i in 0..chunks {
+        let h8 = _mm_loadu_si128(r_ptr.add(i * 16) as *const __m128i);
+        let w8 = _mm256_cvtph_ps(h8);
+        let x8 = _mm256_loadu_ps(x_ptr.add(i * 8));
+        acc = _mm256_fmadd_ps(w8, x8, acc);
+    }
+    let mut sum = hsum256_ps(acc);
+    for c in (chunks * 8)..cols {
+        sum += read_f16_le(row_bytes, c * 2) * x[c];
+    }
+    sum
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn dot_q4_b128_aligned_neon(row_bytes: &[u8], x: &[f32]) -> f32 {
+    use std::arch::aarch64::*;
+    let n_blocks = x.len() / Q4_B128_BLOCK_SIZE;
+    let mask_lo = vdup_n_u8(0x0F);
+    let bias8 = vdupq_n_s8(8);
+    let mut sum = 0.0f32;
+    let x_ptr = x.as_ptr();
+    let r_ptr = row_bytes.as_ptr();
+
+    for b_idx in 0..n_blocks {
+        let blk_ptr = r_ptr.add(b_idx * Q4_B128_BLOCK_BYTES);
+        let scale = f16_to_f32(u16::from_le_bytes([*blk_ptr, *blk_ptr.add(1)]));
+        let p_ptr = blk_ptr.add(2);
+        let xb_ptr = x_ptr.add(b_idx * Q4_B128_BLOCK_SIZE);
+
+        let mut acc0 = vdupq_n_f32(0.0);
+        let mut acc1 = vdupq_n_f32(0.0);
+
+        for g in 0..8 {
+            let raw = vld1_u8(p_ptr.add(g * 8));
+            let lo = vand_u8(raw, mask_lo);
+            let hi = vshr_n_u8(raw, 4);
+            let z0 = vzip1_u8(lo, hi);
+            let z1 = vzip2_u8(lo, hi);
+            let s16 = vsubq_s8(vreinterpretq_s8_u8(vcombine_u8(z0, z1)), bias8);
+
+            let lo16 = vmovl_s8(vget_low_s8(s16));
+            let hi16 = vmovl_s8(vget_high_s8(s16));
+
+            let w0 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo16)));
+            let w1 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo16)));
+            let w2 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi16)));
+            let w3 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi16)));
+
+            acc0 = vfmaq_f32(acc0, w0, vld1q_f32(xb_ptr.add(g * 16)));
+            acc1 = vfmaq_f32(acc1, w1, vld1q_f32(xb_ptr.add(g * 16 + 4)));
+            acc0 = vfmaq_f32(acc0, w2, vld1q_f32(xb_ptr.add(g * 16 + 8)));
+            acc1 = vfmaq_f32(acc1, w3, vld1q_f32(xb_ptr.add(g * 16 + 12)));
+        }
+        sum += vaddvq_f32(vaddq_f32(acc0, acc1)) * scale;
+    }
+    sum
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn dot_q8_0_aligned_neon(row_bytes: &[u8], x: &[f32]) -> f32 {
+    use std::arch::aarch64::*;
+    let n_blocks = x.len() / Q8_0_BLOCK_SIZE;
+    let mut sum = 0.0f32;
+    let x_ptr = x.as_ptr();
+    let r_ptr = row_bytes.as_ptr();
+
+    for b_idx in 0..n_blocks {
+        let blk_ptr = r_ptr.add(b_idx * Q8_0_BLOCK_BYTES);
+        let scale = f16_to_f32(u16::from_le_bytes([*blk_ptr, *blk_ptr.add(1)]));
+        let q_ptr = blk_ptr.add(2) as *const i8;
+        let xb_ptr = x_ptr.add(b_idx * Q8_0_BLOCK_SIZE);
+
+        let mut acc0 = vdupq_n_f32(0.0);
+        let mut acc1 = vdupq_n_f32(0.0);
+
+        for half in 0..2 {
+            let q16 = vld1q_s8(q_ptr.add(half * 16));
+            let lo16 = vmovl_s8(vget_low_s8(q16));
+            let hi16 = vmovl_s8(vget_high_s8(q16));
+            let w0 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo16)));
+            let w1 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo16)));
+            let w2 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi16)));
+            let w3 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi16)));
+
+            let base = half * 16;
+            acc0 = vfmaq_f32(acc0, w0, vld1q_f32(xb_ptr.add(base)));
+            acc1 = vfmaq_f32(acc1, w1, vld1q_f32(xb_ptr.add(base + 4)));
+            acc0 = vfmaq_f32(acc0, w2, vld1q_f32(xb_ptr.add(base + 8)));
+            acc1 = vfmaq_f32(acc1, w3, vld1q_f32(xb_ptr.add(base + 12)));
+        }
+        sum += vaddvq_f32(vaddq_f32(acc0, acc1)) * scale;
+    }
+    sum
+}
+
+fn matvec_q4_rows(w_data: &[u8], row_bytes: usize, x: &[f32], out: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+            for (r, slot) in out.iter_mut().enumerate() {
+                let row = &w_data[r * row_bytes..(r + 1) * row_bytes];
+                *slot = unsafe { dot_q4_b128_aligned_avx2(row, x) };
+            }
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        for (r, slot) in out.iter_mut().enumerate() {
+            let row = &w_data[r * row_bytes..(r + 1) * row_bytes];
+            *slot = unsafe { dot_q4_b128_aligned_neon(row, x) };
+        }
+        return;
+    }
+    #[allow(unreachable_code)]
+    for (r, slot) in out.iter_mut().enumerate() {
+        let row = &w_data[r * row_bytes..(r + 1) * row_bytes];
+        *slot = dot_q4_b128_aligned(row, x);
+    }
+}
+
+fn matvec_q8_rows(w_data: &[u8], row_bytes: usize, x: &[f32], out: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+            for (r, slot) in out.iter_mut().enumerate() {
+                let row = &w_data[r * row_bytes..(r + 1) * row_bytes];
+                *slot = unsafe { dot_q8_0_aligned_avx2(row, x) };
+            }
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        for (r, slot) in out.iter_mut().enumerate() {
+            let row = &w_data[r * row_bytes..(r + 1) * row_bytes];
+            *slot = unsafe { dot_q8_0_aligned_neon(row, x) };
+        }
+        return;
+    }
+    #[allow(unreachable_code)]
+    for (r, slot) in out.iter_mut().enumerate() {
+        let row = &w_data[r * row_bytes..(r + 1) * row_bytes];
+        *slot = dot_q8_0_aligned(row, x);
+    }
+}
+
+fn matvec_fp16_rows(w_data: &[u8], row_bytes: usize, x: &[f32], out: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma")
+            && std::arch::is_x86_feature_detected!("f16c")
+        {
+            for (r, slot) in out.iter_mut().enumerate() {
+                let row = &w_data[r * row_bytes..(r + 1) * row_bytes];
+                *slot = unsafe { dot_fp16_avx2_f16c(row, x) };
+            }
+            return;
+        }
+    }
+    for (r, slot) in out.iter_mut().enumerate() {
+        let row = &w_data[r * row_bytes..(r + 1) * row_bytes];
+        let mut sum = 0.0f32;
+        for (c, &xv) in x.iter().enumerate() {
+            sum += read_f16_le(row, c * 2) * xv;
+        }
+        *slot = sum;
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn parallel_rows<F>(w_data: &[u8], row_bytes: usize, out: &mut [f32], f: F)
+where
+    F: Fn(&[u8], &mut [f32]) + Sync,
+{
+    let rows = out.len();
+    let n_threads = if rows >= 2048 {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .clamp(1, 4)
+    } else {
+        1
+    };
+    if n_threads <= 1 {
+        f(w_data, out);
+        return;
+    }
+    let chunk = rows.div_ceil(n_threads);
+    std::thread::scope(|s| {
+        let mut rem_out = out;
+        let mut rem_w = w_data;
+        while !rem_out.is_empty() {
+            let take = chunk.min(rem_out.len());
+            let (o_head, o_tail) = rem_out.split_at_mut(take);
+            let (w_head, w_tail) = rem_w.split_at(take * row_bytes);
+            rem_out = o_tail;
+            rem_w = w_tail;
+            let f_ref = &f;
+            s.spawn(move || f_ref(w_head, o_head));
+        }
+    });
+}
+
+#[cfg(target_arch = "wasm32")]
+fn parallel_rows<F>(w_data: &[u8], _row_bytes: usize, out: &mut [f32], f: F)
+where
+    F: Fn(&[u8], &mut [f32]),
+{
+    f(w_data, out);
+}
+
 pub fn matvec(
     w_data: &[u8],
     dtype: DType,
@@ -266,12 +581,10 @@ pub fn matvec(
         DType::Q4B128 => {
             if cols.is_multiple_of(Q4_B128_BLOCK_SIZE) {
                 let row_bytes = (cols / Q4_B128_BLOCK_SIZE) * Q4_B128_BLOCK_BYTES;
-                for (r, slot) in out.iter_mut().enumerate() {
-                    let row = &w_data[r * row_bytes..(r + 1) * row_bytes];
-                    *slot = dot_q4_b128_aligned(row, x);
-                }
+                parallel_rows(w_data, row_bytes, out, |w_slice, o_slice| {
+                    matvec_q4_rows(w_slice, row_bytes, x, o_slice);
+                });
             } else {
-                // General row-major flat fallback for tiny/unaligned test tensors.
                 for (r, slot) in out.iter_mut().enumerate() {
                     let base = r * cols;
                     let mut sum = 0.0f32;
@@ -296,10 +609,9 @@ pub fn matvec(
         DType::Q8_0 => {
             if cols.is_multiple_of(Q8_0_BLOCK_SIZE) {
                 let row_bytes = (cols / Q8_0_BLOCK_SIZE) * Q8_0_BLOCK_BYTES;
-                for (r, slot) in out.iter_mut().enumerate() {
-                    let row = &w_data[r * row_bytes..(r + 1) * row_bytes];
-                    *slot = dot_q8_0_aligned(row, x);
-                }
+                parallel_rows(w_data, row_bytes, out, |w_slice, o_slice| {
+                    matvec_q8_rows(w_slice, row_bytes, x, o_slice);
+                });
             } else {
                 for (r, slot) in out.iter_mut().enumerate() {
                     let base = r * cols;
@@ -319,14 +631,9 @@ pub fn matvec(
         }
         DType::Fp16 => {
             let row_bytes = cols * 2;
-            for (r, slot) in out.iter_mut().enumerate() {
-                let row = &w_data[r * row_bytes..(r + 1) * row_bytes];
-                let mut sum = 0.0f32;
-                for (c, &xv) in x.iter().enumerate() {
-                    sum += read_f16_le(row, c * 2) * xv;
-                }
-                *slot = sum;
-            }
+            parallel_rows(w_data, row_bytes, out, |w_slice, o_slice| {
+                matvec_fp16_rows(w_slice, row_bytes, x, o_slice);
+            });
         }
     }
 }
